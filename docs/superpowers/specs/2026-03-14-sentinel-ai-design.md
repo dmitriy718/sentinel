@@ -47,6 +47,8 @@ The system is built in 7 vertical slices, each delivering a testable, demo-able 
 
 Each sub-project gets its own implementation plan and review cycle.
 
+**Note:** This document is a product-level architecture specification, not a single-plan spec. It defines the shared architecture, data model, and interfaces that all sub-projects build upon. Each sub-project will reference this document and have its own focused spec with detailed acceptance criteria.
+
 ---
 
 ## 3. System Architecture
@@ -73,17 +75,19 @@ Camera Layer → Inference Layer → Data Layer → Service Layer → Presentati
 
 ### 3.2 Process Isolation
 
-| Process | Role | Memory Budget |
-|---------|------|---------------|
-| sentinel-inference | DeepStream pipeline, GPU owner | ~1.1GB (model + pipeline + buffers) |
+| Process | Role | Memory Estimate |
+|---------|------|----------------|
+| sentinel-inference | DeepStream pipeline, GPU owner | ~1.5-2GB (model + decode buffers + pipeline + tracker + pre-roll + Python runtime) |
 | sentinel-api | FastAPI + uvicorn | ~200MB |
 | sentinel-worker (x2) | Celery notification workers | ~150MB |
 | redis-server | Queue broker + cache | ~50MB |
 | sentinel-watchdog | Monitors all other processes | ~50MB |
 | nginx | Reverse proxy + TLS | ~30MB |
 | OS + system | Linux + JetPack services | ~1.5GB |
-| **Total** | | **~3.1GB** |
-| **Headroom** | For spikes, additional cameras | **~4.9GB** |
+| **Total estimate** | | **~3.5-4GB** |
+| **Headroom** | For spikes, additional cameras | **~4-4.5GB** |
+
+**Validation plan:** These are preliminary estimates. During sub-project 1 (Foundation), actual memory usage will be measured on-device using `tegrastats` and `nvidia-smi` with the DeepStream pipeline running. The architecture will be adjusted if actual usage exceeds estimates — potential mitigations include reducing decode buffer count, lowering pre-roll duration, or reducing inference resolution to 480p.
 
 Inter-process communication: Redis pub/sub for real-time events (alert triggered, camera status change), SQLite for persistent shared state. The inference process publishes; API and workers subscribe.
 
@@ -91,9 +95,11 @@ Inter-process communication: Redis pub/sub for real-time events (alert triggered
 
 The 8GB is shared between CPU and GPU. Key constraints:
 - YOLOv8s FP16 TensorRT engine: ~200MB GPU memory
+- YOLOv8s-pose FP16 (optional, for Tier 2 behaviors): ~150MB additional
 - ByteTrack tracker: ~100MB
-- DeepStream pipeline (decode, mux, tiler): ~500MB
+- DeepStream pipeline (decode buffers, mux, tiler, encode): ~500-800MB
 - Pre-roll circular buffers: ~30MB per camera (H.264 encoded, 10 seconds at 1080p/30fps)
+- Python runtime hosting probe functions: ~100-200MB
 - Always use batch size 1, FP16 precision
 - Watchdog monitors memory usage; if >90%, restart inference pipeline to clear leaks
 
@@ -113,7 +119,7 @@ The 8GB is shared between CPU and GPU. Key constraints:
 - id, tenant_id (FK), name, source_type (csi/usb/rtsp), source_uri, resolution, fps, is_enabled, is_online, last_seen_at, config (JSON: per-camera overrides)
 
 **Zone** — Belongs to a camera. A polygon region with a purpose.
-- id, camera_id (FK), name, zone_type (restricted/parking_spot/entry_line/merchandise), polygon (JSON: array of [x,y] normalized 0-1 coordinates), config (JSON: threshold_s, active_hours, sensitivity), is_enabled
+- id, camera_id (FK), name, zone_type (restricted/parking_spot/entry_line/merchandise/checkout/property), polygon (JSON: array of [x,y] normalized 0-1 coordinates), config (JSON: threshold_s, active_hours, sensitivity), is_enabled
 
 **Alert** — A detected event linked to camera and optionally zone.
 - id, tenant_id (FK), camera_id (FK), zone_id (FK, nullable), alert_type (intrusion/loiter/fight/theft/vandalism/weapon/trespass/parking/occupancy/system), severity (critical/high/medium/low/info), confidence (float), bbox (JSON), metadata (JSON), status (new/reviewed/false_positive/escalated), reviewed_by (FK→User, nullable), created_at
@@ -183,13 +189,24 @@ Runs in the same process as DeepStream, triggered by the probe function on each 
 - Restricted area: zone intrusion + time-of-day check against configured active hours
 
 **Behavior Classifier (heuristic, rule-based):**
-- Maintains a track history buffer per track_id (last N positions + timestamps)
+
+Behaviors are classified into two tiers based on detection reliability:
+
+*Tier 1 — Reliable (bbox + tracking heuristics):*
 - Loitering: person in same zone for >threshold_s (configurable, default 60s)
-- Fighting: 2+ persons within proximity threshold + rapid motion vector changes (high acceleration)
-- Theft: person near merchandise zone + movement toward exit + no checkout zone crossing
-- Vandalism: rapid arm/body motion near property zone + no authorized entry event
 - Trespassing: person in restricted zone during restricted hours
+- Theft (basic): person near merchandise zone + movement toward exit + no checkout zone crossing
+
+*Tier 2 — Experimental (higher false positive rate, requires YOLOv8-pose):*
+- Fighting: 2+ persons within proximity threshold + rapid pose keypoint changes. Note: centroid-only detection is unreliable (hugging/playing triggers false positives). Requires pose estimation for acceptable accuracy. Labeled as "Beta" in the UI.
+- Vandalism: rapid arm motion (via pose keypoints) near property zone + no authorized entry event. Also labeled as "Beta" in the UI.
+
+Implementation notes:
+- Maintains a track history buffer per track_id (last N positions + timestamps)
+- YOLOv8s-pose added as optional secondary model for Tier 2 behaviors (additional ~150MB GPU memory)
+- Tier 2 behaviors disabled by default; admin enables per-camera in settings
 - All thresholds configurable per-zone via web UI
+- False positive rates tracked per behavior type; auto-suggest threshold adjustments when rate >20%
 
 **People Counter:**
 - Directional line-crossing algorithm using entry_line zones
@@ -288,16 +305,16 @@ Runs in the same process as DeepStream, triggered by the probe function on each 
 - **Backend:** FastAPI (async), uvicorn, served behind Nginx with TLS 1.3
 - **Frontend:** React 18+ SPA with Tailwind CSS, built with Vite
 - **Auth:** JWT (RS256) with RBAC — Admin (super-admin, cross-tenant), Owner (own tenant, full control), Viewer (read-only, live view + clips)
-- **Streaming:** WebRTC for live view (via GstWebRTC + FastAPI WebSocket signaling), HLS for recorded clip playback
+- **Streaming:** WebRTC for live view, HLS for recorded clip playback
 - **Canvas:** Konva.js for zone polygon editor (draw on camera frame)
 - **Charts:** Recharts for analytics visualizations
 
 ### 7.2 Pages
 
 **Live View:**
-- WebRTC stream from DeepStream pipeline via Nginx
+- WebRTC stream for sub-second latency live viewing
 - Grid layout for multiple cameras, click to expand single view
-- Overlay: bounding boxes (rendered client-side from WebSocket metadata stream), zone polygons, parking spot status colors
+- Overlay: bounding boxes burned into the WebRTC stream server-side (avoids sync issues), zone polygons and parking spot status rendered client-side (static overlays from config)
 - Camera status indicators (online/offline/reconnecting)
 
 **Alerts & Clips:**
@@ -337,7 +354,28 @@ Runs in the same process as DeepStream, triggered by the probe function on each 
 - Welcome → Network check → Camera auto-detect & naming → Zone drawing (guided) → Notification config → Admin account creation → Summary & activate
 - Runs once on first boot, accessible again from admin settings for reconfiguration
 
-### 7.3 Real-Time Updates
+### 7.3 WebRTC Live Streaming
+
+**Architecture:** The inference process encodes processed frames (with bounding box overlays burned in) to H.264 via Jetson's hardware encoder, then streams via a WebRTC peer connection.
+
+**Signaling flow:**
+1. Browser opens WebSocket to FastAPI `/ws/live/{camera_id}`
+2. FastAPI creates SDP offer (or forwards from inference process), sends to browser
+3. Browser responds with SDP answer
+4. ICE candidates exchanged via the same WebSocket
+5. Direct peer connection established between browser and Jetson
+
+**Network constraints:**
+- **LAN (primary use case):** Direct connection, no STUN/TURN needed. The Jetson and viewer are on the same network.
+- **Remote access (future):** Requires a TURN relay server (e.g., coturn). Not in MVP scope — remote users access via VPN or Tailscale to the local network for now.
+- **Fallback:** If WebRTC negotiation fails, fall back to MJPEG over WebSocket (higher bandwidth but universally compatible).
+
+**Implementation options (decided during sub-project 6):**
+- GstWebRTC element in the DeepStream pipeline (tightest integration, most complex)
+- aiortc Python library (pure Python, easier to integrate with FastAPI signaling)
+- mediamtx as a standalone WebRTC/RTSP bridge (simplest, inference process pushes RTSP, mediamtx converts to WebRTC)
+
+### 7.4 Real-Time Updates
 
 - WebSocket connection from React app to FastAPI
 - Events pushed: new alert, camera status change, people count update, parking spot change, system health metrics
@@ -436,15 +474,16 @@ Runs as `sentinel-watchdog.service`, monitors all other Sentinel processes.
 - If false positive rate >20% (configurable): auto-suggest threshold adjustment in admin dashboard
 - Display accuracy metrics: precision, recall estimates per alert type
 
-**Adaptive sensitivity:**
-- Track per-camera activity patterns over 7+ days
-- Learn "normal" periods (e.g., shift change, delivery window)
-- Reduce alert sensitivity during learned routine periods (raise confidence threshold)
-- Flag deviations from normal as potentially interesting
+**Adaptive sensitivity (post-MVP, deferred to future iteration):**
+- Track per-camera activity patterns over 7+ days using hourly detection count histograms stored in AnalyticsEvent
+- Learn "normal" baseline per camera per hour-of-week (rolling 4-week average)
+- During learned routine periods, raise confidence threshold by configurable multiplier (e.g., 1.2x)
+- Flag deviations from normal (>2 standard deviations) as potentially interesting
+- Deferred because: manual per-zone thresholds (already specified) cover the need for initial release. Auto-learning adds complexity and requires weeks of data before it's useful.
 
 **Model updates:**
 - Hot-swap: load new TensorRT engine in background, swap atomically between frames
-- A/B testing: run new model on every Nth frame, log detection divergence, compare before cutover
+- A/B testing (post-MVP): run new model on every Nth frame, log detection divergence, compare before cutover. Deferred because running two models simultaneously on 8GB shared memory adds significant pressure. For MVP, use manual model swap with rollback.
 - Version history maintained; one-click rollback to previous engine
 
 ### 9.5 Auto-Updates
@@ -588,3 +627,7 @@ All configurable values in `/opt/sentinel/config/sentinel.yaml` with environment
 | Model precision | FP16 | Best speed/accuracy tradeoff on Orin Nano Ampere GPU |
 | Task queue | Celery + Redis | Proven async dispatch; Redis already needed for pub/sub and caching |
 | Secrets encryption | Fernet with device-derived key | Secrets tied to physical hardware; portable enough for backup/restore on same device |
+| Behavior detection tiers | Tier 1 (bbox heuristics) + Tier 2 (pose-based, experimental) | Fighting/vandalism detection from centroids alone is unreliable; pose estimation required for acceptable accuracy; labeled "Beta" to set expectations |
+| WebRTC scope | LAN-only for MVP, remote via VPN/Tailscale | Avoids TURN server complexity; most customers access on-premises |
+| Adaptive sensitivity | Deferred to post-MVP | Manual thresholds cover the need; auto-learning requires weeks of data and adds complexity |
+| A/B model testing | Deferred to post-MVP | Running two models on 8GB shared memory is risky; manual swap with rollback is sufficient initially |
