@@ -1,0 +1,72 @@
+"""Structured JSON logging configuration."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+class JSONFormatter(logging.Formatter):
+    """Formats log records as single-line JSON."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        log_data = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+
+        # Include extra fields if provided
+        for key in ("component", "camera_id", "tenant_id", "alert_id", "track_id"):
+            value = getattr(record, key, None)
+            if value is not None:
+                log_data[key] = value
+
+        if record.exc_info and record.exc_info[1]:
+            log_data["exception"] = self.formatException(record.exc_info)
+
+        return json.dumps(log_data)
+
+
+def setup_logging(
+    name: str = "sentinel",
+    level: int = logging.INFO,
+    log_file: Path | str | None = "/mnt/sentinel-data/logs/sentinel.log",
+) -> logging.Logger:
+    """Configure structured JSON logging.
+
+    Args:
+        name: Logger name.
+        level: Logging level.
+        log_file: Path to log file. None for stderr only.
+
+    Returns:
+        Configured logger.
+    """
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
+
+    # Avoid adding handlers if already configured
+    if logger.handlers:
+        return logger
+
+    formatter = JSONFormatter()
+
+    # Always log to stderr
+    console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    # Optionally log to file
+    if log_file is not None:
+        log_path = Path(log_file)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_path)
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+
+    return logger
