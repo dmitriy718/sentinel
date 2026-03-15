@@ -40,4 +40,11 @@ security:
   refresh_token_expire_days: 7
   bcrypt_rounds: 12
 
+# Remote management (optional — disabled by default)
+# Set admin_url to enable heartbeat reporting to your fleet management server
+remote:
+  admin_url: null  # e.g., "https://admin.sentinel-ai.com"
+  api_key: null
+  heartbeat_interval_s: 300
+
 debug: false

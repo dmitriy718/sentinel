@@ -7,6 +7,7 @@ from typing import AsyncGenerator
 
 from fastapi import FastAPI
 
+from sentinel.api.admin import router as admin_router
 from sentinel.api.alerts import router as alerts_router
 from sentinel.api.analytics import router as analytics_router
 from sentinel.api.auth import router as auth_router
@@ -34,6 +35,7 @@ app = FastAPI(
 )
 
 
+app.include_router(admin_router)
 app.include_router(auth_router)
 app.include_router(cameras_router)
 app.include_router(alerts_router)

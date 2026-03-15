@@ -1,0 +1,227 @@
+"""Admin-only API endpoints — fleet management, config push, user management."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy import select, func
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.models.alert import Alert
+from sentinel.models.camera import Camera
+from sentinel.models.tenant import Tenant
+from sentinel.models.user import User
+from sentinel.utils.security import hash_password
+
+router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+def require_admin(user: User) -> User:
+    """Raise 403 if user is not admin."""
+    if user.role != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+    return user
+
+
+class TenantCreate(BaseModel):
+    name: str
+    slug: str
+    subscription_tier: str = "basic"
+    storage_quota_gb: int = 100
+
+
+class TenantResponse(BaseModel):
+    id: int
+    name: str
+    slug: str
+    subscription_tier: str
+    storage_quota_gb: int
+    retention_days: int
+
+    class Config:
+        from_attributes = True
+
+
+class TenantSummary(BaseModel):
+    id: int
+    name: str
+    slug: str
+    subscription_tier: str
+    camera_count: int
+    alert_count_7d: int
+
+
+class UserCreate(BaseModel):
+    tenant_id: int
+    email: str
+    password: str
+    role: str = "owner"
+
+
+class UserResponse(BaseModel):
+    id: int
+    email: str
+    role: str
+    tenant_id: int
+    is_active: bool
+
+    class Config:
+        from_attributes = True
+
+
+# --- Tenant Management ---
+
+@router.post("/tenants", response_model=TenantResponse, status_code=201)
+async def create_tenant(
+    body: TenantCreate,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_admin(user)
+    tenant = Tenant(
+        name=body.name,
+        slug=body.slug,
+        subscription_tier=body.subscription_tier,
+        storage_quota_gb=body.storage_quota_gb,
+    )
+    session.add(tenant)
+    await session.commit()
+    await session.refresh(tenant)
+    return tenant
+
+
+@router.get("/tenants", response_model=list[TenantSummary])
+async def list_tenants(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_admin(user)
+    result = await session.execute(select(Tenant))
+    tenants = result.scalars().all()
+
+    summaries = []
+    for tenant in tenants:
+        cam_count = await session.execute(
+            select(func.count(Camera.id)).where(Camera.tenant_id == tenant.id)
+        )
+        alert_count = await session.execute(
+            select(func.count(Alert.id)).where(Alert.tenant_id == tenant.id)
+        )
+        summaries.append(TenantSummary(
+            id=tenant.id,
+            name=tenant.name,
+            slug=tenant.slug,
+            subscription_tier=tenant.subscription_tier,
+            camera_count=cam_count.scalar() or 0,
+            alert_count_7d=alert_count.scalar() or 0,
+        ))
+
+    return summaries
+
+
+# --- User Management ---
+
+@router.post("/users", response_model=UserResponse, status_code=201)
+async def create_user(
+    body: UserCreate,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_admin(user)
+
+    # Verify tenant exists
+    result = await session.execute(select(Tenant).where(Tenant.id == body.tenant_id))
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    new_user = User(
+        tenant_id=body.tenant_id,
+        email=body.email,
+        password_hash=hash_password(body.password),
+        role=body.role,
+    )
+    session.add(new_user)
+    await session.commit()
+    await session.refresh(new_user)
+    return new_user
+
+
+@router.get("/users", response_model=list[UserResponse])
+async def list_users(
+    tenant_id: int | None = None,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_admin(user)
+    query = select(User)
+    if tenant_id is not None:
+        query = query.where(User.tenant_id == tenant_id)
+    result = await session.execute(query)
+    return result.scalars().all()
+
+
+@router.delete("/users/{user_id}", status_code=204)
+async def delete_user(
+    user_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_admin(user)
+    if user_id == user.id:
+        raise HTTPException(status_code=400, detail="Cannot delete yourself")
+
+    result = await session.execute(select(User).where(User.id == user_id))
+    target = result.scalar_one_or_none()
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    await session.delete(target)
+    await session.commit()
+
+
+# --- Config Push ---
+
+class ConfigPush(BaseModel):
+    """Configuration update to apply to this device."""
+    confidence_threshold: float | None = None
+    retention_days: int | None = None
+    notification_prefs: dict | None = None
+
+
+@router.post("/config/push")
+async def push_config(
+    body: ConfigPush,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Push configuration updates to this device (admin only).
+
+    Updates are applied to the system config and take effect
+    on next service restart or config reload.
+    """
+    require_admin(user)
+
+    import yaml
+    from pathlib import Path
+
+    config_path = Path("/opt/sentinel/config/sentinel.yaml")
+    if not config_path.exists():
+        raise HTTPException(status_code=500, detail="Config file not found")
+
+    with open(config_path) as f:
+        config = yaml.safe_load(f) or {}
+
+    changes = {}
+    if body.confidence_threshold is not None:
+        config.setdefault("inference", {})["confidence_threshold"] = body.confidence_threshold
+        changes["confidence_threshold"] = body.confidence_threshold
+
+    if body.retention_days is not None:
+        config.setdefault("storage", {})["retention_days"] = body.retention_days
+        changes["retention_days"] = body.retention_days
+
+    with open(config_path, "w") as f:
+        yaml.dump(config, f, default_flow_style=False)
+
+    return {"status": "applied", "changes": changes}
