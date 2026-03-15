@@ -17,6 +17,7 @@ from sentinel.config import load_config
 from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.zone import Zone
 
 router = APIRouter(prefix="/api/privacy", tags=["privacy"])
@@ -53,6 +54,15 @@ async def export_my_data(
         for z in zone_result.scalars().all()
     ]
 
+    # Profiles
+    profile_result = await session.execute(
+        select(CameraProfile).where(CameraProfile.camera_id.in_(cam_ids)) if cam_ids else select(CameraProfile).where(False)
+    )
+    profiles_data = [
+        {"id": p.id, "camera_id": p.camera_id, "name": p.name, "template": p.template, "is_active": p.is_active}
+        for p in profile_result.scalars().all()
+    ]
+
     # Alerts
     alert_result = await session.execute(
         select(Alert).where(Alert.tenant_id == tenant_id)
@@ -72,6 +82,7 @@ async def export_my_data(
         "user_email": user.email,
         "cameras": cameras_data,
         "zones": zones_data,
+        "profiles": profiles_data,
         "alerts": alerts_data,
         "alert_count": len(alerts_data),
         "note": "Video clips are stored on-device and can be downloaded separately via the alerts API.",
@@ -126,6 +137,7 @@ async def delete_all_my_data(
     cam_ids = [row[0] for row in cam_ids_result.all()]
 
     if cam_ids:
+        await session.execute(delete(CameraProfile).where(CameraProfile.camera_id.in_(cam_ids)))
         await session.execute(delete(Zone).where(Zone.camera_id.in_(cam_ids)))
 
     # 4. Cameras

@@ -72,6 +72,10 @@ class NotificationDispatcher:
         self._last_send[key] = now
         return False
 
+    def get_extra_recipients(self, profile_config: dict) -> list[dict]:
+        """Extract extra notification recipients from profile config."""
+        return profile_config.get("extra_recipients", [])
+
     def format_message(
         self,
         alert_type: str,

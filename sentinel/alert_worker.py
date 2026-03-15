@@ -108,6 +108,19 @@ async def dispatch_notifications(
                     html_body=html_message if channel == "email" else None,
                 )
 
+        # Dispatch to extra recipients from profile config (e.g., weapons scan -> support@horizonsvc.com)
+        profile_config = alert_data.get("profile_config", {})
+        for recipient in dispatcher.get_extra_recipients(profile_config):
+            if recipient.get("channel") == "email" and recipient.get("address"):
+                send_notification.delay(
+                    channel="email",
+                    alert_message=text_message,
+                    channel_config={"enabled": True, "to_email": recipient["address"]},
+                    thumbnail_path=alert_data.get("thumbnail_path"),
+                    clip_path=alert_data.get("clip_path"),
+                    html_body=html_message,
+                )
+
 
 async def _process_alert(
     engine: AsyncEngine, alert_data: dict, dispatcher: NotificationDispatcher
