@@ -4,6 +4,7 @@ import { cameras, type Camera } from '../lib/api';
 export default function LiveView() {
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
+  const [streamErrors, setStreamErrors] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
     cameras.list().then(({ data }) => {
@@ -28,7 +29,7 @@ export default function LiveView() {
               }`}
             >
               <span className={`inline-block w-2 h-2 rounded-full mr-2 ${
-                cam.is_online ? 'bg-green-400' : 'bg-red-400'
+                !streamErrors[cam.id] ? 'bg-green-400' : 'bg-red-400'
               }`} />
               {cam.name}
             </button>
@@ -48,21 +49,27 @@ export default function LiveView() {
           {cameraList.map((cam) => (
             <div
               key={cam.id}
-              className={`bg-gray-900 rounded-xl border overflow-hidden ${
+              className={`bg-gray-900 rounded-xl border overflow-hidden cursor-pointer ${
                 selected === cam.id ? 'border-blue-500' : 'border-gray-800'
               }`}
               onClick={() => setSelected(cam.id)}
             >
-              <div className="aspect-video bg-gray-800 flex items-center justify-center">
-                <div className="text-center">
-                  <p className="text-gray-500">Camera Feed</p>
-                  <p className="text-gray-600 text-sm mt-1">
-                    WebRTC stream will connect here
-                  </p>
-                  <p className="text-gray-700 text-xs mt-2">
-                    {cam.source_type}://{cam.source_uri}
-                  </p>
-                </div>
+              <div className="aspect-video bg-gray-800 flex items-center justify-center relative">
+                {streamErrors[cam.id] ? (
+                  <div className="text-center">
+                    <p className="text-gray-500">Stream unavailable</p>
+                    <p className="text-gray-600 text-sm mt-1">
+                      Pipeline may not be running for this camera
+                    </p>
+                  </div>
+                ) : (
+                  <img
+                    src={`/api/stream/${cam.id}`}
+                    alt={`${cam.name} live feed`}
+                    className="w-full h-full object-contain"
+                    onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
+                  />
+                )}
               </div>
               <div className="px-4 py-3 flex items-center justify-between">
                 <div>
@@ -72,11 +79,11 @@ export default function LiveView() {
                   </span>
                 </div>
                 <span className={`text-xs px-2 py-0.5 rounded-full ${
-                  cam.is_online
+                  !streamErrors[cam.id]
                     ? 'bg-green-900/50 text-green-400'
                     : 'bg-red-900/50 text-red-400'
                 }`}>
-                  {cam.is_online ? 'Online' : 'Offline'}
+                  {!streamErrors[cam.id] ? 'Live' : 'Offline'}
                 </span>
               </div>
             </div>

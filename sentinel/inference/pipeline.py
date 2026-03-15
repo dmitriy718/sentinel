@@ -123,8 +123,13 @@ class DetectionPipeline:
                     frame, verbose=False, conf=self.config.inference.confidence_threshold
                 )
 
+                # Draw detections on frame and publish for live view
+                annotated = frame.copy()
                 if results and len(results) > 0:
                     self._process_detections(frame, results[0])
+                    annotated = self._draw_detections(frame, results[0])
+
+                self._publish_frame(annotated)
 
         except Exception as e:
             logger.error(f"Pipeline error: {e}", exc_info=True)
@@ -135,6 +140,48 @@ class DetectionPipeline:
 
     def stop(self):
         self.running = False
+
+    def _publish_frame(self, frame: np.ndarray) -> None:
+        """Encode frame as JPEG and publish to Redis for live view streaming."""
+        try:
+            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            self.redis_client.set(
+                f"sentinel:frame:{self.camera_id}",
+                buf.tobytes(),
+                ex=5,  # expire after 5 seconds if pipeline stops
+            )
+        except Exception:
+            pass  # non-critical — don't crash pipeline for stream failure
+
+    def _draw_detections(self, frame: np.ndarray, result) -> np.ndarray:
+        """Draw bounding boxes and labels on frame for live view."""
+        annotated = frame.copy()
+        if result.boxes is None or len(result.boxes) == 0:
+            return annotated
+
+        for box in result.boxes:
+            cls_id = int(box.cls[0])
+            conf = float(box.conf[0])
+            x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+            class_name = result.names.get(cls_id, "unknown")
+
+            # Color by class
+            color = (0, 255, 0)  # green default
+            if class_name == "person":
+                color = (0, 200, 255)  # orange
+            elif class_name in ("knife", "gun"):
+                color = (0, 0, 255)  # red
+            elif class_name in ("car", "truck", "bus"):
+                color = (255, 200, 0)  # cyan
+
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+            label = f"{class_name} {conf:.0%}"
+            (w, h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            cv2.rectangle(annotated, (x1, y1 - h - 6), (x1 + w, y1), color, -1)
+            cv2.putText(annotated, label, (x1, y1 - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+
+        return annotated
 
     def _process_detections(self, frame: np.ndarray, result) -> None:
         if result.boxes is None or len(result.boxes) == 0:
