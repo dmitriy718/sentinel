@@ -8,14 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.constants import VALID_ZONE_TYPES
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
 
 router = APIRouter(prefix="/api/zones", tags=["zones"])
-
-
-VALID_ZONE_TYPES = {"restricted", "parking_spot", "entry_line", "merchandise", "checkout", "property"}
 
 
 class ZoneCreate(BaseModel):

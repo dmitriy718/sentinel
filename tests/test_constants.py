@@ -1,0 +1,11 @@
+from sentinel.constants import VALID_ZONE_TYPES
+
+
+def test_valid_zone_types_contains_all_types():
+    expected = {"restricted", "parking_spot", "entry_line", "merchandise",
+                "checkout", "property", "exit_zone", "weapons_scan"}
+    assert VALID_ZONE_TYPES == expected
+
+
+def test_valid_zone_types_is_frozenset():
+    assert isinstance(VALID_ZONE_TYPES, frozenset)
