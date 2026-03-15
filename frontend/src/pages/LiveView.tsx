@@ -1,24 +1,62 @@
-import { useEffect, useState } from 'react';
-import { Video, Maximize2, X } from 'lucide-react';
+import { useEffect, useState, useRef, useCallback } from 'react';
+import { Video, Maximize2, X, AlertTriangle } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { Badge, StatusDot } from '@/components/ui/Badge';
 import { CameraFeedSkeleton } from '@/components/ui/Skeleton';
-import { cameras as camerasApi, type Camera } from '@/lib/api';
+import {
+  cameras as camerasApi, profiles as profilesApi, zones as zonesApi,
+  type Camera, type CameraProfile, type Zone,
+} from '@/lib/api';
 import { useStreamTicket, getStreamUrl } from '@/hooks/useStreamTicket';
+import ZoneOverlay from '@/components/ZoneOverlay';
+
+interface CameraProfileData {
+  profiles: CameraProfile[];
+  activeProfile: CameraProfile | null;
+  zones: Zone[];
+}
 
 export default function LiveView() {
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [expandedCamera, setExpandedCamera] = useState<number | null>(null);
   const [streamErrors, setStreamErrors] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(true);
+  const [profileData, setProfileData] = useState<Record<number, CameraProfileData>>({});
   const streamTicket = useStreamTicket();
+
+  const fetchProfileData = useCallback(async (cameras: Camera[]) => {
+    const results: Record<number, CameraProfileData> = {};
+    // Batch-fetch profiles for all cameras
+    const profileResults = await Promise.all(
+      cameras.map((cam) => profilesApi.list(cam.id).then(({ data }) => ({ camId: cam.id, profiles: data })).catch(() => ({ camId: cam.id, profiles: [] as CameraProfile[] })))
+    );
+    // Build map and find active profiles
+    const activeProfiles: { camId: number; profile: CameraProfile }[] = [];
+    for (const { camId, profiles: profs } of profileResults) {
+      const active = profs.find((p) => p.is_active) ?? null;
+      results[camId] = { profiles: profs, activeProfile: active, zones: [] };
+      if (active) activeProfiles.push({ camId, profile: active });
+    }
+    // Batch-fetch zones for cameras with active profiles
+    const zoneResults = await Promise.all(
+      activeProfiles.map(({ camId, profile }) =>
+        zonesApi.list({ profile_id: profile.id }).then(({ data }) => ({ camId, zones: data })).catch(() => ({ camId, zones: [] as Zone[] }))
+      )
+    );
+    for (const { camId, zones: z } of zoneResults) {
+      results[camId].zones = z;
+    }
+    setProfileData(results);
+  }, []);
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => {
       setCameraList(data);
       setLoading(false);
+      fetchProfileData(data);
     });
-  }, []);
+  }, [fetchProfileData]);
 
   const handleExpand = (camId: number) => {
     setExpandedCamera(expandedCamera === camId ? null : camId);
@@ -35,10 +73,30 @@ export default function LiveView() {
     );
   }
 
+  const handleProfileSwitch = async (camId: number, profileId: number) => {
+    await profilesApi.activate(profileId);
+    // Refresh profile data for this camera
+    const { data: profs } = await profilesApi.list(camId);
+    const active = profs.find((p) => p.is_active) ?? null;
+    let camZones: Zone[] = [];
+    if (active) {
+      const { data: z } = await zonesApi.list({ profile_id: active.id });
+      camZones = z;
+    }
+    setProfileData((prev) => ({
+      ...prev,
+      [camId]: { profiles: profs, activeProfile: active, zones: camZones },
+    }));
+  };
+
   // Full-screen expanded view
   if (expandedCamera !== null) {
     const cam = cameraList.find(c => c.id === expandedCamera);
     if (!cam) return null;
+    const camData = profileData[cam.id];
+    const expandedActiveProfile = camData?.activeProfile ?? null;
+    const expandedZones = camData?.zones ?? [];
+    const expandedProfiles = camData?.profiles ?? [];
 
     return (
       <div className="space-y-4 animate-fade-in">
@@ -58,28 +116,40 @@ export default function LiveView() {
               <p className="text-xs text-slate-400">{cam.resolution} @ {cam.fps}fps | {cam.source_type}</p>
             </div>
           </div>
-          <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
-            {!streamErrors[cam.id] ? 'Live' : 'Offline'}
-          </Badge>
+          <div className="flex items-center gap-3">
+            {expandedProfiles.length > 0 && (
+              <select
+                value={expandedActiveProfile?.id ?? ''}
+                onChange={(e) => {
+                  const id = Number(e.target.value);
+                  if (id) handleProfileSwitch(cam.id, id);
+                }}
+                className="input-field text-xs py-1.5 px-2 w-auto"
+              >
+                <option value="" disabled>Select profile</option>
+                {expandedProfiles.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}{p.is_active ? ' (active)' : ''}</option>
+                ))}
+              </select>
+            )}
+            <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
+              {!streamErrors[cam.id] ? 'Live' : 'Offline'}
+            </Badge>
+          </div>
         </div>
 
+        {expandedProfiles.length === 0 && (
+          <UnconfiguredBanner cameraId={cam.id} />
+        )}
+
         <div className="glass-card overflow-hidden">
-          <div className="aspect-video bg-slate-800/80 flex items-center justify-center">
-            {streamErrors[cam.id] ? (
-              <div className="text-center">
-                <Video className="w-12 h-12 text-slate-600 mx-auto mb-3" />
-                <p className="text-slate-400">Stream unavailable</p>
-                <p className="text-slate-500 text-sm mt-1">Pipeline may not be running</p>
-              </div>
-            ) : (
-              <img
-                src={getStreamUrl(cam.id, streamTicket)}
-                alt={`${cam.name} live feed`}
-                className="w-full h-full object-contain"
-                onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
-              />
-            )}
-          </div>
+          <ExpandedFeed
+            cam={cam}
+            streamTicket={streamTicket}
+            streamErrors={streamErrors}
+            setStreamErrors={setStreamErrors}
+            zones={expandedZones}
+          />
         </div>
 
         {/* Camera selector strip */}
@@ -129,50 +199,173 @@ export default function LiveView() {
           cameraList.length >= 3 && 'grid-cols-1 md:grid-cols-2',
           cameraList.length >= 5 && 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3',
         )}>
-          {cameraList.map((cam) => (
-            <div
-              key={cam.id}
-              className="glass-card-hover overflow-hidden group"
-            >
-              <div className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
-                {streamErrors[cam.id] ? (
-                  <div className="text-center">
-                    <Video className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-                    <p className="text-slate-500 text-sm">Stream unavailable</p>
-                    <p className="text-slate-600 text-xs mt-1">Pipeline may not be running</p>
-                  </div>
-                ) : (
-                  <img
-                    src={getStreamUrl(cam.id, streamTicket)}
-                    alt={`${cam.name} live feed`}
-                    className="w-full h-full object-contain"
-                    onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
-                  />
+          {cameraList.map((cam) => {
+            const camData = profileData[cam.id];
+            const activeProf = camData?.activeProfile ?? null;
+            const camZones = camData?.zones ?? [];
+            const camProfiles = camData?.profiles ?? [];
+
+            return (
+              <div
+                key={cam.id}
+                className="glass-card-hover overflow-hidden group"
+              >
+                <CameraTileFeed
+                  cam={cam}
+                  streamTicket={streamTicket}
+                  streamErrors={streamErrors}
+                  setStreamErrors={setStreamErrors}
+                  zones={camZones}
+                  activeProfile={activeProf}
+                  onExpand={() => handleExpand(cam.id)}
+                />
+                {camProfiles.length === 0 && (
+                  <UnconfiguredBanner cameraId={cam.id} />
                 )}
-                {/* Expand button overlay */}
-                <button
-                  onClick={() => handleExpand(cam.id)}
-                  className="absolute top-3 right-3 p-1.5 rounded-lg bg-black/50 backdrop-blur-sm text-white
-                             opacity-0 group-hover:opacity-100 transition-opacity hover:bg-black/70"
-                >
-                  <Maximize2 className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="px-4 py-3 flex items-center justify-between">
-                <div className="flex items-center gap-2 min-w-0">
-                  <StatusDot status={!streamErrors[cam.id] ? 'online' : 'offline'} />
-                  <div className="min-w-0">
-                    <span className="text-sm font-medium text-slate-200 block truncate">{cam.name}</span>
-                    <span className="text-xs text-slate-500">{cam.resolution} @ {cam.fps}fps</span>
+                <div className="px-4 py-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <StatusDot status={!streamErrors[cam.id] ? 'online' : 'offline'} />
+                    <div className="min-w-0">
+                      <span className="text-sm font-medium text-slate-200 block truncate">{cam.name}</span>
+                      <span className="text-xs text-slate-500">{cam.resolution} @ {cam.fps}fps</span>
+                    </div>
                   </div>
+                  <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
+                    {!streamErrors[cam.id] ? 'Live' : 'Offline'}
+                  </Badge>
                 </div>
-                <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
-                  {!streamErrors[cam.id] ? 'Live' : 'Offline'}
-                </Badge>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
+      )}
+    </div>
+  );
+}
+
+// ── Unconfigured camera banner ──────────────────────────────────────────────
+
+function UnconfiguredBanner({ cameraId }: { cameraId: number }) {
+  return (
+    <div className="mx-4 mt-2 rounded-lg px-3 py-2 flex items-center gap-2 bg-amber-500/10 border border-amber-500/30 text-amber-400">
+      <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+      <span className="text-xs">No detection zones configured — alerts are inactive.</span>
+      <Link
+        to={`/cameras/${cameraId}/setup`}
+        className="text-xs font-medium ml-auto whitespace-nowrap hover:underline"
+      >
+        Set up now &rarr;
+      </Link>
+    </div>
+  );
+}
+
+// ── Camera tile feed with zone overlay + profile badge ──────────────────────
+
+function CameraTileFeed({
+  cam, streamTicket, streamErrors, setStreamErrors, zones, activeProfile, onExpand,
+}: {
+  cam: Camera;
+  streamTicket: string | null;
+  streamErrors: Record<number, boolean>;
+  setStreamErrors: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
+  zones: Zone[];
+  activeProfile: CameraProfile | null;
+  onExpand: () => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [dims, setDims] = useState({ w: 0, h: 0 });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([entry]) => {
+      setDims({ w: entry.contentRect.width, h: entry.contentRect.height });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  return (
+    <div ref={containerRef} className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
+      {streamErrors[cam.id] ? (
+        <div className="text-center">
+          <Video className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+          <p className="text-slate-500 text-sm">Stream unavailable</p>
+          <p className="text-slate-600 text-xs mt-1">Pipeline may not be running</p>
+        </div>
+      ) : (
+        <img
+          src={getStreamUrl(cam.id, streamTicket)}
+          alt={`${cam.name} live feed`}
+          className="w-full h-full object-contain"
+          onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
+        />
+      )}
+      {/* Zone overlay */}
+      {zones.length > 0 && dims.w > 0 && dims.h > 0 && (
+        <ZoneOverlay zones={zones} containerWidth={dims.w} containerHeight={dims.h} />
+      )}
+      {/* Profile badge */}
+      {activeProfile && (
+        <span className="absolute top-3 left-3 bg-blue-600 text-white text-xs px-2 py-0.5 rounded-full">
+          {activeProfile.name}
+        </span>
+      )}
+      {/* Expand button overlay */}
+      <button
+        onClick={onExpand}
+        className="absolute top-3 right-3 p-1.5 rounded-lg bg-black/50 backdrop-blur-sm text-white
+                   opacity-0 group-hover:opacity-100 transition-opacity hover:bg-black/70"
+      >
+        <Maximize2 className="w-4 h-4" />
+      </button>
+    </div>
+  );
+}
+
+// ── Expanded feed with zone overlay ─────────────────────────────────────────
+
+function ExpandedFeed({
+  cam, streamTicket, streamErrors, setStreamErrors, zones,
+}: {
+  cam: Camera;
+  streamTicket: string | null;
+  streamErrors: Record<number, boolean>;
+  setStreamErrors: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
+  zones: Zone[];
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [dims, setDims] = useState({ w: 0, h: 0 });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([entry]) => {
+      setDims({ w: entry.contentRect.width, h: entry.contentRect.height });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  return (
+    <div ref={containerRef} className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
+      {streamErrors[cam.id] ? (
+        <div className="text-center">
+          <Video className="w-12 h-12 text-slate-600 mx-auto mb-3" />
+          <p className="text-slate-400">Stream unavailable</p>
+          <p className="text-slate-500 text-sm mt-1">Pipeline may not be running</p>
+        </div>
+      ) : (
+        <img
+          src={getStreamUrl(cam.id, streamTicket)}
+          alt={`${cam.name} live feed`}
+          className="w-full h-full object-contain"
+          onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
+        />
+      )}
+      {zones.length > 0 && dims.w > 0 && dims.h > 0 && (
+        <ZoneOverlay zones={zones} containerWidth={dims.w} containerHeight={dims.h} />
       )}
     </div>
   );

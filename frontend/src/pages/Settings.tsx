@@ -3,8 +3,9 @@ import {
   Camera, Plus, Bell, Info, Mail, MessageSquare, Send, Phone,
   Cpu, HardDrive, Sliders, Shield, CheckCircle,
   Loader2, ChevronDown, ChevronUp, ExternalLink, Lock,
-  Key, BellRing, X, Check
+  Key, BellRing, X, Check, Settings2
 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge, StatusDot } from '@/components/ui/Badge';
@@ -75,9 +76,11 @@ export default function Settings() {
 // CAMERAS TAB
 // ============================================================================
 function CamerasTab() {
+  const navigate = useNavigate();
   const [cameraList, setCameraList] = useState<CameraType[]>([]);
   const [showAddCamera, setShowAddCamera] = useState(false);
   const [newCamera, setNewCamera] = useState({ name: '', source_type: 'usb', source_uri: '' });
+  const [setupPromptCameraId, setSetupPromptCameraId] = useState<number | null>(null);
 
   const fetchCameras = () => {
     camerasApi.list().then(({ data }) => setCameraList(data));
@@ -87,10 +90,11 @@ function CamerasTab() {
 
   const handleAddCamera = async (e: FormEvent) => {
     e.preventDefault();
-    await camerasApi.create(newCamera);
+    const { data: created } = await camerasApi.create(newCamera);
     setNewCamera({ name: '', source_type: 'usb', source_uri: '' });
     setShowAddCamera(false);
     fetchCameras();
+    setSetupPromptCameraId(created.id);
   };
 
   return (
@@ -162,15 +166,55 @@ function CamerasTab() {
                       </span>
                     </div>
                   </div>
-                  <Badge variant={cam.is_enabled ? 'success' : 'info'}>
-                    {cam.is_enabled ? 'Enabled' : 'Disabled'}
-                  </Badge>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => navigate(`/cameras/${cam.id}/profiles`)}
+                      className="btn-ghost text-xs flex items-center gap-1.5 py-1.5 px-2.5"
+                    >
+                      <Settings2 className="w-3.5 h-3.5" /> Manage Profiles
+                    </button>
+                    <Badge variant={cam.is_enabled ? 'success' : 'info'}>
+                      {cam.is_enabled ? 'Enabled' : 'Disabled'}
+                    </Badge>
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </CardContent>
       </Card>
+
+      {/* Setup prompt modal */}
+      {setupPromptCameraId !== null && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center" onClick={() => setSetupPromptCameraId(null)}>
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+          <div
+            className="relative rounded-xl p-6 max-w-sm w-full mx-4 animate-slide-in-up text-center"
+            style={{ background: 'rgba(15, 22, 35, 0.95)', border: '1px solid rgba(42, 53, 72, 0.6)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <CheckCircle className="w-10 h-10 text-emerald-400 mx-auto mb-3" />
+            <h3 className="text-lg font-display font-bold text-white mb-2">Camera Added!</h3>
+            <p className="text-sm text-slate-400 mb-6">
+              Camera is live! Set up detection zones to start getting alerts.
+            </p>
+            <div className="flex gap-3 justify-center">
+              <button
+                onClick={() => setSetupPromptCameraId(null)}
+                className="btn-ghost text-sm px-4 py-2"
+              >
+                Later
+              </button>
+              <button
+                onClick={() => navigate(`/cameras/${setupPromptCameraId}/setup`)}
+                className="btn-primary text-sm px-4 py-2"
+              >
+                Set Up Now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
