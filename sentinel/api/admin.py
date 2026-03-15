@@ -52,11 +52,22 @@ class TenantSummary(BaseModel):
     alert_count_7d: int
 
 
+VALID_ROLES = {"admin", "owner", "viewer"}
+
+
 class UserCreate(BaseModel):
     tenant_id: int
     email: str
     password: str
     role: str = "owner"
+
+    from pydantic import model_validator
+
+    @model_validator(mode="after")
+    def validate_role(self):
+        if self.role not in VALID_ROLES:
+            raise ValueError(f"role must be one of: {', '.join(sorted(VALID_ROLES))}")
+        return self
 
 
 class UserResponse(BaseModel):
@@ -105,8 +116,13 @@ async def list_tenants(
         cam_count = await session.execute(
             select(func.count(Camera.id)).where(Camera.tenant_id == tenant.id)
         )
+        from datetime import datetime, timedelta, timezone
+        cutoff_7d = datetime.now(timezone.utc) - timedelta(days=7)
         alert_count = await session.execute(
-            select(func.count(Alert.id)).where(Alert.tenant_id == tenant.id)
+            select(func.count(Alert.id)).where(
+                Alert.tenant_id == tenant.id,
+                Alert.created_at >= cutoff_7d,
+            )
         )
         summaries.append(TenantSummary(
             id=tenant.id,
@@ -186,7 +202,6 @@ class ConfigPush(BaseModel):
     """Configuration update to apply to this device."""
     confidence_threshold: float | None = None
     retention_days: int | None = None
-    notification_prefs: dict | None = None
 
 
 @router.post("/config/push")

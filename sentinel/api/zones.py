@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
@@ -15,13 +15,31 @@ from sentinel.models.zone import Zone
 router = APIRouter(prefix="/api/zones", tags=["zones"])
 
 
+VALID_ZONE_TYPES = {"restricted", "parking_spot", "entry_line", "merchandise", "checkout", "property"}
+
+
 class ZoneCreate(BaseModel):
     camera_id: int
     name: str
-    zone_type: str  # restricted, parking_spot, entry_line, merchandise, checkout, property
-    polygon: list[list[float]]  # [[x,y], [x,y], ...] normalized 0-1
+    zone_type: str
+    polygon: list[list[float]]
     config: dict | None = None
     is_enabled: bool = True
+
+    from pydantic import model_validator
+
+    @model_validator(mode="after")
+    def validate_fields(self):
+        if self.zone_type not in VALID_ZONE_TYPES:
+            raise ValueError(f"zone_type must be one of: {', '.join(sorted(VALID_ZONE_TYPES))}")
+        if len(self.polygon) < 2:
+            raise ValueError("polygon must have at least 2 points")
+        for point in self.polygon:
+            if len(point) != 2:
+                raise ValueError("each polygon point must be [x, y]")
+            if not (0 <= point[0] <= 1 and 0 <= point[1] <= 1):
+                raise ValueError("polygon coordinates must be normalized 0-1")
+        return self
 
 
 class ZoneResponse(BaseModel):
@@ -50,6 +68,7 @@ async def create_zone(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
+    require_write_access(user)
     # Verify camera belongs to user's tenant
     result = await session.execute(
         select(Camera).where(Camera.id == body.camera_id, Camera.tenant_id == user.tenant_id)

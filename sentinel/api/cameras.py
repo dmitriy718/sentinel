@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 
@@ -16,10 +16,28 @@ router = APIRouter(prefix="/api/cameras", tags=["cameras"])
 
 class CameraCreate(BaseModel):
     name: str
-    source_type: str
+    source_type: str  # validated below
     source_uri: str
     resolution: str = "1920x1080"
     fps: int = 30
+
+    @classmethod
+    def __get_validators__(cls):
+        yield cls.validate
+
+    from pydantic import model_validator
+
+    @model_validator(mode="after")
+    def validate_fields(self):
+        if self.source_type not in ("usb", "csi", "rtsp"):
+            raise ValueError("source_type must be usb, csi, or rtsp")
+        # Block SSRF via source_uri: only allow device paths and rtsp://
+        uri = self.source_uri
+        if self.source_type == "usb" and not uri.startswith("/dev/video"):
+            raise ValueError("USB source_uri must start with /dev/video")
+        if self.source_type == "rtsp" and not uri.startswith("rtsp://"):
+            raise ValueError("RTSP source_uri must start with rtsp://")
+        return self
 
 
 class CameraResponse(BaseModel):
@@ -42,6 +60,7 @@ async def create_camera(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
+    require_write_access(user)
     camera = Camera(
         tenant_id=user.tenant_id,
         name=body.name,
