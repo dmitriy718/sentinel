@@ -45,11 +45,12 @@ def section(title: str) -> str:
     return f"\n{BOLD}{'=' * 50}\n  {title}\n{'=' * 50}{RESET}"
 
 
-def run(cmd: str, timeout: int = 5) -> tuple[str, bool]:
-    """Run a shell command, return (output, success)."""
+def run(cmd: str | list[str], timeout: int = 5) -> tuple[str, bool]:
+    """Run a command, return (output, success). Accepts string or list."""
     try:
+        args = cmd.split() if isinstance(cmd, str) else cmd
         result = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, timeout=timeout
+            args, capture_output=True, text=True, timeout=timeout
         )
         return result.stdout.strip(), result.returncode == 0
     except subprocess.TimeoutExpired:

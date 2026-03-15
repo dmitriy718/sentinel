@@ -4,12 +4,14 @@ import { cn } from '@/lib/utils';
 import { Badge, StatusDot } from '@/components/ui/Badge';
 import { CameraFeedSkeleton } from '@/components/ui/Skeleton';
 import { cameras as camerasApi, type Camera } from '@/lib/api';
+import { useStreamTicket, getStreamUrl } from '@/hooks/useStreamTicket';
 
 export default function LiveView() {
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [expandedCamera, setExpandedCamera] = useState<number | null>(null);
   const [streamErrors, setStreamErrors] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(true);
+  const streamTicket = useStreamTicket();
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => {
@@ -71,7 +73,7 @@ export default function LiveView() {
               </div>
             ) : (
               <img
-                src={`/api/stream/${cam.id}?token=${localStorage.getItem('token') || ''}`}
+                src={getStreamUrl(cam.id, streamTicket)}
                 alt={`${cam.name} live feed`}
                 className="w-full h-full object-contain"
                 onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
@@ -141,7 +143,7 @@ export default function LiveView() {
                   </div>
                 ) : (
                   <img
-                    src={`/api/stream/${cam.id}?token=${localStorage.getItem('token') || ''}`}
+                    src={getStreamUrl(cam.id, streamTicket)}
                     alt={`${cam.name} live feed`}
                     className="w-full h-full object-contain"
                     onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}

@@ -60,19 +60,64 @@ class NotificationPrefsResponse(BaseModel):
     whatsapp: dict | None = None
 
 
+_SECRET_KEYS = {"smtp_password", "bot_token", "auth_token", "account_sid"}
+
+
+def _encrypt_secrets(prefs: dict) -> dict:
+    """Encrypt secret fields before storing in the database."""
+    from sentinel.utils.security import encrypt_value, get_device_key
+    key = get_device_key()
+    encrypted = {}
+    for channel, config in prefs.items():
+        if not isinstance(config, dict):
+            encrypted[channel] = config
+            continue
+        ch = {}
+        for k, v in config.items():
+            if k in _SECRET_KEYS and v and isinstance(v, str) and not v.startswith("gAAAAA"):
+                ch[k] = encrypt_value(v, key)
+            else:
+                ch[k] = v
+        encrypted[channel] = ch
+    return encrypted
+
+
+def _decrypt_secrets(prefs: dict) -> dict:
+    """Decrypt secret fields when reading from the database."""
+    from sentinel.utils.security import decrypt_value, get_device_key
+    key = get_device_key()
+    decrypted = {}
+    for channel, config in prefs.items():
+        if not isinstance(config, dict):
+            decrypted[channel] = config
+            continue
+        ch = {}
+        for k, v in config.items():
+            if k in _SECRET_KEYS and v and isinstance(v, str) and v.startswith("gAAAAA"):
+                try:
+                    ch[k] = decrypt_value(v, key)
+                except Exception:
+                    ch[k] = v  # Return as-is if decryption fails
+            else:
+                ch[k] = v
+        decrypted[channel] = ch
+    return decrypted
+
+
 def _mask_secrets(prefs: dict | None) -> dict:
     """Return prefs with sensitive fields masked for display."""
     if not prefs:
         return {}
+    # Decrypt first, then mask for display
+    decrypted = _decrypt_secrets(prefs) if prefs else {}
     masked = {}
-    secret_keys = {"smtp_password", "bot_token", "auth_token", "account_sid"}
-    for channel, config in prefs.items():
+    for channel, config in decrypted.items():
         if not isinstance(config, dict):
             continue
         channel_masked = {}
         for k, v in config.items():
-            if k in secret_keys and v:
-                channel_masked[k] = v[:4] + "****" + v[-4:] if len(str(v)) > 8 else "****"
+            if k in _SECRET_KEYS and v:
+                channel_masked[k] = str(v)[:4] + "****" + str(v)[-4:] if len(str(v)) > 8 else "****"
             else:
                 channel_masked[k] = v
         masked[channel] = channel_masked
@@ -101,23 +146,22 @@ async def update_notification_prefs(
     """
     require_write_access(user)
 
-    current_prefs = user.notification_prefs or {}
+    current_prefs = _decrypt_secrets(user.notification_prefs or {})
     update_data = body.model_dump(exclude_none=True)
 
     for channel, config in update_data.items():
         if not isinstance(config, dict):
             continue
         existing_channel = current_prefs.get(channel, {})
-        # Don't overwrite secrets with masked values
-        secret_keys = {"smtp_password", "bot_token", "auth_token", "account_sid"}
         for key, value in config.items():
-            if key in secret_keys and isinstance(value, str) and "****" in value:
-                continue  # Skip masked values
+            if key in _SECRET_KEYS and isinstance(value, str) and "****" in value:
+                continue  # Skip masked values — keep existing secret
             if value is not None:
                 existing_channel[key] = value
         current_prefs[channel] = existing_channel
 
-    user.notification_prefs = current_prefs
+    # Encrypt secrets before writing to DB
+    user.notification_prefs = _encrypt_secrets(current_prefs)
     await session.commit()
 
     _send_audit_notification(user.email, "Notification channels updated",
@@ -133,7 +177,7 @@ async def test_notification_channel(
     """Send a test notification through a specific channel."""
     require_write_access(user)
 
-    prefs = user.notification_prefs or {}
+    prefs = _decrypt_secrets(user.notification_prefs or {})
     channel_config = prefs.get(channel)
     if not channel_config or not channel_config.get("enabled"):
         raise HTTPException(status_code=400, detail=f"Channel '{channel}' is not configured or enabled")
@@ -175,6 +219,11 @@ class SystemConfigResponse(BaseModel):
     tenant_name: str
 
 
+_VALID_MODELS = {"yolov8n", "yolov8s", "yolov8m"}
+_VALID_PRECISIONS = {"fp16", "fp32", "int8"}
+_VALID_INPUT_SIZES = {320, 480, 640}
+
+
 class SystemConfigUpdate(BaseModel):
     """Fields the user can change through the dashboard."""
     confidence_threshold: float | None = None
@@ -182,6 +231,22 @@ class SystemConfigUpdate(BaseModel):
     model_name: str | None = None
     precision: str | None = None
     input_size: int | None = None
+
+    from pydantic import model_validator
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        if self.model_name is not None and self.model_name not in _VALID_MODELS:
+            raise ValueError(f"model_name must be one of: {', '.join(sorted(_VALID_MODELS))}")
+        if self.precision is not None and self.precision not in _VALID_PRECISIONS:
+            raise ValueError(f"precision must be one of: {', '.join(sorted(_VALID_PRECISIONS))}")
+        if self.input_size is not None and self.input_size not in _VALID_INPUT_SIZES:
+            raise ValueError(f"input_size must be one of: {', '.join(str(s) for s in sorted(_VALID_INPUT_SIZES))}")
+        if self.confidence_threshold is not None and not (0.05 <= self.confidence_threshold <= 0.99):
+            raise ValueError("confidence_threshold must be between 0.05 and 0.99")
+        if self.retention_days is not None and not (1 <= self.retention_days <= 365):
+            raise ValueError("retention_days must be between 1 and 365")
+        return self
 
 
 @router.get("/system", response_model=SystemConfigResponse)
@@ -381,13 +446,17 @@ def validate_password(password: str) -> PasswordValidation:
     )
 
 
+class PasswordValidateRequest(BaseModel):
+    password: str
+
+
 @router.post("/password/validate", response_model=PasswordValidation)
 async def validate_password_endpoint(
-    password: str,
+    body: PasswordValidateRequest,
     user: User = Depends(get_current_user),
 ):
     """Live password validation — returns which rules pass/fail."""
-    return validate_password(password)
+    return validate_password(body.password)
 
 
 @router.post("/password/change")

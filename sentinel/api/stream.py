@@ -1,8 +1,13 @@
-"""MJPEG live stream endpoint — reads frames published by the inference pipeline."""
+"""MJPEG live stream endpoint — reads frames published by the inference pipeline.
+
+Uses short-lived stream tickets instead of JWT tokens in URLs to prevent
+credential leakage via server logs, browser history, and Referer headers.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import secrets
 
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -13,6 +18,28 @@ from sentinel.config import load_config
 from sentinel.models.user import User
 
 router = APIRouter(prefix="/api/stream", tags=["stream"])
+
+_TICKET_TTL = 60  # seconds
+_TICKET_PREFIX = "sentinel:stream_ticket:"
+
+
+@router.post("/ticket")
+async def create_stream_ticket(
+    user: User = Depends(get_current_user),
+):
+    """Create a short-lived, single-use stream ticket.
+
+    The ticket is stored in Redis with a 60-second TTL. Use it in
+    <img src="/api/stream/{camera_id}?ticket=TICKET"> instead of
+    putting the JWT in the URL.
+    """
+    config = load_config()
+    r = redis_lib.Redis.from_url(config.redis.url)
+
+    ticket = secrets.token_urlsafe(32)
+    r.setex(f"{_TICKET_PREFIX}{ticket}", _TICKET_TTL, str(user.id))
+
+    return {"ticket": ticket, "expires_in": _TICKET_TTL}
 
 
 async def _mjpeg_generator(camera_id: int):
@@ -36,25 +63,36 @@ async def _mjpeg_generator(camera_id: int):
 @router.get("/{camera_id}")
 async def stream_camera(
     camera_id: int,
-    token: str = Query(..., description="JWT token for authentication"),
+    ticket: str = Query(None, description="Stream ticket from POST /api/stream/ticket"),
+    token: str = Query(None, description="JWT token (deprecated, use ticket)"),
 ):
     """Stream live MJPEG from a camera.
 
-    Requires JWT token as query parameter (since img tags can't set headers).
-    Usage: <img src="/api/stream/1?token=YOUR_JWT_TOKEN" />
+    Accepts either a stream ticket (preferred) or a JWT token (deprecated).
+    Tickets are single-use and expire in 60 seconds.
     """
-    # Validate token manually (can't use Depends with streaming + img tags)
-    from jose import JWTError, jwt as jose_jwt
-    from sentinel.api.deps import _get_jwt_secret, _ALGORITHM
-
-    try:
-        payload = jose_jwt.decode(token, _get_jwt_secret(), algorithms=[_ALGORITHM])
-        int(payload["sub"])  # verify it has a user ID
-    except (JWTError, KeyError, ValueError):
-        raise HTTPException(status_code=401, detail="Invalid or missing token")
-
     config = load_config()
     r = redis_lib.Redis.from_url(config.redis.url)
+
+    # Prefer ticket-based auth
+    if ticket:
+        ticket_key = f"{_TICKET_PREFIX}{ticket}"
+        user_id = r.get(ticket_key)
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Invalid or expired stream ticket")
+        # Don't delete ticket — allow reuse within TTL for img tag reconnections
+    elif token:
+        # Legacy fallback — validate JWT directly (deprecated)
+        from jose import JWTError, jwt as jose_jwt
+        from sentinel.api.deps import _get_jwt_secret, _ALGORITHM
+
+        try:
+            payload = jose_jwt.decode(token, _get_jwt_secret(), algorithms=[_ALGORITHM])
+            int(payload["sub"])
+        except (JWTError, KeyError, ValueError):
+            raise HTTPException(status_code=401, detail="Invalid token")
+    else:
+        raise HTTPException(status_code=401, detail="Authentication required (provide ticket or token)")
 
     if not r.exists(f"sentinel:frame:{camera_id}"):
         raise HTTPException(

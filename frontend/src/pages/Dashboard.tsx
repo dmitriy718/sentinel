@@ -6,6 +6,7 @@ import { Badge, StatusDot } from '@/components/ui/Badge';
 import { StatCardSkeleton, CameraFeedSkeleton } from '@/components/ui/Skeleton';
 import { formatTimeAgo } from '@/lib/utils';
 import { cameras as camerasApi, alerts as alertsApi, analytics, parking, type Camera, type Alert, type ParkingSummary } from '@/lib/api';
+import { useStreamTicket, getStreamUrl } from '@/hooks/useStreamTicket';
 
 export default function Dashboard() {
   const [cameraList, setCameraList] = useState<Camera[]>([]);
@@ -14,6 +15,7 @@ export default function Dashboard() {
   const [parkingSummary, setParkingSummary] = useState<ParkingSummary | null>(null);
   const [streamErrors, setStreamErrors] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(true);
+  const streamTicket = useStreamTicket();
 
   useEffect(() => {
     Promise.all([
@@ -131,7 +133,7 @@ export default function Dashboard() {
                       </div>
                     ) : (
                       <img
-                        src={`/api/stream/${cam.id}?token=${localStorage.getItem('token') || ''}`}
+                        src={getStreamUrl(cam.id, streamTicket)}
                         alt={`${cam.name} live feed`}
                         className="w-full h-full object-contain"
                         onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}

@@ -6,6 +6,29 @@ dist/
 build/
 venv/
 .env
+.env.*
 *.engine
 .superpowers/
 node_modules/
+
+# Secrets & certificates — never commit private keys
+*.key
+*.pem
+*.p12
+*.pfx
+!docs/horizon-ca.crt
+license.key
+config/keys/
+
+# Config with potential secrets
+config/sentinel.yaml
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
