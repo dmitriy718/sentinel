@@ -17,6 +17,8 @@ from sentinel.api.parking import router as parking_router
 from sentinel.api.stream import router as stream_router
 from sentinel.api.system import router as system_router
 from sentinel.api.privacy import router as privacy_router
+from sentinel.api.search import router as search_router
+from sentinel.api.settings import router as settings_router
 from sentinel.api.zones import router as zones_router
 from sentinel.config import load_config
 
@@ -59,6 +61,8 @@ app.include_router(alerts_router)
 app.include_router(analytics_router)
 app.include_router(parking_router)
 app.include_router(privacy_router)
+app.include_router(search_router)
+app.include_router(settings_router)
 app.include_router(stream_router)
 app.include_router(system_router)
 app.include_router(zones_router)

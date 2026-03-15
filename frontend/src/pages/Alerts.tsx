@@ -1,38 +1,50 @@
 import { useEffect, useState } from 'react';
-import { alerts as alertsApi, type Alert } from '../lib/api';
+import { Bell, AlertTriangle, Eye, X } from 'lucide-react';
+import { cn, formatTimeAgo } from '@/lib/utils';
+import { Badge } from '@/components/ui/Badge';
+import { Card } from '@/components/ui/Card';
+import { AlertItemSkeleton } from '@/components/ui/Skeleton';
+import { alerts as alertsApi, cameras as camerasApi, type Alert, type Camera } from '@/lib/api';
 
-const severityColors: Record<string, string> = {
-  critical: 'bg-red-900/50 text-red-400 border-red-800',
-  high: 'bg-orange-900/50 text-orange-400 border-orange-800',
-  medium: 'bg-yellow-900/50 text-yellow-400 border-yellow-800',
-  low: 'bg-blue-900/50 text-blue-400 border-blue-800',
-  info: 'bg-gray-800 text-gray-400 border-gray-700',
+const severityVariants: Record<string, 'critical' | 'high' | 'medium' | 'low' | 'info'> = {
+  critical: 'critical',
+  high: 'high',
+  medium: 'medium',
+  low: 'low',
+  info: 'info',
 };
 
-const statusColors: Record<string, string> = {
-  new: 'bg-blue-600',
-  reviewed: 'bg-gray-600',
-  false_positive: 'bg-yellow-600',
-  escalated: 'bg-red-600',
+const statusConfig: Record<string, { color: string; label: string }> = {
+  new: { color: 'bg-horizon-500', label: 'New' },
+  reviewed: { color: 'bg-slate-500', label: 'Reviewed' },
+  false_positive: { color: 'bg-amber-500', label: 'False Positive' },
+  escalated: { color: 'bg-red-500', label: 'Escalated' },
 };
 
 export default function Alerts() {
   const [alertList, setAlertList] = useState<Alert[]>([]);
+  const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [filter, setFilter] = useState<string>('');
+  const [cameraFilter, setCameraFilter] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(true);
 
   const fetchAlerts = () => {
     setLoading(true);
-    const params: { severity?: string } = {};
+    const params: { severity?: string; camera_id?: number; limit?: number } = { limit: 50 };
     if (filter) params.severity = filter;
+    if (cameraFilter) params.camera_id = cameraFilter;
     alertsApi.list(params).then(({ data }) => {
       setAlertList(data);
       setLoading(false);
     });
   };
 
-  useEffect(() => { fetchAlerts(); }, [filter]);
+  useEffect(() => {
+    camerasApi.list().then(({ data }) => setCameraList(data)).catch(() => {});
+  }, []);
+
+  useEffect(() => { fetchAlerts(); }, [filter, cameraFilter]);
 
   const handleStatusUpdate = async (alertId: number, status: string) => {
     await alertsApi.updateStatus(alertId, status);
@@ -42,128 +54,193 @@ export default function Alerts() {
     }
   };
 
+  const getCameraName = (id: number) => cameraList.find(c => c.id === id)?.name || `Camera ${id}`;
+
   return (
-    <div>
-      <div className="flex items-center justify-between mb-6">
-        <h1 className="text-2xl font-bold">Alerts & Clips</h1>
-        <div className="flex gap-2">
+    <div className="space-y-6 animate-fade-in">
+      {/* Header */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-white">Alerts</h1>
+          <p className="text-sm text-slate-400 mt-1">
+            {alertList.length} alert{alertList.length !== 1 ? 's' : ''} found
+          </p>
+        </div>
+
+        {/* Filters */}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Severity Filter */}
           {['', 'critical', 'high', 'medium', 'low'].map((sev) => (
             <button
               key={sev}
               onClick={() => setFilter(sev)}
-              className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
+              className={cn(
+                'px-3 py-1.5 rounded-lg text-xs font-medium transition-all',
                 filter === sev
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-gray-800 text-gray-400 hover:text-white'
-              }`}
+                  ? 'bg-horizon-600/15 text-horizon-400 border border-horizon-500/20'
+                  : 'btn-ghost text-slate-400'
+              )}
             >
-              {sev || 'All'}
+              {sev ? sev.charAt(0).toUpperCase() + sev.slice(1) : 'All'}
             </button>
           ))}
+
+          {/* Camera Filter */}
+          <select
+            value={cameraFilter ?? ''}
+            onChange={(e) => setCameraFilter(e.target.value ? Number(e.target.value) : undefined)}
+            className="input-field w-auto text-xs py-1.5"
+          >
+            <option value="">All Cameras</option>
+            {cameraList.map(c => (
+              <option key={c.id} value={c.id}>{c.name}</option>
+            ))}
+          </select>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 space-y-3">
+      {/* Content */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        {/* Alert List */}
+        <div className="xl:col-span-2 space-y-2">
           {loading ? (
-            <div className="text-center py-8 text-gray-500">Loading alerts...</div>
+            [...Array(5)].map((_, i) => <AlertItemSkeleton key={i} />)
           ) : alertList.length === 0 ? (
-            <div className="bg-gray-900 rounded-xl border border-gray-800 p-12 text-center">
-              <p className="text-gray-500">No alerts found</p>
-            </div>
+            <Card variant="glass" className="p-12 text-center">
+              <Bell className="w-10 h-10 text-slate-600 mx-auto mb-3" />
+              <p className="text-slate-400 font-medium">No alerts found</p>
+              <p className="text-slate-500 text-sm mt-1">
+                {filter ? 'Try changing your filters' : 'All clear — no alerts detected'}
+              </p>
+            </Card>
           ) : (
-            alertList.map((alert) => (
-              <div
+            alertList.map((alert, i) => (
+              <button
                 key={alert.id}
                 onClick={() => {
                   alertsApi.get(alert.id).then(({ data }) => setSelectedAlert(data));
                 }}
-                className={`bg-gray-900 rounded-xl border p-4 cursor-pointer transition-colors ${
-                  selectedAlert?.id === alert.id
-                    ? 'border-blue-500'
-                    : 'border-gray-800 hover:border-gray-700'
-                }`}
+                className={cn(
+                  'glass-card-hover p-4 w-full text-left animate-fade-in',
+                  selectedAlert?.id === alert.id && 'ring-1 ring-horizon-500 bg-horizon-500/5'
+                )}
+                style={{ animationDelay: `${i * 30}ms` }}
               >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <span className={`text-xs px-2 py-0.5 rounded-full border ${
-                      severityColors[alert.severity] || severityColors.info
-                    }`}>
-                      {alert.severity.toUpperCase()}
-                    </span>
-                    <span className="font-medium">
-                      {alert.alert_type.replace('_', ' ')}
-                    </span>
-                    <span className="text-gray-500 text-sm">
-                      Camera {alert.camera_id}
-                    </span>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {/* Severity color bar */}
+                    <div className={cn(
+                      'w-1 h-10 rounded-full flex-shrink-0',
+                      alert.severity === 'critical' && 'bg-red-500',
+                      alert.severity === 'high' && 'bg-orange-500',
+                      alert.severity === 'medium' && 'bg-amber-500',
+                      alert.severity === 'low' && 'bg-blue-500',
+                    )} />
+
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-slate-200">
+                          {alert.alert_type.replace(/_/g, ' ')}
+                        </span>
+                        <Badge variant={severityVariants[alert.severity] || 'info'}>
+                          {alert.severity}
+                        </Badge>
+                      </div>
+                      <div className="flex items-center gap-3 mt-1 text-xs text-slate-500">
+                        <span>{getCameraName(alert.camera_id)}</span>
+                        <span>{(alert.confidence * 100).toFixed(0)}% confidence</span>
+                      </div>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-3">
-                    <span className={`w-2 h-2 rounded-full ${statusColors[alert.status]}`} />
-                    <span className="text-gray-500 text-sm">
-                      {new Date(alert.created_at).toLocaleString()}
+
+                  <div className="flex items-center gap-3 flex-shrink-0">
+                    {alert.status !== 'new' && (
+                      <span className="text-xs text-slate-500">{statusConfig[alert.status]?.label}</span>
+                    )}
+                    <div className={cn('w-2 h-2 rounded-full', statusConfig[alert.status]?.color || 'bg-slate-500')} />
+                    <span className="text-xs text-slate-500 whitespace-nowrap">
+                      {formatTimeAgo(alert.created_at)}
                     </span>
                   </div>
                 </div>
-                <div className="mt-2 text-sm text-gray-400">
-                  Confidence: {(alert.confidence * 100).toFixed(0)}%
-                  {alert.status !== 'new' && (
-                    <span className="ml-2 text-gray-500">({alert.status})</span>
-                  )}
-                </div>
-              </div>
+              </button>
             ))
           )}
         </div>
 
+        {/* Detail Panel */}
         <div>
           {selectedAlert ? (
-            <div className="bg-gray-900 rounded-xl border border-gray-800 overflow-hidden sticky top-6">
-              <div className="aspect-video bg-gray-800 flex items-center justify-center">
+            <div className="glass-card overflow-hidden sticky top-6 animate-slide-in-right">
+              {/* Video/Image */}
+              <div className="aspect-video bg-slate-800/80 flex items-center justify-center">
                 {selectedAlert.clip_path ? (
                   <video
-                    src={`/clips/${selectedAlert.clip_path?.split('/clips/')[1] || ''}`}
+                    src={`/clips/${selectedAlert.clip_path.split('/clips/')[1] || ''}`}
                     controls
                     className="w-full h-full object-contain"
                   />
                 ) : (
-                  <p className="text-gray-500">No clip available</p>
+                  <div className="text-center">
+                    <AlertTriangle className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+                    <p className="text-slate-500 text-sm">No clip available</p>
+                  </div>
                 )}
               </div>
-              <div className="p-4 space-y-3">
-                <h3 className="font-medium text-lg">
-                  {selectedAlert.alert_type.replace('_', ' ')}
-                </h3>
-                <div className="grid grid-cols-2 gap-2 text-sm">
-                  <div className="text-gray-400">Severity</div>
-                  <div>{selectedAlert.severity}</div>
-                  <div className="text-gray-400">Confidence</div>
-                  <div>{(selectedAlert.confidence * 100).toFixed(0)}%</div>
-                  <div className="text-gray-400">Status</div>
-                  <div>{selectedAlert.status}</div>
-                  <div className="text-gray-400">Camera</div>
-                  <div>{selectedAlert.camera_id}</div>
+
+              <div className="p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-lg text-white">
+                    {selectedAlert.alert_type.replace(/_/g, ' ')}
+                  </h3>
+                  <Badge variant={severityVariants[selectedAlert.severity] || 'info'}>
+                    {selectedAlert.severity}
+                  </Badge>
                 </div>
-                <div className="flex gap-2 pt-2">
+
+                <div className="grid grid-cols-2 gap-3 text-sm">
+                  <div>
+                    <p className="text-xs text-slate-500 mb-0.5">Confidence</p>
+                    <p className="text-slate-200 font-medium">{(selectedAlert.confidence * 100).toFixed(0)}%</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500 mb-0.5">Status</p>
+                    <div className="flex items-center gap-1.5">
+                      <div className={cn('w-2 h-2 rounded-full', statusConfig[selectedAlert.status]?.color)} />
+                      <span className="text-slate-200">{statusConfig[selectedAlert.status]?.label}</span>
+                    </div>
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500 mb-0.5">Camera</p>
+                    <p className="text-slate-200">{getCameraName(selectedAlert.camera_id)}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500 mb-0.5">Time</p>
+                    <p className="text-slate-200">{new Date(selectedAlert.created_at).toLocaleString()}</p>
+                  </div>
+                </div>
+
+                <div className="flex gap-2 pt-2 border-t border-slate-700/50">
                   <button
                     onClick={() => handleStatusUpdate(selectedAlert.id, 'reviewed')}
-                    className="flex-1 bg-gray-800 hover:bg-gray-700 text-sm py-1.5 rounded-lg"
+                    className="flex-1 btn-secondary text-xs flex items-center justify-center gap-1.5"
                   >
-                    Mark Reviewed
+                    <Eye className="w-3.5 h-3.5" /> Reviewed
                   </button>
                   <button
                     onClick={() => handleStatusUpdate(selectedAlert.id, 'false_positive')}
-                    className="flex-1 bg-yellow-900/30 hover:bg-yellow-900/50 text-yellow-400 text-sm py-1.5 rounded-lg"
+                    className="flex-1 bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 px-3 py-2 rounded-lg text-xs font-medium transition-all flex items-center justify-center gap-1.5"
                   >
-                    False Positive
+                    <X className="w-3.5 h-3.5" /> False Positive
                   </button>
                 </div>
               </div>
             </div>
           ) : (
-            <div className="bg-gray-900 rounded-xl border border-gray-800 p-8 text-center">
-              <p className="text-gray-500">Select an alert to view details</p>
-            </div>
+            <Card variant="glass" className="p-8 text-center">
+              <Bell className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+              <p className="text-slate-400 text-sm">Select an alert to view details</p>
+            </Card>
           )}
         </div>
       </div>

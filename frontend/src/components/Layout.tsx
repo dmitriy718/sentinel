@@ -1,60 +1,39 @@
-import { Link, useLocation, Outlet, Navigate } from 'react-router-dom';
-
-const navItems = [
-  { path: '/', label: 'Live View', icon: '📹' },
-  { path: '/alerts', label: 'Alerts', icon: '🔔' },
-  { path: '/parking', label: 'Parking', icon: '🅿️' },
-  { path: '/analytics', label: 'Analytics', icon: '📊' },
-  { path: '/settings', label: 'Settings', icon: '⚙️' },
-];
+import { Outlet, Navigate } from 'react-router-dom';
+import { useState } from 'react';
+import { cn } from '@/lib/utils';
+import Sidebar from './Sidebar';
+import MobileNav from './MobileNav';
 
 export default function Layout() {
-  const location = useLocation();
   const token = localStorage.getItem('token');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   if (!token) {
     return <Navigate to="/login" replace />;
   }
 
   return (
-    <div className="min-h-screen bg-gray-950 text-gray-100">
-      <nav className="bg-gray-900 border-b border-gray-800">
-        <div className="max-w-7xl mx-auto px-4">
-          <div className="flex items-center justify-between h-14">
-            <div className="flex items-center gap-2">
-              <span className="text-lg font-bold text-blue-400">Sentinel AI</span>
-            </div>
-            <div className="flex gap-1">
-              {navItems.map((item) => (
-                <Link
-                  key={item.path}
-                  to={item.path}
-                  className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                    location.pathname === item.path
-                      ? 'bg-gray-800 text-white'
-                      : 'text-gray-400 hover:text-white hover:bg-gray-800'
-                  }`}
-                >
-                  <span className="mr-1">{item.icon}</span>
-                  {item.label}
-                </Link>
-              ))}
-            </div>
-            <button
-              onClick={() => {
-                localStorage.removeItem('token');
-                window.location.href = '/login';
-              }}
-              className="text-sm text-gray-400 hover:text-white"
-            >
-              Logout
-            </button>
-          </div>
+    <div className="min-h-screen noise-bg" style={{ background: '#0c111d' }}>
+      {/* Desktop Sidebar */}
+      <div className="hidden md:block">
+        <Sidebar collapsed={sidebarCollapsed} onToggle={() => setSidebarCollapsed(!sidebarCollapsed)} />
+      </div>
+
+      {/* Main Content */}
+      <main
+        className={cn(
+          'min-h-screen transition-all duration-300 ease-in-out',
+          'pb-20 md:pb-0',
+          sidebarCollapsed ? 'md:ml-[68px]' : 'md:ml-[252px]'
+        )}
+      >
+        <div className="px-4 md:px-6 lg:px-8 py-6 max-w-[1600px] mx-auto">
+          <Outlet />
         </div>
-      </nav>
-      <main className="max-w-7xl mx-auto px-4 py-6">
-        <Outlet />
       </main>
+
+      {/* Mobile Bottom Nav */}
+      <MobileNav />
     </div>
   );
 }

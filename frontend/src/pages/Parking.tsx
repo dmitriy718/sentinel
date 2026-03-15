@@ -1,96 +1,119 @@
 import { useEffect, useState } from 'react';
-import { parking, type ParkingSummary } from '../lib/api';
+import { ParkingCircle, Car, CheckCircle, AlertCircle, Clock } from 'lucide-react';
+import { cn } from '@/lib/utils';
+import { StatCard } from '@/components/ui/StatCard';
+import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
+import { StatCardSkeleton } from '@/components/ui/Skeleton';
+import { parking, type ParkingSummary } from '@/lib/api';
 
-const spotColors: Record<string, string> = {
-  empty: 'bg-green-900/50 border-green-700',
-  occupied: 'bg-red-900/50 border-red-700',
-  unverified: 'bg-yellow-900/50 border-yellow-700',
-  waiting: 'bg-blue-900/50 border-blue-700',
+const spotConfig: Record<string, { color: string; border: string; label: string; icon: typeof Car }> = {
+  empty: { color: 'bg-emerald-500/10', border: 'border-emerald-500/30', label: 'Available', icon: CheckCircle },
+  occupied: { color: 'bg-red-500/10', border: 'border-red-500/30', label: 'Occupied', icon: Car },
+  unverified: { color: 'bg-amber-500/10', border: 'border-amber-500/30', label: 'Unverified', icon: AlertCircle },
+  waiting: { color: 'bg-blue-500/10', border: 'border-blue-500/30', label: 'Just Arrived', icon: Clock },
 };
 
-const spotLabels: Record<string, string> = {
-  empty: 'Available',
-  occupied: 'Occupied (Verified)',
-  unverified: 'Unverified',
-  waiting: 'Just Arrived',
-};
+interface ParkingSpot {
+  zone_id: number;
+  status: string;
+  is_occupied: boolean;
+  person_verified: boolean;
+}
 
 export default function Parking() {
   const [summary, setSummary] = useState<ParkingSummary | null>(null);
-  const [spots, setSpots] = useState<Array<{ zone_id: number; status: string; is_occupied: boolean; person_verified: boolean }>>([]);
+  const [spots, setSpots] = useState<ParkingSpot[]>([]);
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    parking.summary().then(({ data }) => setSummary(data));
-    parking.status().then(({ data }) => setSpots(data));
+    Promise.all([
+      parking.summary().then(({ data }) => setSummary(data)),
+      parking.status().then(({ data }) => setSpots(data)),
+    ]).finally(() => setLoading(false));
 
     const interval = setInterval(() => {
-      parking.summary().then(({ data }) => setSummary(data));
-      parking.status().then(({ data }) => setSpots(data));
+      parking.summary().then(({ data }) => setSummary(data)).catch(() => {});
+      parking.status().then(({ data }) => setSpots(data)).catch(() => {});
     }, 5000);
 
     return () => clearInterval(interval);
   }, []);
 
-  return (
-    <div>
-      <h1 className="text-2xl font-bold mb-6">Parking Dashboard</h1>
-
-      {summary && (
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-8">
-          <StatCard label="Total Spots" value={summary.total_spots} color="text-gray-300" />
-          <StatCard label="Occupied" value={summary.occupied} color="text-red-400" />
-          <StatCard label="Available" value={summary.available} color="text-green-400" />
-          <StatCard label="Verified" value={summary.verified} color="text-blue-400" />
-          <StatCard label="Unverified" value={summary.unverified} color="text-yellow-400" />
-        </div>
-      )}
-
-      {spots.length === 0 ? (
-        <div className="bg-gray-900 rounded-xl border border-gray-800 p-12 text-center">
-          <p className="text-gray-500">No parking spots configured</p>
-          <p className="text-gray-600 text-sm mt-2">
-            Draw parking zone polygons in Settings to enable parking intelligence
-          </p>
-        </div>
-      ) : (
-        <div className="grid grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-3">
-          {spots.map((spot) => (
-            <div
-              key={spot.zone_id}
-              className={`rounded-lg border p-4 text-center ${spotColors[spot.status]}`}
-            >
-              <div className="text-lg font-bold">#{spot.zone_id}</div>
-              <div className="text-xs mt-1 text-gray-400">
-                {spotLabels[spot.status]}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="mt-8 flex gap-4 text-sm text-gray-500">
-        <div className="flex items-center gap-2">
-          <div className="w-4 h-4 rounded bg-green-900/50 border border-green-700" />
-          Available
-        </div>
-        <div className="flex items-center gap-2">
-          <div className="w-4 h-4 rounded bg-red-900/50 border border-red-700" />
-          Occupied
-        </div>
-        <div className="flex items-center gap-2">
-          <div className="w-4 h-4 rounded bg-yellow-900/50 border border-yellow-700" />
-          Unverified
+  if (loading) {
+    return (
+      <div className="space-y-6 animate-fade-in">
+        <h1 className="text-2xl font-bold text-white">Parking</h1>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          {[...Array(4)].map((_, i) => <StatCardSkeleton key={i} />)}
         </div>
       </div>
-    </div>
-  );
-}
+    );
+  }
 
-function StatCard({ label, value, color }: { label: string; value: number; color: string }) {
   return (
-    <div className="bg-gray-900 rounded-xl border border-gray-800 p-4 text-center">
-      <div className={`text-3xl font-bold ${color}`}>{value}</div>
-      <div className="text-gray-500 text-sm mt-1">{label}</div>
+    <div className="space-y-6 animate-fade-in">
+      <div>
+        <h1 className="text-2xl font-bold text-white">Parking</h1>
+        <p className="text-sm text-slate-400 mt-1">Real-time parking lot status</p>
+      </div>
+
+      {/* Summary Stats */}
+      {summary && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <StatCard title="Total Spots" value={summary.total_spots} icon={ParkingCircle} color="slate" />
+          <StatCard title="Occupied" value={summary.occupied} icon={Car} color="red" />
+          <StatCard title="Available" value={summary.available} icon={CheckCircle} color="emerald" />
+          <StatCard title="Verified" value={summary.verified} icon={AlertCircle} color="blue" />
+        </div>
+      )}
+
+      {/* Parking Grid */}
+      <Card variant="glass">
+        <CardHeader>
+          <CardTitle>Parking Lot Map</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {spots.length === 0 ? (
+            <div className="text-center py-12">
+              <ParkingCircle className="w-10 h-10 text-slate-600 mx-auto mb-3" />
+              <p className="text-slate-400 font-medium">No parking spots configured</p>
+              <p className="text-slate-500 text-sm mt-1">
+                Draw parking zone polygons in Settings to enable parking intelligence
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 gap-2">
+              {spots.map((spot) => {
+                const config = spotConfig[spot.status] || spotConfig.empty;
+                const Icon = config.icon;
+                return (
+                  <div
+                    key={spot.zone_id}
+                    className={cn(
+                      'rounded-lg border p-3 text-center transition-all duration-200 hover:scale-105',
+                      config.color, config.border
+                    )}
+                  >
+                    <Icon className="w-4 h-4 mx-auto mb-1 text-slate-400" />
+                    <div className="text-sm font-bold text-slate-200">#{spot.zone_id}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{config.label}</div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Legend */}
+      <div className="flex flex-wrap gap-4 text-xs text-slate-500">
+        {Object.entries(spotConfig).map(([key, config]) => (
+          <div key={key} className="flex items-center gap-2">
+            <div className={cn('w-4 h-4 rounded border', config.color, config.border)} />
+            {config.label}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

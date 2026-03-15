@@ -73,6 +73,54 @@ export interface ParkingSummary {
   unverified: number;
 }
 
+export interface NotificationPrefs {
+  email?: ChannelConfig;
+  telegram?: ChannelConfig;
+  sms?: ChannelConfig;
+  whatsapp?: ChannelConfig;
+}
+
+export interface ChannelConfig {
+  enabled?: boolean;
+  // Email
+  to_email?: string;
+  smtp_host?: string;
+  smtp_port?: number;
+  smtp_user?: string;
+  smtp_password?: string;
+  // Telegram
+  bot_token?: string;
+  chat_id?: string;
+  // Twilio (SMS/WhatsApp)
+  account_sid?: string;
+  auth_token?: string;
+  from_number?: string;
+  to_number?: string;
+}
+
+export interface SystemConfig {
+  confidence_threshold: number;
+  retention_days: number;
+  clip_saving: boolean;
+  detect_all: boolean;
+  model_name: string;
+  precision: string;
+  input_size: number;
+  subscription_tier: string;
+  storage_quota_gb: number;
+  tenant_name: string;
+}
+
+export interface AccountInfo {
+  tenant_name: string;
+  subscription_tier: string;
+  storage_quota_gb: number;
+  user_email: string;
+  user_role: string;
+  support_contact: string;
+  support_phone: string;
+}
+
 export const auth = {
   login: (email: string, password: string) =>
     api.post<LoginResponse>('/auth/login', { email, password }),
@@ -104,8 +152,19 @@ export const parking = {
   summary: () => api.get<ParkingSummary>('/parking/summary'),
 };
 
-export const system = {
+export const systemApi = {
   health: () => api.get<SystemHealth>('/system/health'),
+};
+
+export const settings = {
+  getNotifications: () => api.get<NotificationPrefs>('/settings/notifications'),
+  updateNotifications: (data: NotificationPrefs) => api.put('/settings/notifications', data),
+  testChannel: (channel: string) => api.post(`/settings/notifications/test/${channel}`),
+  getSystem: () => api.get<SystemConfig>('/settings/system'),
+  updateSystem: (data: Partial<SystemConfig>) => api.put('/settings/system', data),
+  toggleClipSaving: (enabled: boolean) => api.post(`/settings/toggle/clip-saving?enabled=${enabled}`),
+  toggleDetectAll: (enabled: boolean) => api.post(`/settings/toggle/detect-all?enabled=${enabled}`),
+  getAccount: () => api.get<AccountInfo>('/settings/account'),
 };
 
 export default api;
