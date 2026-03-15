@@ -25,11 +25,15 @@ def send_notification(
     channel_config: dict,
     thumbnail_path: str | None = None,
     clip_path: str | None = None,
+    html_body: str | None = None,
 ):
-    """Dispatch a notification via the specified channel."""
+    """Dispatch a notification via the specified channel.
+
+    Retries up to 3 times with 30s delay on failure.
+    """
     try:
         success = asyncio.run(
-            _dispatch(channel, alert_message, channel_config, thumbnail_path, clip_path)
+            _dispatch(channel, alert_message, channel_config, thumbnail_path, clip_path, html_body)
         )
         if not success:
             raise RuntimeError(f"Channel {channel} returned failure")
@@ -45,6 +49,7 @@ async def _dispatch(
     config: dict,
     thumbnail_path: str | None,
     clip_path: str | None,
+    html_body: str | None = None,
 ) -> bool:
     if channel == "email":
         from sentinel.notifications.email import send_email_alert
@@ -58,6 +63,7 @@ async def _dispatch(
             smtp_user=config["smtp_user"],
             smtp_password=config["smtp_password"],
             thumbnail_path=thumbnail_path,
+            body_html=html_body,
         )
     elif channel == "sms":
         from sentinel.notifications.sms import send_sms_alert

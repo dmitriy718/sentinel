@@ -53,9 +53,16 @@ async def persist_alert(engine: AsyncEngine, alert_data: dict) -> int | None:
     return None
 
 
-async def dispatch_notifications(engine: AsyncEngine, alert_data: dict) -> None:
+async def dispatch_notifications(
+    engine: AsyncEngine, alert_data: dict, dispatcher: NotificationDispatcher
+) -> None:
     """Send notifications for an alert to all relevant users."""
-    dispatcher = NotificationDispatcher()
+    severity = alert_data["severity"]
+
+    # Medium severity: delayed dispatch
+    if dispatcher.is_delayed(severity):
+        import asyncio
+        await asyncio.sleep(dispatcher.delay_seconds)
 
     async for session in get_session(engine):
         result = await session.execute(
@@ -66,39 +73,56 @@ async def dispatch_notifications(engine: AsyncEngine, alert_data: dict) -> None:
         )
         users = result.scalars().all()
 
-        message = dispatcher.format_message(
+        text_message = dispatcher.format_message(
             alert_type=alert_data["alert_type"],
-            severity=alert_data["severity"],
+            severity=severity,
             camera_name=f"Camera {alert_data['camera_id']}",
             confidence=alert_data["confidence"],
         )
 
+        html_message = dispatcher.format_html_email(
+            alert_type=alert_data["alert_type"],
+            severity=severity,
+            camera_name=f"Camera {alert_data['camera_id']}",
+            confidence=alert_data["confidence"],
+            thumbnail_cid="alert-thumbnail" if alert_data.get("thumbnail_path") else None,
+        )
+
         for user in users:
             prefs = user.notification_prefs or {}
-            channels = dispatcher.get_channels(alert_data["severity"], prefs)
+            channels = dispatcher.get_channels(severity, prefs)
 
             for channel in channels:
+                # Per-channel rate limiting
+                if dispatcher.should_rate_limit(user.id, channel, alert_data["alert_type"]):
+                    logger.info(f"Rate-limited {channel} for user {user.id}")
+                    continue
+
                 channel_config = prefs.get(channel, {})
                 send_notification.delay(
                     channel=channel,
-                    alert_message=message,
+                    alert_message=text_message,
                     channel_config=channel_config,
                     thumbnail_path=alert_data.get("thumbnail_path"),
                     clip_path=alert_data.get("clip_path"),
+                    html_body=html_message if channel == "email" else None,
                 )
 
 
-async def _process_alert(engine: AsyncEngine, alert_data: dict) -> None:
+async def _process_alert(
+    engine: AsyncEngine, alert_data: dict, dispatcher: NotificationDispatcher
+) -> None:
     """Process a single alert: persist + dispatch."""
     alert_id = await persist_alert(engine, alert_data)
     if alert_id:
-        await dispatch_notifications(engine, alert_data)
+        await dispatch_notifications(engine, alert_data, dispatcher)
 
 
 def run_alert_subscriber() -> None:
     """Subscribe to Redis alert channel and process alerts."""
     config = load_config()
     engine = get_engine(config.database.url)
+    dispatcher = NotificationDispatcher()
     r = redis.Redis.from_url(config.redis.url)
     pubsub = r.pubsub()
     pubsub.subscribe("sentinel:alerts")
@@ -112,7 +136,7 @@ def run_alert_subscriber() -> None:
                 continue
             try:
                 alert_data = json.loads(message["data"])
-                loop.run_until_complete(_process_alert(engine, alert_data))
+                loop.run_until_complete(_process_alert(engine, alert_data, dispatcher))
             except Exception as e:
                 logger.error(f"Alert processing error: {e}", exc_info=True)
     finally:
