@@ -8,3 +8,4 @@ venv/
 .env
 *.engine
 .superpowers/
+node_modules/
