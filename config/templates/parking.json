@@ -1,0 +1,41 @@
+{
+  "name": "Parking Lot",
+  "description": "Spot monitoring, vehicle tracking, 1-2 cameras",
+  "zones": [
+    {
+      "name": "Spot 1",
+      "zone_type": "parking_spot",
+      "polygon": [[0.05, 0.1], [0.2, 0.1], [0.2, 0.4], [0.05, 0.4]],
+      "config": {"verification_timeout_s": 300}
+    },
+    {
+      "name": "Spot 2",
+      "zone_type": "parking_spot",
+      "polygon": [[0.25, 0.1], [0.4, 0.1], [0.4, 0.4], [0.25, 0.4]],
+      "config": {"verification_timeout_s": 300}
+    },
+    {
+      "name": "Spot 3",
+      "zone_type": "parking_spot",
+      "polygon": [[0.45, 0.1], [0.6, 0.1], [0.6, 0.4], [0.45, 0.4]],
+      "config": {"verification_timeout_s": 300}
+    },
+    {
+      "name": "Spot 4",
+      "zone_type": "parking_spot",
+      "polygon": [[0.65, 0.1], [0.8, 0.1], [0.8, 0.4], [0.65, 0.4]],
+      "config": {"verification_timeout_s": 300}
+    },
+    {
+      "name": "Lot Entrance",
+      "zone_type": "entry_line",
+      "polygon": [[0.0, 0.8], [1.0, 0.8]],
+      "config": {}
+    }
+  ],
+  "alert_thresholds": {
+    "parking": 0.5,
+    "intrusion": 0.6
+  },
+  "features": ["parking_management", "vehicle_tracking", "person_verification"]
+}

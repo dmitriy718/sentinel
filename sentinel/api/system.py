@@ -69,3 +69,40 @@ async def get_storage_estimate(
         clips_dir=config.storage.clips_dir,
         alerts_per_day=alerts_per_day,
     )
+
+
+class LicenseResponse(BaseModel):
+    valid: bool
+    customer_name: str
+    device_id: str
+    expiry_date: str
+    max_cameras: int
+    features: list[str]
+    days_until_expiry: int
+    expired: bool
+    in_grace_period: bool
+    notifications_enabled: bool
+    message: str
+
+
+@router.get("/license", response_model=LicenseResponse)
+async def get_license_info(
+    user: User = Depends(get_current_user),
+):
+    """Get license status and device info."""
+    from sentinel.license import validate_license
+
+    info = validate_license()
+    return LicenseResponse(
+        valid=info.valid,
+        customer_name=info.customer_name,
+        device_id=info.device_id,
+        expiry_date=info.expiry_date,
+        max_cameras=info.max_cameras,
+        features=info.features,
+        days_until_expiry=info.days_until_expiry,
+        expired=info.expired,
+        in_grace_period=info.in_grace_period,
+        notifications_enabled=info.notifications_enabled,
+        message=info.message,
+    )

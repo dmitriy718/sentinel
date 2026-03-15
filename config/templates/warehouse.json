@@ -1,0 +1,31 @@
+{
+  "name": "Warehouse",
+  "description": "Restricted zones, loitering detection, 2-4 cameras",
+  "zones": [
+    {
+      "name": "Restricted Storage",
+      "zone_type": "restricted",
+      "polygon": [[0.0, 0.0], [0.4, 0.0], [0.4, 0.6], [0.0, 0.6]],
+      "config": {"active_hours": "18:00-06:00", "sensitivity": 0.7}
+    },
+    {
+      "name": "Loading Dock",
+      "zone_type": "entry_line",
+      "polygon": [[0.0, 0.9], [1.0, 0.9]],
+      "config": {"reset_hour": 6}
+    },
+    {
+      "name": "High-Value Area",
+      "zone_type": "property",
+      "polygon": [[0.6, 0.0], [1.0, 0.0], [1.0, 0.5], [0.6, 0.5]],
+      "config": {"threshold_s": 10}
+    }
+  ],
+  "alert_thresholds": {
+    "intrusion": 0.5,
+    "trespass": 0.5,
+    "loiter": 0.6,
+    "weapon": 0.4
+  },
+  "features": ["zone_intrusion", "loitering_detection", "trespassing"]
+}

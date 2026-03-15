@@ -1,0 +1,30 @@
+{
+  "name": "Restaurant / Bar",
+  "description": "Occupancy counting, fighting detection, 1-2 cameras",
+  "zones": [
+    {
+      "name": "Main Entrance",
+      "zone_type": "entry_line",
+      "polygon": [[0.3, 0.5], [0.7, 0.5]],
+      "config": {"reset_hour": 10}
+    },
+    {
+      "name": "Dining Area",
+      "zone_type": "restricted",
+      "polygon": [[0.0, 0.0], [1.0, 0.0], [1.0, 0.8], [0.0, 0.8]],
+      "config": {"threshold_s": 0, "sensitivity": 0.6}
+    },
+    {
+      "name": "Bar Area",
+      "zone_type": "property",
+      "polygon": [[0.0, 0.8], [0.5, 0.8], [0.5, 1.0], [0.0, 1.0]],
+      "config": {"threshold_s": 5}
+    }
+  ],
+  "alert_thresholds": {
+    "fight": 0.7,
+    "weapon": 0.5,
+    "occupancy": 0.5
+  },
+  "features": ["people_counting", "occupancy_monitoring", "fighting_detection"]
+}
