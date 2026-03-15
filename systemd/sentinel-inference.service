@@ -16,13 +16,8 @@ StandardOutput=journal+console
 StandardError=journal+console
 Environment=CUDA_VISIBLE_DEVICES=0
 
-# GPU access
-DeviceAllow=/dev/nvhost-gpu rw
-DeviceAllow=/dev/nvhost-as-gpu rw
-DeviceAllow=/dev/nvhost-ctrl-gpu rw
-DeviceAllow=/dev/nvmap rw
-DeviceAllow=/dev/video0 rw
-DeviceAllow=/dev/video1 rw
+# Allow access to all devices the user's groups permit (video group owns GPU devices)
+DevicePolicy=auto
 
 [Install]
 WantedBy=multi-user.target
