@@ -225,3 +225,39 @@ async def push_config(
         yaml.dump(config, f, default_flow_style=False)
 
     return {"status": "applied", "changes": changes}
+
+
+# --- Demo Mode ---
+
+@router.post("/demo/start")
+async def start_demo(user: User = Depends(get_current_user)):
+    """Start demo mode (admin only). Simulates AI events for sales demos."""
+    require_admin(user)
+    from sentinel.demo import get_demo
+
+    demo = get_demo()
+    if demo.is_running:
+        return {"status": "already_running"}
+    demo.start()
+    return {"status": "started", "cycle_seconds": 180}
+
+
+@router.post("/demo/stop")
+async def stop_demo(user: User = Depends(get_current_user)):
+    """Stop demo mode."""
+    require_admin(user)
+    from sentinel.demo import get_demo
+
+    demo = get_demo()
+    demo.stop()
+    return {"status": "stopped"}
+
+
+@router.get("/demo/status")
+async def demo_status(user: User = Depends(get_current_user)):
+    """Check if demo mode is running."""
+    require_admin(user)
+    from sentinel.demo import get_demo
+
+    demo = get_demo()
+    return {"running": demo.is_running}

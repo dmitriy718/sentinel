@@ -6,6 +6,7 @@ import Alerts from './pages/Alerts';
 import Parking from './pages/Parking';
 import Analytics from './pages/Analytics';
 import Settings from './pages/Settings';
+import ROI from './pages/ROI';
 
 export default function App() {
   return (
@@ -18,6 +19,7 @@ export default function App() {
           <Route path="/parking" element={<Parking />} />
           <Route path="/analytics" element={<Analytics />} />
           <Route path="/settings" element={<Settings />} />
+          <Route path="/roi" element={<ROI />} />
         </Route>
       </Routes>
     </BrowserRouter>
