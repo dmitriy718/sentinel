@@ -36,7 +36,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 app = FastAPI(
     title="Sentinel by Horizon",
     description="Edge AI Surveillance & Business Analytics — A Horizon Services Product",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
     docs_url=None,  # disable Swagger UI in production
     redoc_url=None,  # disable ReDoc in production
@@ -77,4 +77,4 @@ app.include_router(zones_router)
 @app.get("/api/health")
 async def health_check() -> dict[str, str]:
     """Health check endpoint (no auth required)."""
-    return {"status": "ok", "version": "1.0.0"}
+    return {"status": "ok", "version": "1.1.0"}

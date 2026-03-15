@@ -690,7 +690,7 @@ function AccountTab() {
         </CardHeader>
         <CardContent>
           <div className="text-sm text-slate-400 space-y-1">
-            <p className="font-display font-semibold text-slate-200">Sentinel by Horizon v1.0.0</p>
+            <p className="font-display font-semibold text-slate-200">Sentinel by Horizon v1.1.0</p>
             <p>NVIDIA Jetson Orin Nano 8GB</p>
             <p>Edge AI Surveillance & Business Analytics</p>
             <p className="pt-2 text-xs text-slate-600">A product of Horizon Services</p>

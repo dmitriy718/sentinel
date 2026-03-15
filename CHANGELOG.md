@@ -6,6 +6,27 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [1.1.0] — 2026-03-15
+
+### Added
+- Visual camera zone setup wizard with live feed drawing
+- Camera profile system for switching between detection modes
+- 7 built-in profile templates: Foot Traffic, Restricted Area, Merchandise Watch, Parking, Property Boundary, Anti-Theft, Weapons Scan
+- Konva.js canvas with rectangle, polygon, and line drawing tools
+- Touch/mobile support for zone drawing (pinch zoom, pan, drag)
+- Profile quick-switch from live view
+- Unconfigured camera banner prompting zone setup
+- Redis pub/sub for real-time zone reload on profile switch
+- Extra notification recipients for critical templates (Weapons Scan)
+- New zone types: exit_zone, weapons_scan
+
+### Changed
+- Zone model now supports profile_id for profile-scoped zones
+- Alert FK cascades updated for safe camera/zone deletion
+- VALID_ZONE_TYPES moved to shared constants module
+
+---
+
 ## [1.0.0] — 2026-03-15
 
 ### Summary
