@@ -15,6 +15,7 @@ RestartSec=5
 StandardOutput=journal+console
 StandardError=journal+console
 Environment=CUDA_VISIBLE_DEVICES=0
+Environment=ONNXRUNTIME_LOG_SEVERITY_LEVEL=3
 
 # Allow access to all devices the user's groups permit (video group owns GPU devices)
 DevicePolicy=auto
