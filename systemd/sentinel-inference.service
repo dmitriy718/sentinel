@@ -5,8 +5,9 @@ Wants=redis-server.service
 
 [Service]
 Type=simple
-User=dima
-Group=video
+User=sentinel
+Group=sentinel
+SupplementaryGroups=video
 WorkingDirectory=/opt/sentinel
 ExecStart=/opt/sentinel/venv/bin/python scripts/run_pipeline.py --camera-id 1 --source /dev/video0 --source-type usb
 Restart=on-failure
