@@ -14,6 +14,7 @@ from sentinel.api.cameras import router as cameras_router
 from sentinel.api.parking import router as parking_router
 from sentinel.api.stream import router as stream_router
 from sentinel.api.system import router as system_router
+from sentinel.api.zones import router as zones_router
 from sentinel.config import load_config
 
 
@@ -40,6 +41,7 @@ app.include_router(analytics_router)
 app.include_router(parking_router)
 app.include_router(stream_router)
 app.include_router(system_router)
+app.include_router(zones_router)
 
 
 @app.get("/api/health")
