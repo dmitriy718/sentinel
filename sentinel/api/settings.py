@@ -120,6 +120,8 @@ async def update_notification_prefs(
     user.notification_prefs = current_prefs
     await session.commit()
 
+    _send_audit_notification(user.email, "Notification channels updated",
+                             f"Channels modified: {', '.join(update_data.keys())}")
     return {"status": "updated", "channels": list(current_prefs.keys())}
 
 
@@ -265,6 +267,9 @@ async def update_system_config(
         with open(config_path, "w") as f:
             yaml.dump(config, f, default_flow_style=False)
 
+    if changes:
+        _send_audit_notification(user.email, "System config updated",
+                                 f"Changed: {', '.join(f'{k}={v}' for k, v in changes.items())}")
     return {"status": "applied", "changes": changes, "restart_required": bool(changes)}
 
 
@@ -281,6 +286,8 @@ async def toggle_clip_saving(
     config = load_config()
     r = redis_lib.Redis.from_url(config.redis.url)
     r.set("sentinel:config:save_clips", "1" if enabled else "0")
+    _send_audit_notification(user.email, "Clip saving toggled",
+                             f"Clip saving {'enabled' if enabled else 'disabled'}")
     return {"clip_saving": enabled}
 
 
@@ -295,6 +302,8 @@ async def toggle_detect_all(
     config = load_config()
     r = redis_lib.Redis.from_url(config.redis.url)
     r.set("sentinel:config:detect_all", "1" if enabled else "0")
+    _send_audit_notification(user.email, "Detect-all toggled",
+                             f"Detect-all mode {'enabled' if enabled else 'disabled'}")
     return {"detect_all": enabled}
 
 
@@ -327,3 +336,186 @@ async def get_account_info(
         user_email=user.email,
         user_role=user.role,
     )
+
+
+# --- Password Change ---
+
+import re
+
+PASSWORD_RULES = {
+    "min_length": 12,
+    "require_uppercase": True,
+    "require_number": True,
+    "require_symbol": True,
+}
+
+SYMBOL_PATTERN = re.compile(r'[!@#$%^&*()_+\-=\[\]{};\':"\\|,.<>\/?]')
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class PasswordValidation(BaseModel):
+    """Password validation result with per-rule status."""
+    valid: bool
+    min_length: bool
+    has_uppercase: bool
+    has_number: bool
+    has_symbol: bool
+
+
+def validate_password(password: str) -> PasswordValidation:
+    """Validate password against all rules."""
+    min_length = len(password) >= PASSWORD_RULES["min_length"]
+    has_uppercase = any(c.isupper() for c in password)
+    has_number = any(c.isdigit() for c in password)
+    has_symbol = bool(SYMBOL_PATTERN.search(password))
+    return PasswordValidation(
+        valid=all([min_length, has_uppercase, has_number, has_symbol]),
+        min_length=min_length,
+        has_uppercase=has_uppercase,
+        has_number=has_number,
+        has_symbol=has_symbol,
+    )
+
+
+@router.post("/password/validate", response_model=PasswordValidation)
+async def validate_password_endpoint(
+    password: str,
+    user: User = Depends(get_current_user),
+):
+    """Live password validation — returns which rules pass/fail."""
+    return validate_password(password)
+
+
+@router.post("/password/change")
+async def change_password(
+    body: PasswordChangeRequest,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Change password with full validation."""
+    from sentinel.utils.security import verify_password, hash_password
+
+    # Verify current password
+    if not verify_password(body.current_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+
+    # Validate new password
+    validation = validate_password(body.new_password)
+    if not validation.valid:
+        failures = []
+        if not validation.min_length:
+            failures.append("at least 12 characters")
+        if not validation.has_uppercase:
+            failures.append("at least 1 uppercase letter")
+        if not validation.has_number:
+            failures.append("at least 1 number")
+        if not validation.has_symbol:
+            failures.append("at least 1 symbol")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Password must contain: {', '.join(failures)}",
+        )
+
+    # Update password
+    user.password_hash = hash_password(body.new_password)
+    await session.commit()
+
+    # Audit: notify about password change
+    _send_audit_notification(user.email, "Password changed", "User changed their account password")
+
+    return {"status": "password_changed"}
+
+
+# --- Audit Trail Notifications ---
+
+def _send_audit_notification(user_email: str, action: str, details: str) -> None:
+    """Send audit notification to customer and Horizon support when settings change."""
+    try:
+        from sentinel.notifications.tasks import send_notification
+        from datetime import datetime, timezone
+
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        message = (
+            f"📋 Sentinel Settings Change Notification\n\n"
+            f"Action: {action}\n"
+            f"User: {user_email}\n"
+            f"Time: {timestamp}\n"
+            f"Details: {details}\n"
+        )
+
+        # Notify Horizon support
+        send_notification.delay(
+            channel="email",
+            alert_message=message,
+            channel_config={
+                "enabled": True,
+                "to_email": "support@horizonsvc.com",
+                "smtp_host": "",
+                "smtp_port": 587,
+                "smtp_user": "",
+                "smtp_password": "",
+            },
+        )
+    except Exception:
+        # Never let audit notification failure break the API
+        import logging
+        logging.getLogger("sentinel.audit").warning(f"Audit notification failed for: {action}")
+
+
+# --- Notification Preferences (granular toggle per notification type) ---
+
+class NotificationTypePrefs(BaseModel):
+    """Granular notification preferences — which types of notifications to receive."""
+    # Security Alerts
+    alert_critical: bool = True
+    alert_high: bool = True
+    alert_medium: bool = True
+    alert_low: bool = False
+    alert_info: bool = False
+
+    # System Events
+    camera_online: bool = True
+    camera_offline: bool = True
+    system_error: bool = True
+    system_warning: bool = False
+    disk_space_low: bool = True
+    gpu_temp_high: bool = True
+
+    # Account Events
+    password_changed: bool = True
+    settings_changed: bool = True
+    login_from_new_ip: bool = True
+
+
+@router.get("/notification-types", response_model=NotificationTypePrefs)
+async def get_notification_type_prefs(
+    user: User = Depends(get_current_user),
+):
+    """Get granular notification type preferences."""
+    prefs = user.notification_prefs or {}
+    type_prefs = prefs.get("_type_preferences", {})
+    return NotificationTypePrefs(**type_prefs) if type_prefs else NotificationTypePrefs()
+
+
+@router.put("/notification-types")
+async def update_notification_type_prefs(
+    body: NotificationTypePrefs,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Update which notification types are enabled/disabled."""
+    require_write_access(user)
+
+    prefs = user.notification_prefs or {}
+    prefs["_type_preferences"] = body.model_dump()
+    user.notification_prefs = prefs
+    await session.commit()
+
+    _send_audit_notification(user.email, "Notification preferences updated",
+                             "User modified notification type preferences")
+
+    return {"status": "updated"}

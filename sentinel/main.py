@@ -21,6 +21,7 @@ from sentinel.api.search import router as search_router
 from sentinel.api.settings import router as settings_router
 from sentinel.api.zones import router as zones_router
 from sentinel.config import load_config
+from sentinel.middleware.error_handler import GlobalErrorHandler
 
 
 @asynccontextmanager
@@ -32,13 +33,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 
 app = FastAPI(
-    title="Sentinel AI",
-    description="Edge AI Surveillance & Business Analytics",
-    version="0.1.0",
+    title="Sentinel by Horizon",
+    description="Edge AI Surveillance & Business Analytics — A Horizon Services Product",
+    version="1.0.0",
     lifespan=lifespan,
     docs_url=None,  # disable Swagger UI in production
     redoc_url=None,  # disable ReDoc in production
 )
+
+# Global error handler — catches all unhandled exceptions, logs, and notifies
+app.add_middleware(GlobalErrorHandler)
 
 # CORS: only allow requests from the same origin (Nginx serves both API and SPA)
 # In development, also allow localhost:5173 (Vite dev server)
@@ -71,4 +75,4 @@ app.include_router(zones_router)
 @app.get("/api/health")
 async def health_check() -> dict[str, str]:
     """Health check endpoint (no auth required)."""
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": "1.0.0"}

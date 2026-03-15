@@ -2,7 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import {
   Camera, Plus, Bell, Info, Mail, MessageSquare, Send, Phone,
   Cpu, HardDrive, Sliders, Shield, CheckCircle,
-  Loader2, ChevronDown, ChevronUp, ExternalLink, Lock
+  Loader2, ChevronDown, ChevronUp, ExternalLink, Lock,
+  Key, BellRing, X, Check
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
@@ -10,17 +11,20 @@ import { Badge, StatusDot } from '@/components/ui/Badge';
 import {
   cameras as camerasApi, settings, type Camera as CameraType,
   type NotificationPrefs, type SystemConfig, type AccountInfo,
+  type NotificationTypePrefs,
 } from '@/lib/api';
 
-type SettingsTab = 'cameras' | 'notifications' | 'system' | 'account';
+type SettingsTab = 'cameras' | 'notifications' | 'preferences' | 'system' | 'password' | 'account';
 
 export default function Settings() {
   const [activeTab, setActiveTab] = useState<SettingsTab>('cameras');
 
   const tabs: { key: SettingsTab; label: string; icon: typeof Camera }[] = [
     { key: 'cameras', label: 'Cameras', icon: Camera },
-    { key: 'notifications', label: 'Notifications', icon: Bell },
+    { key: 'notifications', label: 'Channels', icon: Bell },
+    { key: 'preferences', label: 'Alerts', icon: BellRing },
     { key: 'system', label: 'System', icon: Sliders },
+    { key: 'password', label: 'Security', icon: Key },
     { key: 'account', label: 'Account', icon: Shield },
   ];
 
@@ -58,7 +62,9 @@ export default function Settings() {
       <div className="animate-fade-in">
         {activeTab === 'cameras' && <CamerasTab />}
         {activeTab === 'notifications' && <NotificationsTab />}
+        {activeTab === 'preferences' && <NotificationPreferencesTab />}
         {activeTab === 'system' && <SystemTab />}
+        {activeTab === 'password' && <PasswordTab />}
         {activeTab === 'account' && <AccountTab />}
       </div>
     </div>
@@ -640,13 +646,235 @@ function AccountTab() {
         </CardHeader>
         <CardContent>
           <div className="text-sm text-slate-400 space-y-1">
-            <p className="font-display font-semibold text-slate-200">Sentinel by Horizon v0.1.0</p>
+            <p className="font-display font-semibold text-slate-200">Sentinel by Horizon v1.0.0</p>
             <p>NVIDIA Jetson Orin Nano 8GB</p>
             <p>Edge AI Surveillance & Business Analytics</p>
             <p className="pt-2 text-xs text-slate-600">A product of Horizon Services</p>
           </div>
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+// ============================================================================
+// PASSWORD TAB
+// ============================================================================
+function PasswordTab() {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [result, setResult] = useState<{ success: boolean; message: string } | null>(null);
+
+  const validation = {
+    min_length: newPassword.length >= 12,
+    has_uppercase: /[A-Z]/.test(newPassword),
+    has_number: /\d/.test(newPassword),
+    has_symbol: /[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?]/.test(newPassword),
+    passwords_match: newPassword === confirmPassword && newPassword.length > 0,
+  };
+  const allValid = validation.min_length && validation.has_uppercase && validation.has_number && validation.has_symbol && validation.passwords_match;
+
+  const handleSubmit = async () => {
+    if (!allValid) return;
+    setSaving(true);
+    setResult(null);
+    try {
+      await settings.changePassword(currentPassword, newPassword);
+      setResult({ success: true, message: 'Password changed successfully' });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch (e: unknown) {
+      const err = e as { response?: { data?: { detail?: string } } };
+      setResult({ success: false, message: err.response?.data?.detail || 'Failed to change password' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const rules = [
+    { key: 'min_length', label: 'At least 12 characters', met: validation.min_length },
+    { key: 'has_uppercase', label: 'At least 1 uppercase letter', met: validation.has_uppercase },
+    { key: 'has_number', label: 'At least 1 number', met: validation.has_number },
+    { key: 'has_symbol', label: 'At least 1 symbol (!@#$%...)', met: validation.has_symbol },
+    { key: 'passwords_match', label: 'Passwords match', met: validation.passwords_match },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <Card variant="glass">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Key className="w-4 h-4 text-horizon-500" /> Change Password
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div>
+            <label className="section-label mb-1.5 block">Current Password</label>
+            <input type="password" value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              className="input-field" placeholder="Enter current password" />
+          </div>
+          <div>
+            <label className="section-label mb-1.5 block">New Password</label>
+            <input type="password" value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="input-field" placeholder="Enter new password" />
+          </div>
+          <div>
+            <label className="section-label mb-1.5 block">Confirm New Password</label>
+            <input type="password" value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              className="input-field" placeholder="Confirm new password" />
+          </div>
+
+          {/* Live validation checklist */}
+          {newPassword.length > 0 && (
+            <div className="rounded-lg p-4 space-y-2 animate-slide-in-up"
+                 style={{ background: 'rgba(12, 17, 29, 0.5)', border: '1px solid rgba(42, 53, 72, 0.4)' }}>
+              <p className="section-label mb-2">Password Requirements</p>
+              {rules.map((rule) => (
+                <div key={rule.key} className="flex items-center gap-2 text-sm">
+                  {rule.met ? (
+                    <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                  ) : (
+                    <X className="w-4 h-4 text-red-400 flex-shrink-0" />
+                  )}
+                  <span className={rule.met ? 'text-emerald-400' : 'text-red-400'}>
+                    {rule.label}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {result && (
+            <div className={cn('rounded-lg px-4 py-3 text-sm animate-slide-in-up',
+              result.success ? 'text-emerald-400' : 'text-red-400')}
+              style={{
+                background: result.success ? 'rgba(52, 211, 153, 0.08)' : 'rgba(239, 68, 68, 0.08)',
+                border: `1px solid ${result.success ? 'rgba(52, 211, 153, 0.15)' : 'rgba(239, 68, 68, 0.15)'}`,
+              }}>
+              {result.message}
+            </div>
+          )}
+
+          <button
+            onClick={handleSubmit}
+            disabled={!allValid || saving || !currentPassword}
+            className="btn-primary text-xs py-2.5 flex items-center gap-1.5"
+          >
+            {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5" />}
+            Change Password
+          </button>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+// ============================================================================
+// NOTIFICATION PREFERENCES TAB
+// ============================================================================
+function NotificationPreferencesTab() {
+  const [prefs, setPrefs] = useState<NotificationTypePrefs | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    settings.getNotificationTypes().then(({ data }) => {
+      setPrefs(data);
+      setLoading(false);
+    }).catch(() => setLoading(false));
+  }, []);
+
+  const handleSave = async () => {
+    if (!prefs) return;
+    setSaving(true);
+    try { await settings.updateNotificationTypes(prefs); } finally { setSaving(false); }
+  };
+
+  const toggle = (key: keyof NotificationTypePrefs) => {
+    if (!prefs) return;
+    setPrefs({ ...prefs, [key]: !prefs[key] });
+  };
+
+  if (loading || !prefs) {
+    return <div className="glass-card p-8 text-center text-slate-500">Loading preferences...</div>;
+  }
+
+  const sections = [
+    {
+      title: 'Security Alerts',
+      desc: 'Choose which alert severity levels trigger notifications',
+      icon: Bell,
+      items: [
+        { key: 'alert_critical' as const, label: 'Critical Alerts', desc: 'Immediate threats requiring urgent response' },
+        { key: 'alert_high' as const, label: 'High Alerts', desc: 'Significant events requiring attention' },
+        { key: 'alert_medium' as const, label: 'Medium Alerts', desc: 'Notable events, delayed notification (30s)' },
+        { key: 'alert_low' as const, label: 'Low Alerts', desc: 'Minor events for review' },
+        { key: 'alert_info' as const, label: 'Info Alerts', desc: 'Informational events (high volume)' },
+      ],
+    },
+    {
+      title: 'System Events',
+      desc: 'Hardware and infrastructure notifications',
+      icon: Cpu,
+      items: [
+        { key: 'camera_online' as const, label: 'Camera Online', desc: 'When a camera comes back online' },
+        { key: 'camera_offline' as const, label: 'Camera Offline', desc: 'When a camera goes offline' },
+        { key: 'system_error' as const, label: 'System Errors', desc: 'API errors and service failures' },
+        { key: 'system_warning' as const, label: 'System Warnings', desc: 'Non-critical system warnings' },
+        { key: 'disk_space_low' as const, label: 'Disk Space Low', desc: 'Storage running below 20%' },
+        { key: 'gpu_temp_high' as const, label: 'GPU Temperature High', desc: 'GPU exceeds safe operating temperature' },
+      ],
+    },
+    {
+      title: 'Account Events',
+      desc: 'Security and account activity notifications',
+      icon: Shield,
+      items: [
+        { key: 'password_changed' as const, label: 'Password Changed', desc: 'When your password is changed' },
+        { key: 'settings_changed' as const, label: 'Settings Changed', desc: 'When any system setting is modified' },
+        { key: 'login_from_new_ip' as const, label: 'Login from New IP', desc: 'When someone logs in from an unrecognized IP' },
+      ],
+    },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <p className="text-sm text-slate-400">Choose which notifications you want to receive</p>
+        <button onClick={handleSave} disabled={saving} className="btn-primary text-xs py-2 flex items-center gap-1.5">
+          {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />}
+          Save Preferences
+        </button>
+      </div>
+
+      {sections.map((section) => (
+        <Card key={section.title} variant="glass">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <section.icon className="w-4 h-4 text-horizon-500" /> {section.title}
+            </CardTitle>
+            <p className="text-xs text-slate-500 mt-1">{section.desc}</p>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {section.items.map((item) => (
+              <div key={item.key} className="flex items-center justify-between rounded-lg p-3"
+                   style={{ background: 'rgba(12, 17, 29, 0.3)', border: '1px solid rgba(42, 53, 72, 0.3)' }}>
+                <div>
+                  <span className="text-sm font-medium text-slate-200">{item.label}</span>
+                  <p className="text-xs text-slate-500 mt-0.5">{item.desc}</p>
+                </div>
+                <ToggleSwitch enabled={prefs[item.key]} onToggle={() => toggle(item.key)} />
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      ))}
     </div>
   );
 }

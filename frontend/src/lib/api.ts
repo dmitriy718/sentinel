@@ -156,6 +156,31 @@ export const systemApi = {
   health: () => api.get<SystemHealth>('/system/health'),
 };
 
+export interface PasswordValidation {
+  valid: boolean;
+  min_length: boolean;
+  has_uppercase: boolean;
+  has_number: boolean;
+  has_symbol: boolean;
+}
+
+export interface NotificationTypePrefs {
+  alert_critical: boolean;
+  alert_high: boolean;
+  alert_medium: boolean;
+  alert_low: boolean;
+  alert_info: boolean;
+  camera_online: boolean;
+  camera_offline: boolean;
+  system_error: boolean;
+  system_warning: boolean;
+  disk_space_low: boolean;
+  gpu_temp_high: boolean;
+  password_changed: boolean;
+  settings_changed: boolean;
+  login_from_new_ip: boolean;
+}
+
 export const settings = {
   getNotifications: () => api.get<NotificationPrefs>('/settings/notifications'),
   updateNotifications: (data: NotificationPrefs) => api.put('/settings/notifications', data),
@@ -165,6 +190,10 @@ export const settings = {
   toggleClipSaving: (enabled: boolean) => api.post(`/settings/toggle/clip-saving?enabled=${enabled}`),
   toggleDetectAll: (enabled: boolean) => api.post(`/settings/toggle/detect-all?enabled=${enabled}`),
   getAccount: () => api.get<AccountInfo>('/settings/account'),
+  validatePassword: (password: string) => api.post<PasswordValidation>(`/settings/password/validate?password=${encodeURIComponent(password)}`),
+  changePassword: (current: string, newPass: string) => api.post('/settings/password/change', { current_password: current, new_password: newPass }),
+  getNotificationTypes: () => api.get<NotificationTypePrefs>('/settings/notification-types'),
+  updateNotificationTypes: (data: NotificationTypePrefs) => api.put('/settings/notification-types', data),
 };
 
 export default api;

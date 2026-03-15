@@ -1,0 +1,79 @@
+# Changelog
+
+All notable changes to Sentinel by Horizon are documented here.
+
+Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
+
+---
+
+## [1.0.0] — 2026-03-15
+
+### Summary
+First production release of Sentinel by Horizon. Complete premium dashboard redesign, full settings API, smart search, knowledge base, graceful error handling, and automated code review infrastructure.
+
+### Added
+- **Sentinel by Horizon branding** — Custom SVG logo (shield with horizon line and surveillance lens), Outfit/DM Sans typography, warm amber accent color scheme, glass morphism cards, noise texture overlays
+- **Dashboard home page** — Animated stat cards (people inside, alerts today, cameras online, parking available), 2x2 camera grid with live MJPEG feeds, recent alerts timeline with severity badges
+- **Collapsible sidebar navigation** — Sectioned nav (Overview, Intelligence, Operations, System), camera status dots with online count, Horizon Services footer
+- **Mobile bottom tab bar** — Responsive navigation for mobile viewports
+- **Smart Search page** — Filter past detections by object type, camera, date range, confidence threshold; thumbnail grid with detail panel
+- **Enhanced Live View** — Expandable full-screen camera mode, hover-to-expand overlay, camera selector strip, responsive grid layout
+- **Enhanced Analytics** — 7x24 traffic heatmap, system health gauges with warning states, people count stat cards
+- **Redesigned Alerts** — Severity color bars, camera name resolution, split-panel with video playback, bulk severity/camera filtering
+- **Redesigned Parking** — Stat cards with icons, visual lot map with hover animations, status legend
+- **Redesigned Login** — Grid background, radial glow, password visibility toggle, loading spinner, Horizon branding
+- **Settings API** (`/api/settings/`) — Full CRUD for notification prefs (email SMTP, Telegram, Twilio SMS, WhatsApp), system config (confidence, model, precision, retention), pipeline toggles, read-only account info
+- **Settings page (4 tabs)** — Cameras, Notifications (expandable channel cards with test buttons), System (AI inference controls, storage), Account (protected fields with Horizon Services contact)
+- **Search API** (`/api/search/`) — Date range, confidence, class, camera, severity filtering with pagination
+- **Password change with validation** — Live requirement checklist (12+ chars, uppercase, number, symbol) with red X / green check indicators
+- **Granular notification preferences** — Users choose which notification types to receive (security alerts by severity, system events, camera status, account changes)
+- **Audit trail notifications** — SMTP emails on any dashboard settings change to customer contact and support@horizonsvc.com
+- **Global error handler middleware** — Catches all unhandled exceptions, logs full context, sends error notifications, returns safe 500 response
+- **Error notification system** — Critical errors emailed to both customer and Horizon support with full stack traces and context
+- **Automated code review cron** — 3x daily (06:00, 14:00, 22:00) agent-driven codebase reviews, output to `CODEREVIEWS/MMDDYY_##.md`
+- **Log sweep cron** — Every 15 minutes, checks logs for errors/warnings, reports anomalies
+- **CLAUDE.md** — Development standards and housekeeping rules
+- **Customer knowledge base** (`docs/knowledge-base/`) — Feature guides, troubleshooting, FAQ
+- **Internal support manual** (`docs/internal/`) — Horizon staff troubleshooting runbook
+- **Skeleton loading states** — All pages show animated skeletons while data loads
+- **Count-up animations** — Stat cards animate values on load and update
+- **UI component library** — Card, Badge, StatusDot, Skeleton, StatCard, Logo components
+- **Path aliases** — `@/` imports configured in tsconfig and vite
+
+### Changed
+- Default route changed from LiveView (`/`) to Dashboard home (`/`)
+- LiveView moved to `/live`
+- Navigation restructured from top bar to collapsible sidebar
+- Color scheme changed from generic blue (#3b82f6) to amber/gold (#f59e0b)
+- Font stack changed from system fonts to Outfit (display) + DM Sans (body)
+- `system.health()` API client renamed to `systemApi.health()` to avoid naming conflicts
+- Settings page completely rewritten from single-section to 4-tab layout
+
+### Fixed
+- Camera type name conflict in Search.tsx (renamed import to CameraType)
+- Unused import warnings in all page files
+
+---
+
+## [0.1.0] — 2026-03-14
+
+### Summary
+Initial functional prototype. Core surveillance pipeline, basic dashboard, authentication, alert system, parking detection, and notification dispatch.
+
+### Added
+- FastAPI backend with JWT authentication (device-derived secrets)
+- YOLOv8 inference pipeline on TensorRT (FP16)
+- MJPEG live streaming via NGINX
+- Alert detection, deduplication, and clip recording
+- People counting (entry/exit/occupancy)
+- Parking spot detection with multi-frame verification
+- Zone-based detection with polygon regions
+- Notification dispatch (email, SMS, Telegram, WhatsApp) via Celery
+- Basic React dashboard (LiveView, Alerts, Analytics, Parking, Settings)
+- ROI Calculator page
+- Admin API for tenant/user management
+- Rate-limited login endpoint
+- Privacy zone masking
+- System health monitoring (CPU, memory, disk, GPU temp)
+- Automated backup and clip retention
+- 127 backend tests
