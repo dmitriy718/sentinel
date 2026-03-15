@@ -27,6 +27,11 @@ logger = logging.getLogger("sentinel.inference.pipeline")
 class DetectionPipeline:
     """Main inference pipeline — one per camera."""
 
+    # Classes that trigger alerts even without a zone configured
+    ALERT_ANY_CLASSES = {"knife", "gun"}
+    # Classes that trigger alerts when detect_all is True
+    DETECT_ALL_CLASSES = {"person", "car", "truck", "bus", "motorcycle", "bicycle"}
+
     def __init__(
         self,
         camera_id: int,
@@ -36,6 +41,8 @@ class DetectionPipeline:
         config: SentinelConfig,
         zones: list[dict] | None = None,
         model_name: str = "yolov8s",
+        save_clips: bool = True,
+        detect_all: bool = True,
     ):
         self.camera_id = camera_id
         self.tenant_id = tenant_id
@@ -44,6 +51,8 @@ class DetectionPipeline:
         self.config = config
         self.zones = zones or []
         self.running = False
+        self.save_clips = save_clips
+        self.detect_all = detect_all
 
         self.model_manager = ModelManager(config.storage.models_dir)
         self.alert_engine = AlertEngine()
@@ -187,6 +196,17 @@ class DetectionPipeline:
         if result.boxes is None or len(result.boxes) == 0:
             return
 
+        # Check Redis for runtime toggles (save_clips, detect_all)
+        try:
+            toggle = self.redis_client.get("sentinel:config:save_clips")
+            if toggle is not None:
+                self.save_clips = toggle == b"1"
+            toggle = self.redis_client.get("sentinel:config:detect_all")
+            if toggle is not None:
+                self.detect_all = toggle == b"1"
+        except Exception:
+            pass
+
         h, w = frame.shape[:2]
 
         for box in result.boxes:
@@ -197,7 +217,9 @@ class DetectionPipeline:
             cx = ((x1 + x2) / 2) / w
             cy = ((y1 + y2) / 2) / h
             class_name = result.names.get(cls_id, "unknown")
+            bbox = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
 
+            # 1. Zone intrusions
             for zone in self.zones:
                 if not zone.get("is_enabled", True):
                     continue
@@ -207,17 +229,29 @@ class DetectionPipeline:
                         alert_type="intrusion",
                         class_name=class_name,
                         confidence=conf,
-                        bbox={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                        bbox=bbox,
                         zone_id=zone.get("id"),
                     )
 
-            if class_name in ("knife", "gun"):
+            # 2. Weapon detection (always, regardless of zones)
+            if class_name in self.ALERT_ANY_CLASSES:
                 self._trigger_alert(
                     frame=frame,
                     alert_type="weapon",
                     class_name=class_name,
                     confidence=conf,
-                    bbox={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                    bbox=bbox,
+                    zone_id=None,
+                )
+
+            # 3. Detect-all mode: alert on any person/vehicle even without zones
+            elif self.detect_all and class_name in self.DETECT_ALL_CLASSES and not self.zones:
+                self._trigger_alert(
+                    frame=frame,
+                    alert_type="detection",
+                    class_name=class_name,
+                    confidence=conf,
+                    bbox=bbox,
                     zone_id=None,
                 )
 
@@ -238,7 +272,10 @@ class DetectionPipeline:
             alert_type = "multiple_incidents"
 
         severity = self.alert_engine.classify_severity(alert_type)
-        clip_path, thumb_path = self.recorder.trigger_recording(frame)
+
+        clip_path, thumb_path = None, None
+        if self.save_clips:
+            clip_path, thumb_path = self.recorder.trigger_recording(frame)
 
         alert_data = {
             "tenant_id": self.tenant_id,

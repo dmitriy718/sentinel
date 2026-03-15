@@ -242,6 +242,58 @@ async def push_config(
     return {"status": "applied", "changes": changes}
 
 
+# --- Pipeline Toggles ---
+
+@router.post("/toggle/save-clips")
+async def toggle_save_clips(
+    enabled: bool,
+    user: User = Depends(get_current_user),
+):
+    """Toggle clip saving on/off. Takes effect immediately (no restart needed)."""
+    require_admin(user)
+    import redis as redis_lib
+    from sentinel.config import load_config
+
+    config = load_config()
+    r = redis_lib.Redis.from_url(config.redis.url)
+    r.set("sentinel:config:save_clips", "1" if enabled else "0")
+    return {"save_clips": enabled}
+
+
+@router.post("/toggle/detect-all")
+async def toggle_detect_all(
+    enabled: bool,
+    user: User = Depends(get_current_user),
+):
+    """Toggle detect-all mode. When on, alerts fire on any person/vehicle
+    detection even without zones configured."""
+    require_admin(user)
+    import redis as redis_lib
+    from sentinel.config import load_config
+
+    config = load_config()
+    r = redis_lib.Redis.from_url(config.redis.url)
+    r.set("sentinel:config:detect_all", "1" if enabled else "0")
+    return {"detect_all": enabled}
+
+
+@router.get("/toggles")
+async def get_toggles(user: User = Depends(get_current_user)):
+    """Get current pipeline toggle states."""
+    require_admin(user)
+    import redis as redis_lib
+    from sentinel.config import load_config
+
+    config = load_config()
+    r = redis_lib.Redis.from_url(config.redis.url)
+    save_clips = r.get("sentinel:config:save_clips")
+    detect_all = r.get("sentinel:config:detect_all")
+    return {
+        "save_clips": save_clips != b"0" if save_clips is not None else True,
+        "detect_all": detect_all != b"0" if detect_all is not None else True,
+    }
+
+
 # --- Demo Mode ---
 
 @router.post("/demo/start")

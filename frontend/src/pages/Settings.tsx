@@ -1,16 +1,38 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { cameras, type Camera } from '../lib/api';
+import api from '../lib/api';
 
 export default function Settings() {
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [showAddCamera, setShowAddCamera] = useState(false);
   const [newCamera, setNewCamera] = useState({ name: '', source_type: 'usb', source_uri: '' });
+  const [saveClips, setSaveClips] = useState(true);
+  const [detectAll, setDetectAll] = useState(true);
 
   const fetchCameras = () => {
     cameras.list().then(({ data }) => setCameraList(data));
   };
 
-  useEffect(() => { fetchCameras(); }, []);
+  const fetchToggles = () => {
+    api.get('/admin/toggles').then(({ data }) => {
+      setSaveClips(data.save_clips);
+      setDetectAll(data.detect_all);
+    }).catch(() => {});
+  };
+
+  const toggleSaveClips = async () => {
+    const newVal = !saveClips;
+    await api.post(`/admin/toggle/save-clips?enabled=${newVal}`);
+    setSaveClips(newVal);
+  };
+
+  const toggleDetectAll = async () => {
+    const newVal = !detectAll;
+    await api.post(`/admin/toggle/detect-all?enabled=${newVal}`);
+    setDetectAll(newVal);
+  };
+
+  useEffect(() => { fetchCameras(); fetchToggles(); }, []);
 
   const handleAddCamera = async (e: FormEvent) => {
     e.preventDefault();
@@ -116,6 +138,44 @@ export default function Settings() {
             ))}
           </div>
         )}
+      </div>
+
+      <div className="bg-gray-900 rounded-xl border border-gray-800 p-6">
+        <h2 className="text-lg font-semibold mb-4">Pipeline Controls</h2>
+        <div className="space-y-3">
+          <div className="flex items-center justify-between bg-gray-800 rounded-lg p-4">
+            <div>
+              <span className="font-medium">Save Alert Clips</span>
+              <p className="text-gray-500 text-sm">Record 30-second video clips when alerts fire</p>
+            </div>
+            <button
+              onClick={toggleSaveClips}
+              className={`w-12 h-6 rounded-full transition-colors relative ${
+                saveClips ? 'bg-blue-600' : 'bg-gray-600'
+              }`}
+            >
+              <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
+                saveClips ? 'left-6' : 'left-0.5'
+              }`} />
+            </button>
+          </div>
+          <div className="flex items-center justify-between bg-gray-800 rounded-lg p-4">
+            <div>
+              <span className="font-medium">Detect All Objects</span>
+              <p className="text-gray-500 text-sm">Alert on any person/vehicle even without zones configured</p>
+            </div>
+            <button
+              onClick={toggleDetectAll}
+              className={`w-12 h-6 rounded-full transition-colors relative ${
+                detectAll ? 'bg-blue-600' : 'bg-gray-600'
+              }`}
+            >
+              <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
+                detectAll ? 'left-6' : 'left-0.5'
+              }`} />
+            </button>
+          </div>
+        </div>
       </div>
 
       <div className="bg-gray-900 rounded-xl border border-gray-800 p-6">
