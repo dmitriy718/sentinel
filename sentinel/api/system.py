@@ -44,3 +44,28 @@ async def get_system_health(
 
     data = json.loads(health_data)
     return SystemHealthResponse(**data)
+
+
+class StorageEstimateResponse(BaseModel):
+    disk_total_gb: float
+    disk_used_gb: float
+    disk_free_gb: float
+    clips_used_gb: float
+    daily_estimate_mb: float
+    days_remaining: int
+    alerts_per_day_assumed: int
+
+
+@router.get("/storage", response_model=StorageEstimateResponse)
+async def get_storage_estimate(
+    alerts_per_day: int = 10,
+    user: User = Depends(get_current_user),
+):
+    """Estimate storage capacity and days remaining."""
+    from sentinel.storage.compression import estimate_storage_days
+
+    config = load_config()
+    return estimate_storage_days(
+        clips_dir=config.storage.clips_dir,
+        alerts_per_day=alerts_per_day,
+    )
