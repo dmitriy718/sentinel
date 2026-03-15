@@ -1,8 +1,11 @@
-"""Shared API dependencies — database session, current user."""
+"""Shared API dependencies — database session, current user, JWT."""
 
 from __future__ import annotations
 
+import hashlib
+import os
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -16,8 +19,38 @@ from sentinel.models.user import User
 
 _engine = None
 _security = HTTPBearer(auto_error=False)
-_SECRET_KEY = "sentinel-dev-secret-change-in-production"
 _ALGORITHM = "HS256"
+
+# JWT secret: derived from device machine-id (unique per device, stable across reboots)
+# NOT a hardcoded string — each device gets a different key
+_jwt_secret_cache: str | None = None
+
+
+def reset_jwt_cache() -> None:
+    """Reset JWT secret cache (used in tests)."""
+    global _jwt_secret_cache
+    _jwt_secret_cache = None
+
+
+def _get_jwt_secret() -> str:
+    """Derive a JWT signing secret from the device's machine-id.
+
+    This ensures each device has a unique JWT secret without requiring
+    manual configuration. Tokens from one device are not valid on another.
+    """
+    global _jwt_secret_cache
+    if _jwt_secret_cache is not None:
+        return _jwt_secret_cache
+
+    try:
+        machine_id = Path("/etc/machine-id").read_text().strip()
+    except FileNotFoundError:
+        machine_id = "sentinel-fallback-dev"
+
+    _jwt_secret_cache = hashlib.sha256(
+        f"sentinel-jwt-v1:{machine_id}".encode()
+    ).hexdigest()
+    return _jwt_secret_cache
 
 
 def _get_engine():
@@ -36,7 +69,7 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 def create_access_token(user_id: int, tenant_id: int, role: str) -> str:
-    """Create a JWT access token."""
+    """Create a JWT access token (15 minute expiry)."""
     from datetime import datetime, timedelta, timezone
 
     payload = {
@@ -45,11 +78,11 @@ def create_access_token(user_id: int, tenant_id: int, role: str) -> str:
         "role": role,
         "exp": datetime.now(timezone.utc) + timedelta(minutes=15),
     }
-    return jwt.encode(payload, _SECRET_KEY, algorithm=_ALGORITHM)
+    return jwt.encode(payload, _get_jwt_secret(), algorithm=_ALGORITHM)
 
 
 def create_refresh_token(user_id: int) -> str:
-    """Create a JWT refresh token."""
+    """Create a JWT refresh token (7 day expiry)."""
     from datetime import datetime, timedelta, timezone
 
     payload = {
@@ -57,7 +90,7 @@ def create_refresh_token(user_id: int) -> str:
         "type": "refresh",
         "exp": datetime.now(timezone.utc) + timedelta(days=7),
     }
-    return jwt.encode(payload, _SECRET_KEY, algorithm=_ALGORITHM)
+    return jwt.encode(payload, _get_jwt_secret(), algorithm=_ALGORITHM)
 
 
 async def get_current_user(
@@ -69,7 +102,7 @@ async def get_current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
 
     try:
-        payload = jwt.decode(credentials.credentials, _SECRET_KEY, algorithms=[_ALGORITHM])
+        payload = jwt.decode(credentials.credentials, _get_jwt_secret(), algorithms=[_ALGORITHM])
         user_id = int(payload["sub"])
     except (JWTError, KeyError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")

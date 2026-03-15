@@ -64,7 +64,7 @@ export default function LiveView() {
                   </div>
                 ) : (
                   <img
-                    src={`/api/stream/${cam.id}`}
+                    src={`/api/stream/${cam.id}?token=${localStorage.getItem('token') || ''}`}
                     alt={`${cam.name} live feed`}
                     className="w-full h-full object-contain"
                     onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}

@@ -54,7 +54,7 @@ class InferenceConfig(BaseModel):
 
 
 class SecurityConfig(BaseModel):
-    jwt_algorithm: str = "RS256"
+    jwt_algorithm: str = "HS256"  # symmetric, key derived from device machine-id
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     bcrypt_rounds: int = 12

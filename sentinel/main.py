@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from sentinel.api.admin import router as admin_router
 from sentinel.api.alerts import router as alerts_router
@@ -15,6 +16,7 @@ from sentinel.api.cameras import router as cameras_router
 from sentinel.api.parking import router as parking_router
 from sentinel.api.stream import router as stream_router
 from sentinel.api.system import router as system_router
+from sentinel.api.privacy import router as privacy_router
 from sentinel.api.zones import router as zones_router
 from sentinel.config import load_config
 
@@ -32,8 +34,23 @@ app = FastAPI(
     description="Edge AI Surveillance & Business Analytics",
     version="0.1.0",
     lifespan=lifespan,
+    docs_url=None,  # disable Swagger UI in production
+    redoc_url=None,  # disable ReDoc in production
 )
 
+# CORS: only allow requests from the same origin (Nginx serves both API and SPA)
+# In development, also allow localhost:5173 (Vite dev server)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://localhost:8443",
+        "https://127.0.0.1:8443",
+        "http://localhost:5173",  # Vite dev server
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 
 app.include_router(admin_router)
 app.include_router(auth_router)
@@ -41,6 +58,7 @@ app.include_router(cameras_router)
 app.include_router(alerts_router)
 app.include_router(analytics_router)
 app.include_router(parking_router)
+app.include_router(privacy_router)
 app.include_router(stream_router)
 app.include_router(system_router)
 app.include_router(zones_router)

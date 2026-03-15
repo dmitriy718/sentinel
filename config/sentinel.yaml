@@ -35,7 +35,7 @@ inference:
   batch_size: 1
 
 security:
-  jwt_algorithm: "RS256"
+  jwt_algorithm: "HS256"
   access_token_expire_minutes: 15
   refresh_token_expire_days: 7
   bcrypt_rounds: 12
