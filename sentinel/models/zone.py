@@ -12,7 +12,13 @@ class Zone(Base):
     __tablename__ = "zones"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    camera_id: Mapped[int] = mapped_column(Integer, ForeignKey("cameras.id"), nullable=False)
+    camera_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("camera_profiles.id", ondelete="CASCADE"),
+        nullable=True, default=None
+    )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     zone_type: Mapped[str] = mapped_column(String(50), nullable=False)
     polygon: Mapped[list] = mapped_column(JSON, nullable=False)
