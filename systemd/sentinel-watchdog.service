@@ -1,0 +1,18 @@
+[Unit]
+Description=Sentinel AI Watchdog
+After=network.target redis-server.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+WorkingDirectory=/opt/sentinel
+ExecStart=/opt/sentinel/venv/bin/python -m sentinel.watchdog.runner
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

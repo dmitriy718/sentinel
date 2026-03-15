@@ -1,0 +1,126 @@
+"""Process monitor — watches Sentinel services and restarts on failure."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import time
+
+logger = logging.getLogger("sentinel.watchdog.monitor")
+
+SERVICES = [
+    "sentinel-inference",
+    "sentinel-api",
+    "sentinel-worker",
+]
+
+
+class ProcessMonitor:
+    """Monitors systemd services and restarts them on failure.
+
+    Tracks restart attempts per service with exponential backoff.
+    Enters safe mode after max_restarts failures within reset_window_s.
+    """
+
+    def __init__(
+        self,
+        max_restarts: int = 3,
+        reset_window_s: float = 600.0,
+        backoff_delays: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0),
+    ):
+        self.max_restarts = max_restarts
+        self.reset_window_s = reset_window_s
+        self.backoff_delays = backoff_delays
+        self._restart_counts: dict[str, list[float]] = {}
+        self.safe_mode = False
+
+    def is_service_active(self, service: str) -> bool:
+        """Check if a systemd service is active."""
+        try:
+            result = subprocess.run(
+                ["systemctl", "is-active", service],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return result.stdout.strip() == "active"
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            return False
+
+    def restart_service(self, service: str) -> bool:
+        """Restart a systemd service."""
+        try:
+            result = subprocess.run(
+                ["sudo", "systemctl", "restart", service],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            success = result.returncode == 0
+            if success:
+                logger.info(f"Restarted service: {service}")
+            else:
+                logger.error(f"Failed to restart {service}: {result.stderr}")
+            return success
+        except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+            logger.error(f"Restart failed for {service}: {e}")
+            return False
+
+    def _get_restart_count(self, service: str) -> int:
+        """Count recent restarts within the reset window."""
+        now = time.monotonic()
+        if service not in self._restart_counts:
+            self._restart_counts[service] = []
+
+        # Prune old entries
+        cutoff = now - self.reset_window_s
+        self._restart_counts[service] = [
+            t for t in self._restart_counts[service] if t > cutoff
+        ]
+        return len(self._restart_counts[service])
+
+    def _record_restart(self, service: str) -> None:
+        if service not in self._restart_counts:
+            self._restart_counts[service] = []
+        self._restart_counts[service].append(time.monotonic())
+
+    def check_and_restart(self, service: str) -> str:
+        """Check service and restart if needed.
+
+        Returns:
+            "ok" — service is running.
+            "restarted" — service was down, restart attempted.
+            "safe_mode" — too many restarts, entering safe mode.
+        """
+        if self.is_service_active(service):
+            return "ok"
+
+        restart_count = self._get_restart_count(service)
+
+        if restart_count >= self.max_restarts:
+            self.safe_mode = True
+            logger.critical(
+                f"Service {service} failed {restart_count} times in "
+                f"{self.reset_window_s}s — entering safe mode"
+            )
+            return "safe_mode"
+
+        delay_idx = min(restart_count, len(self.backoff_delays) - 1)
+        delay = self.backoff_delays[delay_idx]
+
+        logger.warning(
+            f"Service {service} is down (attempt {restart_count + 1}/{self.max_restarts}), "
+            f"restarting in {delay}s..."
+        )
+        time.sleep(delay)
+
+        self._record_restart(service)
+        self.restart_service(service)
+        return "restarted"
+
+    def check_all_services(self) -> dict[str, str]:
+        """Check all monitored services."""
+        results = {}
+        for service in SERVICES:
+            results[service] = self.check_and_restart(service)
+        return results
