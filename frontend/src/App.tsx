@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import Layout from './components/Layout';
 import Login from './pages/Login';
@@ -9,6 +10,10 @@ import Parking from './pages/Parking';
 import Analytics from './pages/Analytics';
 import Settings from './pages/Settings';
 import ROI from './pages/ROI';
+
+const CameraSetup = lazy(() => import('./pages/CameraSetup'));
+const ProfileManager = lazy(() => import('./pages/ProfileManager'));
+const ZoneEditor = lazy(() => import('./pages/ZoneEditor'));
 
 export default function App() {
   return (
@@ -24,6 +29,9 @@ export default function App() {
           <Route path="/analytics" element={<Analytics />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/roi" element={<ROI />} />
+          <Route path="/cameras/:id/setup" element={<Suspense fallback={<div className="p-6">Loading...</div>}><CameraSetup /></Suspense>} />
+          <Route path="/cameras/:id/profiles" element={<Suspense fallback={<div className="p-6">Loading...</div>}><ProfileManager /></Suspense>} />
+          <Route path="/cameras/:id/profiles/:profileId/edit" element={<Suspense fallback={<div className="p-6">Loading...</div>}><ZoneEditor /></Suspense>} />
         </Route>
       </Routes>
     </BrowserRouter>

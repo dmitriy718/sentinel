@@ -200,4 +200,46 @@ export const settings = {
   updateNotificationTypes: (data: NotificationTypePrefs) => api.put('/settings/notification-types', data),
 };
 
+export interface CameraProfile {
+  id: number;
+  camera_id: number;
+  name: string;
+  template: string;
+  is_active: boolean;
+  config: Record<string, unknown> | null;
+  zone_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Zone {
+  id: number;
+  profile_id: number;
+  camera_id: number;
+  name: string;
+  zone_type: string;
+  polygon: [number, number][];
+  config: Record<string, unknown> | null;
+  is_enabled: boolean;
+}
+
+export const profiles = {
+  list: (cameraId: number) => api.get<CameraProfile[]>(`/cameras/${cameraId}/profiles`),
+  create: (cameraId: number, data: { template: string; name?: string }) =>
+    api.post<CameraProfile>(`/cameras/${cameraId}/profiles`, data),
+  update: (profileId: number, data: { name?: string; config?: Record<string, unknown> }) =>
+    api.patch<CameraProfile>(`/profiles/${profileId}`, data),
+  activate: (profileId: number) => api.post<CameraProfile>(`/profiles/${profileId}/activate`, {}),
+  delete: (profileId: number) => api.delete(`/profiles/${profileId}`),
+};
+
+export const zones = {
+  list: (params?: { camera_id?: number; profile_id?: number }) =>
+    api.get<Zone[]>('/zones', { params }),
+  create: (data: { profile_id: number; name: string; zone_type: string; polygon: [number, number][] }) =>
+    api.post<Zone>('/zones', data),
+  update: (zoneId: number, data: Partial<Zone>) => api.patch<Zone>(`/zones/${zoneId}`, data),
+  delete: (zoneId: number) => api.delete(`/zones/${zoneId}`),
+};
+
 export default api;

@@ -1,0 +1,1 @@
+import{n as e,t}from"./index-CYVvTJRE.js";var n=t();function r(){let{id:t}=e();return(0,n.jsx)(`div`,{className:`p-6`,children:(0,n.jsxs)(`h1`,{className:`text-2xl font-bold`,children:[`Camera Setup — Camera `,t]})})}export{r as default};
