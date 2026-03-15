@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.constants import VALID_ZONE_TYPES
 from sentinel.models.camera import Camera
+from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
 
@@ -17,7 +18,8 @@ router = APIRouter(prefix="/api/zones", tags=["zones"])
 
 
 class ZoneCreate(BaseModel):
-    camera_id: int
+    profile_id: int
+    camera_id: int | None = None
     name: str
     zone_type: str
     polygon: list[list[float]]
@@ -43,6 +45,7 @@ class ZoneCreate(BaseModel):
 class ZoneResponse(BaseModel):
     id: int
     camera_id: int
+    profile_id: int | None
     name: str
     zone_type: str
     polygon: list[list[float]]
@@ -67,15 +70,29 @@ async def create_zone(
     session: AsyncSession = Depends(get_db_session),
 ):
     require_write_access(user)
+
+    # Resolve camera_id from profile if not provided
+    if body.camera_id is None:
+        profile_result = await session.execute(
+            select(CameraProfile).where(CameraProfile.id == body.profile_id)
+        )
+        profile = profile_result.scalar_one_or_none()
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        camera_id = profile.camera_id
+    else:
+        camera_id = body.camera_id
+
     # Verify camera belongs to user's tenant
     result = await session.execute(
-        select(Camera).where(Camera.id == body.camera_id, Camera.tenant_id == user.tenant_id)
+        select(Camera).where(Camera.id == camera_id, Camera.tenant_id == user.tenant_id)
     )
     if result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Camera not found")
 
     zone = Zone(
-        camera_id=body.camera_id,
+        camera_id=camera_id,
+        profile_id=body.profile_id,
         name=body.name,
         zone_type=body.zone_type,
         polygon=body.polygon,
@@ -91,6 +108,7 @@ async def create_zone(
 @router.get("", response_model=list[ZoneResponse])
 async def list_zones(
     camera_id: int | None = None,
+    profile_id: int | None = None,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -103,6 +121,8 @@ async def list_zones(
     query = select(Zone).where(Zone.camera_id.in_(cam_ids))
     if camera_id is not None:
         query = query.where(Zone.camera_id == camera_id)
+    if profile_id is not None:
+        query = query.where(Zone.profile_id == profile_id)
 
     result = await session.execute(query)
     return result.scalars().all()
