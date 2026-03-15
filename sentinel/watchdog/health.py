@@ -48,21 +48,26 @@ def get_gpu_temperature() -> float | None:
 
 def get_cpu_temperature() -> float | None:
     """Read CPU temperature."""
+    # Read directly from sysfs (more reliable on Jetson than psutil)
+    try:
+        path = Path("/sys/devices/virtual/thermal/thermal_zone0/temp")
+        if path.exists():
+            raw = path.read_text().strip()
+            if raw:
+                temp = int(raw) / 1000.0
+                if 0 < temp < 120:
+                    return temp
+    except (ValueError, PermissionError, OSError):
+        pass
+
+    # Fallback to psutil (may fail on some Jetson configs)
     try:
         temps = psutil.sensors_temperatures()
         for name, entries in temps.items():
             for entry in entries:
                 if entry.current > 0:
                     return entry.current
-    except (AttributeError, RuntimeError):
-        pass
-
-    # Fallback: read from sysfs
-    try:
-        path = Path("/sys/devices/virtual/thermal/thermal_zone0/temp")
-        if path.exists():
-            return int(path.read_text().strip()) / 1000.0
-    except (ValueError, PermissionError):
+    except (AttributeError, RuntimeError, TypeError):
         pass
 
     return None
@@ -70,19 +75,25 @@ def get_cpu_temperature() -> float | None:
 
 def get_system_health(data_dir: str = "/mnt/sentinel-data") -> SystemHealth:
     """Collect current system health metrics."""
+    import time as time_mod
+
     cpu = psutil.cpu_percent(interval=0.5)
 
     mem = psutil.virtual_memory()
     memory_used = mem.used / (1024 * 1024)
     memory_total = mem.total / (1024 * 1024)
 
-    disk = psutil.disk_usage(data_dir)
-    disk_used = disk.used / (1024 * 1024 * 1024)
-    disk_total = disk.total / (1024 * 1024 * 1024)
+    try:
+        disk = psutil.disk_usage(data_dir)
+        disk_used = disk.used / (1024 * 1024 * 1024)
+        disk_total = disk.total / (1024 * 1024 * 1024)
+        disk_percent = disk.percent
+    except (FileNotFoundError, OSError):
+        disk_used = 0.0
+        disk_total = 0.0
+        disk_percent = 0.0
 
-    uptime = psutil.boot_time()
-    import time
-    uptime_seconds = time.time() - uptime
+    uptime_seconds = time_mod.time() - psutil.boot_time()
 
     return SystemHealth(
         cpu_percent=cpu,
@@ -91,7 +102,7 @@ def get_system_health(data_dir: str = "/mnt/sentinel-data") -> SystemHealth:
         memory_percent=mem.percent,
         disk_used_gb=disk_used,
         disk_total_gb=disk_total,
-        disk_percent=disk.percent,
+        disk_percent=disk_percent,
         gpu_temp_c=get_gpu_temperature(),
         cpu_temp_c=get_cpu_temperature(),
         uptime_seconds=uptime_seconds,
