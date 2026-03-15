@@ -1,0 +1,27 @@
+[Unit]
+Description=Sentinel AI Inference Pipeline
+After=network.target redis-server.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+User=dima
+Group=video
+WorkingDirectory=/opt/sentinel
+ExecStart=/opt/sentinel/venv/bin/python scripts/run_pipeline.py --camera-id 1 --source /dev/video0 --source-type usb
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal+console
+StandardError=journal+console
+Environment=CUDA_VISIBLE_DEVICES=0
+
+# GPU access
+DeviceAllow=/dev/nvhost-gpu rw
+DeviceAllow=/dev/nvhost-as-gpu rw
+DeviceAllow=/dev/nvhost-ctrl-gpu rw
+DeviceAllow=/dev/nvmap rw
+DeviceAllow=/dev/video0 rw
+DeviceAllow=/dev/video1 rw
+
+[Install]
+WantedBy=multi-user.target
