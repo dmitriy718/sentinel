@@ -116,4 +116,22 @@ async def update_alert_status(
     alert.status = new_status
     alert.reviewed_by = user.id
     await session.commit()
+
+    # Save false positive data for retraining
+    if new_status == "false_positive":
+        clip_result = await session.execute(
+            select(AlertClip).where(AlertClip.alert_id == alert_id)
+        )
+        clip = clip_result.scalar_one_or_none()
+
+        from sentinel.storage.false_positives import save_false_positive
+        save_false_positive(
+            alert_id=alert_id,
+            camera_id=alert.camera_id,
+            thumbnail_path=clip.thumbnail_path if clip else None,
+            bbox=alert.bbox,
+            class_name=(alert.metadata_ or {}).get("class_name"),
+            confidence=alert.confidence,
+        )
+
     return {"id": alert_id, "status": new_status}
