@@ -1,0 +1,26 @@
+"""Camera model — belongs to a tenant, represents a physical camera."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from sentinel.models.base import Base
+
+
+class Camera(Base):
+    __tablename__ = "cameras"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("tenants.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    source_uri: Mapped[str] = mapped_column(String(500), nullable=False)
+    resolution: Mapped[str] = mapped_column(String(20), default="1920x1080")
+    fps: Mapped[int] = mapped_column(Integer, default=30)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_online: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    config: Mapped[dict | None] = mapped_column(JSON, nullable=True)

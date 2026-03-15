@@ -1,0 +1,214 @@
+"""Detection pipeline — camera capture -> YOLO inference -> alerts.
+
+Uses OpenCV capture + Ultralytics YOLO for Sub-Project 2.
+DeepStream integration comes in a later optimization pass.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from datetime import datetime, timezone
+
+import cv2
+import numpy as np
+import redis
+
+from sentinel.alert_engine import AlertEngine
+from sentinel.config import SentinelConfig
+from sentinel.inference.engine import ModelManager
+from sentinel.inference.recorder import ClipRecorder
+from sentinel.inference.zones import point_in_polygon
+
+logger = logging.getLogger("sentinel.inference.pipeline")
+
+
+class DetectionPipeline:
+    """Main inference pipeline — one per camera."""
+
+    def __init__(
+        self,
+        camera_id: int,
+        tenant_id: int,
+        source_uri: str,
+        source_type: str,
+        config: SentinelConfig,
+        zones: list[dict] | None = None,
+        model_name: str = "yolov8s",
+    ):
+        self.camera_id = camera_id
+        self.tenant_id = tenant_id
+        self.source_uri = source_uri
+        self.source_type = source_type
+        self.config = config
+        self.zones = zones or []
+        self.running = False
+
+        self.model_manager = ModelManager(config.storage.models_dir)
+        self.alert_engine = AlertEngine()
+        self.recorder = ClipRecorder(
+            clips_dir=config.storage.clips_dir,
+            tenant_id=tenant_id,
+            camera_id=camera_id,
+        )
+        self.redis_client = redis.Redis.from_url(config.redis.url)
+        self._model = None
+        self._model_name = model_name
+
+    def _load_model(self):
+        from ultralytics import YOLO
+
+        engine_path = self.model_manager.get_engine_path(self._model_name, "fp16")
+        if engine_path.exists():
+            logger.info(f"Loading TensorRT engine: {engine_path}")
+            self._model = YOLO(str(engine_path), task="detect")
+        else:
+            pt_path = self.model_manager.get_pt_path(self._model_name)
+            if pt_path.exists():
+                logger.info(f"Loading PyTorch model: {pt_path}")
+                self._model = YOLO(str(pt_path))
+            else:
+                logger.info(f"Downloading {self._model_name}...")
+                self._model = YOLO(f"{self._model_name}.pt")
+
+    def _open_camera(self) -> cv2.VideoCapture:
+        if self.source_type == "usb":
+            try:
+                idx = int(self.source_uri.replace("/dev/video", ""))
+            except ValueError:
+                idx = 0
+            cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
+        elif self.source_type == "rtsp":
+            cap = cv2.VideoCapture(self.source_uri)
+        elif self.source_type == "csi":
+            gst = (
+                "nvarguscamerasrc ! "
+                "video/x-raw(memory:NVMM),width=1920,height=1080,framerate=30/1 ! "
+                "nvvideoconvert ! video/x-raw,format=BGRx ! "
+                "videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
+            )
+            cap = cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
+        else:
+            cap = cv2.VideoCapture(self.source_uri)
+
+        if not cap.isOpened():
+            raise RuntimeError(f"Cannot open camera: {self.source_uri}")
+        return cap
+
+    def run(self) -> None:
+        """Run the detection loop (blocking)."""
+        self._load_model()
+        cap = self._open_camera()
+        self.running = True
+        logger.info(f"Pipeline started for camera {self.camera_id}")
+
+        try:
+            while self.running:
+                ret, frame = cap.read()
+                if not ret:
+                    logger.warning(f"Camera {self.camera_id}: frame read failed, retrying...")
+                    time.sleep(1)
+                    cap.release()
+                    try:
+                        cap = self._open_camera()
+                    except RuntimeError:
+                        time.sleep(5)
+                        continue
+                    continue
+
+                self.recorder.feed_frame(frame)
+
+                results = self._model(
+                    frame, verbose=False, conf=self.config.inference.confidence_threshold
+                )
+
+                if results and len(results) > 0:
+                    self._process_detections(frame, results[0])
+
+        except Exception as e:
+            logger.error(f"Pipeline error: {e}", exc_info=True)
+        finally:
+            cap.release()
+            self.running = False
+            logger.info(f"Pipeline stopped for camera {self.camera_id}")
+
+    def stop(self):
+        self.running = False
+
+    def _process_detections(self, frame: np.ndarray, result) -> None:
+        if result.boxes is None or len(result.boxes) == 0:
+            return
+
+        h, w = frame.shape[:2]
+
+        for box in result.boxes:
+            cls_id = int(box.cls[0])
+            conf = float(box.conf[0])
+            x1, y1, x2, y2 = box.xyxy[0].tolist()
+
+            cx = ((x1 + x2) / 2) / w
+            cy = ((y1 + y2) / 2) / h
+            class_name = result.names.get(cls_id, "unknown")
+
+            for zone in self.zones:
+                if not zone.get("is_enabled", True):
+                    continue
+                if point_in_polygon(cx, cy, zone["polygon"]):
+                    self._trigger_alert(
+                        frame=frame,
+                        alert_type="intrusion",
+                        class_name=class_name,
+                        confidence=conf,
+                        bbox={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                        zone_id=zone.get("id"),
+                    )
+
+            if class_name in ("knife", "gun"):
+                self._trigger_alert(
+                    frame=frame,
+                    alert_type="weapon",
+                    class_name=class_name,
+                    confidence=conf,
+                    bbox={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                    zone_id=None,
+                )
+
+    def _trigger_alert(
+        self,
+        frame: np.ndarray,
+        alert_type: str,
+        class_name: str,
+        confidence: float,
+        bbox: dict,
+        zone_id: int | None,
+    ) -> None:
+        if self.alert_engine.should_suppress(self.camera_id, alert_type, zone_id):
+            return
+
+        self.alert_engine.record_alert(self.camera_id)
+        if self.alert_engine.is_flooding(self.camera_id):
+            alert_type = "multiple_incidents"
+
+        severity = self.alert_engine.classify_severity(alert_type)
+        clip_path, thumb_path = self.recorder.trigger_recording(frame)
+
+        alert_data = {
+            "tenant_id": self.tenant_id,
+            "camera_id": self.camera_id,
+            "zone_id": zone_id,
+            "alert_type": alert_type,
+            "severity": severity,
+            "confidence": confidence,
+            "class_name": class_name,
+            "bbox": bbox,
+            "clip_path": clip_path,
+            "thumbnail_path": thumb_path,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+        self.redis_client.publish("sentinel:alerts", json.dumps(alert_data))
+        logger.info(
+            f"Alert: {alert_type} ({severity}) on camera {self.camera_id}, "
+            f"class={class_name}, conf={confidence:.2f}"
+        )

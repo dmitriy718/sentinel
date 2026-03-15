@@ -7,6 +7,9 @@ from typing import AsyncGenerator
 
 from fastapi import FastAPI
 
+from sentinel.api.alerts import router as alerts_router
+from sentinel.api.auth import router as auth_router
+from sentinel.api.cameras import router as cameras_router
 from sentinel.config import load_config
 
 
@@ -24,6 +27,11 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+app.include_router(auth_router)
+app.include_router(cameras_router)
+app.include_router(alerts_router)
 
 
 @app.get("/api/health")
