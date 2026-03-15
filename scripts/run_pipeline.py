@@ -9,8 +9,13 @@ Usage (on Jetson):
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
+
+# Suppress harmless ONNX Runtime warning about DRM GPU discovery on Jetson
+os.environ.setdefault("ORT_TENSORRT_FP16_ENABLE", "1")
+os.environ.setdefault("ONNXRUNTIME_LOG_SEVERITY_LEVEL", "3")  # ERROR only
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
