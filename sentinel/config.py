@@ -60,6 +60,12 @@ class SecurityConfig(BaseModel):
     bcrypt_rounds: int = 12
 
 
+class RemoteConfig(BaseModel):
+    admin_url: str | None = None
+    api_key: str | None = None
+    heartbeat_interval_s: int = 300
+
+
 class SentinelConfig(BaseSettings):
     """Root configuration.
 
@@ -73,6 +79,7 @@ class SentinelConfig(BaseSettings):
     camera_defaults: CameraDefaults = Field(default_factory=CameraDefaults)
     inference: InferenceConfig = Field(default_factory=InferenceConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
+    remote: RemoteConfig = Field(default_factory=RemoteConfig)
     debug: bool = False
 
     model_config = {"env_prefix": "SENTINEL_", "env_nested_delimiter": "_"}
