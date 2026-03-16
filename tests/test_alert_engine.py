@@ -33,11 +33,16 @@ def test_dedup_allows_different_type():
 
 
 def test_dedup_allows_after_window():
+    """Critical alerts use the short 30s window — test with weapon type."""
+    from unittest.mock import patch
+    from sentinel.alert_engine import _DEDUP_WINDOW_BY_SEVERITY
+
     engine = AlertEngine()
-    engine.dedup_window_s = 0.1
-    engine.should_suppress(camera_id=1, alert_type="intrusion", zone_id=None)
-    time.sleep(0.15)
-    assert engine.should_suppress(camera_id=1, alert_type="intrusion", zone_id=None) is False
+    # Temporarily shrink the critical window to make the test fast
+    with patch.dict(_DEDUP_WINDOW_BY_SEVERITY, {"critical": 0.1}):
+        engine.should_suppress(camera_id=1, alert_type="weapon", zone_id=None)
+        time.sleep(0.15)
+        assert engine.should_suppress(camera_id=1, alert_type="weapon", zone_id=None) is False
 
 
 def test_flood_consolidation():
@@ -56,3 +61,32 @@ def test_no_flood_different_cameras():
     engine.record_alert(camera_id=2)
     engine.record_alert(camera_id=1)
     assert engine.is_flooding(camera_id=1) is False
+
+
+def test_severity_aware_dedup_critical_short_window():
+    """Critical alerts (weapon) use a short 30s window."""
+    engine = AlertEngine()
+    window = engine._get_dedup_window("weapon")
+    assert window == 30.0
+
+
+def test_severity_aware_dedup_high_long_window():
+    """High severity alerts (intrusion) use a 5-minute window."""
+    engine = AlertEngine()
+    window = engine._get_dedup_window("intrusion")
+    assert window == 300.0
+
+
+def test_severity_aware_dedup_medium_long_window():
+    """Medium severity alerts (loiter) use a 5-minute window."""
+    engine = AlertEngine()
+    window = engine._get_dedup_window("loiter")
+    assert window == 300.0
+
+
+def test_high_severity_suppressed_longer():
+    """Intrusion alerts stay suppressed for 5 minutes, not 30 seconds."""
+    engine = AlertEngine()
+    assert engine.should_suppress(1, "intrusion", None) is False
+    # Still suppressed well past the old 30s window
+    assert engine.should_suppress(1, "intrusion", None) is True

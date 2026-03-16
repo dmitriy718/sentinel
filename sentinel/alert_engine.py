@@ -26,6 +26,17 @@ SEVERITY_MAP: dict[str, str] = {
     "system": "info",
 }
 
+# Severity-aware dedup windows: critical alerts stay short so they're never
+# missed, but persistent-presence alerts (intrusion, detection, loiter) use a
+# longer window to prevent flooding when a person sits in a zone continuously.
+_DEDUP_WINDOW_BY_SEVERITY: dict[str, float] = {
+    "critical": 30.0,
+    "high": 300.0,     # 5 minutes
+    "medium": 300.0,
+    "low": 600.0,      # 10 minutes
+    "info": 600.0,
+}
+
 
 class AlertEngine:
     """Classifies alerts, suppresses duplicates, and detects flood conditions."""
@@ -46,15 +57,27 @@ class AlertEngine:
         """Map alert type to severity level."""
         return SEVERITY_MAP.get(alert_type, "medium")
 
+    def _get_dedup_window(self, alert_type: str) -> float:
+        """Return the dedup window for this alert type based on its severity."""
+        severity = self.classify_severity(alert_type)
+        return _DEDUP_WINDOW_BY_SEVERITY.get(severity, self.dedup_window_s)
+
     def should_suppress(
         self, camera_id: int, alert_type: str, zone_id: int | None
     ) -> bool:
-        """Check if this alert should be suppressed (duplicate within window)."""
+        """Check if this alert should be suppressed (duplicate within window).
+
+        Uses severity-aware windows: critical alerts have a short 30s window
+        so they're never missed, while high/medium alerts use 5 minutes to
+        prevent flooding from persistent detections (e.g., person sitting
+        in an exit zone).
+        """
         key = (camera_id, alert_type, zone_id)
         now = time.monotonic()
         last = self._last_alert.get(key)
+        window = self._get_dedup_window(alert_type)
 
-        if last is not None and (now - last) < self.dedup_window_s:
+        if last is not None and (now - last) < window:
             return True
 
         self._last_alert[key] = now
