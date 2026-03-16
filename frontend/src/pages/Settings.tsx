@@ -3,7 +3,7 @@ import {
   Camera, Plus, Bell, Info, Mail, MessageSquare, Send, Phone,
   Cpu, HardDrive, Sliders, Shield, CheckCircle,
   Loader2, ChevronDown, ChevronUp, ExternalLink, Lock,
-  Key, BellRing, X, Check, Settings2
+  Key, BellRing, X, Check, Settings2, Trash2
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
@@ -87,6 +87,12 @@ function CamerasTab() {
   };
 
   useEffect(() => { fetchCameras(); }, []);
+
+  const handleDeleteCamera = async (camId: number, camName: string) => {
+    if (!confirm(`Delete camera "${camName}"? This will also delete all its profiles, zones, and associated data. This cannot be undone.`)) return;
+    await camerasApi.delete(camId);
+    fetchCameras();
+  };
 
   const handleAddCamera = async (e: FormEvent) => {
     e.preventDefault();
@@ -172,6 +178,12 @@ function CamerasTab() {
                       className="btn-ghost text-xs flex items-center gap-1.5 py-1.5 px-2.5"
                     >
                       <Settings2 className="w-3.5 h-3.5" /> Manage Profiles
+                    </button>
+                    <button
+                      onClick={() => handleDeleteCamera(cam.id, cam.name)}
+                      className="btn-ghost text-xs flex items-center gap-1.5 py-1.5 px-2.5 text-red-400 hover:text-red-300 hover:bg-red-500/10"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete
                     </button>
                     <Badge variant={cam.is_enabled ? 'success' : 'info'}>
                       {cam.is_enabled ? 'Enabled' : 'Disabled'}

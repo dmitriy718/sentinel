@@ -99,3 +99,21 @@ async def get_camera(
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
     return camera
+
+
+@router.delete("/{camera_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_camera(
+    camera_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_write_access(user)
+    result = await session.execute(
+        select(Camera).where(Camera.id == camera_id, Camera.tenant_id == user.tenant_id)
+    )
+    camera = result.scalar_one_or_none()
+    if camera is None:
+        raise HTTPException(status_code=404, detail="Camera not found")
+
+    await session.delete(camera)
+    await session.commit()

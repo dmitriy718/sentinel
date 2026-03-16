@@ -131,6 +131,7 @@ export const cameras = {
   list: () => api.get<Camera[]>('/cameras'),
   create: (data: { name: string; source_type: string; source_uri: string }) =>
     api.post<Camera>('/cameras', data),
+  delete: (cameraId: number) => api.delete(`/cameras/${cameraId}`),
 };
 
 export const alerts = {
