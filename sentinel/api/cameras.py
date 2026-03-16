@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.config import load_config
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 
@@ -83,7 +85,19 @@ async def list_cameras(
     result = await session.execute(
         select(Camera).where(Camera.tenant_id == user.tenant_id)
     )
-    return result.scalars().all()
+    cameras = result.scalars().all()
+
+    # Check Redis heartbeats to determine online status
+    try:
+        config = load_config()
+        r = redis_lib.Redis.from_url(config.redis.url)
+        for cam in cameras:
+            cam.is_online = bool(r.exists(f"sentinel:heartbeat:{cam.id}"))
+        r.close()
+    except Exception:
+        pass  # Redis unavailable — keep DB values
+
+    return cameras
 
 
 @router.get("/{camera_id}", response_model=CameraResponse)

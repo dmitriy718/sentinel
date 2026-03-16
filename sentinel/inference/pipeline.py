@@ -64,6 +64,7 @@ class DetectionPipeline:
         self.redis_client = redis.Redis.from_url(config.redis.url)
         self._model = None
         self._model_name = model_name
+        self._last_heartbeat = 0.0
 
     def _load_model(self):
         from ultralytics import YOLO
@@ -139,6 +140,7 @@ class DetectionPipeline:
                     annotated = self._draw_detections(frame, results[0])
 
                 self._publish_frame(annotated)
+                self._heartbeat()
 
         except Exception as e:
             logger.error(f"Pipeline error: {e}", exc_info=True)
@@ -161,6 +163,19 @@ class DetectionPipeline:
             )
         except Exception:
             pass  # non-critical — don't crash pipeline for stream failure
+
+    def _heartbeat(self) -> None:
+        """Mark camera as online in Redis (every 10 seconds)."""
+        now = time.monotonic()
+        if now - self._last_heartbeat < 10:
+            return
+        self._last_heartbeat = now
+        try:
+            self.redis_client.setex(
+                f"sentinel:heartbeat:{self.camera_id}", 30, "1"
+            )
+        except Exception:
+            pass
 
     def _draw_detections(self, frame: np.ndarray, result) -> np.ndarray:
         """Draw bounding boxes and labels on frame for live view."""
