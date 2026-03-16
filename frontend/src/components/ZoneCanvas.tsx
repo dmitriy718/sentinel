@@ -482,14 +482,14 @@ export default function ZoneCanvas({
 
   // ── Render ──
   return (
-    <div ref={containerRef} className="relative w-full overflow-hidden rounded-lg bg-black">
+    <div ref={containerRef} className="relative w-full overflow-hidden rounded-lg bg-black" style={{ height: canvasSize.h }}>
       {/* MJPEG camera feed */}
       {streamUrl && (
         <img
           ref={imgRef}
           src={streamUrl}
           onLoad={handleImgLoad}
-          className="absolute inset-0 w-full h-auto"
+          className="absolute inset-0 w-full"
           style={{ height: canvasSize.h, objectFit: "cover" }}
           alt="Camera feed"
           draggable={false}
@@ -498,18 +498,17 @@ export default function ZoneCanvas({
       {!streamUrl && (
         <div
           className="absolute inset-0 flex items-center justify-center text-gray-400"
-          style={{ height: canvasSize.h }}
         >
           Connecting to camera...
         </div>
       )}
 
-      {/* Konva stage overlay */}
+      {/* Konva stage overlay — transparent canvas on top of camera feed */}
       <Stage
         width={canvasSize.w}
         height={canvasSize.h}
         className="absolute inset-0"
-        style={{ cursor: drawingTool === "rectangle" ? "crosshair" : "default" }}
+        style={{ background: "transparent", cursor: drawingTool === "rectangle" ? "crosshair" : "default" }}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
