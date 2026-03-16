@@ -15,6 +15,7 @@ from sentinel.api.analytics import router as analytics_router
 from sentinel.api.auth import router as auth_router
 from sentinel.api.cameras import router as cameras_router
 from sentinel.api.digest import router as digest_router
+from sentinel.api.faces import router as faces_router
 from sentinel.api.heatmap import router as heatmap_router
 from sentinel.api.incidents import router as incidents_router
 from sentinel.api.nl_search import router as nl_search_router
@@ -73,6 +74,7 @@ app.include_router(cameras_router)
 app.include_router(alerts_router)
 app.include_router(analytics_router)
 app.include_router(digest_router)
+app.include_router(faces_router)
 app.include_router(heatmap_router)
 app.include_router(incidents_router)
 app.include_router(nl_search_router)

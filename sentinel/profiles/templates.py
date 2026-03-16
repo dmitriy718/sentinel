@@ -130,4 +130,19 @@ PROFILE_TEMPLATES: dict[str, ProfileTemplate] = {
         default_config={"severity": "info", "log_all_plates": True},
         drawing_instructions="Draw a rectangle over the lane or area where plates are visible.",
     ),
+    "face_recognition": ProfileTemplate(
+        display_name="Face Recognition",
+        description="Identify known faces and alert on banned individuals or VIPs.",
+        drawing_tool="rectangle_polygon",
+        zone_types=["face_zone"],
+        min_zones=1,
+        max_zones=4,
+        default_config={
+            "severity": "medium",
+            "alert_on_banned": True,
+            "alert_on_unknown": False,
+            "log_all_detections": True,
+        },
+        drawing_instructions="Draw a rectangle over the area where faces should be scanned (e.g., entrance, counter).",
+    ),
 }

@@ -6,7 +6,7 @@ def test_all_templates_present():
     expected_keys = {
         "foot_traffic", "restricted_area", "merchandise_watch",
         "parking", "property_boundary", "anti_theft", "weapons_scan",
-        "queue_monitor", "smoke_fire", "license_plate",
+        "queue_monitor", "smoke_fire", "license_plate", "face_recognition",
     }
     assert set(PROFILE_TEMPLATES.keys()) == expected_keys
 

@@ -12,4 +12,5 @@ VALID_ZONE_TYPES = frozenset({
     "queue_zone",
     "smoke_fire_zone",
     "alpr_zone",
+    "face_zone",
 })

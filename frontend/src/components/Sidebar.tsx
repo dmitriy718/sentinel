@@ -22,6 +22,7 @@ import {
   FileStack,
   Clock,
   Car,
+  UserCheck,
 } from 'lucide-react';
 
 const navSections = [
@@ -49,6 +50,7 @@ const navSections = [
     items: [
       { path: '/parking', label: 'Parking', icon: ParkingCircle },
       { path: '/alpr', label: 'License Plates', icon: Car },
+      { path: '/faces', label: 'Face Recognition', icon: UserCheck },
       { path: '/schedules', label: 'Schedules', icon: Clock },
       { path: '/roi', label: 'ROI Calculator', icon: Calculator },
     ],

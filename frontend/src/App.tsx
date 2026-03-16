@@ -16,6 +16,7 @@ import Heatmap from './pages/Heatmap';
 import Incidents from './pages/Incidents';
 import ALPR from './pages/ALPR';
 import NLSearch from './pages/NLSearch';
+import FaceRecognition from './pages/FaceRecognition';
 
 const CameraSetup = lazy(() => import('./pages/CameraSetup'));
 const ProfileManager = lazy(() => import('./pages/ProfileManager'));
@@ -39,6 +40,7 @@ export default function App() {
           <Route path="/incidents" element={<Incidents />} />
           <Route path="/schedules" element={<Schedules />} />
           <Route path="/alpr" element={<ALPR />} />
+          <Route path="/faces" element={<FaceRecognition />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/roi" element={<ROI />} />
           <Route path="/cameras/:id/setup" element={<Suspense fallback={<div className="p-6">Loading...</div>}><CameraSetup /></Suspense>} />

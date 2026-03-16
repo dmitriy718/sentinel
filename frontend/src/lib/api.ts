@@ -421,4 +421,52 @@ export const nlSearch = {
     api.get<NLSearchResponse>('/nl-search', { params: { q, ...params } }),
 };
 
+// --- Face Recognition ---
+
+export interface KnownFace {
+  id: number;
+  name: string;
+  label: string;
+  thumbnail_path: string | null;
+  alert_on_sight: boolean;
+  notes: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FaceLog {
+  id: number;
+  camera_id: number;
+  known_face_id: number | null;
+  matched_name: string | null;
+  matched_label: string | null;
+  confidence: number;
+  thumbnail_path: string | null;
+  is_recognized: boolean;
+  created_at: string;
+}
+
+export interface FaceStats {
+  total_known_faces: number;
+  active_faces: number;
+  banned_faces: number;
+  detections_today: number;
+  recognized_today: number;
+  unknown_today: number;
+}
+
+export const faces = {
+  listKnown: (params?: { label?: string; active_only?: boolean }) =>
+    api.get<KnownFace[]>('/faces/known', { params }),
+  getKnown: (id: number) => api.get<KnownFace>(`/faces/known/${id}`),
+  updateKnown: (id: number, data: Partial<KnownFace>) =>
+    api.patch<KnownFace>(`/faces/known/${id}`, data),
+  deleteKnown: (id: number) => api.delete(`/faces/known/${id}`),
+  log: (params?: { camera_id?: number; recognized_only?: boolean; name?: string; hours?: number }) =>
+    api.get<FaceLog[]>('/faces/log', { params }),
+  stats: () => api.get<FaceStats>('/faces/stats'),
+  status: () => api.get<{ available: boolean; model: string }>('/faces/status'),
+};
+
 export default api;
