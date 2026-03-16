@@ -1,0 +1,241 @@
+import { http, HttpResponse } from 'msw'
+
+export const handlers = [
+  // Auth
+  http.post('/api/auth/login', async ({ request }) => {
+    const body = (await request.json()) as Record<string, string>
+    if (body.email === 'test@test.com' && body.password === 'password123') {
+      return HttpResponse.json({
+        access_token: 'mock-jwt-token',
+        refresh_token: 'mock-refresh-token',
+      })
+    }
+    return HttpResponse.json({ detail: 'Invalid credentials' }, { status: 401 })
+  }),
+
+  http.get('/api/auth/me', () => {
+    return HttpResponse.json({
+      id: 1, email: 'test@test.com', role: 'owner', tenant_id: 1,
+    })
+  }),
+
+  // Cameras
+  http.get('/api/cameras', () => {
+    return HttpResponse.json([
+      { id: 1, name: 'Front Door', source_type: 'rtsp', source_uri: 'rtsp://192.168.1.100', resolution: '1920x1080', fps: 30, is_enabled: true, is_online: true },
+      { id: 2, name: 'Parking Lot', source_type: 'rtsp', source_uri: 'rtsp://192.168.1.101', resolution: '1920x1080', fps: 30, is_enabled: true, is_online: false },
+    ])
+  }),
+
+  // Alerts
+  http.get('/api/alerts', () => {
+    return HttpResponse.json([
+      { id: 1, camera_id: 1, zone_id: null, alert_type: 'intrusion', severity: 'critical', confidence: 0.95, status: 'new', created_at: new Date().toISOString(), thumbnail_path: null },
+      { id: 2, camera_id: 1, zone_id: null, alert_type: 'person', severity: 'high', confidence: 0.88, status: 'new', created_at: new Date(Date.now() - 3600000).toISOString(), thumbnail_path: null },
+      { id: 3, camera_id: 2, zone_id: null, alert_type: 'vehicle', severity: 'medium', confidence: 0.75, status: 'reviewed', created_at: new Date(Date.now() - 86400000).toISOString(), thumbnail_path: null },
+    ])
+  }),
+
+  http.get('/api/alerts/:id', ({ params }) => {
+    return HttpResponse.json({
+      id: Number(params.id), camera_id: 1, zone_id: null, alert_type: 'intrusion',
+      severity: 'critical', confidence: 0.95, status: 'new',
+      created_at: new Date().toISOString(), thumbnail_path: null, clip_path: null,
+    })
+  }),
+
+  http.patch('/api/alerts/:id/status', () => {
+    return HttpResponse.json({ status: 'reviewed' })
+  }),
+
+  // Analytics
+  http.get('/api/analytics/people-count', () => {
+    return HttpResponse.json({ entered_today: 45, exited_today: 30, currently_inside: 15, camera_id: null })
+  }),
+
+  http.get('/api/analytics/alert-summary', () => {
+    return HttpResponse.json([
+      { alert_type: 'intrusion', count: 12, last_seen: new Date().toISOString() },
+      { alert_type: 'person', count: 8, last_seen: new Date().toISOString() },
+    ])
+  }),
+
+  // Parking
+  http.get('/api/parking/summary', () => {
+    return HttpResponse.json({ total_spots: 50, occupied: 30, available: 20, verified: 25, unverified: 5 })
+  }),
+
+  http.get('/api/parking/status', () => {
+    return HttpResponse.json({ status: 'active' })
+  }),
+
+  // System
+  http.get('/api/system/health', () => {
+    return HttpResponse.json({
+      cpu_percent: 45, memory_percent: 60, memory_used_mb: 3000,
+      disk_percent: 40, disk_used_gb: 20, gpu_temp_c: 55,
+      cpu_temp_c: 50, uptime_seconds: 86400, safe_mode: false,
+    })
+  }),
+
+  // Stream
+  http.post('/api/stream/ticket', () => {
+    return HttpResponse.json({ ticket: 'mock-ticket', expires_in: 300 })
+  }),
+
+  // Schedules
+  http.get('/api/schedules', () => {
+    return HttpResponse.json([
+      { id: 1, profile_id: 1, camera_id: 1, start_time: '08:00', end_time: '18:00', days_of_week: '0,1,2,3,4', is_enabled: true, created_at: new Date().toISOString() },
+    ])
+  }),
+
+  http.post('/api/schedules', () => {
+    return HttpResponse.json(
+      { id: 2, profile_id: 1, camera_id: 1, start_time: '08:00', end_time: '18:00', days_of_week: '0,1,2,3,4', is_enabled: true, created_at: new Date().toISOString() },
+      { status: 201 },
+    )
+  }),
+
+  http.delete('/api/schedules/:id', () => {
+    return new HttpResponse(null, { status: 204 })
+  }),
+
+  http.patch('/api/schedules/:id', () => {
+    return HttpResponse.json(
+      { id: 1, profile_id: 1, camera_id: 1, start_time: '08:00', end_time: '18:00', days_of_week: '0,1,2,3,4', is_enabled: false, created_at: new Date().toISOString() },
+    )
+  }),
+
+  // Profiles (for schedules page)
+  http.get('/api/cameras/:id/profiles', () => {
+    return HttpResponse.json([
+      { id: 1, camera_id: 1, name: 'Daytime', template: 'general', is_active: true, config: null, zone_count: 2, created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+    ])
+  }),
+
+  // Incidents
+  http.get('/api/incidents', () => {
+    return HttpResponse.json([
+      { id: 1, title: 'Break-in Attempt', description: 'Suspicious activity', status: 'open', severity: 'critical', alert_ids: [1, 2], camera_ids: [1], alert_count: 2, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), closed_at: null },
+    ])
+  }),
+
+  http.get('/api/incidents/:id', ({ params }) => {
+    return HttpResponse.json({
+      id: Number(params.id), title: 'Break-in Attempt', description: 'Suspicious activity',
+      status: 'open', severity: 'critical', alert_ids: [1, 2], camera_ids: [1], alert_count: 2,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(), closed_at: null,
+      alerts: [
+        { id: 1, alert_type: 'intrusion', severity: 'critical', confidence: 0.95, camera_id: 1, created_at: new Date().toISOString(), thumbnail_path: null },
+        { id: 2, alert_type: 'person', severity: 'high', confidence: 0.88, camera_id: 1, created_at: new Date(Date.now() - 60000).toISOString(), thumbnail_path: null },
+      ],
+    })
+  }),
+
+  http.post('/api/incidents', () => {
+    return HttpResponse.json(
+      { id: 2, title: 'New Incident', description: null, status: 'open', severity: 'low', alert_ids: [], camera_ids: [], alert_count: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), closed_at: null },
+      { status: 201 },
+    )
+  }),
+
+  http.patch('/api/incidents/:id', () => {
+    return HttpResponse.json({
+      id: 1, title: 'Break-in Attempt', description: 'Suspicious activity',
+      status: 'closed', severity: 'critical', alert_ids: [1, 2], camera_ids: [1], alert_count: 2,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(), closed_at: new Date().toISOString(),
+    })
+  }),
+
+  http.delete('/api/incidents/:id', () => {
+    return new HttpResponse(null, { status: 204 })
+  }),
+
+  // ALPR
+  http.get('/api/alpr/reads', () => {
+    return HttpResponse.json([
+      { id: 1, camera_id: 1, plate_text: 'ABC123', confidence: 0.95, direction: 'entry', thumbnail_path: null, created_at: new Date().toISOString() },
+      { id: 2, camera_id: 1, plate_text: 'XYZ789', confidence: 0.90, direction: 'exit', thumbnail_path: null, created_at: new Date().toISOString() },
+    ])
+  }),
+
+  http.get('/api/alpr/stats', () => {
+    return HttpResponse.json({ total_reads_today: 42, unique_plates_today: 15, total_reads_week: 280, voi_matches_today: 2 })
+  }),
+
+  http.get('/api/alpr/voi', () => {
+    return HttpResponse.json([
+      { id: 1, plate_text: 'STOLEN1', label: 'Stolen vehicle', alert_on_sight: true, notes: null, created_at: new Date().toISOString() },
+    ])
+  }),
+
+  http.post('/api/alpr/voi', () => {
+    return HttpResponse.json(
+      { id: 2, plate_text: 'NEW123', label: 'Suspect', alert_on_sight: true, notes: null, created_at: new Date().toISOString() },
+      { status: 201 },
+    )
+  }),
+
+  http.delete('/api/alpr/voi/:id', () => {
+    return new HttpResponse(null, { status: 204 })
+  }),
+
+  // Digest
+  http.get('/api/digest', () => {
+    return HttpResponse.json({
+      period_hours: 24, generated_at: new Date().toISOString(), total_alerts: 15,
+      unreviewed_alerts: 3, alerts_by_severity: { critical: 2, high: 5 },
+      alerts_by_type: { intrusion: 7, person: 8 }, alerts_by_camera: {},
+      busiest_hour: { hour: 14, count: 6 }, total_cameras: 2,
+    })
+  }),
+
+  // Heatmap
+  http.get('/api/heatmap/:id', () => {
+    const grid = Array(20).fill(null).map(() => Array(20).fill(0))
+    return HttpResponse.json({
+      camera_id: 1, grid_rows: 20, grid_cols: 20, grid_data: grid,
+      total_detections: 0, source: 'live',
+    })
+  }),
+
+  // Search
+  http.get('/api/search', () => {
+    return HttpResponse.json([
+      { id: 1, camera_id: 1, zone_id: null, alert_type: 'intrusion', severity: 'critical', confidence: 0.95, status: 'new', created_at: new Date().toISOString(), thumbnail_path: null, clip_path: null },
+    ])
+  }),
+
+  // NL Search
+  http.get('/api/nl-search', () => {
+    return HttpResponse.json({
+      query: 'test', results: [], total_frames_searched: 0, clip_available: false,
+    })
+  }),
+
+  // Faces
+  http.get('/api/faces/known', () => {
+    return HttpResponse.json([])
+  }),
+
+  http.get('/api/faces/status', () => {
+    return HttpResponse.json({ available: true, model: 'insightface/buffalo_s' })
+  }),
+
+  http.get('/api/faces/stats', () => {
+    return HttpResponse.json({
+      total_known_faces: 0, active_faces: 0, banned_faces: 0,
+      detections_today: 0, recognized_today: 0, unknown_today: 0,
+    })
+  }),
+
+  http.get('/api/faces/log', () => {
+    return HttpResponse.json([])
+  }),
+
+  // Timelapse
+  http.get('/api/timelapse', () => {
+    return HttpResponse.json([])
+  }),
+]
