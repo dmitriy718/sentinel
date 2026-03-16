@@ -10,6 +10,12 @@ import Parking from './pages/Parking';
 import Analytics from './pages/Analytics';
 import Settings from './pages/Settings';
 import ROI from './pages/ROI';
+import Schedules from './pages/Schedules';
+import Digest from './pages/Digest';
+import Heatmap from './pages/Heatmap';
+import Incidents from './pages/Incidents';
+import ALPR from './pages/ALPR';
+import NLSearch from './pages/NLSearch';
 
 const CameraSetup = lazy(() => import('./pages/CameraSetup'));
 const ProfileManager = lazy(() => import('./pages/ProfileManager'));
@@ -25,8 +31,14 @@ export default function App() {
           <Route path="/live" element={<LiveView />} />
           <Route path="/alerts" element={<Alerts />} />
           <Route path="/search" element={<Search />} />
+          <Route path="/ai-search" element={<NLSearch />} />
           <Route path="/parking" element={<Parking />} />
           <Route path="/analytics" element={<Analytics />} />
+          <Route path="/heatmap" element={<Heatmap />} />
+          <Route path="/digest" element={<Digest />} />
+          <Route path="/incidents" element={<Incidents />} />
+          <Route path="/schedules" element={<Schedules />} />
+          <Route path="/alpr" element={<ALPR />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/roi" element={<ROI />} />
           <Route path="/cameras/:id/setup" element={<Suspense fallback={<div className="p-6">Loading...</div>}><CameraSetup /></Suspense>} />

@@ -8,12 +8,17 @@ from collections import defaultdict
 SEVERITY_MAP: dict[str, str] = {
     "weapon": "critical",
     "fight": "critical",
+    "smoke": "critical",
+    "fire": "critical",
+    "smoke_fire": "critical",
     "intrusion": "high",
     "theft": "high",
     "vandalism": "high",
     "trespass": "high",
+    "queue_long": "medium",
     "loiter": "medium",
     "parking": "medium",
+    "plate_read": "info",
     "occupancy": "low",
     "system": "info",
 }

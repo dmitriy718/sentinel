@@ -9,4 +9,7 @@ VALID_ZONE_TYPES = frozenset({
     "property",
     "exit_zone",
     "weapons_scan",
+    "queue_zone",
+    "smoke_fire_zone",
+    "alpr_zone",
 })

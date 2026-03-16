@@ -1,0 +1,271 @@
+"""Incident API — group alerts into investigation timelines."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.models.alert import Alert, AlertClip
+from sentinel.models.incident import Incident
+from sentinel.models.user import User
+
+router = APIRouter(prefix="/api/incidents", tags=["incidents"])
+
+
+class IncidentCreate(BaseModel):
+    title: str
+    description: str | None = None
+    alert_ids: list[int] = []
+
+
+class IncidentUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    status: str | None = None  # open, investigating, closed
+
+
+class IncidentAddAlerts(BaseModel):
+    alert_ids: list[int]
+
+
+class AlertInIncident(BaseModel):
+    id: int
+    alert_type: str
+    severity: str
+    confidence: float
+    camera_id: int | None
+    created_at: str
+    thumbnail_path: str | None = None
+
+    class Config:
+        from_attributes = True
+
+
+class IncidentResponse(BaseModel):
+    id: int
+    title: str
+    description: str | None
+    status: str
+    severity: str
+    alert_ids: list[int]
+    camera_ids: list[int]
+    alert_count: int
+    created_at: str
+    updated_at: str
+    closed_at: str | None
+
+    class Config:
+        from_attributes = True
+
+
+class IncidentDetailResponse(IncidentResponse):
+    alerts: list[AlertInIncident]
+
+
+@router.post("", response_model=IncidentResponse, status_code=status.HTTP_201_CREATED)
+async def create_incident(
+    body: IncidentCreate,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_write_access(user)
+
+    # Validate alert IDs belong to tenant
+    camera_ids = set()
+    severity = "low"
+    severity_order = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+
+    if body.alert_ids:
+        result = await session.execute(
+            select(Alert).where(
+                Alert.id.in_(body.alert_ids),
+                Alert.tenant_id == user.tenant_id,
+            )
+        )
+        alerts = result.scalars().all()
+        if len(alerts) != len(body.alert_ids):
+            raise HTTPException(status_code=400, detail="Some alert IDs not found")
+
+        for alert in alerts:
+            if alert.camera_id:
+                camera_ids.add(alert.camera_id)
+            if severity_order.get(alert.severity, 0) > severity_order.get(severity, 0):
+                severity = alert.severity
+
+    incident = Incident(
+        tenant_id=user.tenant_id,
+        title=body.title,
+        description=body.description,
+        alert_ids=body.alert_ids,
+        camera_ids=sorted(camera_ids),
+        severity=severity,
+    )
+    session.add(incident)
+    await session.commit()
+    await session.refresh(incident)
+    return _to_response(incident)
+
+
+@router.get("", response_model=list[IncidentResponse])
+async def list_incidents(
+    status_filter: str | None = Query(None, alias="status"),
+    limit: int = Query(50, le=200),
+    offset: int = Query(0),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    query = select(Incident).where(Incident.tenant_id == user.tenant_id)
+    if status_filter:
+        query = query.where(Incident.status == status_filter)
+    query = query.order_by(Incident.created_at.desc()).limit(limit).offset(offset)
+
+    result = await session.execute(query)
+    return [_to_response(i) for i in result.scalars().all()]
+
+
+@router.get("/{incident_id}", response_model=IncidentDetailResponse)
+async def get_incident(
+    incident_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    incident = await _get_incident(incident_id, user.tenant_id, session)
+
+    # Fetch full alert details
+    alerts_detail = []
+    if incident.alert_ids:
+        result = await session.execute(
+            select(Alert).where(Alert.id.in_(incident.alert_ids))
+        )
+        for alert in result.scalars().all():
+            clip_result = await session.execute(
+                select(AlertClip).where(AlertClip.alert_id == alert.id)
+            )
+            clip = clip_result.scalar_one_or_none()
+            alerts_detail.append(AlertInIncident(
+                id=alert.id,
+                alert_type=alert.alert_type,
+                severity=alert.severity,
+                confidence=alert.confidence,
+                camera_id=alert.camera_id,
+                created_at=alert.created_at.isoformat() if alert.created_at else "",
+                thumbnail_path=clip.thumbnail_path if clip else None,
+            ))
+
+    # Sort by created_at for timeline order
+    alerts_detail.sort(key=lambda a: a.created_at)
+
+    resp = _to_response(incident)
+    resp["alerts"] = alerts_detail
+    return resp
+
+
+@router.patch("/{incident_id}", response_model=IncidentResponse)
+async def update_incident(
+    incident_id: int,
+    body: IncidentUpdate,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_write_access(user)
+    incident = await _get_incident(incident_id, user.tenant_id, session)
+
+    if body.title is not None:
+        incident.title = body.title
+    if body.description is not None:
+        incident.description = body.description
+    if body.status is not None:
+        if body.status not in ("open", "investigating", "closed"):
+            raise HTTPException(status_code=400, detail="Invalid status")
+        incident.status = body.status
+        if body.status == "closed":
+            incident.closed_at = datetime.now(timezone.utc)
+
+    await session.commit()
+    await session.refresh(incident)
+    return _to_response(incident)
+
+
+@router.post("/{incident_id}/alerts", response_model=IncidentResponse)
+async def add_alerts_to_incident(
+    incident_id: int,
+    body: IncidentAddAlerts,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_write_access(user)
+    incident = await _get_incident(incident_id, user.tenant_id, session)
+
+    # Validate new alerts
+    result = await session.execute(
+        select(Alert).where(
+            Alert.id.in_(body.alert_ids),
+            Alert.tenant_id == user.tenant_id,
+        )
+    )
+    alerts = result.scalars().all()
+
+    existing_ids = set(incident.alert_ids or [])
+    camera_ids = set(incident.camera_ids or [])
+
+    for alert in alerts:
+        existing_ids.add(alert.id)
+        if alert.camera_id:
+            camera_ids.add(alert.camera_id)
+
+    incident.alert_ids = sorted(existing_ids)
+    incident.camera_ids = sorted(camera_ids)
+
+    await session.commit()
+    await session.refresh(incident)
+    return _to_response(incident)
+
+
+@router.delete("/{incident_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_incident(
+    incident_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_write_access(user)
+    incident = await _get_incident(incident_id, user.tenant_id, session)
+    await session.delete(incident)
+    await session.commit()
+
+
+async def _get_incident(
+    incident_id: int, tenant_id: int, session: AsyncSession
+) -> Incident:
+    result = await session.execute(
+        select(Incident).where(
+            Incident.id == incident_id,
+            Incident.tenant_id == tenant_id,
+        )
+    )
+    incident = result.scalar_one_or_none()
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    return incident
+
+
+def _to_response(incident: Incident) -> dict:
+    return {
+        "id": incident.id,
+        "title": incident.title,
+        "description": incident.description,
+        "status": incident.status,
+        "severity": incident.severity,
+        "alert_ids": incident.alert_ids or [],
+        "camera_ids": incident.camera_ids or [],
+        "alert_count": len(incident.alert_ids or []),
+        "created_at": incident.created_at.isoformat() if incident.created_at else "",
+        "updated_at": incident.updated_at.isoformat() if incident.updated_at else "",
+        "closed_at": incident.closed_at.isoformat() if incident.closed_at else None,
+    }

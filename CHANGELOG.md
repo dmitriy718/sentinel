@@ -6,6 +6,36 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [1.2.0] — 2026-03-15
+
+### Added
+- **Scheduled Profiles** — Auto-switch detection profiles by time and day of week (cron-like scheduler)
+- **Smart Daily Digest** — Automated summary of alerts, foot traffic, and activity delivered via email/Telegram
+- **Heat Map Visualization** — Spatial detection density overlay showing where activity concentrates per camera
+- **Queue/Wait Time Detection** — New queue_monitor profile template to alert when checkout lines exceed thresholds
+- **Smoke & Fire Detection** — Critical safety alerts for smoke/flame detection via camera (new smoke_fire profile template)
+- **After-Hours Timelapse** — Generate compressed timelapses from overnight footage for quick review
+- **Incident Timeline / Case Builder** — Group related alerts into investigation incidents with timeline, status tracking, and export
+- **License Plate Recognition (ALPR)** — Log plate reads, search by plate number, vehicle-of-interest watch list with instant alerts
+- **Natural Language Video Search** — CLIP-based AI search: query video history using plain English (e.g., "person in red jacket at back door")
+- New profile templates: Queue Monitor, Smoke & Fire, License Plate Reader
+- New zone types: queue_zone, smoke_fire_zone, alpr_zone
+- New alert types: smoke_fire, queue_long, plate_read (with severity mappings)
+- 6 new frontend pages: Schedules, Digest, Heat Map, Incidents, ALPR, AI Video Search
+- 7 new API routers: schedules, digest, heatmap, incidents, alpr, timelapse, nl-search
+- Heatmap data accumulation service with Redis-backed grid counters
+- Profile scheduler background service (60s polling interval)
+- CLIP embedding service for frame indexing and cosine similarity search
+
+### Changed
+- Version bumped to 1.2.0 across main.py, package.json, health endpoint
+- Sidebar navigation expanded with Intelligence and Operations sections
+- Detection pipeline now records person centroids for heatmap and detects smoke/fire classes
+- Alert engine severity map expanded with smoke, fire, queue_long, plate_read types
+- VALID_ZONE_TYPES expanded with queue_zone, smoke_fire_zone, alpr_zone
+
+---
+
 ## [1.1.0] — 2026-03-15
 
 ### Added

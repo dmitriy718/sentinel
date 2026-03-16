@@ -20,6 +20,7 @@ from sentinel.config import SentinelConfig
 from sentinel.inference.engine import ModelManager
 from sentinel.inference.recorder import ClipRecorder
 from sentinel.inference.zones import point_in_polygon
+from sentinel.services.heatmap import record_detection
 
 logger = logging.getLogger("sentinel.inference.pipeline")
 
@@ -29,6 +30,8 @@ class DetectionPipeline:
 
     # Classes that trigger alerts even without a zone configured
     ALERT_ANY_CLASSES = {"knife", "gun"}
+    # Classes that trigger critical safety alerts
+    SAFETY_CLASSES = {"smoke", "fire", "flame"}
     # Classes that trigger alerts when detect_all is True
     DETECT_ALL_CLASSES = {"person", "car", "truck", "bus", "motorcycle", "bicycle"}
 
@@ -233,6 +236,21 @@ class DetectionPipeline:
             cy = ((y1 + y2) / 2) / h
             class_name = result.names.get(cls_id, "unknown")
             bbox = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+            # Record detection for heatmap (person class only)
+            if class_name == "person":
+                record_detection(self.redis_client, self.camera_id, cx, cy)
+
+            # 0. Smoke/fire detection (always, regardless of zones)
+            if class_name in self.SAFETY_CLASSES:
+                self._trigger_alert(
+                    frame=frame,
+                    alert_type="smoke_fire",
+                    class_name=class_name,
+                    confidence=conf,
+                    bbox=bbox,
+                    zone_id=None,
+                )
 
             # 1. Zone intrusions
             for zone in self.zones:

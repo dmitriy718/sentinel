@@ -9,6 +9,7 @@ import {
   Video,
   Bell,
   Search,
+  Sparkles,
   ParkingCircle,
   BarChart3,
   Settings,
@@ -16,6 +17,11 @@ import {
   ChevronRight,
   LogOut,
   Calculator,
+  Flame,
+  FileText,
+  FileStack,
+  Clock,
+  Car,
 } from 'lucide-react';
 
 const navSections = [
@@ -24,20 +30,26 @@ const navSections = [
     items: [
       { path: '/', label: 'Dashboard', icon: LayoutDashboard },
       { path: '/live', label: 'Live View', icon: Video },
+      { path: '/digest', label: 'Daily Digest', icon: FileText },
     ],
   },
   {
     label: 'Intelligence',
     items: [
       { path: '/alerts', label: 'Alerts', icon: Bell },
+      { path: '/incidents', label: 'Incidents', icon: FileStack },
       { path: '/search', label: 'Smart Search', icon: Search },
+      { path: '/ai-search', label: 'AI Video Search', icon: Sparkles },
       { path: '/analytics', label: 'Analytics', icon: BarChart3 },
+      { path: '/heatmap', label: 'Heat Map', icon: Flame },
     ],
   },
   {
     label: 'Operations',
     items: [
       { path: '/parking', label: 'Parking', icon: ParkingCircle },
+      { path: '/alpr', label: 'License Plates', icon: Car },
+      { path: '/schedules', label: 'Schedules', icon: Clock },
       { path: '/roi', label: 'ROI Calculator', icon: Calculator },
     ],
   },

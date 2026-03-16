@@ -243,4 +243,182 @@ export const zones = {
   delete: (zoneId: number) => api.delete(`/zones/${zoneId}`),
 };
 
+// --- Schedules ---
+
+export interface ProfileSchedule {
+  id: number;
+  profile_id: number;
+  camera_id: number;
+  start_time: string;
+  end_time: string;
+  days_of_week: string;
+  is_enabled: boolean;
+  created_at: string;
+}
+
+export const schedules = {
+  list: (cameraId?: number) =>
+    api.get<ProfileSchedule[]>('/schedules', { params: cameraId ? { camera_id: cameraId } : {} }),
+  create: (data: { profile_id: number; camera_id: number; start_time: string; end_time: string; days_of_week?: string }) =>
+    api.post<ProfileSchedule>('/schedules', data),
+  update: (id: number, data: Partial<ProfileSchedule>) =>
+    api.patch<ProfileSchedule>(`/schedules/${id}`, data),
+  delete: (id: number) => api.delete(`/schedules/${id}`),
+};
+
+// --- Daily Digest ---
+
+export interface DigestData {
+  period_hours: number;
+  generated_at: string;
+  total_alerts: number;
+  unreviewed_alerts: number;
+  alerts_by_severity: Record<string, number>;
+  alerts_by_type: Record<string, number>;
+  alerts_by_camera: Record<string, number>;
+  busiest_hour: { hour: number; count: number } | null;
+  total_cameras: number;
+}
+
+export const digest = {
+  get: (hours?: number) => api.get<DigestData>('/digest', { params: { hours } }),
+  previewText: (hours?: number) => api.get<{ text: string }>('/digest/preview/text', { params: { hours } }),
+  previewHtml: (hours?: number) => api.get<{ html: string }>('/digest/preview/html', { params: { hours } }),
+};
+
+// --- Heatmap ---
+
+export interface HeatmapData {
+  camera_id: number;
+  grid_rows: number;
+  grid_cols: number;
+  grid_data: number[][];
+  total_detections: number;
+  source: string;
+}
+
+export const heatmap = {
+  get: (cameraId: number) => api.get<HeatmapData>(`/heatmap/${cameraId}`),
+  history: (cameraId: number, hours?: number) =>
+    api.get<HeatmapData[]>(`/heatmap/${cameraId}/history`, { params: { hours } }),
+};
+
+// --- Incidents ---
+
+export interface Incident {
+  id: number;
+  title: string;
+  description: string | null;
+  status: string;
+  severity: string;
+  alert_ids: number[];
+  camera_ids: number[];
+  alert_count: number;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+}
+
+export interface IncidentDetail extends Incident {
+  alerts: {
+    id: number;
+    alert_type: string;
+    severity: string;
+    confidence: number;
+    camera_id: number | null;
+    created_at: string;
+    thumbnail_path: string | null;
+  }[];
+}
+
+export const incidents = {
+  list: (params?: { status?: string; limit?: number }) =>
+    api.get<Incident[]>('/incidents', { params }),
+  get: (id: number) => api.get<IncidentDetail>(`/incidents/${id}`),
+  create: (data: { title: string; description?: string; alert_ids?: number[] }) =>
+    api.post<Incident>('/incidents', data),
+  update: (id: number, data: { title?: string; description?: string; status?: string }) =>
+    api.patch<Incident>(`/incidents/${id}`, data),
+  addAlerts: (id: number, alertIds: number[]) =>
+    api.post<Incident>(`/incidents/${id}/alerts`, { alert_ids: alertIds }),
+  delete: (id: number) => api.delete(`/incidents/${id}`),
+};
+
+// --- Timelapse ---
+
+export interface TimelapseInfo {
+  filename: string;
+  path: string;
+  camera_id: number | null;
+  size_bytes: number;
+  created_at: string;
+}
+
+export const timelapse = {
+  list: (cameraId?: number) =>
+    api.get<TimelapseInfo[]>('/timelapse', { params: cameraId ? { camera_id: cameraId } : {} }),
+  downloadUrl: (filename: string) => `/api/timelapse/download/${filename}`,
+};
+
+// --- ALPR ---
+
+export interface PlateRead {
+  id: number;
+  camera_id: number;
+  plate_text: string;
+  confidence: number;
+  direction: string | null;
+  thumbnail_path: string | null;
+  created_at: string;
+}
+
+export interface VOI {
+  id: number;
+  plate_text: string;
+  label: string;
+  alert_on_sight: boolean;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface PlateStats {
+  total_reads_today: number;
+  unique_plates_today: number;
+  total_reads_week: number;
+  voi_matches_today: number;
+}
+
+export const alpr = {
+  reads: (params?: { camera_id?: number; plate?: string; hours?: number }) =>
+    api.get<PlateRead[]>('/alpr/reads', { params }),
+  stats: () => api.get<PlateStats>('/alpr/stats'),
+  voiList: () => api.get<VOI[]>('/alpr/voi'),
+  voiCreate: (data: { plate_text: string; label: string; alert_on_sight?: boolean; notes?: string }) =>
+    api.post<VOI>('/alpr/voi', data),
+  voiDelete: (id: number) => api.delete(`/alpr/voi/${id}`),
+};
+
+// --- Natural Language Search ---
+
+export interface NLSearchResult {
+  frame_id: number;
+  camera_id: number;
+  similarity: number;
+  thumbnail_path: string | null;
+  detected_objects: string[] | null;
+  created_at: string;
+}
+
+export interface NLSearchResponse {
+  query: string;
+  results: NLSearchResult[];
+  total_frames_searched: number;
+  clip_available: boolean;
+}
+
+export const nlSearch = {
+  search: (q: string, params?: { camera_id?: number; hours?: number; top_k?: number }) =>
+    api.get<NLSearchResponse>('/nl-search', { params: { q, ...params } }),
+};
+
 export default api;
