@@ -1,0 +1,15 @@
+.git
+.github
+.claude
+__pycache__
+*.pyc
+*.pyo
+node_modules
+frontend/node_modules
+frontend/dist
+*.egg-info
+.pytest_cache
+.ruff_cache
+*.log
+Tests/DailyTests
+docs/
