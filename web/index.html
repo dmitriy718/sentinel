@@ -1,0 +1,1232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sentinel AI — Intelligent Security by Horizon Services</title>
+<meta name="description" content="AI-powered security cameras that detect threats in real-time. No cloud. No monthly data fees. Edge AI surveillance for small businesses.">
+<meta name="theme-color" content="#0a0e17">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&display=swap" rel="stylesheet">
+<style>
+/* ================================================================
+   SENTINEL — SALES LANDING PAGE
+   Aesthetic: Luxury-Industrial / Dark Command Center
+   ================================================================ */
+
+:root {
+  --amber: #f59e0b;
+  --amber-light: #fbbf24;
+  --amber-glow: rgba(245, 158, 11, 0.15);
+  --amber-subtle: rgba(245, 158, 11, 0.06);
+  --bg-primary: #060911;
+  --bg-card: rgba(15, 20, 32, 0.7);
+  --bg-card-hover: rgba(20, 27, 44, 0.8);
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --border: rgba(245, 158, 11, 0.1);
+  --border-strong: rgba(245, 158, 11, 0.25);
+  --font-display: 'Syne', sans-serif;
+  --font-body: 'DM Sans', sans-serif;
+}
+
+*, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+html {
+  scroll-behavior: smooth;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  font-family: var(--font-body);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  overflow-x: hidden;
+  line-height: 1.6;
+}
+
+/* --- Noise Texture Overlay --- */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
+  pointer-events: none;
+  z-index: 9999;
+}
+
+/* --- Grid background --- */
+.grid-bg {
+  position: fixed;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(245, 158, 11, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(245, 158, 11, 0.03) 1px, transparent 1px);
+  background-size: 80px 80px;
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* --- Typography --- */
+h1, h2, h3, h4 { font-family: var(--font-display); font-weight: 700; line-height: 1.1; }
+
+.section-label {
+  font-family: var(--font-display);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--amber);
+  margin-bottom: 1rem;
+}
+
+/* --- Layout --- */
+.container { max-width: 1200px; margin: 0 auto; padding: 0 1.5rem; }
+
+section {
+  position: relative;
+  padding: 6rem 0;
+  z-index: 1;
+}
+
+/* --- Scroll Reveal --- */
+.reveal {
+  opacity: 0;
+  transform: translateY(40px);
+  transition: opacity 0.8s ease, transform 0.8s ease;
+}
+.reveal.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+.reveal-delay-1 { transition-delay: 0.1s; }
+.reveal-delay-2 { transition-delay: 0.2s; }
+.reveal-delay-3 { transition-delay: 0.3s; }
+.reveal-delay-4 { transition-delay: 0.4s; }
+.reveal-delay-5 { transition-delay: 0.5s; }
+
+/* ================================================================
+   HERO
+   ================================================================ */
+.hero {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  position: relative;
+  padding: 0;
+  overflow: hidden;
+}
+
+.hero-glow {
+  position: absolute;
+  top: 20%;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 800px;
+  height: 600px;
+  background: radial-gradient(ellipse, rgba(245, 158, 11, 0.08) 0%, transparent 70%);
+  pointer-events: none;
+}
+
+.hero-glow-2 {
+  position: absolute;
+  bottom: -20%;
+  right: -10%;
+  width: 600px;
+  height: 600px;
+  background: radial-gradient(circle, rgba(245, 158, 11, 0.04) 0%, transparent 60%);
+  pointer-events: none;
+}
+
+.hero-content {
+  position: relative;
+  z-index: 2;
+  max-width: 800px;
+}
+
+.hero h1 {
+  font-size: clamp(3rem, 7vw, 5.5rem);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  margin-bottom: 1.5rem;
+}
+
+.hero h1 .amber { color: var(--amber); }
+
+.hero h1 .line {
+  display: block;
+  overflow: hidden;
+}
+
+.hero h1 .line span {
+  display: inline-block;
+  animation: slideUp 0.8s ease forwards;
+  opacity: 0;
+  transform: translateY(100%);
+}
+
+.hero h1 .line:nth-child(2) span { animation-delay: 0.15s; }
+.hero h1 .line:nth-child(3) span { animation-delay: 0.3s; }
+
+@keyframes slideUp {
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.hero-sub {
+  font-size: 1.2rem;
+  color: var(--text-secondary);
+  max-width: 560px;
+  margin-bottom: 2.5rem;
+  animation: fadeIn 1s ease 0.6s forwards;
+  opacity: 0;
+}
+
+@keyframes fadeIn {
+  to { opacity: 1; }
+}
+
+.hero-cta-group {
+  display: flex;
+  gap: 1rem;
+  flex-wrap: wrap;
+  animation: fadeIn 1s ease 0.8s forwards;
+  opacity: 0;
+}
+
+.hero-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+  background: var(--amber-subtle);
+  border: 1px solid var(--border);
+  border-radius: 100px;
+  font-size: 0.8rem;
+  color: var(--amber-light);
+  font-weight: 500;
+  margin-bottom: 2rem;
+  animation: fadeIn 1s ease 0.4s forwards;
+  opacity: 0;
+}
+
+.hero-badge .dot {
+  width: 6px;
+  height: 6px;
+  background: #22c55e;
+  border-radius: 50%;
+  animation: pulse-dot 2s ease infinite;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+/* Shield illustration floating */
+.hero-shield {
+  position: absolute;
+  right: -2%;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 420px;
+  height: 420px;
+  opacity: 0.06;
+  animation: floatShield 8s ease-in-out infinite;
+  z-index: 1;
+}
+
+@keyframes floatShield {
+  0%, 100% { transform: translateY(-50%) rotate(0deg); }
+  50% { transform: translateY(-53%) rotate(2deg); }
+}
+
+/* --- Buttons --- */
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 1rem 2rem;
+  background: var(--amber);
+  color: #0a0e17;
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 0.95rem;
+  border: none;
+  border-radius: 12px;
+  cursor: pointer;
+  text-decoration: none;
+  transition: all 0.3s ease;
+  letter-spacing: 0.01em;
+}
+.btn-primary:hover {
+  background: var(--amber-light);
+  transform: translateY(-2px);
+  box-shadow: 0 8px 30px rgba(245, 158, 11, 0.3);
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 1rem 2rem;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 0.95rem;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 12px;
+  cursor: pointer;
+  text-decoration: none;
+  transition: all 0.3s ease;
+}
+.btn-secondary:hover {
+  border-color: var(--amber);
+  color: var(--amber);
+  background: var(--amber-subtle);
+}
+
+/* ================================================================
+   STATS BAR
+   ================================================================ */
+.stats-bar {
+  padding: 3rem 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.02) 0%, transparent 100%);
+}
+
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2rem;
+  text-align: center;
+}
+
+.stat-number {
+  font-family: var(--font-display);
+  font-size: 2.5rem;
+  font-weight: 800;
+  color: var(--amber);
+  line-height: 1;
+}
+
+.stat-label {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  margin-top: 0.5rem;
+}
+
+/* ================================================================
+   PROBLEM SECTION
+   ================================================================ */
+.problem {
+  background: linear-gradient(180deg, transparent 0%, rgba(15, 20, 32, 0.5) 50%, transparent 100%);
+}
+
+.problem-text {
+  font-size: clamp(1.5rem, 3vw, 2.5rem);
+  font-family: var(--font-display);
+  font-weight: 600;
+  color: var(--text-secondary);
+  max-width: 900px;
+  line-height: 1.4;
+}
+
+.problem-text strong {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.problem-text .amber { color: var(--amber); }
+
+/* ================================================================
+   FEATURES
+   ================================================================ */
+.features-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 1.5rem;
+  margin-top: 3rem;
+}
+
+.feature-card {
+  padding: 2rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  transition: all 0.4s ease;
+  position: relative;
+  overflow: hidden;
+}
+
+.feature-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--amber), transparent);
+  opacity: 0;
+  transition: opacity 0.4s ease;
+}
+
+.feature-card:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border-strong);
+  transform: translateY(-4px);
+}
+
+.feature-card:hover::before { opacity: 1; }
+
+.feature-icon {
+  width: 48px;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--amber-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  margin-bottom: 1.25rem;
+  font-size: 1.5rem;
+}
+
+.feature-card h3 {
+  font-size: 1.15rem;
+  margin-bottom: 0.75rem;
+  font-weight: 700;
+}
+
+.feature-card p {
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+/* ================================================================
+   EDGE AI ADVANTAGE
+   ================================================================ */
+.edge-section {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.03) 0%, transparent 50%);
+}
+
+.edge-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4rem;
+  align-items: center;
+  margin-top: 3rem;
+}
+
+.edge-visual {
+  position: relative;
+  padding: 3rem;
+}
+
+.device-mockup {
+  width: 260px;
+  height: 160px;
+  background: linear-gradient(145deg, #1a2035, #0f1628);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  margin: 0 auto;
+  box-shadow:
+    0 0 60px rgba(245, 158, 11, 0.08),
+    0 20px 60px rgba(0, 0, 0, 0.4);
+}
+
+.device-mockup::after {
+  content: '';
+  position: absolute;
+  inset: -20px;
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  animation: pulse-ring 3s ease infinite;
+}
+
+@keyframes pulse-ring {
+  0%, 100% { opacity: 0.3; transform: scale(1); }
+  50% { opacity: 0.1; transform: scale(1.05); }
+}
+
+.device-label {
+  font-family: var(--font-display);
+  font-size: 0.7rem;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--amber);
+}
+
+.device-led {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 8px;
+  height: 8px;
+  background: #22c55e;
+  border-radius: 50%;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.5);
+  animation: pulse-dot 2s ease infinite;
+}
+
+.edge-points { list-style: none; }
+
+.edge-points li {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.edge-points li:last-child { border-bottom: none; }
+
+.edge-check {
+  width: 24px;
+  height: 24px;
+  background: var(--amber-subtle);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--amber);
+  font-size: 0.85rem;
+  margin-top: 2px;
+}
+
+.edge-points h4 {
+  font-size: 1rem;
+  margin-bottom: 0.25rem;
+}
+
+.edge-points p {
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+/* ================================================================
+   COMPARISON TABLE
+   ================================================================ */
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 3rem;
+  font-size: 0.9rem;
+}
+
+.compare-table th, .compare-table td {
+  padding: 1rem 1.25rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+.compare-table th {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 0.75rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.compare-table th:last-child {
+  color: var(--amber);
+}
+
+.compare-table td:last-child {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.compare-table tbody tr {
+  transition: background 0.2s ease;
+}
+
+.compare-table tbody tr:hover {
+  background: var(--amber-subtle);
+}
+
+.check { color: #22c55e; }
+.cross { color: #ef4444; opacity: 0.6; }
+
+/* ================================================================
+   PRICING
+   ================================================================ */
+.pricing-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 1.5rem;
+  margin-top: 3rem;
+}
+
+.price-card {
+  padding: 2.5rem 2rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  position: relative;
+  transition: all 0.4s ease;
+}
+
+.price-card:hover {
+  transform: translateY(-4px);
+  border-color: var(--border-strong);
+}
+
+.price-card.featured {
+  border-color: var(--amber);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.06) 0%, var(--bg-card) 40%);
+}
+
+.price-card.featured::before {
+  content: 'Most Popular';
+  position: absolute;
+  top: -12px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0.35rem 1rem;
+  background: var(--amber);
+  color: var(--bg-primary);
+  font-family: var(--font-display);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  border-radius: 100px;
+}
+
+.price-tier {
+  font-family: var(--font-display);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 0.75rem;
+}
+
+.price-amount {
+  font-family: var(--font-display);
+  font-size: 3rem;
+  font-weight: 800;
+  line-height: 1;
+  margin-bottom: 0.25rem;
+}
+
+.price-period {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  margin-bottom: 1.5rem;
+}
+
+.price-setup {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 1.25rem;
+}
+
+.price-features {
+  list-style: none;
+  margin-bottom: 2rem;
+}
+
+.price-features li {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0;
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+}
+
+.price-features .icon { color: var(--amber); font-size: 0.9rem; }
+
+/* ================================================================
+   TRIAL CTA
+   ================================================================ */
+.trial-section {
+  text-align: center;
+  background: linear-gradient(180deg, transparent 0%, rgba(245, 158, 11, 0.04) 50%, transparent 100%);
+}
+
+.trial-section h2 {
+  font-size: clamp(2rem, 4vw, 3.5rem);
+  margin-bottom: 1rem;
+}
+
+.trial-section .sub {
+  font-size: 1.15rem;
+  color: var(--text-secondary);
+  max-width: 600px;
+  margin: 0 auto 2.5rem;
+}
+
+.trial-box {
+  max-width: 520px;
+  margin: 0 auto;
+  padding: 2.5rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  box-shadow: 0 0 80px rgba(245, 158, 11, 0.06);
+}
+
+.trial-box h3 {
+  font-size: 1.3rem;
+  margin-bottom: 0.5rem;
+}
+
+.trial-box .detail {
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+  margin-bottom: 1.5rem;
+}
+
+.form-group {
+  margin-bottom: 1rem;
+}
+
+.form-group input, .form-group select {
+  width: 100%;
+  padding: 0.85rem 1rem;
+  background: rgba(15, 20, 32, 0.8);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: 0.9rem;
+  transition: border-color 0.3s ease;
+}
+
+.form-group input:focus, .form-group select:focus {
+  outline: none;
+  border-color: var(--amber);
+}
+
+.form-group input::placeholder {
+  color: var(--text-muted);
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+}
+
+.trial-box .btn-primary {
+  width: 100%;
+  justify-content: center;
+  padding: 1rem;
+  font-size: 1rem;
+  margin-top: 0.5rem;
+}
+
+.trial-note {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-top: 1rem;
+}
+
+/* ================================================================
+   FOOTER
+   ================================================================ */
+footer {
+  padding: 3rem 0;
+  border-top: 1px solid var(--border);
+  text-align: center;
+  position: relative;
+  z-index: 1;
+}
+
+.footer-logo {
+  font-family: var(--font-display);
+  font-size: 1.1rem;
+  font-weight: 700;
+  margin-bottom: 0.5rem;
+}
+
+.footer-logo .amber { color: var(--amber); }
+
+footer p {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+footer a {
+  color: var(--text-secondary);
+  text-decoration: none;
+  transition: color 0.2s ease;
+}
+footer a:hover { color: var(--amber); }
+
+/* ================================================================
+   NAV
+   ================================================================ */
+.nav {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 100;
+  padding: 1rem 0;
+  transition: all 0.3s ease;
+}
+
+.nav.scrolled {
+  background: rgba(6, 9, 17, 0.9);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border);
+  padding: 0.75rem 0;
+}
+
+.nav-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.nav-logo {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  text-decoration: none;
+}
+
+.nav-logo-text {
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 1.1rem;
+  color: var(--text-primary);
+}
+
+.nav-logo-sub {
+  font-family: var(--font-display);
+  font-size: 0.55rem;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--amber);
+  display: block;
+  margin-top: -2px;
+}
+
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 2rem;
+  list-style: none;
+}
+
+.nav-links a {
+  font-family: var(--font-display);
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  text-decoration: none;
+  transition: color 0.2s ease;
+  letter-spacing: 0.01em;
+}
+
+.nav-links a:hover { color: var(--text-primary); }
+
+.nav .btn-primary {
+  padding: 0.6rem 1.25rem;
+  font-size: 0.82rem;
+}
+
+/* ================================================================
+   RESPONSIVE
+   ================================================================ */
+@media (max-width: 768px) {
+  .hero { min-height: auto; padding: 8rem 0 4rem; }
+  .hero-shield { display: none; }
+  .stats-grid { grid-template-columns: repeat(2, 1fr); gap: 1.5rem; }
+  .features-grid { grid-template-columns: 1fr; }
+  .edge-grid { grid-template-columns: 1fr; gap: 2rem; }
+  .pricing-grid { grid-template-columns: 1fr; max-width: 400px; margin-left: auto; margin-right: auto; }
+  .form-row { grid-template-columns: 1fr; }
+  .nav-links { display: none; }
+  .compare-table { font-size: 0.8rem; }
+  .compare-table th, .compare-table td { padding: 0.75rem 0.5rem; }
+  section { padding: 4rem 0; }
+}
+
+@media (max-width: 480px) {
+  .stat-number { font-size: 2rem; }
+  .price-amount { font-size: 2.5rem; }
+}
+</style>
+</head>
+<body>
+
+<div class="grid-bg"></div>
+
+<!-- ============ NAV ============ -->
+<nav class="nav" id="nav">
+  <div class="container">
+    <div class="nav-inner">
+      <a href="#" class="nav-logo">
+        <svg width="32" height="32" viewBox="0 0 48 48" fill="none">
+          <path d="M24 4L6 12v12c0 11.1 7.7 21.5 18 24 10.3-2.5 18-12.9 18-24V12L24 4z" fill="url(#ng)" stroke="url(#ns)" stroke-width="1.5"/>
+          <line x1="10" y1="26" x2="38" y2="26" stroke="#f59e0b" stroke-width="1.5" stroke-linecap="round" opacity="0.7"/>
+          <ellipse cx="24" cy="20" rx="7" ry="5" fill="none" stroke="#f59e0b" stroke-width="1.5"/>
+          <circle cx="24" cy="20" r="2.5" fill="#f59e0b"/>
+          <circle cx="23" cy="19" r="0.8" fill="#fef3c7" opacity="0.8"/>
+          <defs>
+            <linearGradient id="ng" x1="24" y1="4" x2="24" y2="40" gradientUnits="userSpaceOnUse"><stop stop-color="#1e293b"/><stop offset="1" stop-color="#0f172a"/></linearGradient>
+            <linearGradient id="ns" x1="24" y1="4" x2="24" y2="40" gradientUnits="userSpaceOnUse"><stop stop-color="#f59e0b" stop-opacity="0.5"/><stop offset="0.5" stop-color="#f59e0b" stop-opacity="0.2"/><stop offset="1" stop-color="#f59e0b" stop-opacity="0.05"/></linearGradient>
+          </defs>
+        </svg>
+        <div>
+          <span class="nav-logo-text">Sentinel</span>
+          <span class="nav-logo-sub">by Horizon</span>
+        </div>
+      </a>
+      <ul class="nav-links">
+        <li><a href="#features">Features</a></li>
+        <li><a href="#how-it-works">How It Works</a></li>
+        <li><a href="#pricing">Pricing</a></li>
+        <li><a href="#trial" class="btn-primary">Free Trial</a></li>
+      </ul>
+    </div>
+  </div>
+</nav>
+
+<!-- ============ HERO ============ -->
+<section class="hero">
+  <div class="hero-glow"></div>
+  <div class="hero-glow-2"></div>
+  <svg class="hero-shield" viewBox="0 0 48 48" fill="none"><path d="M24 4L6 12v12c0 11.1 7.7 21.5 18 24 10.3-2.5 18-12.9 18-24V12L24 4z" stroke="#f59e0b" stroke-width="0.3"/><ellipse cx="24" cy="20" rx="7" ry="5" stroke="#f59e0b" stroke-width="0.3"/><circle cx="24" cy="20" r="2.5" fill="#f59e0b" opacity="0.3"/></svg>
+  <div class="container">
+    <div class="hero-content">
+      <div class="hero-badge"><span class="dot"></span> Now accepting installations</div>
+      <h1>
+        <span class="line"><span>Your cameras</span></span>
+        <span class="line"><span>should <em class="amber">think</em>,</span></span>
+        <span class="line"><span>not just record.</span></span>
+      </h1>
+      <p class="hero-sub">Sentinel AI turns your security cameras into an intelligent monitoring system that detects threats, counts customers, and manages your parking &mdash; all on a device the size of a deck of cards. No cloud. No monthly data fees.</p>
+      <div class="hero-cta-group">
+        <a href="#trial" class="btn-primary">Book a Free Demo &rarr;</a>
+        <a href="#features" class="btn-secondary">See What It Catches</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ STATS BAR ============ -->
+<div class="stats-bar">
+  <div class="container">
+    <div class="stats-grid">
+      <div class="reveal">
+        <div class="stat-number">&lt;1s</div>
+        <div class="stat-label">Threat detection speed</div>
+      </div>
+      <div class="reveal reveal-delay-1">
+        <div class="stat-number">100%</div>
+        <div class="stat-label">Local processing &mdash; zero cloud</div>
+      </div>
+      <div class="reveal reveal-delay-2">
+        <div class="stat-number">4</div>
+        <div class="stat-label">Cameras per device</div>
+      </div>
+      <div class="reveal reveal-delay-3">
+        <div class="stat-number">$0</div>
+        <div class="stat-label">Monthly data fees</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ PROBLEM ============ -->
+<section class="problem" id="problem">
+  <div class="container">
+    <div class="reveal">
+      <p class="problem-text">
+        Most security cameras are <strong>expensive paperweights</strong>. They record everything, tell you nothing, and you only check the footage <em class="amber">after something bad already happened</em>. What if your cameras could actually <strong>watch for you</strong>?
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FEATURES ============ -->
+<section id="features">
+  <div class="container">
+    <div class="reveal">
+      <div class="section-label">Capabilities</div>
+      <h2 style="font-size: clamp(2rem, 4vw, 3rem); max-width: 600px;">Everything your cameras should have been doing all along.</h2>
+    </div>
+    <div class="features-grid">
+      <div class="feature-card reveal reveal-delay-1">
+        <div class="feature-icon">&#x1F6A8;</div>
+        <h3>Instant Threat Detection</h3>
+        <p>Intrusions, weapons, theft, and suspicious behavior detected in real-time. You get an alert with a video clip before the event is even over.</p>
+      </div>
+      <div class="feature-card reveal reveal-delay-2">
+        <div class="feature-icon">&#x1F464;</div>
+        <h3>Smart People Counting</h3>
+        <p>Know exactly how many customers are inside right now. Track peak hours, measure foot traffic, and make staffing decisions based on data.</p>
+      </div>
+      <div class="feature-card reveal reveal-delay-3">
+        <div class="feature-icon">&#x1F697;</div>
+        <h3>Parking Intelligence</h3>
+        <p>See every spot at a glance. Know which cars belong to customers and which have been sitting there for hours without anyone coming inside.</p>
+      </div>
+      <div class="feature-card reveal reveal-delay-1">
+        <div class="feature-icon">&#x1F50D;</div>
+        <h3>AI Video Search</h3>
+        <p>"Show me the person in a red jacket near the back door" &mdash; search your footage with plain English instead of scrubbing through hours of video.</p>
+      </div>
+      <div class="feature-card reveal reveal-delay-2">
+        <div class="feature-icon">&#x1F4F1;</div>
+        <h3>Alerts That Matter</h3>
+        <p>Telegram, email, SMS, or WhatsApp. The system learns your patterns and stops crying wolf &mdash; unusual after-hours activity gets flagged, rush hour doesn't.</p>
+      </div>
+      <div class="feature-card reveal reveal-delay-3">
+        <div class="feature-icon">&#x1F512;</div>
+        <h3>Your Data Stays Yours</h3>
+        <p>Everything runs on-premises. No cloud dependency. No internet required. No third party ever sees your footage. Full privacy, zero data fees.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ EDGE AI ADVANTAGE ============ -->
+<section class="edge-section" id="how-it-works">
+  <div class="container">
+    <div class="reveal">
+      <div class="section-label">The Edge Advantage</div>
+      <h2 style="font-size: clamp(2rem, 4vw, 3rem); max-width: 650px;">A device the size of a deck of cards that outthinks cloud cameras.</h2>
+    </div>
+    <div class="edge-grid">
+      <div class="edge-visual reveal">
+        <div class="device-mockup">
+          <div class="device-led"></div>
+          <div class="device-label">Sentinel &middot; Processing</div>
+        </div>
+      </div>
+      <div class="reveal reveal-delay-2">
+        <ul class="edge-points">
+          <li>
+            <span class="edge-check">&#x2713;</span>
+            <div>
+              <h4>Sub-second response</h4>
+              <p>No round-trip to the cloud. AI runs locally so threats are detected in under one second.</p>
+            </div>
+          </li>
+          <li>
+            <span class="edge-check">&#x2713;</span>
+            <div>
+              <h4>Works without internet</h4>
+              <p>Network down? Sentinel keeps working. Detection, recording, and alerting continue uninterrupted.</p>
+            </div>
+          </li>
+          <li>
+            <span class="edge-check">&#x2713;</span>
+            <div>
+              <h4>Zero cloud fees</h4>
+              <p>Competitors charge $199+/month for cloud processing. Sentinel's AI runs on hardware you own.</p>
+            </div>
+          </li>
+          <li>
+            <span class="edge-check">&#x2713;</span>
+            <div>
+              <h4>Complete privacy</h4>
+              <p>Your footage never leaves your building. No third-party servers, no data mining, no leaks.</p>
+            </div>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ COMPARISON ============ -->
+<section>
+  <div class="container">
+    <div class="reveal">
+      <div class="section-label">How We Compare</div>
+      <h2 style="font-size: clamp(1.8rem, 3.5vw, 2.5rem);">Traditional cameras vs. cloud vs. Sentinel</h2>
+    </div>
+    <div class="reveal reveal-delay-1">
+      <table class="compare-table">
+        <thead>
+          <tr>
+            <th>Feature</th>
+            <th>Traditional Cameras</th>
+            <th>Cloud (Verkada, etc.)</th>
+            <th>Sentinel AI</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Real-time AI detection</td><td class="cross">&#x2717;</td><td class="check">&#x2713;</td><td class="check">&#x2713;</td></tr>
+          <tr><td>People counting</td><td class="cross">&#x2717;</td><td>Limited</td><td class="check">&#x2713; Full</td></tr>
+          <tr><td>Parking management</td><td class="cross">&#x2717;</td><td class="cross">&#x2717;</td><td class="check">&#x2713;</td></tr>
+          <tr><td>Cloud dependency</td><td>Some</td><td>Required</td><td><strong>None</strong></td></tr>
+          <tr><td>Monthly data fees</td><td>$0-50</td><td>$199+</td><td><strong>$0</strong></td></tr>
+          <tr><td>Your data stays local</td><td>Sometimes</td><td class="cross">&#x2717; No</td><td class="check">&#x2713; Always</td></tr>
+          <tr><td>Works without internet</td><td>Maybe</td><td class="cross">&#x2717; No</td><td class="check">&#x2713; Yes</td></tr>
+          <tr><td>Setup time</td><td>Days</td><td>Hours</td><td><strong>&lt; 1 hour</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ PRICING ============ -->
+<section id="pricing">
+  <div class="container">
+    <div class="reveal">
+      <div class="section-label">Pricing</div>
+      <h2 style="font-size: clamp(2rem, 4vw, 3rem);">Simple pricing. No surprises.</h2>
+      <p style="color: var(--text-secondary); margin-top: 0.75rem; max-width: 500px;">Hardware included. Installation included. Cancel anytime.</p>
+    </div>
+    <div class="pricing-grid">
+      <div class="price-card reveal reveal-delay-1">
+        <div class="price-tier">Basic</div>
+        <div class="price-amount">$149</div>
+        <div class="price-period">/month</div>
+        <div class="price-setup">$999 setup (hardware + installation)</div>
+        <ul class="price-features">
+          <li><span class="icon">&#x2713;</span> 1 camera</li>
+          <li><span class="icon">&#x2713;</span> Person &amp; vehicle detection</li>
+          <li><span class="icon">&#x2713;</span> Telegram alerts</li>
+          <li><span class="icon">&#x2713;</span> 7-day clip storage</li>
+          <li><span class="icon">&#x2713;</span> Email support</li>
+        </ul>
+        <a href="#trial" class="btn-secondary" style="width:100%;justify-content:center;">Start Free Trial</a>
+      </div>
+      <div class="price-card featured reveal reveal-delay-2">
+        <div class="price-tier">Standard</div>
+        <div class="price-amount">$299</div>
+        <div class="price-period">/month</div>
+        <div class="price-setup">$1,499 setup (hardware + installation)</div>
+        <ul class="price-features">
+          <li><span class="icon">&#x2713;</span> 2 cameras</li>
+          <li><span class="icon">&#x2713;</span> + Theft &amp; loitering detection</li>
+          <li><span class="icon">&#x2713;</span> People counting</li>
+          <li><span class="icon">&#x2713;</span> All alert channels</li>
+          <li><span class="icon">&#x2713;</span> 30-day clip storage</li>
+          <li><span class="icon">&#x2713;</span> Phone + email support</li>
+        </ul>
+        <a href="#trial" class="btn-primary" style="width:100%;justify-content:center;">Start Free Trial</a>
+      </div>
+      <div class="price-card reveal reveal-delay-3">
+        <div class="price-tier">Premium</div>
+        <div class="price-amount">$499</div>
+        <div class="price-period">/month</div>
+        <div class="price-setup">$2,499 setup (hardware + installation)</div>
+        <ul class="price-features">
+          <li><span class="icon">&#x2713;</span> 4 cameras</li>
+          <li><span class="icon">&#x2713;</span> + Fighting &amp; vandalism</li>
+          <li><span class="icon">&#x2713;</span> People counting + parking</li>
+          <li><span class="icon">&#x2713;</span> Priority alerts</li>
+          <li><span class="icon">&#x2713;</span> 90-day clip storage</li>
+          <li><span class="icon">&#x2713;</span> Dedicated + remote mgmt</li>
+        </ul>
+        <a href="#trial" class="btn-secondary" style="width:100%;justify-content:center;">Start Free Trial</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ TRIAL CTA ============ -->
+<section class="trial-section" id="trial">
+  <div class="container">
+    <div class="reveal">
+      <div class="section-label">See It Live</div>
+      <h2>7 days free. <span style="color: var(--amber);">Zero risk.</span></h2>
+      <p class="sub">We bring the unit to your location and show you what it sees in YOUR space. No slideshow, no promises &mdash; just the real system running live. Not impressed? We take it back.</p>
+    </div>
+    <div class="trial-box reveal reveal-delay-1">
+      <h3>Book Your Demo</h3>
+      <p class="detail">We'll reach out within 24 hours to schedule your on-site demo.</p>
+      <form onsubmit="handleSubmit(event)">
+        <div class="form-row">
+          <div class="form-group"><input type="text" placeholder="Full name" required></div>
+          <div class="form-group"><input type="text" placeholder="Business name" required></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><input type="email" placeholder="Email" required></div>
+          <div class="form-group"><input type="tel" placeholder="Phone"></div>
+        </div>
+        <div class="form-group">
+          <select required>
+            <option value="" disabled selected>How many cameras do you have?</option>
+            <option>1-2 cameras</option>
+            <option>3-4 cameras</option>
+            <option>5-8 cameras</option>
+            <option>8+ cameras</option>
+            <option>No cameras yet</option>
+          </select>
+        </div>
+        <button type="submit" class="btn-primary" id="submit-btn">Book My Free Demo &rarr;</button>
+      </form>
+      <p class="trial-note">No credit card required. Full Standard tier included in trial.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FOOTER ============ -->
+<footer>
+  <div class="container">
+    <div class="footer-logo">Sentinel <span class="amber">AI</span></div>
+    <p>A product of <a href="#">Horizon Services</a></p>
+    <p style="margin-top: 0.5rem;">&copy; 2026 Horizon Services. All rights reserved.</p>
+    <p style="margin-top: 1rem;"><a href="#">Privacy</a> &nbsp;&middot;&nbsp; <a href="#">Terms</a> &nbsp;&middot;&nbsp; <a href="mailto:support@horizonsvc.com">support@horizonsvc.com</a></p>
+  </div>
+</footer>
+
+<script>
+// Scroll reveal
+const observer = new IntersectionObserver((entries) => {
+  entries.forEach(entry => {
+    if (entry.isIntersecting) {
+      entry.target.classList.add('visible');
+    }
+  });
+}, { threshold: 0.1, rootMargin: '0px 0px -40px 0px' });
+
+document.querySelectorAll('.reveal').forEach(el => observer.observe(el));
+
+// Nav scroll effect
+const nav = document.getElementById('nav');
+window.addEventListener('scroll', () => {
+  nav.classList.toggle('scrolled', window.scrollY > 50);
+});
+
+// Form submission
+function handleSubmit(e) {
+  e.preventDefault();
+  const btn = document.getElementById('submit-btn');
+  btn.textContent = 'Sending...';
+  btn.disabled = true;
+  // Simulate — replace with real endpoint
+  setTimeout(() => {
+    btn.textContent = 'Demo Requested!';
+    btn.style.background = '#22c55e';
+    setTimeout(() => {
+      btn.textContent = 'Book My Free Demo →';
+      btn.style.background = '';
+      btn.disabled = false;
+      e.target.reset();
+    }, 3000);
+  }, 1000);
+}
+</script>
+
+</body>
+</html>
