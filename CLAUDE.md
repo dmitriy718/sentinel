@@ -16,8 +16,16 @@ Sentinel by Horizon is an edge AI surveillance and business analytics platform r
 - **If any bugs are found, fix immediately.** We do not "save for later" or defer. We do not create TODOs for known bugs. Fix it now.
 - **We never skip tests or lower standards to pass.** No `# type: ignore`, no `@pytest.mark.skip` without a documented, temporary reason. No `--no-verify` on git hooks.
 - **No cheating.** No mock data pretending to be real, no hardcoded returns, no `pass` in exception handlers, no silent swallows of errors.
-- **All 127+ backend tests must pass before any commit.**
+- **All 313+ backend tests must pass before any commit.**
 - **Zero TypeScript errors before any commit.**
+
+### Zero Deferral Policy
+- **Every issue found MUST be fixed immediately.** No exceptions. No "noted for later." No "deferred to planned work." No "low priority, skip for now."
+- This applies to ALL severity levels: CRITICAL, HIGH, MEDIUM, LOW, and INFO. Every single one gets fixed in the same session it was found.
+- Review agents, automated cron reviews, and manual reviews all follow this rule identically.
+- If an issue is found, the agent MUST write the fix, verify it passes tests, and deploy it — in that same run.
+- "Noting" an issue without fixing it is a failure. The review is not complete until the fix count equals the issue count.
+- If a fix requires an architectural decision, make the best decision and implement it. Do not punt to a human unless the fix would break production.
 
 ### Version Management
 - Follow semantic versioning: MAJOR.MINOR.PATCH

@@ -40,28 +40,32 @@ REVIEW_PROMPT="Execute a comprehensive codebase review of the Sentinel project a
 
 Write ALL findings and actions to ${RESULTS_FILE}.
 
+CRITICAL RULE — ZERO DEFERRAL POLICY:
+You MUST fix EVERY issue you find. No exceptions. No 'noted for later.' No 'deferred to planned work.' No 'low priority, skip.' ALL severity levels — CRITICAL, HIGH, MEDIUM, LOW, INFO — get fixed in THIS run. The review is NOT complete until fixes applied equals issues found. If you find 21 issues, you ship 21 fixes. Noting an issue without fixing it is a failure.
+
 PHASE 1 — BACKEND REVIEW:
 - Review sentinel/api/ for: security vulnerabilities (injection, auth bypass, IDOR), missing validation, error handling gaps, logic errors
 - Review sentinel/services/ for: race conditions, resource leaks, incorrect algorithms, missing error handling
-- Review sentinel/models/ for: schema issues, missing constraints
+- Review sentinel/models/ for: schema issues, missing constraints, missing indexes
 
 PHASE 2 — FRONTEND REVIEW:
 - Review sentinel/web/static/ assets for any issues
 - Check for XSS risks, missing error states
 
-PHASE 3 — FIX ISSUES:
+PHASE 3 — FIX ALL ISSUES (mandatory — every single one):
 - Fix every issue found — do NOT just report them
 - For each fix, note: file, line, what was wrong, what you changed
+- You must also copy fixed files to the root-level mirror: cp sentinel/api/X.py api/X.py (the Jetson has duplicate paths)
 
 PHASE 4 — VERIFY:
 - Run: cd ${PROJECT_DIR} && ${PROJECT_DIR}/venv/bin/python -m pytest tests/ -x -q
-- Confirm all 309+ backend tests pass
+- Confirm all 313+ backend tests pass
 
 PHASE 5 — LOG RESULTS:
 Write the full review report to ${RESULTS_FILE} with:
 # Sentinel ${LABEL^} Review — ${TODAY}
-## Issues Found
-## Fixes Applied
+## Issues Found (N total)
+## Fixes Applied (must equal N)
 ## Verification Results
 ## Summary
 
