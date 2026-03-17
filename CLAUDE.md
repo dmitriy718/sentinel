@@ -27,6 +27,12 @@ Sentinel by Horizon is an edge AI surveillance and business analytics platform r
 - "Noting" an issue without fixing it is a failure. The review is not complete until the fix count equals the issue count.
 - If a fix requires an architectural decision, make the best decision and implement it. Do not punt to a human unless the fix would break production.
 
+### Leave It Better Than You Found It
+- **If the state of anything you touch is the same or worse than when you found it, you failed.** Every interaction with the codebase, every review, every fix, every deployment must leave the project measurably better than before.
+- This means: fewer bugs, better performance, tighter security, cleaner code, more tests, better documentation. Pick at least one.
+- Never leave code in the same condition. If you read a file and spot something wrong — even if it wasn't part of your task — fix it.
+- This is the success metric: before vs. after. If after is not better, the work was a failure.
+
 ### Version Management
 - Follow semantic versioning: MAJOR.MINOR.PATCH
 - Update version in: `sentinel/main.py` (FastAPI app + health endpoint), `frontend/package.json`, `CHANGELOG.md`

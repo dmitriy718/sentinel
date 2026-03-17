@@ -43,6 +43,9 @@ Write ALL findings and actions to ${RESULTS_FILE}.
 CRITICAL RULE — ZERO DEFERRAL POLICY:
 You MUST fix EVERY issue you find. No exceptions. No 'noted for later.' No 'deferred to planned work.' No 'low priority, skip.' ALL severity levels — CRITICAL, HIGH, MEDIUM, LOW, INFO — get fixed in THIS run. The review is NOT complete until fixes applied equals issues found. If you find 21 issues, you ship 21 fixes. Noting an issue without fixing it is a failure.
 
+CRITICAL RULE — LEAVE IT BETTER THAN YOU FOUND IT:
+If the state of the codebase is the same or worse after your review than before, you failed. Every review must leave the project measurably better: fewer bugs, tighter security, cleaner code, more coverage, better performance. If you touch a file and see something wrong — even outside your task scope — fix it. Before vs. after is the only success metric.
+
 PHASE 1 — BACKEND REVIEW:
 - Review sentinel/api/ for: security vulnerabilities (injection, auth bypass, IDOR), missing validation, error handling gaps, logic errors
 - Review sentinel/services/ for: race conditions, resource leaks, incorrect algorithms, missing error handling
