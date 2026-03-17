@@ -37,7 +37,7 @@ export function CtaBlock({
             <Button href="/demo" size="lg" glow>
               Request a Demo <ArrowRight size={18} />
             </Button>
-            <Button href="/pricing" size="lg" variant={dark ? 'secondary' : 'secondary'} className={dark ? 'border-white/15 text-white hover:bg-white/5 hover:border-white/30 hover:text-white' : ''}>
+            <Button href="/pricing" size="lg" variant={dark ? 'ghost' : 'secondary'} className={dark ? '!border !border-white/20 !text-white hover:!bg-white/10 hover:!border-white/40' : ''}>
               See Pricing
             </Button>
           </div>

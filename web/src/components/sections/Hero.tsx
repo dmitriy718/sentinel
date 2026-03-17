@@ -39,10 +39,10 @@ export function Hero() {
             {headline.split(' ').map((word, i) => (
               <span
                 key={i}
-                className="kinetic-letter"
+                className="kinetic-letter mr-[0.3em]"
                 style={{ animationDelay: `${0.3 + i * 0.06}s` }}
               >
-                {word}{' '}
+                {word}
               </span>
             ))}
           </h1>
@@ -63,7 +63,7 @@ export function Hero() {
             <Button href="/demo" size="lg" glow>
               Request a Demo <ArrowRight size={18} />
             </Button>
-            <Button href="/platform" variant="secondary" size="lg" className="border-white/15 text-white hover:bg-white/5 hover:border-white/30 hover:text-white">
+            <Button href="/platform" variant="ghost" size="lg" className="!border !border-white/20 !text-white hover:!bg-white/10 hover:!border-white/40">
               <Shield size={18} /> See the Platform
             </Button>
           </div>
