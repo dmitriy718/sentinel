@@ -469,4 +469,36 @@ export const faces = {
   status: () => api.get<{ available: boolean; model: string }>('/faces/status'),
 };
 
+// --- Hotkeys ---
+
+export interface HotkeyBinding {
+  id: number;
+  name: string;
+  key_combo: string;
+  camera_id: number;
+  profile_id: number;
+  is_enabled: boolean;
+  created_at: string;
+}
+
+export interface HotkeyTriggerResponse {
+  triggered: boolean;
+  hotkey_name: string;
+  profile_id: number;
+  profile_name: string;
+  camera_id: number;
+  camera_name: string;
+}
+
+export const hotkeys = {
+  list: () => api.get<HotkeyBinding[]>('/hotkeys'),
+  create: (data: { name: string; key_combo: string; camera_id: number; profile_id: number }) =>
+    api.post<HotkeyBinding>('/hotkeys', data),
+  update: (id: number, data: Partial<HotkeyBinding>) =>
+    api.patch<HotkeyBinding>(`/hotkeys/${id}`, data),
+  delete: (id: number) => api.delete(`/hotkeys/${id}`),
+  trigger: (keyCombo: string) =>
+    api.post<HotkeyTriggerResponse>(`/hotkeys/trigger/${keyCombo}`),
+};
+
 export default api;

@@ -23,6 +23,7 @@ import {
   Clock,
   Car,
   UserCheck,
+  Keyboard,
 } from 'lucide-react';
 
 const navSections = [
@@ -52,6 +53,7 @@ const navSections = [
       { path: '/alpr', label: 'License Plates', icon: Car },
       { path: '/faces', label: 'Face Recognition', icon: UserCheck },
       { path: '/schedules', label: 'Schedules', icon: Clock },
+      { path: '/hotkeys', label: 'Hotkey Profiles', icon: Keyboard },
       { path: '/roi', label: 'ROI Calculator', icon: Calculator },
     ],
   },

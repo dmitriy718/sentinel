@@ -3,10 +3,13 @@ import { useState } from 'react';
 import { cn } from '@/lib/utils';
 import Sidebar from './Sidebar';
 import MobileNav from './MobileNav';
+import HotkeyToast from './HotkeyToast';
+import { useHotkeyListener } from '@/hooks/useHotkeys';
 
 export default function Layout() {
   const token = localStorage.getItem('token');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const { notifications, dismissNotification } = useHotkeyListener();
 
   if (!token) {
     return <Navigate to="/login" replace />;
@@ -34,6 +37,9 @@ export default function Layout() {
 
       {/* Mobile Bottom Nav */}
       <MobileNav />
+
+      {/* Hotkey activation toasts */}
+      <HotkeyToast notifications={notifications} onDismiss={dismissNotification} />
     </div>
   );
 }

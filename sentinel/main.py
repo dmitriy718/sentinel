@@ -17,6 +17,7 @@ from sentinel.api.cameras import router as cameras_router
 from sentinel.api.digest import router as digest_router
 from sentinel.api.faces import router as faces_router
 from sentinel.api.heatmap import router as heatmap_router
+from sentinel.api.hotkeys import router as hotkeys_router
 from sentinel.api.incidents import router as incidents_router
 from sentinel.api.nl_search import router as nl_search_router
 from sentinel.api.parking import router as parking_router
@@ -76,6 +77,7 @@ app.include_router(analytics_router)
 app.include_router(digest_router)
 app.include_router(faces_router)
 app.include_router(heatmap_router)
+app.include_router(hotkeys_router)
 app.include_router(incidents_router)
 app.include_router(nl_search_router)
 app.include_router(parking_router)
