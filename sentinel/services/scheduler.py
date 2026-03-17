@@ -52,11 +52,11 @@ async def check_schedules() -> None:
                 if not _time_in_range(schedule.start_time, schedule.end_time, current_time):
                     continue
 
-                # Check if profile is already active
+                # Check if profile is already active (lock row to prevent race)
                 prof_result = await session.execute(
-                    select(CameraProfile).where(
-                        CameraProfile.id == schedule.profile_id
-                    )
+                    select(CameraProfile)
+                    .where(CameraProfile.id == schedule.profile_id)
+                    .with_for_update()
                 )
                 profile = prof_result.scalar_one_or_none()
                 if profile is None or profile.is_active:
@@ -77,17 +77,18 @@ async def check_schedules() -> None:
                 await session.commit()
 
                 # Publish zone-reload signal
+                r = redis_lib.from_url(config.redis.url)
                 try:
-                    r = redis_lib.from_url(config.redis.url)
                     r.publish(
                         f"sentinel:zone-reload:{schedule.camera_id}", "reload"
                     )
-                    r.close()
                 except Exception:
                     logger.warning(
                         "Failed to publish zone-reload for camera %s",
                         schedule.camera_id,
                     )
+                finally:
+                    r.close()
 
                 logger.info(
                     "Schedule activated profile %s for camera %s (%s-%s)",

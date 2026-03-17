@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from sqlalchemy import select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.api.alerts import _safe_path
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.user import User
@@ -81,8 +82,8 @@ async def search_detections(
         clip = clip_result.scalar_one_or_none()
         item = SearchResult.model_validate(alert)
         if clip:
-            item.thumbnail_path = clip.thumbnail_path
-            item.clip_path = clip.file_path
+            item.thumbnail_path = _safe_path(clip.thumbnail_path)
+            item.clip_path = _safe_path(clip.file_path)
         response.append(item)
 
     return response

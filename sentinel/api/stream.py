@@ -37,7 +37,8 @@ async def create_stream_ticket(
     r = redis_lib.Redis.from_url(config.redis.url)
 
     ticket = secrets.token_urlsafe(32)
-    r.setex(f"{_TICKET_PREFIX}{ticket}", _TICKET_TTL, str(user.id))
+    # Store user_id:tenant_id so we can verify camera ownership at stream time
+    r.setex(f"{_TICKET_PREFIX}{ticket}", _TICKET_TTL, f"{user.id}:{user.tenant_id}")
 
     return {"ticket": ticket, "expires_in": _TICKET_TTL}
 
@@ -75,12 +76,15 @@ async def stream_camera(
     r = redis_lib.Redis.from_url(config.redis.url)
 
     # Prefer ticket-based auth
+    tenant_id = None
     if ticket:
         ticket_key = f"{_TICKET_PREFIX}{ticket}"
-        user_id = r.get(ticket_key)
-        if not user_id:
+        ticket_data = r.get(ticket_key)
+        if not ticket_data:
             raise HTTPException(status_code=401, detail="Invalid or expired stream ticket")
-        # Don't delete ticket — allow reuse within TTL for img tag reconnections
+        # Parse user_id:tenant_id
+        parts = ticket_data.decode().split(":")
+        tenant_id = int(parts[1]) if len(parts) > 1 else None
     elif token:
         # Legacy fallback — validate JWT directly (deprecated)
         from jose import JWTError, jwt as jose_jwt
@@ -89,10 +93,18 @@ async def stream_camera(
         try:
             payload = jose_jwt.decode(token, _get_jwt_secret(), algorithms=[_ALGORITHM])
             int(payload["sub"])
+            tenant_id = payload.get("tenant_id")
         except (JWTError, KeyError, ValueError):
             raise HTTPException(status_code=401, detail="Invalid token")
     else:
         raise HTTPException(status_code=401, detail="Authentication required (provide ticket or token)")
+
+    # Verify camera belongs to user's tenant
+    if tenant_id is not None:
+        cam_key = f"sentinel:camera_tenant:{camera_id}"
+        cam_tenant = r.get(cam_key)
+        if cam_tenant is not None and int(cam_tenant) != tenant_id:
+            raise HTTPException(status_code=403, detail="Camera not accessible")
 
     if not r.exists(f"sentinel:frame:{camera_id}"):
         raise HTTPException(

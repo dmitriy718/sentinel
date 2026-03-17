@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 import numpy as np
 
@@ -11,9 +12,10 @@ logger = logging.getLogger("sentinel.services.face_recognition")
 EMBEDDING_DIM = 512
 MATCH_THRESHOLD = 0.6  # cosine similarity threshold for positive match
 
-# Lazy-loaded model references
+# Lazy-loaded model references (guarded by _lock for thread safety)
 _detector = None
 _recognizer = None
+_lock = threading.Lock()
 
 
 def _load_models() -> bool:
@@ -22,25 +24,30 @@ def _load_models() -> bool:
     if _detector is not None:
         return True
 
-    try:
-        import insightface
-        from insightface.app import FaceAnalysis
+    with _lock:
+        # Double-check after acquiring lock
+        if _detector is not None:
+            return True
 
-        _detector = FaceAnalysis(
-            name="buffalo_s",  # lightweight model suitable for Jetson
-            allowed_modules=["detection", "recognition"],
-            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
-        )
-        _detector.prepare(ctx_id=0, det_size=(640, 640))
-        _recognizer = _detector  # FaceAnalysis includes both
-        logger.info("InsightFace models loaded")
-        return True
-    except ImportError:
-        logger.warning("InsightFace not installed — facial recognition unavailable")
-        return False
-    except Exception:
-        logger.exception("Failed to load InsightFace models")
-        return False
+        try:
+            import insightface
+            from insightface.app import FaceAnalysis
+
+            _detector = FaceAnalysis(
+                name="buffalo_s",  # lightweight model suitable for Jetson
+                allowed_modules=["detection", "recognition"],
+                providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            )
+            _detector.prepare(ctx_id=0, det_size=(640, 640))
+            _recognizer = _detector  # FaceAnalysis includes both
+            logger.info("InsightFace models loaded")
+            return True
+        except ImportError:
+            logger.warning("InsightFace not installed — facial recognition unavailable")
+            return False
+        except Exception:
+            logger.exception("Failed to load InsightFace models")
+            return False
 
 
 def detect_faces(frame_rgb: np.ndarray) -> list[dict]:

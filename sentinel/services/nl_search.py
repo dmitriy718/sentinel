@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import struct
+import threading
 from typing import Any
 
 import numpy as np
@@ -13,10 +14,11 @@ logger = logging.getLogger("sentinel.services.nl_search")
 # CLIP model dimensions
 EMBEDDING_DIM = 512
 
-# Lazy-loaded CLIP model reference
+# Lazy-loaded CLIP model reference (guarded by _lock for thread safety)
 _clip_model = None
 _clip_preprocess = None
 _clip_tokenize = None
+_lock = threading.Lock()
 
 
 def _load_clip():
@@ -25,21 +27,26 @@ def _load_clip():
     if _clip_model is not None:
         return True
 
-    try:
-        import clip
-        import torch
+    with _lock:
+        # Double-check after acquiring lock
+        if _clip_model is not None:
+            return True
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        _clip_model, _clip_preprocess = clip.load("ViT-B/32", device=device)
-        _clip_tokenize = clip.tokenize
-        logger.info("CLIP model loaded on %s", device)
-        return True
-    except ImportError:
-        logger.warning("CLIP not installed — natural language search unavailable")
-        return False
-    except Exception:
-        logger.exception("Failed to load CLIP model")
-        return False
+        try:
+            import clip
+            import torch
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            _clip_model, _clip_preprocess = clip.load("ViT-B/32", device=device)
+            _clip_tokenize = clip.tokenize
+            logger.info("CLIP model loaded on %s", device)
+            return True
+        except ImportError:
+            logger.warning("CLIP not installed — natural language search unavailable")
+            return False
+        except Exception:
+            logger.exception("Failed to load CLIP model")
+            return False
 
 
 def embed_frame(frame_rgb: np.ndarray) -> bytes | None:

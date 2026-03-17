@@ -25,6 +25,7 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 _login_attempts: dict[str, list[float]] = defaultdict(list)
 _MAX_ATTEMPTS = 5
 _WINDOW_S = 60.0
+_MAX_TRACKED_IPS = 10000  # cap dict size to prevent unbounded memory growth
 
 
 def _check_rate_limit(client_ip: str) -> None:
@@ -32,6 +33,12 @@ def _check_rate_limit(client_ip: str) -> None:
     now = time.monotonic()
     cutoff = now - _WINDOW_S
     _login_attempts[client_ip] = [t for t in _login_attempts[client_ip] if t > cutoff]
+
+    # Evict stale IPs to prevent unbounded dict growth
+    if len(_login_attempts) > _MAX_TRACKED_IPS:
+        stale = [ip for ip, times in _login_attempts.items() if not times]
+        for ip in stale:
+            del _login_attempts[ip]
 
     if len(_login_attempts[client_ip]) >= _MAX_ATTEMPTS:
         raise HTTPException(

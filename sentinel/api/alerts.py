@@ -17,6 +17,21 @@ from sentinel.models.user import User
 router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 
 
+def _safe_path(path: str | None) -> str | None:
+    """Strip absolute filesystem prefix from clip/thumbnail paths.
+
+    Converts /mnt/sentinel-data/clips/foo.mp4 -> clips/foo.mp4
+    so the frontend can access via /clips/ proxy without leaking server paths.
+    """
+    if path is None:
+        return None
+    # Strip everything up to and including the data root
+    for prefix in ("/mnt/sentinel-data/", "/opt/sentinel/"):
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return path.rsplit("/", 1)[-1] if "/" in path else path
+
+
 class AlertResponse(BaseModel):
     id: int
     camera_id: int
@@ -67,7 +82,7 @@ async def list_alerts(
         clip = clip_result.scalar_one_or_none()
         resp = AlertResponse.model_validate(alert)
         if clip:
-            resp.thumbnail_path = clip.thumbnail_path
+            resp.thumbnail_path = _safe_path(clip.thumbnail_path)
         response.append(resp)
 
     return response
@@ -93,8 +108,8 @@ async def get_alert(
 
     resp = AlertDetailResponse.model_validate(alert)
     if clip:
-        resp.thumbnail_path = clip.thumbnail_path
-        resp.clip_path = clip.file_path
+        resp.thumbnail_path = _safe_path(clip.thumbnail_path)
+        resp.clip_path = _safe_path(clip.file_path)
         resp.clip_duration = clip.duration_s
     return resp
 

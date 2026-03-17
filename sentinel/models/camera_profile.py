@@ -15,7 +15,7 @@ class CameraProfile(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     camera_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False
+        Integer, ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     template: Mapped[str] = mapped_column(String(50), nullable=False)

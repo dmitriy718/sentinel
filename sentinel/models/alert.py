@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, JSON, String
+from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, Integer, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -12,11 +12,14 @@ from sentinel.models.base import Base
 
 class Alert(Base):
     __tablename__ = "alerts"
+    __table_args__ = (
+        CheckConstraint("confidence >= 0.0 AND confidence <= 1.0", name="ck_alert_confidence_range"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("tenants.id"), nullable=False)
+    tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("tenants.id"), nullable=False, index=True)
     camera_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("cameras.id", ondelete="SET NULL"), nullable=True
+        Integer, ForeignKey("cameras.id", ondelete="SET NULL"), nullable=True, index=True
     )
     zone_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("zones.id", ondelete="SET NULL"), nullable=True, default=None

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -104,11 +104,13 @@ async def create_tenant(
 
 @router.get("/tenants", response_model=list[TenantSummary])
 async def list_tenants(
+    limit: int = Query(100, le=500),
+    offset: int = Query(0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     require_admin(user)
-    result = await session.execute(select(Tenant))
+    result = await session.execute(select(Tenant).limit(limit).offset(offset))
     tenants = result.scalars().all()
 
     summaries = []
@@ -166,6 +168,8 @@ async def create_user(
 @router.get("/users", response_model=list[UserResponse])
 async def list_users(
     tenant_id: int | None = None,
+    limit: int = Query(100, le=500),
+    offset: int = Query(0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -173,6 +177,7 @@ async def list_users(
     query = select(User)
     if tenant_id is not None:
         query = query.where(User.tenant_id == tenant_id)
+    query = query.limit(limit).offset(offset)
     result = await session.execute(query)
     return result.scalars().all()
 

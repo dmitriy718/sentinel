@@ -167,6 +167,9 @@ server {
     ssl_certificate_key /etc/nginx/ssl/sentinel.key;
     ssl_protocols TLSv1.3;
     add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; media-src 'self' blob:; frame-ancestors 'self';" always;
 
     location /api/ {
         proxy_pass http://127.0.0.1:8000;
