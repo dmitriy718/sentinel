@@ -6,6 +6,18 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Marketing VPS deploy** — `deploy/vps-marketing/` (legacy horizonsvc.com → novabyhorizon.com; new `web/` SPA on horizonsvc.com), `docs/internal/marketing-vps-deploy.md`, `web/.env.production.example`.
+
+### Changed
+
+- Marketing site OpenGraph URL: `https://horizonsvc.com`.
+
+---
+
 ## [1.2.0] — 2026-03-15
 
 ### Added
