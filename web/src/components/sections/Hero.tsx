@@ -51,9 +51,9 @@ export function Hero() {
           <p
             className={`text-lg text-slate-300 max-w-xl mb-8 leading-relaxed transition-all duration-700 delay-700 ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4'}`}
           >
-            Sentinel AI turns your security cameras into an intelligent monitoring system that detects threats,
-            counts customers, and manages parking &mdash; all on a device the size of a deck of cards.
-            No cloud. No monthly data fees. No third party ever sees your footage.
+            Real-time alerts, AI video search, people analytics, heat maps, parking &amp; ALPR, incident cases,
+            daily digests, and more &mdash; every module runs on a palm-sized NVIDIA Jetson. No cloud. No monthly
+            data fees. No third party ever sees your footage.
           </p>
 
           {/* CTAs */}

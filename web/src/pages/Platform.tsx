@@ -4,33 +4,71 @@ import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { CtaBlock } from '@/components/sections/CtaBlock';
 import {
-  ShieldAlert, Users, Car, Search, BellRing, Lock, Cpu, Wifi, WifiOff,
-  Eye, Activity, BarChart3, Layers, MonitorSmartphone, Zap, ArrowRight,
+  BellRing, Lock, Cpu, WifiOff, Layers, MonitorSmartphone, Zap, ArrowRight, Sparkles, Video,
 } from 'lucide-react';
 
-const capabilities = [
+/** Top buyer priorities — largest visual treatment */
+const spotlights = [
   {
-    category: 'Detection & Intelligence',
+    icon: BellRing,
+    title: 'Real-Time Alerts & Clips',
+    desc: 'YOLOv8 + TensorRT on every frame. Weapons, loitering, trespass, smoke & fire, queue length, and plate reads — with confidence scores and video clips. Notify via Telegram, email, SMS (Twilio), or WhatsApp.',
+    accent: 'from-red-500/10 to-orange-500/5 border-red-200',
+    iconBg: 'bg-red-100 text-red-600',
+  },
+  {
+    icon: Lock,
+    title: 'Nothing Leaves Your Building',
+    desc: 'Full edge deployment on NVIDIA Jetson. No mandatory cloud. No per-camera SaaS tax. Works offline. Regulated industries and privacy-conscious teams stay compliant by design.',
+    accent: 'from-emerald-500/10 to-teal-500/5 border-emerald-200',
+    iconBg: 'bg-emerald-100 text-emerald-700',
+  },
+  {
+    icon: Sparkles,
+    title: 'Find Anything — Fast',
+    desc: 'AI Video Search: ask in plain English (“delivery truck Tuesday afternoon”). Smart Search: filter by time, camera, object type. Stop scrubbing DVRs for hours.',
+    accent: 'from-violet-500/10 to-blue-500/5 border-violet-200',
+    iconBg: 'bg-violet-100 text-violet-700',
+  },
+];
+
+const dashboardModules: { category: string; items: { title: string; desc: string }[] }[] = [
+  {
+    category: 'Overview',
     items: [
-      { icon: ShieldAlert, title: 'Threat Detection', desc: 'Person, vehicle, weapon, and anomaly detection using YOLOv8 optimized with NVIDIA TensorRT. Sub-second inference on every frame.' },
-      { icon: Eye, title: 'Behavior Analysis', desc: 'Loitering, trespassing, fighting, vandalism — the AI understands context, not just objects. After-hours motion triggers different responses than daytime activity.' },
-      { icon: Search, title: 'AI Video Search', desc: 'Natural language search across all cameras and all time. "Show me the delivery truck from Tuesday afternoon" returns results in seconds.' },
+      { title: 'Dashboard', desc: 'Live snapshot: cameras online, people inside, parking, alerts, system health.' },
+      { title: 'Live View', desc: 'Multi-camera feeds with detection overlays and stream access.' },
+      { title: 'Daily Digest', desc: 'Scheduled email or Telegram summary of alerts, traffic, and health.' },
     ],
   },
   {
-    category: 'Business Analytics',
+    category: 'Intelligence',
     items: [
-      { icon: Users, title: 'People Counting', desc: 'Real-time occupancy tracking with directional counting. Know who entered, who exited, and how many are inside right now.' },
-      { icon: Car, title: 'Parking Management', desc: 'Per-spot occupancy tracking with duration monitoring. Identify vehicles that have been parked without corresponding store visits.' },
-      { icon: BarChart3, title: 'Traffic Analytics', desc: 'Weekly heatmaps, peak hour identification, foot traffic trends, and dwell time analysis. Data that drives staffing and operations decisions.' },
+      { title: 'Alerts', desc: 'Timeline of every detection with clips, acknowledge/dismiss, severity.' },
+      { title: 'Incidents', desc: 'Group related alerts into cases — timelines, status, export for investigations.' },
+      { title: 'Smart Search', desc: 'Structured search across recorded events and metadata.' },
+      { title: 'AI Video Search', desc: 'CLIP-style natural-language search over video history.' },
+      { title: 'Analytics', desc: 'People counting, entries/exits, occupancy, peak hours, trends.' },
+      { title: 'Heat Map', desc: 'Spatial activity density — where people actually spend time per camera.' },
     ],
   },
   {
-    category: 'Alerting & Integration',
+    category: 'Operations',
     items: [
-      { icon: BellRing, title: 'Multi-Channel Alerts', desc: 'Telegram, email, SMS via Twilio, and WhatsApp. Each alert includes a video clip, confidence score, and one-tap review.' },
-      { icon: Activity, title: 'System Health Monitoring', desc: 'CPU, GPU, memory, disk, and temperature monitoring. Proactive alerts before hardware issues become outages.' },
-      { icon: MonitorSmartphone, title: 'Web Dashboard', desc: 'Full-featured responsive dashboard accessible from any device. Live feeds, alert timeline, analytics, and system management from one interface.' },
+      { title: 'Parking', desc: 'Lot occupancy, dwell, vehicle presence — no in-ground sensors.' },
+      { title: 'License Plates (ALPR)', desc: 'Reads, search, vehicle watch lists with instant alerts.' },
+      { title: 'Face Recognition', desc: 'Galleries, matches, and review workflow.' },
+      { title: 'Schedules', desc: 'Auto-switch detection profiles by time and day of week.' },
+      { title: 'Hotkey Profiles', desc: 'Keyboard shortcuts to jump to any screen instantly.' },
+      { title: 'ROI Calculator', desc: 'Compare Sentinel total cost vs. typical cloud per-camera pricing.' },
+    ],
+  },
+  {
+    category: 'Detection & zones',
+    items: [
+      { title: 'Profile templates', desc: 'Including queue monitor, smoke & fire, license plate reader, and more.' },
+      { title: 'Zone editor', desc: 'Queue zones, ALPR zones, smoke/fire regions, privacy masks — per camera profile.' },
+      { title: 'After-hours timelapse', desc: 'Compress long periods into quick visual review.' },
     ],
   },
 ];
@@ -51,18 +89,17 @@ const techSpecs = [
 export function Platform() {
   return (
     <>
-      {/* Hero */}
       <section className="pt-32 pb-20 bg-surface">
         <div className="max-w-7xl mx-auto px-5">
           <div className="max-w-3xl">
             <Badge variant="blue" dot className="mb-4">Edge AI Platform</Badge>
             <h1 className="font-display text-hero text-content mb-6">
-              The complete AI surveillance platform that fits in your palm.
+              The full AI surveillance stack — in one palm-sized appliance.
             </h1>
             <p className="text-lg text-content-body leading-relaxed mb-8">
-              Sentinel combines real-time computer vision, business analytics, and intelligent alerting
-              into a single edge device. Every detection, every alert, every frame of footage is processed
-              locally on hardware you own. Nothing leaves your building.
+              Sentinel is not a single feature. It is the same modules enterprises ask for in RFPs:
+              live alerting, smart and AI search, people and heat analytics, parking and ALPR, incidents,
+              digests, face matching, schedules, and safety detection — all running locally on hardware you own.
             </p>
             <div className="flex flex-wrap gap-4">
               <Button href="/demo" glow>Request a Demo <ArrowRight size={16} /></Button>
@@ -72,16 +109,39 @@ export function Platform() {
         </div>
       </section>
 
-      {/* Architecture visual */}
+      <section className="py-12 bg-surface-alt border-y border-border">
+        <div className="max-w-7xl mx-auto px-5">
+          <p className="text-center text-sm font-heading font-semibold text-content-muted uppercase tracking-widest mb-8">
+            What buyers prioritize most
+          </p>
+          <div className="grid md:grid-cols-3 gap-6">
+            {spotlights.map(({ icon: Icon, title, desc, accent, iconBg }) => (
+              <Card
+                key={title}
+                padding="lg"
+                className={`scroll-reveal bg-gradient-to-br ${accent} border-2`}
+                hover={false}
+              >
+                <div className={`w-12 h-12 rounded-xl ${iconBg} flex items-center justify-center mb-4`}>
+                  <Icon size={22} />
+                </div>
+                <h2 className="font-heading text-lg font-bold text-content mb-3">{title}</h2>
+                <p className="text-sm text-content-body leading-relaxed">{desc}</p>
+              </Card>
+            ))}
+          </div>
+        </div>
+      </section>
+
       <section className="py-16 bg-surface-alt border-y border-border">
         <div className="max-w-7xl mx-auto px-5">
           <div className="flex flex-wrap items-center justify-center gap-4 md:gap-8">
             {[
-              { icon: Eye, label: 'Cameras', sub: 'USB / CSI / RTSP' },
+              { icon: Video, label: 'Cameras', sub: 'USB / CSI / RTSP' },
               { icon: Zap, label: '', sub: '→' },
               { icon: Cpu, label: 'Sentinel Device', sub: 'AI Processing' },
               { icon: Zap, label: '', sub: '→' },
-              { icon: BellRing, label: 'Alerts', sub: 'Telegram / SMS / Email' },
+              { icon: MonitorSmartphone, label: 'Dashboard', sub: '20+ modules' },
             ].map(({ icon: Icon, label, sub }, i) => (
               <div key={i} className={`flex flex-col items-center ${!label ? 'text-content-subtle' : ''}`}>
                 {label ? (
@@ -99,27 +159,26 @@ export function Platform() {
           <div className="text-center mt-8">
             <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-emerald-50 border border-emerald-200">
               <WifiOff size={14} className="text-emerald-600" />
-              <span className="text-xs font-heading font-semibold text-emerald-700">No internet required — everything processed on-site</span>
+              <span className="text-xs font-heading font-semibold text-emerald-700">
+                Core analytics and search work without sending video to the internet
+              </span>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Capabilities */}
-      {capabilities.map((section) => (
-        <section key={section.category} className="py-20 odd:bg-surface even:bg-surface-alt">
+      {dashboardModules.map((section, idx) => (
+        <section key={section.category} className={`py-16 ${idx % 2 === 0 ? 'bg-surface' : 'bg-surface-alt'}`}>
           <div className="max-w-7xl mx-auto px-5">
-            <div className="scroll-reveal mb-10">
-              <SectionLabel>{section.category}</SectionLabel>
+            <div className="scroll-reveal mb-8 flex items-center gap-3">
+              <SectionLabel className="mb-0">{section.category}</SectionLabel>
+              <span className="text-xs text-content-muted hidden sm:inline">— in your Sentinel dashboard</span>
             </div>
-            <div className="grid md:grid-cols-3 gap-6">
-              {section.items.map(({ icon: Icon, title, desc }) => (
-                <Card key={title} className="scroll-reveal" padding="lg">
-                  <div className="w-11 h-11 rounded-xl bg-accent-blue-pale flex items-center justify-center mb-4">
-                    <Icon size={20} className="text-accent-blue" />
-                  </div>
-                  <h3 className="font-heading text-base font-semibold text-content mb-2">{title}</h3>
-                  <p className="text-sm text-content-body leading-relaxed">{desc}</p>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {section.items.map(({ title, desc }) => (
+                <Card key={title} className="scroll-reveal" padding="md" hover={false}>
+                  <h3 className="font-heading text-sm font-semibold text-content mb-1.5">{title}</h3>
+                  <p className="text-xs text-content-body leading-relaxed">{desc}</p>
                 </Card>
               ))}
             </div>
@@ -127,7 +186,6 @@ export function Platform() {
         </section>
       ))}
 
-      {/* Tech Specs */}
       <section className="py-20 bg-surface-dark grain-overlay-dark relative overflow-hidden">
         <div className="relative z-10 max-w-7xl mx-auto px-5">
           <div className="scroll-reveal mb-10">
