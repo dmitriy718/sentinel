@@ -30,7 +30,7 @@ export function Hero() {
           {/* Badge */}
           <div className={`transition-all duration-700 ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4'}`}>
             <Badge variant="blue" dot className="mb-6 border-blue-400/30 bg-blue-500/10 text-blue-300">
-              Now accepting installations in Central Florida
+              Now accepting installations in Greenville and Spartanburg, SC
             </Badge>
           </div>
 

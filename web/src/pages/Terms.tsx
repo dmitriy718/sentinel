@@ -174,8 +174,8 @@ export function Terms() {
             <h2 className="font-heading text-lg font-semibold text-content mb-3">12. Dispute Resolution</h2>
             <p>
               Any disputes arising from these Terms or the Service shall be resolved through binding arbitration
-              conducted in the State of Florida under the rules of the American Arbitration Association. Either party
-              may seek injunctive relief in state or federal courts located in Orange County, Florida for violations
+              conducted in the State of South Carolina under the rules of the American Arbitration Association. Either party
+              may seek injunctive relief in state or federal courts located in Greenville County, South Carolina for violations
               of intellectual property rights or confidentiality obligations.
             </p>
           </div>
@@ -183,7 +183,7 @@ export function Terms() {
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">13. Governing Law</h2>
             <p>
-              These Terms are governed by and construed in accordance with the laws of the State of Florida,
+              These Terms are governed by and construed in accordance with the laws of the State of South Carolina,
               without regard to conflict of law principles.
             </p>
           </div>

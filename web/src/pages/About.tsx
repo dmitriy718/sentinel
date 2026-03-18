@@ -23,7 +23,7 @@ const values = [
   {
     icon: Heart,
     title: 'Local Business, Local Support',
-    desc: 'We\'re based in Central Florida and we install every system ourselves. When you call support, you talk to the people who built the product.',
+    desc: 'We\'re based in the Greenville / Spartanburg area and we install every system ourselves. When you call support, you talk to the people who built the product.',
   },
 ];
 
@@ -73,7 +73,7 @@ export function About() {
                   but without ever sending a single frame off-premises.
                 </p>
                 <p>
-                  Today, Sentinel protects businesses across Central Florida — from retail shops tracking foot traffic
+                  Today, Sentinel protects businesses across Greenville, Spartanburg, and the Upstate SC area — from retail shops tracking foot traffic
                   to warehouses monitoring 24/7 perimeter security. Every deployment runs entirely on-site, and every
                   customer owns their data completely.
                 </p>
@@ -86,7 +86,7 @@ export function About() {
                     { icon: Cpu, stat: 'NVIDIA Jetson Orin Nano', label: 'Edge AI processor' },
                     { icon: Eye, stat: 'YOLOv8 + TensorRT', label: 'Detection framework' },
                     { icon: Shield, stat: '100% On-Premise', label: 'Data processing' },
-                    { icon: MapPin, stat: 'Central Florida', label: 'Based and operated' },
+                    { icon: MapPin, stat: 'Greenville / Spartanburg, SC', label: 'Based and operated' },
                   ].map(({ icon: Icon, stat, label }) => (
                     <div key={stat} className="flex items-center gap-4">
                       <div className="w-10 h-10 rounded-xl bg-accent-blue/10 flex items-center justify-center flex-shrink-0">
@@ -130,7 +130,7 @@ export function About() {
 
       <CtaBlock
         title="Want to work with us?"
-        subtitle="We're always looking for businesses in Central Florida that take security and privacy seriously. Let's talk about what Sentinel can do for your operation."
+        subtitle="We're always looking for businesses in Greenville, Spartanburg, and the surrounding Upstate SC area that take security and privacy seriously. Let's talk about what Sentinel can do for your operation."
       />
     </>
   );

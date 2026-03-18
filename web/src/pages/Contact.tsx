@@ -7,7 +7,7 @@ import { Mail, Phone, MapPin, Clock } from 'lucide-react';
 const contactInfo = [
   { icon: Mail, label: 'Email', value: COMPANY.email, href: `mailto:${COMPANY.email}` },
   { icon: Phone, label: 'Phone', value: COMPANY.phone, href: `tel:${COMPANY.phone.replace(/[^\d+]/g, '')}` },
-  { icon: MapPin, label: 'Service Area', value: 'Central Florida', href: undefined },
+  { icon: MapPin, label: 'Service Area', value: COMPANY.address, href: undefined },
   { icon: Clock, label: 'Response Time', value: 'Within 1 business day', href: undefined },
 ];
 
