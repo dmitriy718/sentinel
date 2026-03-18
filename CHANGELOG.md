@@ -11,10 +11,12 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 ### Added
 
 - **Marketing VPS deploy** — `deploy/vps-marketing/` (legacy horizonsvc.com → novabyhorizon.com; new `web/` SPA on horizonsvc.com), `docs/internal/marketing-vps-deploy.md`, `web/.env.production.example`.
+- **Live VPS configs** — `live-horizonalerts-static.conf`, `live-novabyhorizon-legacy.conf`, `update_horizon_env.py` for `/root/horizon` Docker stack.
 
 ### Changed
 
 - Marketing site OpenGraph URL: `https://horizonsvc.com`.
+- **marketing-vps-deploy.md** — Documented production layout on 203.0.113.193 (2026-03-18).
 
 ---
 

@@ -25,3 +25,19 @@
 ## Rollback
 
 Backups are written to `/var/backups/horizonsvc-pre-migrate-YYYYMMDD-HHMMSS/` by the migrate script. Restore with rsync from that directory into `/var/www/horizonsvc.com/html` if needed.
+
+---
+
+## Live deployment (2026-03-18) — 203.0.113.193
+
+| Host | Serves |
+|------|--------|
+| **horizonsvc.com** | Static Sentinel marketing SPA from `/var/www/horizonsvc.com/html` (`nginx`: `/etc/nginx/sites-available/horizonalerts.conf`). |
+| **novabyhorizon.com** | Previous Horizon app: Next.js `:3000`, API `:4000` (`nginx`: `/etc/nginx/sites-available/novabyhorizon.conf`). Docker project **`horizon`**, compose `/root/horizon/docker-compose.prod.yml`. |
+
+**Env:** `PUBLIC_SITE_URL` and `NEXT_PUBLIC_API_BASE` set to `https://novabyhorizon.com` in `/root/horizon/.env`. After domain changes, rebuild web:  
+`cd /root/horizon && docker compose -f docker-compose.prod.yml --env-file .env build --no-cache web && docker compose -f docker-compose.prod.yml up -d web api`
+
+**Backups:** `/etc/nginx/sites-available/horizonalerts.conf` pre-change → `/var/backups/nginx-deploy-20260318/`; `/root/horizon/.env` → `.env.bak.sentinel20260318`.
+
+**Follow-ups:** Add **novabyhorizon.com** (and **www** if used) to Firebase **Authorized domains** and any Stripe webhook URLs that still pointed at horizonsvc.com.
