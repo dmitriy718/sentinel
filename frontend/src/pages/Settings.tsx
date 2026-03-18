@@ -630,15 +630,28 @@ function SystemTab() {
     }
   };
 
+  const [toggleError, setToggleError] = useState<string | null>(null);
+  const [toggleLoading, setToggleLoading] = useState<string | null>(null);
+
   const handleToggle = async (toggle: 'clip_saving' | 'detect_all') => {
     if (!config) return;
+    const label = toggle === 'clip_saving' ? 'Clip saving' : 'Detect-all';
     const newVal = toggle === 'clip_saving' ? !config.clip_saving : !config.detect_all;
-    if (toggle === 'clip_saving') {
-      await settings.toggleClipSaving(newVal);
-    } else {
-      await settings.toggleDetectAll(newVal);
+    setToggleError(null);
+    setToggleLoading(toggle);
+    try {
+      if (toggle === 'clip_saving') {
+        await settings.toggleClipSaving(newVal);
+      } else {
+        await settings.toggleDetectAll(newVal);
+      }
+      setConfig({ ...config, [toggle]: newVal });
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      setToggleError(`Failed to toggle ${label}: ${e.response?.data?.detail || e.message || 'Unknown error'}`);
+    } finally {
+      setToggleLoading(null);
     }
-    setConfig({ ...config, [toggle]: newVal });
   };
 
   if (loading || !config) {
@@ -663,17 +676,25 @@ function SystemTab() {
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          {toggleError && (
+            <div className="rounded-lg px-4 py-3 text-sm text-red-400 animate-slide-in-up"
+                 style={{ background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.15)' }}>
+              {toggleError}
+            </div>
+          )}
           <ToggleItem
             title="Save Alert Clips"
             description="Record 30-second video clips when alerts fire"
             enabled={config.clip_saving}
             onToggle={() => handleToggle('clip_saving')}
+            loading={toggleLoading === 'clip_saving'}
           />
           <ToggleItem
             title="Detect All Objects"
             description="Alert on any person/vehicle even without zones configured"
             enabled={config.detect_all}
             onToggle={() => handleToggle('detect_all')}
+            loading={toggleLoading === 'detect_all'}
           />
         </CardContent>
       </Card>
@@ -1118,8 +1139,8 @@ function ReadOnlyField({ label, value }: { label: string; value: string }) {
   );
 }
 
-function ToggleItem({ title, description, enabled, onToggle }: {
-  title: string; description: string; enabled: boolean; onToggle: () => void;
+function ToggleItem({ title, description, enabled, onToggle, loading }: {
+  title: string; description: string; enabled: boolean; onToggle: () => void; loading?: boolean;
 }) {
   return (
     <div className="flex items-center justify-between rounded-lg p-4"
@@ -1128,7 +1149,11 @@ function ToggleItem({ title, description, enabled, onToggle }: {
         <span className="text-sm font-medium text-slate-200">{title}</span>
         <p className="text-xs text-slate-500 mt-0.5">{description}</p>
       </div>
-      <ToggleSwitch enabled={enabled} onToggle={onToggle} />
+      {loading ? (
+        <Loader2 className="w-5 h-5 text-horizon-400 animate-spin" />
+      ) : (
+        <ToggleSwitch enabled={enabled} onToggle={onToggle} />
+      )}
     </div>
   );
 }

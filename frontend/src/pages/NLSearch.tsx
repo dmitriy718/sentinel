@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Search, Sparkles, Video, Clock } from 'lucide-react';
+import { Search, Sparkles, Video, Clock, AlertTriangle } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { cameras as camerasApi, nlSearch, type Camera, type NLSearchResult } from '@/lib/api';
@@ -24,6 +24,7 @@ export default function NLSearch() {
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [selectedCamera, setSelectedCamera] = useState<number | undefined>(undefined);
   const [hours, setHours] = useState(24);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => setCameraList(data));
@@ -33,6 +34,7 @@ export default function NLSearch() {
     if (!query.trim() || query.length < 3) return;
     setSearching(true);
     setHasSearched(true);
+    setSearchError(null);
     try {
       const res = await nlSearch.search(query, {
         camera_id: selectedCamera,
@@ -41,6 +43,16 @@ export default function NLSearch() {
       setResults(res.data.results);
       setTotalSearched(res.data.total_frames_searched);
       setClipAvailable(res.data.clip_available);
+    } catch (err: unknown) {
+      const e = err as { response?: { status?: number; data?: { detail?: string } }; message?: string };
+      if (e.response?.status === 503) {
+        setClipAvailable(false);
+        setSearchError(e.response.data?.detail || 'CLIP model is not available on this device');
+      } else {
+        setSearchError(e.response?.data?.detail || e.message || 'Search failed — please try again');
+      }
+      setResults([]);
+      setTotalSearched(0);
     } finally {
       setSearching(false);
     }
@@ -124,15 +136,17 @@ export default function NLSearch() {
         </div>
       )}
 
-      {/* CLIP Not Available Warning */}
-      {hasSearched && !clipAvailable && (
+      {/* Error / CLIP Not Available Warning */}
+      {searchError && (
         <Card variant="glass">
           <CardContent>
-            <div className="flex items-center gap-3 py-2">
-              <Sparkles className="w-5 h-5 text-yellow-400" />
+            <div className="flex items-start gap-3 py-2">
+              <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
               <div>
-                <p className="text-sm text-yellow-400 font-medium">CLIP model not loaded</p>
-                <p className="text-xs text-slate-500">Install the CLIP package to enable natural language video search</p>
+                <p className="text-sm text-amber-400 font-medium">
+                  {!clipAvailable ? 'CLIP model not available' : 'Search failed'}
+                </p>
+                <p className="text-xs text-slate-400 mt-1">{searchError}</p>
               </div>
             </div>
           </CardContent>

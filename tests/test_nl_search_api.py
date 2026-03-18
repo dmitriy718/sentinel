@@ -14,10 +14,9 @@ from sentinel.models.frame_embedding import FrameEmbedding
 async def test_clip_unavailable(authed_client):
     with patch("sentinel.api.nl_search.embed_text", return_value=None):
         resp = await authed_client.get("/api/nl-search?q=person+walking")
-    assert resp.status_code == 200
+    assert resp.status_code == 503
     data = resp.json()
-    assert data["clip_available"] is False
-    assert data["results"] == []
+    assert "CLIP" in data["detail"]
 
 
 @pytest.mark.asyncio

@@ -32,6 +32,7 @@ class NLSearchResponse(BaseModel):
     results: list[NLSearchResult]
     total_frames_searched: int
     clip_available: bool
+    message: str | None = None
 
 
 @router.get("", response_model=NLSearchResponse)
@@ -53,11 +54,13 @@ async def natural_language_search(
     # Generate text embedding
     query_embedding = embed_text(q)
     if query_embedding is None:
-        return NLSearchResponse(
-            query=q,
-            results=[],
-            total_frames_searched=0,
-            clip_available=False,
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Natural language search is unavailable — the CLIP model could not be loaded. "
+                "Ensure the 'clip' and 'torch' packages are installed on this device and that "
+                "sufficient GPU/CPU memory is available. Check the system logs for details."
+            ),
         )
 
     # Fetch stored frame embeddings
