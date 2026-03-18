@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -12,6 +12,10 @@ from sentinel.models.base import Base
 
 class PlateRead(Base):
     __tablename__ = "plate_reads"
+    __table_args__ = (
+        Index("ix_plate_reads_tenant_plate", "tenant_id", "plate_text"),
+        Index("ix_plate_reads_tenant_created", "tenant_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[int] = mapped_column(

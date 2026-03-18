@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 import redis as redis_lib
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -140,12 +141,14 @@ async def create_camera(
 
 @router.get("", response_model=list[CameraResponse])
 async def list_cameras(
+    include_deleted: bool = Query(False),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    result = await session.execute(
-        select(Camera).where(Camera.tenant_id == user.tenant_id)
-    )
+    query = select(Camera).where(Camera.tenant_id == user.tenant_id)
+    if not include_deleted:
+        query = query.where(Camera.deleted_at.is_(None))
+    result = await session.execute(query)
     cameras = result.scalars().all()
 
     # Check Redis heartbeats to determine online status
@@ -161,6 +164,35 @@ async def list_cameras(
     return cameras
 
 
+@router.delete("/purge/deleted", status_code=status.HTTP_200_OK)
+async def purge_deleted_cameras(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Permanently remove all soft-deleted cameras for the tenant."""
+    require_write_access(user)
+    result = await session.execute(
+        select(Camera).where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.isnot(None),
+        )
+    )
+    cameras = result.scalars().all()
+    count = len(cameras)
+
+    for camera in cameras:
+        await log_audit(
+            session, user.tenant_id, user.id,
+            action="camera.purge", resource_type="camera",
+            resource_id=str(camera.id),
+            details={"name": camera.name},
+        )
+        await session.delete(camera)
+
+    await session.commit()
+    return {"purged": count}
+
+
 @router.get("/{camera_id}", response_model=CameraResponse)
 async def get_camera(
     camera_id: int,
@@ -168,7 +200,11 @@ async def get_camera(
     session: AsyncSession = Depends(get_db_session),
 ):
     result = await session.execute(
-        select(Camera).where(Camera.id == camera_id, Camera.tenant_id == user.tenant_id)
+        select(Camera).where(
+            Camera.id == camera_id,
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     camera = result.scalar_one_or_none()
     if camera is None:
@@ -182,19 +218,24 @@ async def delete_camera(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
+    """Soft-delete a camera by setting deleted_at timestamp."""
     require_write_access(user)
     result = await session.execute(
-        select(Camera).where(Camera.id == camera_id, Camera.tenant_id == user.tenant_id)
+        select(Camera).where(
+            Camera.id == camera_id,
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     camera = result.scalar_one_or_none()
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
 
+    camera.deleted_at = datetime.now(timezone.utc)
     await log_audit(
         session, user.tenant_id, user.id,
         action="camera.delete", resource_type="camera",
         resource_id=str(camera_id),
         details={"name": camera.name},
     )
-    await session.delete(camera)
     await session.commit()

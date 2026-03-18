@@ -1,55 +1,78 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import ErrorBoundary from './components/ErrorBoundary';
+import { ToastProvider } from './components/Toast';
 import Layout from './components/Layout';
-import Login from './pages/Login';
-import Dashboard from './pages/Dashboard';
-import LiveView from './pages/LiveView';
-import Alerts from './pages/Alerts';
-import Search from './pages/Search';
-import Parking from './pages/Parking';
-import Analytics from './pages/Analytics';
-import Settings from './pages/Settings';
-import ROI from './pages/ROI';
-import Schedules from './pages/Schedules';
-import Digest from './pages/Digest';
-import Heatmap from './pages/Heatmap';
-import Incidents from './pages/Incidents';
-import ALPR from './pages/ALPR';
-import NLSearch from './pages/NLSearch';
-import FaceRecognition from './pages/FaceRecognition';
-import Hotkeys from './pages/Hotkeys';
 
+// --- Code-split all page components ---
+const Login = lazy(() => import('./pages/Login'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const LiveView = lazy(() => import('./pages/LiveView'));
+const Alerts = lazy(() => import('./pages/Alerts'));
+const Search = lazy(() => import('./pages/Search'));
+const Parking = lazy(() => import('./pages/Parking'));
+const Analytics = lazy(() => import('./pages/Analytics'));
+const Settings = lazy(() => import('./pages/Settings'));
+const ROI = lazy(() => import('./pages/ROI'));
+const Schedules = lazy(() => import('./pages/Schedules'));
+const Digest = lazy(() => import('./pages/Digest'));
+const Heatmap = lazy(() => import('./pages/Heatmap'));
+const Incidents = lazy(() => import('./pages/Incidents'));
+const ALPR = lazy(() => import('./pages/ALPR'));
+const NLSearch = lazy(() => import('./pages/NLSearch'));
+const FaceRecognition = lazy(() => import('./pages/FaceRecognition'));
+const Hotkeys = lazy(() => import('./pages/Hotkeys'));
 const CameraSetup = lazy(() => import('./pages/CameraSetup'));
 const ProfileManager = lazy(() => import('./pages/ProfileManager'));
 const ZoneEditor = lazy(() => import('./pages/ZoneEditor'));
 
+function LoadingSpinner() {
+  return (
+    <div className="flex items-center justify-center h-64">
+      <div className="flex flex-col items-center gap-3">
+        <div
+          className="w-8 h-8 rounded-full border-2 border-t-transparent animate-spin"
+          style={{ borderColor: 'rgba(245, 158, 11, 0.3)', borderTopColor: '#f59e0b' }}
+        />
+        <span className="text-sm text-slate-500">Loading...</span>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   return (
-    <BrowserRouter>
-      <Routes>
-        <Route path="/login" element={<Login />} />
-        <Route element={<Layout />}>
-          <Route path="/" element={<Dashboard />} />
-          <Route path="/live" element={<LiveView />} />
-          <Route path="/alerts" element={<Alerts />} />
-          <Route path="/search" element={<Search />} />
-          <Route path="/ai-search" element={<NLSearch />} />
-          <Route path="/parking" element={<Parking />} />
-          <Route path="/analytics" element={<Analytics />} />
-          <Route path="/heatmap" element={<Heatmap />} />
-          <Route path="/digest" element={<Digest />} />
-          <Route path="/incidents" element={<Incidents />} />
-          <Route path="/schedules" element={<Schedules />} />
-          <Route path="/alpr" element={<ALPR />} />
-          <Route path="/faces" element={<FaceRecognition />} />
-          <Route path="/hotkeys" element={<Hotkeys />} />
-          <Route path="/settings" element={<Settings />} />
-          <Route path="/roi" element={<ROI />} />
-          <Route path="/cameras/:id/setup" element={<Suspense fallback={<div className="p-6">Loading...</div>}><CameraSetup /></Suspense>} />
-          <Route path="/cameras/:id/profiles" element={<Suspense fallback={<div className="p-6">Loading...</div>}><ProfileManager /></Suspense>} />
-          <Route path="/cameras/:id/profiles/:profileId/edit" element={<Suspense fallback={<div className="p-6">Loading...</div>}><ZoneEditor /></Suspense>} />
-        </Route>
-      </Routes>
-    </BrowserRouter>
+    <ErrorBoundary>
+      <ToastProvider>
+        <BrowserRouter>
+          <Suspense fallback={<LoadingSpinner />}>
+            <Routes>
+              <Route path="/login" element={<Login />} />
+              <Route element={<Layout />}>
+                <Route path="/" element={<Dashboard />} />
+                <Route path="/live" element={<LiveView />} />
+                <Route path="/alerts" element={<Alerts />} />
+                <Route path="/search" element={<Search />} />
+                <Route path="/ai-search" element={<NLSearch />} />
+                <Route path="/parking" element={<Parking />} />
+                <Route path="/analytics" element={<Analytics />} />
+                <Route path="/heatmap" element={<Heatmap />} />
+                <Route path="/digest" element={<Digest />} />
+                <Route path="/incidents" element={<Incidents />} />
+                <Route path="/schedules" element={<Schedules />} />
+                <Route path="/alpr" element={<ALPR />} />
+                <Route path="/faces" element={<FaceRecognition />} />
+                <Route path="/hotkeys" element={<Hotkeys />} />
+                <Route path="/settings" element={<Settings />} />
+                <Route path="/roi" element={<ROI />} />
+                <Route path="/cameras/:id/setup" element={<CameraSetup />} />
+                <Route path="/cameras/:id/profiles" element={<ProfileManager />} />
+                <Route path="/cameras/:id/profiles/:profileId/edit" element={<ZoneEditor />} />
+              </Route>
+            </Routes>
+          </Suspense>
+        </BrowserRouter>
+      </ToastProvider>
+    </ErrorBoundary>
   );
 }

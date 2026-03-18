@@ -79,13 +79,20 @@ async def list_alerts(
     result = await session.execute(query)
     alerts = result.scalars().all()
 
+    # Batch-load clips for all alerts to avoid N+1 queries
+    clip_map: dict[int, AlertClip] = {}
+    alert_ids = [a.id for a in alerts]
+    if alert_ids:
+        clip_result = await session.execute(
+            select(AlertClip).where(AlertClip.alert_id.in_(alert_ids))
+        )
+        for clip in clip_result.scalars().all():
+            clip_map[clip.alert_id] = clip
+
     response = []
     for alert in alerts:
-        clip_result = await session.execute(
-            select(AlertClip).where(AlertClip.alert_id == alert.id)
-        )
-        clip = clip_result.scalar_one_or_none()
         resp = AlertResponse.model_validate(alert)
+        clip = clip_map.get(alert.id)
         if clip:
             resp.thumbnail_path = _safe_path(clip.thumbnail_path)
         response.append(resp)

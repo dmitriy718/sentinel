@@ -56,7 +56,11 @@ async def test_create_incident_severity_escalation(authed_client_full):
 async def test_list_incidents_empty(authed_client):
     resp = await authed_client.get("/api/incidents")
     assert resp.status_code == 200
-    assert resp.json() == []
+    data = resp.json()
+    assert data["items"] == []
+    assert data["total"] == 0
+    assert data["limit"] == 50
+    assert data["offset"] == 0
 
 
 @pytest.mark.asyncio
@@ -64,14 +68,18 @@ async def test_list_incidents(authed_client):
     await authed_client.post("/api/incidents", json={"title": "Inc 1"})
     await authed_client.post("/api/incidents", json={"title": "Inc 2"})
     resp = await authed_client.get("/api/incidents")
-    assert len(resp.json()) == 2
+    data = resp.json()
+    assert len(data["items"]) == 2
+    assert data["total"] == 2
 
 
 @pytest.mark.asyncio
 async def test_list_incidents_status_filter(authed_client):
     await authed_client.post("/api/incidents", json={"title": "Open"})
     resp = await authed_client.get("/api/incidents?status=closed")
-    assert len(resp.json()) == 0
+    data = resp.json()
+    assert len(data["items"]) == 0
+    assert data["total"] == 0
 
 
 @pytest.mark.asyncio
@@ -79,9 +87,13 @@ async def test_list_incidents_pagination(authed_client):
     for i in range(5):
         await authed_client.post("/api/incidents", json={"title": f"Inc {i}"})
     resp = await authed_client.get("/api/incidents?limit=2&offset=0")
-    assert len(resp.json()) == 2
+    data = resp.json()
+    assert len(data["items"]) == 2
+    assert data["total"] == 5
     resp2 = await authed_client.get("/api/incidents?limit=2&offset=3")
-    assert len(resp2.json()) == 2
+    data2 = resp2.json()
+    assert len(data2["items"]) == 2
+    assert data2["total"] == 5
 
 
 @pytest.mark.asyncio

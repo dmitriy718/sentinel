@@ -11,7 +11,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
@@ -67,6 +67,13 @@ class IncidentResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class IncidentListResponse(BaseModel):
+    items: list[IncidentResponse]
+    total: int
+    limit: int
+    offset: int
+
+
 class IncidentDetailResponse(IncidentResponse):
     alerts: list[AlertInIncident]
 
@@ -115,7 +122,7 @@ async def create_incident(
     return _to_response(incident)
 
 
-@router.get("", response_model=list[IncidentResponse])
+@router.get("", response_model=IncidentListResponse)
 async def list_incidents(
     status_filter: str | None = Query(None, alias="status"),
     limit: int = Query(50, le=200),
@@ -123,13 +130,19 @@ async def list_incidents(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    query = select(Incident).where(Incident.tenant_id == user.tenant_id)
+    base_filter = select(Incident).where(Incident.tenant_id == user.tenant_id)
     if status_filter:
-        query = query.where(Incident.status == status_filter)
-    query = query.order_by(Incident.created_at.desc()).limit(limit).offset(offset)
+        base_filter = base_filter.where(Incident.status == status_filter)
 
+    # Get total count for pagination
+    count_query = select(func.count()).select_from(base_filter.subquery())
+    total = (await session.execute(count_query)).scalar() or 0
+
+    query = base_filter.order_by(Incident.created_at.desc()).limit(limit).offset(offset)
     result = await session.execute(query)
-    return [_to_response(i) for i in result.scalars().all()]
+    items = [_to_response(i) for i in result.scalars().all()]
+
+    return IncidentListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
 @router.get("/export")
@@ -210,17 +223,26 @@ async def get_incident(
 ):
     incident = await _get_incident(incident_id, user.tenant_id, session)
 
-    # Fetch full alert details
+    # Fetch full alert details with batch clip loading
     alerts_detail = []
     if incident.alert_ids:
         result = await session.execute(
             select(Alert).where(Alert.id.in_(incident.alert_ids))
         )
-        for alert in result.scalars().all():
+        fetched_alerts = result.scalars().all()
+
+        # Batch-load clips for all alerts to avoid N+1 queries
+        alert_ids = [a.id for a in fetched_alerts]
+        clip_map: dict[int, AlertClip] = {}
+        if alert_ids:
             clip_result = await session.execute(
-                select(AlertClip).where(AlertClip.alert_id == alert.id)
+                select(AlertClip).where(AlertClip.alert_id.in_(alert_ids))
             )
-            clip = clip_result.scalar_one_or_none()
+            for clip in clip_result.scalars().all():
+                clip_map[clip.alert_id] = clip
+
+        for alert in fetched_alerts:
+            clip = clip_map.get(alert.id)
             alerts_detail.append(AlertInIncident(
                 id=alert.id,
                 alert_type=alert.alert_type,
