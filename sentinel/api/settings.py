@@ -45,6 +45,9 @@ class NotificationChannelConfig(BaseModel):
     from_number: str | None = None
     to_number: str | None = None
 
+    # Slack (Incoming Webhook)
+    webhook_url: str | None = None
+
 
 class NotificationPrefsUpdate(BaseModel):
     """Full notification preferences payload."""
@@ -52,6 +55,7 @@ class NotificationPrefsUpdate(BaseModel):
     telegram: NotificationChannelConfig | None = None
     sms: NotificationChannelConfig | None = None
     whatsapp: NotificationChannelConfig | None = None
+    slack: NotificationChannelConfig | None = None
 
 
 class NotificationPrefsResponse(BaseModel):
@@ -59,9 +63,10 @@ class NotificationPrefsResponse(BaseModel):
     telegram: dict | None = None
     sms: dict | None = None
     whatsapp: dict | None = None
+    slack: dict | None = None
 
 
-_SECRET_KEYS = {"smtp_password", "bot_token", "auth_token", "account_sid"}
+_SECRET_KEYS = {"smtp_password", "bot_token", "auth_token", "account_sid", "webhook_url"}
 
 
 def _encrypt_secrets(prefs: dict) -> dict:
@@ -190,7 +195,7 @@ async def test_notification_channel(
 
     from sentinel.notifications.tasks import send_notification
     test_message = (
-        "🔔 Sentinel Test Notification\n"
+        "\U0001f514 Sentinel Test Notification\n"
         "This is a test message from your Sentinel AI system.\n"
         "If you received this, your notification channel is working correctly."
     )
@@ -204,6 +209,59 @@ async def test_notification_channel(
         return {"status": "sent", "channel": channel}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to queue test: {str(e)}")
+
+
+@router.post("/notifications/test")
+async def test_all_notification_channels(
+    user: User = Depends(get_current_user),
+):
+    """Send a test notification through ALL configured and enabled channels.
+
+    This allows users to verify their entire notification setup works in one
+    request. Returns per-channel results showing which channels were tested
+    and their delivery status.
+    """
+    require_write_access(user)
+
+    prefs = _decrypt_secrets(user.notification_prefs or {})
+    _KNOWN_CHANNELS = {"email", "telegram", "sms", "whatsapp", "slack"}
+
+    enabled_channels: dict[str, dict] = {}
+    for channel_name in _KNOWN_CHANNELS:
+        channel_config = prefs.get(channel_name)
+        if isinstance(channel_config, dict) and channel_config.get("enabled"):
+            enabled_channels[channel_name] = channel_config
+
+    if not enabled_channels:
+        raise HTTPException(
+            status_code=400,
+            detail="No notification channels are configured and enabled",
+        )
+
+    from sentinel.notifications.tasks import dispatch_with_tracking
+
+    test_message = (
+        "\U0001f514 Sentinel Test Notification\n"
+        "This is a test message from your Sentinel AI system.\n"
+        "If you received this, your notification channel is working correctly."
+    )
+
+    results: list[dict] = []
+    for channel_name, channel_config in enabled_channels.items():
+        result = await dispatch_with_tracking(
+            channel=channel_name,
+            message=test_message,
+            channel_config=channel_config,
+            max_retries=1,  # Only 1 retry for test notifications to keep it fast
+            base_delay=1.0,
+        )
+        results.append(result)
+
+    return {
+        "status": "completed",
+        "channels_tested": len(results),
+        "results": results,
+    }
 
 
 # --- System Configuration ---

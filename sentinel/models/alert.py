@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, Integer, JSON, String
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, String
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sentinel.models.base import Base
 
@@ -14,6 +14,9 @@ class Alert(Base):
     __tablename__ = "alerts"
     __table_args__ = (
         CheckConstraint("confidence >= 0.0 AND confidence <= 1.0", name="ck_alert_confidence_range"),
+        Index("ix_alerts_tenant_created", "tenant_id", "created_at"),
+        Index("ix_alerts_tenant_severity", "tenant_id", "severity"),
+        Index("ix_alerts_tenant_camera", "tenant_id", "camera_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -37,12 +40,18 @@ class Alert(Base):
         DateTime, default=lambda: datetime.now(timezone.utc), index=True
     )
 
+    clips: Mapped[list[AlertClip]] = relationship(
+        "AlertClip", back_populates="alert", lazy="raise",
+    )
+
 
 class AlertClip(Base):
     __tablename__ = "alert_clips"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    alert_id: Mapped[int] = mapped_column(Integer, ForeignKey("alerts.id"), nullable=False)
+    alert_id: Mapped[int] = mapped_column(Integer, ForeignKey("alerts.id"), nullable=False, index=True)
+
+    alert: Mapped[Alert] = relationship("Alert", back_populates="clips", lazy="raise")
     file_path: Mapped[str] = mapped_column(String(500), nullable=False)
     storage_backend: Mapped[str] = mapped_column(String(20), default="local")
     s3_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -62,5 +71,11 @@ class AlertNotification(Base):
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
     channel: Mapped[str] = mapped_column(String(20), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="queued")
+    delivery_status: Mapped[str] = mapped_column(
+        String(20), default="pending",
+        doc="Delivery status: pending, delivered, failed, retrying",
+    )
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(1000), nullable=True)
