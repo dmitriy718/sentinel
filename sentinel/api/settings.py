@@ -17,6 +17,7 @@ from sentinel.api.deps import get_current_user, get_db_session, require_write_ac
 from sentinel.config import load_config
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -162,6 +163,11 @@ async def update_notification_prefs(
 
     # Encrypt secrets before writing to DB
     user.notification_prefs = _encrypt_secrets(current_prefs)
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="settings.notifications_update", resource_type="settings",
+        details={"channels_modified": list(update_data.keys())},
+    )
     await session.commit()
 
     _send_audit_notification(user.email, "Notification channels updated",
@@ -491,6 +497,12 @@ async def change_password(
 
     # Update password
     user.password_hash = hash_password(body.new_password)
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="password.change", resource_type="user",
+        resource_id=str(user.id),
+        details={"email": user.email},
+    )
     await session.commit()
 
     # Audit: notify about password change
@@ -582,6 +594,11 @@ async def update_notification_type_prefs(
     prefs = user.notification_prefs or {}
     prefs["_type_preferences"] = body.model_dump()
     user.notification_prefs = prefs
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="settings.notification_types_update", resource_type="settings",
+        details={"preferences": body.model_dump()},
+    )
     await session.commit()
 
     _send_audit_notification(user.email, "Notification preferences updated",

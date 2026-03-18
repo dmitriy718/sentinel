@@ -128,3 +128,64 @@ async def test_viewer_cannot_create_tenant(viewer_client):
         "name": "Hack", "slug": "hack",
     })
     assert resp.status_code == 403
+
+
+# --- Audit Log ---
+
+async def test_audit_log_created_on_user_create(admin_client):
+    """Creating a user should produce an audit log entry."""
+    # Create a user first (generates audit entry)
+    resp = await admin_client.post("/api/admin/users", json={
+        "tenant_id": 1, "email": "audited@test.com", "password": "pass123", "role": "owner",
+    })
+    assert resp.status_code == 201
+
+    # Query audit logs
+    resp = await admin_client.get("/api/admin/audit", params={"action": "user.create"})
+    assert resp.status_code == 200
+    logs = resp.json()
+    assert len(logs) >= 1
+    assert logs[0]["action"] == "user.create"
+    assert logs[0]["resource_type"] == "user"
+
+
+async def test_audit_log_list_empty(admin_client):
+    """Audit log endpoint returns empty list when no matching entries."""
+    resp = await admin_client.get("/api/admin/audit", params={"action": "nonexistent.action"})
+    assert resp.status_code == 200
+    assert resp.json() == []
+
+
+async def test_audit_log_filters(admin_client):
+    """Audit log endpoint respects filtering parameters."""
+    # Login already created audit entries, check resource_type filter
+    resp = await admin_client.get("/api/admin/audit", params={"resource_type": "auth"})
+    assert resp.status_code == 200
+    logs = resp.json()
+    # Login success entries should exist (from the admin_client fixture login)
+    assert all(log["resource_type"] == "auth" for log in logs)
+
+
+async def test_audit_log_viewer_forbidden(viewer_client):
+    """Non-admin users cannot access audit logs."""
+    resp = await viewer_client.get("/api/admin/audit")
+    assert resp.status_code == 403
+
+
+async def test_audit_log_on_user_delete(admin_client):
+    """Deleting a user should produce an audit log entry."""
+    # Create then delete a user
+    create_resp = await admin_client.post("/api/admin/users", json={
+        "tenant_id": 1, "email": "todelete@test.com", "password": "pass123", "role": "viewer",
+    })
+    assert create_resp.status_code == 201
+    user_id = create_resp.json()["id"]
+
+    delete_resp = await admin_client.delete(f"/api/admin/users/{user_id}")
+    assert delete_resp.status_code == 204
+
+    resp = await admin_client.get("/api/admin/audit", params={"action": "user.delete"})
+    assert resp.status_code == 200
+    logs = resp.json()
+    assert len(logs) >= 1
+    assert any(log["resource_id"] == str(user_id) for log in logs)
