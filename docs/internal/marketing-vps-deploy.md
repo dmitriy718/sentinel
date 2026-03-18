@@ -41,3 +41,16 @@ Backups are written to `/var/backups/horizonsvc-pre-migrate-YYYYMMDD-HHMMSS/` by
 **Backups:** `/etc/nginx/sites-available/horizonalerts.conf` pre-change → `/var/backups/nginx-deploy-20260318/`; `/root/horizon/.env` → `.env.bak.sentinel20260318`.
 
 **Follow-ups:** Add **novabyhorizon.com** (and **www** if used) to Firebase **Authorized domains** and any Stripe webhook URLs that still pointed at horizonsvc.com.
+
+### Nova dashboard URL (2026-03-18)
+
+| URL | Role |
+|-----|------|
+| **https://dashboard.novabyhorizon.com** | Nova by Horizon login (reverse-proxied to legacy host `198.51.100.68` with SNI `nova.horizonsvc.com`; cookies/redirects rewritten). Nginx: `sites-available/dashboard-novabyhorizon.conf`. |
+| **http://nova.horizonsvc.com** | After **A record** `nova.horizonsvc.com` → `203.0.113.193`, HTTP redirects to `https://dashboard.novabyhorizon.com`. |
+
+**HTTPS bookmarks to nova.horizonsvc.com:** After DNS cutover, run  
+`certbot certonly --webroot -w /var/www/certbot -d nova.horizonsvc.com`  
+then add the 443 `return 301` block from `deploy/vps-marketing/nova-horizonsvc-redirect.conf`.
+
+**Until DNS changes:** `nova.horizonsvc.com` still resolves to the old host; add a **301 to dashboard** there or cut DNS to this VPS as above.
