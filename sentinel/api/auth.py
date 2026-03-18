@@ -6,7 +6,7 @@ import time
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +17,7 @@ from sentinel.api.deps import (
     get_db_session,
 )
 from sentinel.models.user import User
+from sentinel.utils.audit import log_audit
 from sentinel.utils.security import verify_password
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -67,8 +68,7 @@ class UserResponse(BaseModel):
     tenant_id: int
     is_active: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -85,8 +85,79 @@ async def login(
     user = result.scalar_one_or_none()
 
     if user is None or not verify_password(body.password, user.password_hash):
+        # Audit failed login attempt
+        if user is not None:
+            await log_audit(
+                session, user.tenant_id, user.id,
+                action="login.failure", resource_type="auth",
+                details={"email": body.email, "reason": "invalid_password"},
+                ip_address=client_ip,
+            )
+            await session.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
+        )
+
+    # Audit successful login
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="login.success", resource_type="auth",
+        details={"email": body.email},
+        ip_address=client_ip,
+    )
+    await session.commit()
+
+    return TokenResponse(
+        access_token=create_access_token(user.id, user.tenant_id, user.role),
+        refresh_token=create_refresh_token(user.id),
+    )
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+@router.post("/refresh", response_model=TokenResponse)
+async def refresh_token(
+    body: RefreshRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Exchange a valid refresh token for a new access + refresh token pair."""
+    from jose import JWTError, jwt as jose_jwt
+    from sentinel.api.deps import _get_jwt_secret, _ALGORITHM
+
+    try:
+        payload = jose_jwt.decode(
+            body.refresh_token, _get_jwt_secret(), algorithms=[_ALGORITHM]
+        )
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+
+    # Must be a refresh token, not an access token
+    if payload.get("type") != "refresh":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token is not a refresh token",
+        )
+
+    try:
+        user_id = int(payload["sub"])
+    except (KeyError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token payload",
+        )
+
+    result = await session.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive",
         )
 
     return TokenResponse(

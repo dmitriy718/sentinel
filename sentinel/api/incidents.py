@@ -1,18 +1,22 @@
-"""Incident API — group alerts into investigation timelines."""
+"""Incident API — group alerts into investigation timelines with CSV export."""
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.models.alert import Alert, AlertClip
+from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident
 from sentinel.models.user import User
 
@@ -44,8 +48,7 @@ class AlertInIncident(BaseModel):
     created_at: str
     thumbnail_path: str | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class IncidentResponse(BaseModel):
@@ -61,8 +64,7 @@ class IncidentResponse(BaseModel):
     updated_at: str
     closed_at: str | None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class IncidentDetailResponse(IncidentResponse):
@@ -128,6 +130,76 @@ async def list_incidents(
 
     result = await session.execute(query)
     return [_to_response(i) for i in result.scalars().all()]
+
+
+@router.get("/export")
+async def export_incidents(
+    format: str = Query("csv", pattern="^csv$"),
+    start: Optional[datetime] = Query(None),
+    end: Optional[datetime] = Query(None),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Export incidents as CSV with optional date range filtering."""
+    query = select(Incident).where(Incident.tenant_id == user.tenant_id)
+    if start is not None:
+        query = query.where(Incident.created_at >= start)
+    if end is not None:
+        query = query.where(Incident.created_at <= end)
+    query = query.order_by(Incident.created_at.desc())
+
+    result = await session.execute(query)
+    incidents = result.scalars().all()
+
+    # Collect all alert IDs across incidents to resolve camera names
+    all_alert_ids: set[int] = set()
+    for inc in incidents:
+        for aid in (inc.alert_ids or []):
+            all_alert_ids.add(aid)
+
+    # Build camera name lookup from alerts
+    camera_names: dict[int, str] = {}
+    if all_alert_ids:
+        alert_result = await session.execute(
+            select(Alert).where(Alert.id.in_(all_alert_ids))
+        )
+        cam_ids = {
+            a.camera_id for a in alert_result.scalars().all() if a.camera_id is not None
+        }
+        if cam_ids:
+            cam_result = await session.execute(
+                select(Camera).where(Camera.id.in_(cam_ids))
+            )
+            camera_names = {c.id: c.name for c in cam_result.scalars().all()}
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "timestamp", "title", "status", "severity",
+        "alert_count", "camera_names", "closed_at",
+    ])
+
+    for inc in incidents:
+        # Resolve camera names for this incident
+        inc_camera_names = [
+            camera_names[cid] for cid in (inc.camera_ids or []) if cid in camera_names
+        ]
+        writer.writerow([
+            inc.created_at.isoformat() if inc.created_at else "",
+            inc.title,
+            inc.status,
+            inc.severity,
+            len(inc.alert_ids or []),
+            "; ".join(inc_camera_names),
+            inc.closed_at.isoformat() if inc.closed_at else "",
+        ])
+
+    output.seek(0)
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=incidents_export.csv"},
+    )
 
 
 @router.get("/{incident_id}", response_model=IncidentDetailResponse)

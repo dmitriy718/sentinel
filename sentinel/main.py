@@ -29,9 +29,12 @@ from sentinel.api.search import router as search_router
 from sentinel.api.settings import router as settings_router
 from sentinel.api.profiles import router as profiles_router
 from sentinel.api.timelapse import router as timelapse_router
+from sentinel.api.webhooks import router as webhooks_router
 from sentinel.api.zones import router as zones_router
 from sentinel.config import load_config
 from sentinel.middleware.error_handler import GlobalErrorHandler
+from sentinel.middleware.request_id import RequestIDMiddleware
+from sentinel.middleware.security_headers import SecurityHeadersMiddleware
 
 
 @asynccontextmanager
@@ -51,8 +54,20 @@ app = FastAPI(
     redoc_url=None,  # disable ReDoc in production
 )
 
+# Middleware execution order: last added = outermost (runs first on request)
+# 1. GlobalErrorHandler — outermost, catches all exceptions
+# 2. SecurityHeaders — adds defensive HTTP headers to every response
+# 3. RequestID — assigns unique ID to each request for tracing
+# 4. CORS — handles cross-origin requests
+
 # Global error handler — catches all unhandled exceptions, logs, and notifies
 app.add_middleware(GlobalErrorHandler)
+
+# Security headers — X-Content-Type-Options, X-Frame-Options, HSTS, etc.
+app.add_middleware(SecurityHeadersMiddleware)
+
+# Request ID tracking — UUID per request, X-Request-ID header
+app.add_middleware(RequestIDMiddleware)
 
 # CORS: only allow requests from the same origin (Nginx serves both API and SPA)
 # In development, also allow localhost:5173 (Vite dev server)
@@ -65,7 +80,8 @@ app.add_middleware(
     ],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
 )
 
 app.include_router(admin_router)
@@ -89,6 +105,7 @@ app.include_router(settings_router)
 app.include_router(stream_router)
 app.include_router(system_router)
 app.include_router(timelapse_router)
+app.include_router(webhooks_router)
 app.include_router(zones_router)
 
 

@@ -1,18 +1,24 @@
-"""Alert list, detail, and clip serving endpoints."""
+"""Alert list, detail, clip serving, and CSV export endpoints."""
 
 from __future__ import annotations
 
+import csv
+import io
 from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.models.alert import Alert, AlertClip
+from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.models.zone import Zone
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 
@@ -43,8 +49,7 @@ class AlertResponse(BaseModel):
     created_at: datetime
     thumbnail_path: str | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class AlertDetailResponse(AlertResponse):
@@ -86,6 +91,69 @@ async def list_alerts(
         response.append(resp)
 
     return response
+
+
+@router.get("/export")
+async def export_alerts(
+    format: str = Query("csv", pattern="^csv$"),
+    start: Optional[datetime] = Query(None),
+    end: Optional[datetime] = Query(None),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Export alerts as CSV with optional date range filtering."""
+    query = select(Alert).where(Alert.tenant_id == user.tenant_id)
+    if start is not None:
+        query = query.where(Alert.created_at >= start)
+    if end is not None:
+        query = query.where(Alert.created_at <= end)
+    query = query.order_by(Alert.created_at.desc())
+
+    result = await session.execute(query)
+    alerts = result.scalars().all()
+
+    # Build lookup maps for camera and zone names
+    camera_ids = {a.camera_id for a in alerts if a.camera_id is not None}
+    zone_ids = {a.zone_id for a in alerts if a.zone_id is not None}
+
+    camera_names: dict[int, str] = {}
+    if camera_ids:
+        cam_result = await session.execute(
+            select(Camera).where(Camera.id.in_(camera_ids))
+        )
+        camera_names = {c.id: c.name for c in cam_result.scalars().all()}
+
+    zone_names: dict[int, str] = {}
+    if zone_ids:
+        zone_result = await session.execute(
+            select(Zone).where(Zone.id.in_(zone_ids))
+        )
+        zone_names = {z.id: z.name for z in zone_result.scalars().all()}
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "timestamp", "camera_name", "alert_class", "confidence",
+        "severity", "zone_name", "status",
+    ])
+
+    for alert in alerts:
+        writer.writerow([
+            alert.created_at.isoformat() if alert.created_at else "",
+            camera_names.get(alert.camera_id, "") if alert.camera_id else "",
+            alert.alert_type,
+            f"{alert.confidence:.4f}",
+            alert.severity,
+            zone_names.get(alert.zone_id, "") if alert.zone_id else "",
+            alert.status,
+        ])
+
+    output.seek(0)
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=alerts_export.csv"},
+    )
 
 
 @router.get("/{alert_id}", response_model=AlertDetailResponse)
@@ -130,6 +198,12 @@ async def update_alert_status(
 
     alert.status = new_status
     alert.reviewed_by = user.id
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="alert.acknowledge", resource_type="alert",
+        resource_id=str(alert_id),
+        details={"new_status": new_status, "alert_type": alert.alert_type},
+    )
     await session.commit()
 
     # Save false positive data for retraining

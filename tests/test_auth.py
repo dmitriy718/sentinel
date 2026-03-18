@@ -85,3 +85,90 @@ async def test_protected_endpoint_with_valid_token(app):
         )
     assert resp.status_code == 200
     assert resp.json()["email"] == "test@test.com"
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_success(app):
+    """Refresh token returns new access + refresh token pair."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={
+            "email": "test@test.com",
+            "password": "password123",
+        })
+        refresh_tok = login.json()["refresh_token"]
+
+        resp = await client.post("/api/auth/refresh", json={
+            "refresh_token": refresh_tok,
+        })
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "access_token" in data
+    assert "refresh_token" in data
+    assert data["token_type"] == "bearer"
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_yields_valid_access_token(app):
+    """Access token from refresh can be used for protected endpoints."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={
+            "email": "test@test.com",
+            "password": "password123",
+        })
+        refresh_tok = login.json()["refresh_token"]
+
+        refreshed = await client.post("/api/auth/refresh", json={
+            "refresh_token": refresh_tok,
+        })
+        new_access = refreshed.json()["access_token"]
+
+        resp = await client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {new_access}"},
+        )
+    assert resp.status_code == 200
+    assert resp.json()["email"] == "test@test.com"
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_rejects_access_token(app):
+    """Using an access token in the refresh endpoint should fail."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={
+            "email": "test@test.com",
+            "password": "password123",
+        })
+        access_tok = login.json()["access_token"]
+
+        resp = await client.post("/api/auth/refresh", json={
+            "refresh_token": access_tok,
+        })
+    assert resp.status_code == 401
+    assert "not a refresh token" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_rejects_invalid_token(app):
+    """Invalid/garbage token should be rejected."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/api/auth/refresh", json={
+            "refresh_token": "garbage.token.value",
+        })
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_cannot_access_protected_endpoints(app):
+    """Refresh tokens must not work as access tokens for API calls."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={
+            "email": "test@test.com",
+            "password": "password123",
+        })
+        refresh_tok = login.json()["refresh_token"]
+
+        resp = await client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {refresh_tok}"},
+        )
+    assert resp.status_code == 401

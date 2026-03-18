@@ -1,17 +1,21 @@
-"""Admin-only API endpoints — fleet management, config push, user management."""
+"""Admin-only API endpoints — fleet management, config push, user management, audit."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.models.alert import Alert
+from sentinel.models.audit import AuditLog
 from sentinel.models.camera import Camera
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
+from sentinel.utils.audit import log_audit
 from sentinel.utils.security import hash_password
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -39,8 +43,7 @@ class TenantResponse(BaseModel):
     storage_quota_gb: int
     retention_days: int
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TenantSummary(BaseModel):
@@ -77,8 +80,7 @@ class UserResponse(BaseModel):
     tenant_id: int
     is_active: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Tenant Management ---
@@ -160,6 +162,13 @@ async def create_user(
         role=body.role,
     )
     session.add(new_user)
+    await session.flush()
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="user.create", resource_type="user",
+        resource_id=str(new_user.id),
+        details={"email": body.email, "role": body.role, "tenant_id": body.tenant_id},
+    )
     await session.commit()
     await session.refresh(new_user)
     return new_user
@@ -197,6 +206,12 @@ async def delete_user(
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
 
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="user.delete", resource_type="user",
+        resource_id=str(user_id),
+        details={"email": target.email, "role": target.role},
+    )
     await session.delete(target)
     await session.commit()
 
@@ -333,3 +348,66 @@ async def demo_status(user: User = Depends(get_current_user)):
 
     demo = get_demo()
     return {"running": demo.is_running}
+
+
+# --- Audit Log ---
+
+class AuditLogResponse(BaseModel):
+    id: int
+    tenant_id: int
+    user_id: int | None
+    action: str
+    resource_type: str
+    resource_id: str | None
+    details: dict | None
+    ip_address: str | None
+    timestamp: str
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+@router.get("/audit", response_model=list[AuditLogResponse])
+async def list_audit_logs(
+    action: str | None = Query(None, description="Filter by action (e.g. login.success)"),
+    user_id: int | None = Query(None, description="Filter by user ID"),
+    resource_type: str | None = Query(None, description="Filter by resource type"),
+    date_from: datetime | None = Query(None, description="Start date (ISO format)"),
+    date_to: datetime | None = Query(None, description="End date (ISO format)"),
+    limit: int = Query(100, le=500),
+    offset: int = Query(0),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """List audit log entries with optional filtering (admin only)."""
+    require_admin(user)
+
+    query = select(AuditLog)
+
+    if action is not None:
+        query = query.where(AuditLog.action == action)
+    if user_id is not None:
+        query = query.where(AuditLog.user_id == user_id)
+    if resource_type is not None:
+        query = query.where(AuditLog.resource_type == resource_type)
+    if date_from is not None:
+        query = query.where(AuditLog.timestamp >= date_from)
+    if date_to is not None:
+        query = query.where(AuditLog.timestamp <= date_to)
+
+    query = query.order_by(AuditLog.timestamp.desc()).limit(limit).offset(offset)
+    result = await session.execute(query)
+
+    return [
+        AuditLogResponse(
+            id=entry.id,
+            tenant_id=entry.tenant_id,
+            user_id=entry.user_id,
+            action=entry.action,
+            resource_type=entry.resource_type,
+            resource_id=entry.resource_id,
+            details=entry.details,
+            ip_address=entry.ip_address,
+            timestamp=entry.timestamp.isoformat() if entry.timestamp else "",
+        )
+        for entry in result.scalars().all()
+    ]

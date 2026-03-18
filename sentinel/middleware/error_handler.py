@@ -28,8 +28,10 @@ class GlobalErrorHandler(BaseHTTPMiddleware):
             return response
         except Exception as exc:
             # Build detailed error context
+            request_id = getattr(request.state, "request_id", None)
             error_context = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
+                "request_id": request_id,
                 "method": request.method,
                 "path": str(request.url.path),
                 "query": str(request.url.query) if request.url.query else None,
@@ -54,12 +56,15 @@ class GlobalErrorHandler(BaseHTTPMiddleware):
                 logger.warning(f"Failed to queue error notification: {notify_err}")
 
             # Return safe 500 response
+            response_content = {
+                "detail": "An internal error occurred. Our team has been notified.",
+                "error_id": error_context["timestamp"],
+            }
+            if request_id:
+                response_content["request_id"] = request_id
             return JSONResponse(
                 status_code=500,
-                content={
-                    "detail": "An internal error occurred. Our team has been notified.",
-                    "error_id": error_context["timestamp"],
-                },
+                content=response_content,
             )
 
 

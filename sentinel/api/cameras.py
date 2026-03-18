@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
+
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,16 +14,34 @@ from sentinel.api.deps import get_current_user, get_db_session, require_write_ac
 from sentinel.config import load_config
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/cameras", tags=["cameras"])
 
+# Camera name: alphanumeric, spaces, hyphens, underscores, periods only
+_CAMERA_NAME_RE = re.compile(r"^[a-zA-Z0-9 _\-\.]+$")
+
+# RTSP URI: strict format validation
+_RTSP_URI_RE = re.compile(
+    r"^rtsp://[a-zA-Z0-9._\-]+(:\d{1,5})?(/[a-zA-Z0-9._\-/%&?=]*)?$"
+)
+
+# USB device path: /dev/video followed by digits only
+_USB_PATH_RE = re.compile(r"^/dev/video\d+$")
+
+# CSI device path: device index (integer string) or /dev/video path
+_CSI_PATH_RE = re.compile(r"^(\d+|/dev/video\d+)$")
+
+# Resolution format: WIDTHxHEIGHT
+_RESOLUTION_RE = re.compile(r"^\d{1,5}x\d{1,5}$")
+
 
 class CameraCreate(BaseModel):
-    name: str
+    name: str = Field(..., min_length=1, max_length=128)
     source_type: str  # validated below
-    source_uri: str
+    source_uri: str = Field(..., min_length=1, max_length=500)
     resolution: str = "1920x1080"
-    fps: int = 30
+    fps: int = Field(default=30, ge=1, le=120)
 
     @classmethod
     def __get_validators__(cls):
@@ -31,14 +51,49 @@ class CameraCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_fields(self):
+        # Validate camera name: no injection-prone special characters
+        if not _CAMERA_NAME_RE.match(self.name):
+            raise ValueError(
+                "Camera name may only contain letters, numbers, spaces, "
+                "hyphens, underscores, and periods"
+            )
+
         if self.source_type not in ("usb", "csi", "rtsp"):
             raise ValueError("source_type must be usb, csi, or rtsp")
-        # Block SSRF via source_uri: only allow device paths and rtsp://
+
+        # Block SSRF via source_uri: strict format validation per source type
         uri = self.source_uri
-        if self.source_type == "usb" and not uri.startswith("/dev/video"):
-            raise ValueError("USB source_uri must start with /dev/video")
-        if self.source_type == "rtsp" and not uri.startswith("rtsp://"):
-            raise ValueError("RTSP source_uri must start with rtsp://")
+
+        if self.source_type == "usb":
+            if not _USB_PATH_RE.match(uri):
+                raise ValueError(
+                    "USB source_uri must be a valid device path (e.g. /dev/video0)"
+                )
+
+        if self.source_type == "csi":
+            if not _CSI_PATH_RE.match(uri):
+                raise ValueError(
+                    "CSI source_uri must be a device index or /dev/video path"
+                )
+
+        if self.source_type == "rtsp":
+            if not _RTSP_URI_RE.match(uri):
+                raise ValueError(
+                    "RTSP source_uri must be a valid rtsp:// URL "
+                    "(e.g. rtsp://192.168.1.100:554/stream)"
+                )
+            # Block internal network abuse via RTSP to localhost/metadata endpoints
+            lower_uri = uri.lower()
+            for blocked in ("localhost", "127.0.0.1", "0.0.0.0", "[::1]", "169.254."):
+                if blocked in lower_uri:
+                    raise ValueError(
+                        "RTSP source_uri must not point to localhost or link-local addresses"
+                    )
+
+        # Validate resolution format
+        if not _RESOLUTION_RE.match(self.resolution):
+            raise ValueError("resolution must be in WIDTHxHEIGHT format (e.g. 1920x1080)")
+
         return self
 
 
@@ -52,8 +107,7 @@ class CameraResponse(BaseModel):
     is_enabled: bool
     is_online: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 @router.post("", response_model=CameraResponse, status_code=status.HTTP_201_CREATED)
@@ -72,6 +126,13 @@ async def create_camera(
         fps=body.fps,
     )
     session.add(camera)
+    await session.flush()
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="camera.create", resource_type="camera",
+        resource_id=str(camera.id),
+        details={"name": body.name, "source_type": body.source_type},
+    )
     await session.commit()
     await session.refresh(camera)
     return camera
@@ -129,5 +190,11 @@ async def delete_camera(
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
 
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="camera.delete", resource_type="camera",
+        resource_id=str(camera_id),
+        details={"name": camera.name},
+    )
     await session.delete(camera)
     await session.commit()

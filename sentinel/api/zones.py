@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,11 +18,48 @@ from sentinel.models.zone import Zone
 
 router = APIRouter(prefix="/api/zones", tags=["zones"])
 
+# Zone name: alphanumeric, spaces, hyphens, underscores, periods only
+_ZONE_NAME_RE = re.compile(r"^[a-zA-Z0-9 _\-\.]+$")
+
+# Maximum number of polygon points (prevent abuse with huge polygons)
+_MAX_POLYGON_POINTS = 100
+
+
+def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
+    """Validate polygon geometry.
+
+    - entry_line zones need at least 2 points (a line)
+    - all other zone types need at least 3 points (a closed polygon)
+    - all points must be normalized 0-1
+    - maximum 100 points to prevent abuse
+    """
+    min_points = 2 if zone_type == "entry_line" else 3
+    if len(polygon) < min_points:
+        raise ValueError(
+            f"polygon must have at least {min_points} points for {zone_type} zones"
+        )
+    if len(polygon) > _MAX_POLYGON_POINTS:
+        raise ValueError(f"polygon must not exceed {_MAX_POLYGON_POINTS} points")
+
+    for i, point in enumerate(polygon):
+        if len(point) != 2:
+            raise ValueError(f"polygon point {i} must be [x, y]")
+        x, y = point
+        if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+            raise ValueError(f"polygon point {i} coordinates must be numbers")
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            raise ValueError("polygon coordinates must be normalized 0-1")
+
+    # Check for duplicate consecutive points (degenerate geometry)
+    for i in range(1, len(polygon)):
+        if polygon[i] == polygon[i - 1]:
+            raise ValueError(f"polygon has duplicate consecutive points at index {i}")
+
 
 class ZoneCreate(BaseModel):
     profile_id: int
     camera_id: int | None = None
-    name: str
+    name: str = Field(..., min_length=1, max_length=128)
     zone_type: str
     polygon: list[list[float]]
     config: dict | None = None
@@ -30,15 +69,17 @@ class ZoneCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_fields(self):
+        # Validate zone name
+        if not _ZONE_NAME_RE.match(self.name):
+            raise ValueError(
+                "Zone name may only contain letters, numbers, spaces, "
+                "hyphens, underscores, and periods"
+            )
+
         if self.zone_type not in VALID_ZONE_TYPES:
             raise ValueError(f"zone_type must be one of: {', '.join(sorted(VALID_ZONE_TYPES))}")
-        if len(self.polygon) < 2:
-            raise ValueError("polygon must have at least 2 points")
-        for point in self.polygon:
-            if len(point) != 2:
-                raise ValueError("each polygon point must be [x, y]")
-            if not (0 <= point[0] <= 1 and 0 <= point[1] <= 1):
-                raise ValueError("polygon coordinates must be normalized 0-1")
+
+        _validate_polygon(self.polygon, self.zone_type)
         return self
 
 
@@ -52,15 +93,43 @@ class ZoneResponse(BaseModel):
     config: dict | None
     is_enabled: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ZoneUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=128)
     polygon: list[list[float]] | None = None
     config: dict | None = None
     is_enabled: bool | None = None
+
+    from pydantic import model_validator as _update_validator
+
+    @_update_validator(mode="after")
+    def validate_update_fields(self):
+        if self.name is not None and not _ZONE_NAME_RE.match(self.name):
+            raise ValueError(
+                "Zone name may only contain letters, numbers, spaces, "
+                "hyphens, underscores, and periods"
+            )
+        if self.polygon is not None:
+            # Use entry_line minimum (2 points) since we don't know the zone_type here;
+            # the more restrictive check is on create. For updates, require at least 2 points.
+            if len(self.polygon) < 2:
+                raise ValueError("polygon must have at least 2 points")
+            if len(self.polygon) > _MAX_POLYGON_POINTS:
+                raise ValueError(f"polygon must not exceed {_MAX_POLYGON_POINTS} points")
+            for i, point in enumerate(self.polygon):
+                if len(point) != 2:
+                    raise ValueError(f"polygon point {i} must be [x, y]")
+                x, y = point
+                if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+                    raise ValueError(f"polygon point {i} coordinates must be numbers")
+                if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                    raise ValueError("polygon coordinates must be normalized 0-1")
+            for i in range(1, len(self.polygon)):
+                if self.polygon[i] == self.polygon[i - 1]:
+                    raise ValueError(f"polygon has duplicate consecutive points at index {i}")
+        return self
 
 
 @router.post("", response_model=ZoneResponse, status_code=status.HTTP_201_CREATED)

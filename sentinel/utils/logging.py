@@ -21,7 +21,7 @@ class JSONFormatter(logging.Formatter):
         }
 
         # Include extra fields if provided
-        for key in ("component", "camera_id", "tenant_id", "alert_id", "track_id"):
+        for key in ("component", "camera_id", "tenant_id", "alert_id", "track_id", "request_id"):
             value = getattr(record, key, None)
             if value is not None:
                 log_data[key] = value

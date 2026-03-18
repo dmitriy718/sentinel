@@ -121,6 +121,25 @@ async def dispatch_notifications(
                     html_body=html_message,
                 )
 
+        # Deliver to webhooks
+        try:
+            from sentinel.api.webhooks import deliver_webhook
+
+            await deliver_webhook(
+                session=session,
+                tenant_id=alert_data["tenant_id"],
+                event="alert.created",
+                data={
+                    "alert_type": alert_data["alert_type"],
+                    "severity": severity,
+                    "camera_id": alert_data["camera_id"],
+                    "confidence": alert_data["confidence"],
+                    "zone_id": alert_data.get("zone_id"),
+                },
+            )
+        except Exception as exc:
+            logger.error(f"Webhook delivery failed: {exc}", exc_info=True)
+
 
 async def _process_alert(
     engine: AsyncEngine, alert_data: dict, dispatcher: NotificationDispatcher
