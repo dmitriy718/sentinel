@@ -19,6 +19,8 @@ from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/cameras", tags=["cameras"])
 
+logger = __import__("logging").getLogger(__name__)
+
 # Camera name: alphanumeric, spaces, hyphens, underscores, periods only
 _CAMERA_NAME_RE = re.compile(r"^[a-zA-Z0-9 _\-\.]+$")
 
@@ -109,6 +111,57 @@ class CameraResponse(BaseModel):
     is_online: bool
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class DetectedDevice(BaseModel):
+    path: str
+    name: str
+    in_use: bool = False
+
+
+@router.get("/detect", response_model=list[DetectedDevice])
+async def detect_devices(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Scan the system for available video devices (/dev/video*)."""
+    import glob
+    import subprocess
+
+    devices: list[DetectedDevice] = []
+    video_paths = sorted(glob.glob("/dev/video*"))
+
+    # Find which devices are already configured
+    result = await session.execute(
+        select(Camera.source_uri).where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    configured_uris = {row[0] for row in result.all()}
+
+    for path in video_paths:
+        # Try to get a friendly name via v4l2
+        name = path
+        try:
+            out = subprocess.run(
+                ["v4l2-ctl", "--device", path, "--info"],
+                capture_output=True, text=True, timeout=3,
+            )
+            for line in out.stdout.splitlines():
+                if "Card type" in line:
+                    name = line.split(":", 1)[1].strip()
+                    break
+        except Exception:
+            pass
+
+        devices.append(DetectedDevice(
+            path=path,
+            name=name,
+            in_use=path in configured_uris,
+        ))
+
+    return devices
 
 
 @router.post("", response_model=CameraResponse, status_code=status.HTTP_201_CREATED)

@@ -192,11 +192,18 @@ export const auth = {
   me: () => api.get('/auth/me'),
 };
 
+export interface DetectedDevice {
+  path: string;
+  name: string;
+  in_use: boolean;
+}
+
 export const cameras = {
   list: () => api.get<Camera[]>('/cameras'),
   create: (data: { name: string; source_type: string; source_uri: string }) =>
     api.post<Camera>('/cameras', data),
   delete: (cameraId: number) => api.delete(`/cameras/${cameraId}`),
+  detect: () => api.get<DetectedDevice[]>('/cameras/detect'),
 };
 
 export const alerts = {

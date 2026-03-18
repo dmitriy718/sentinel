@@ -12,7 +12,7 @@ import { Badge, StatusDot } from '@/components/ui/Badge';
 import {
   cameras as camerasApi, settings, type Camera as CameraType,
   type NotificationPrefs, type SystemConfig, type AccountInfo,
-  type NotificationTypePrefs,
+  type NotificationTypePrefs, type DetectedDevice,
 } from '@/lib/api';
 
 type SettingsTab = 'cameras' | 'notifications' | 'preferences' | 'system' | 'password' | 'account';
@@ -81,37 +81,117 @@ function CamerasTab() {
   const [showAddCamera, setShowAddCamera] = useState(false);
   const [newCamera, setNewCamera] = useState({ name: '', source_type: 'usb', source_uri: '' });
   const [setupPromptCameraId, setSetupPromptCameraId] = useState<number | null>(null);
+  const [addError, setAddError] = useState<string | null>(null);
+  const [addLoading, setAddLoading] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [detectedDevices, setDetectedDevices] = useState<DetectedDevice[]>([]);
+  const [detectLoading, setDetectLoading] = useState(false);
+  const [detectError, setDetectError] = useState<string | null>(null);
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
 
   const fetchCameras = () => {
-    camerasApi.list().then(({ data }) => setCameraList(data));
+    setListLoading(true);
+    setListError(null);
+    camerasApi.list().then(({ data }) => {
+      setCameraList(data);
+      setListLoading(false);
+    }).catch((err) => {
+      const msg = err.response?.data?.detail || err.message || 'Failed to load cameras';
+      setListError(msg);
+      setListLoading(false);
+    });
+  };
+
+  const fetchDevices = () => {
+    setDetectLoading(true);
+    setDetectError(null);
+    camerasApi.detect().then(({ data }) => {
+      setDetectedDevices(data);
+      setDetectLoading(false);
+    }).catch((err) => {
+      const msg = err.response?.data?.detail || err.message || 'Failed to detect devices';
+      setDetectError(msg);
+      setDetectLoading(false);
+    });
   };
 
   useEffect(() => { fetchCameras(); }, []);
 
+  // Load detected devices when add form opens
+  useEffect(() => {
+    if (showAddCamera) {
+      fetchDevices();
+    }
+  }, [showAddCamera]);
+
   const handleDeleteCamera = async (camId: number, camName: string) => {
     if (!confirm(`Delete camera "${camName}"? This will also delete all its profiles, zones, and associated data. This cannot be undone.`)) return;
-    await camerasApi.delete(camId);
-    fetchCameras();
+    setDeleteError(null);
+    try {
+      await camerasApi.delete(camId);
+      fetchCameras();
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      setDeleteError(e.response?.data?.detail || e.message || 'Failed to delete camera');
+    }
   };
 
   const handleAddCamera = async (e: FormEvent) => {
     e.preventDefault();
-    const { data: created } = await camerasApi.create(newCamera);
-    setNewCamera({ name: '', source_type: 'usb', source_uri: '' });
-    setShowAddCamera(false);
-    fetchCameras();
-    setSetupPromptCameraId(created.id);
+    setAddError(null);
+    setAddLoading(true);
+    try {
+      const { data: created } = await camerasApi.create(newCamera);
+      setNewCamera({ name: '', source_type: 'usb', source_uri: '' });
+      setShowAddCamera(false);
+      fetchCameras();
+      setSetupPromptCameraId(created.id);
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string | { msg: string }[] } }; message?: string };
+      let msg = 'Failed to add camera';
+      if (e.response?.data?.detail) {
+        if (typeof e.response.data.detail === 'string') {
+          msg = e.response.data.detail;
+        } else if (Array.isArray(e.response.data.detail)) {
+          msg = e.response.data.detail.map((d) => d.msg).join('. ');
+        }
+      } else if (e.message) {
+        msg = e.message;
+      }
+      setAddError(msg);
+    } finally {
+      setAddLoading(false);
+    }
+  };
+
+  const selectDevice = (device: DetectedDevice) => {
+    setNewCamera({
+      ...newCamera,
+      source_uri: device.path,
+      source_type: 'usb',
+      name: newCamera.name || device.name.replace(/[^a-zA-Z0-9 _\-\.]/g, '').trim() || `Camera ${device.path.replace('/dev/video', '')}`,
+    });
   };
 
   return (
     <div className="space-y-4">
+      {/* Global errors */}
+      {deleteError && (
+        <div className="rounded-lg px-4 py-3 text-sm text-red-400 animate-slide-in-up flex items-center justify-between"
+             style={{ background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.15)' }}>
+          <span>{deleteError}</span>
+          <button onClick={() => setDeleteError(null)} className="text-red-400 hover:text-red-300 ml-2"><X className="w-4 h-4" /></button>
+        </div>
+      )}
+
       <Card variant="glass">
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle className="flex items-center gap-2">
             <Camera className="w-4 h-4 text-horizon-500" /> Camera Management
           </CardTitle>
           <button
-            onClick={() => setShowAddCamera(!showAddCamera)}
+            onClick={() => { setShowAddCamera(!showAddCamera); setAddError(null); }}
             className="btn-primary text-xs flex items-center gap-1.5 py-2"
           >
             <Plus className="w-3.5 h-3.5" /> Add Camera
@@ -119,40 +199,127 @@ function CamerasTab() {
         </CardHeader>
         <CardContent className="space-y-3">
           {showAddCamera && (
-            <form onSubmit={handleAddCamera} className="rounded-lg p-4 space-y-3 animate-slide-in-up"
-                  style={{ background: 'rgba(12, 17, 29, 0.5)', border: '1px solid rgba(42, 53, 72, 0.5)' }}>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div>
-                  <label className="section-label mb-1.5 block">Name</label>
-                  <input type="text" value={newCamera.name}
-                    onChange={(e) => setNewCamera({ ...newCamera, name: e.target.value })}
-                    placeholder="Front Door" className="input-field" required />
+            <div className="rounded-lg p-4 space-y-4 animate-slide-in-up"
+                 style={{ background: 'rgba(12, 17, 29, 0.5)', border: '1px solid rgba(42, 53, 72, 0.5)' }}>
+
+              {/* Detected Devices Section */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="section-label flex items-center gap-1.5">
+                    <HardDrive className="w-3.5 h-3.5" /> Detected Devices
+                  </label>
+                  <button onClick={fetchDevices} disabled={detectLoading}
+                    className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 transition-colors">
+                    <Loader2 className={cn('w-3 h-3', detectLoading ? 'animate-spin' : 'hidden')} />
+                    {detectLoading ? 'Scanning...' : 'Rescan'}
+                  </button>
                 </div>
-                <div>
-                  <label className="section-label mb-1.5 block">Type</label>
-                  <select value={newCamera.source_type}
-                    onChange={(e) => setNewCamera({ ...newCamera, source_type: e.target.value })}
-                    className="input-field">
-                    <option value="usb">USB</option>
-                    <option value="csi">CSI</option>
-                    <option value="rtsp">RTSP</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="section-label mb-1.5 block">Source URI</label>
-                  <input type="text" value={newCamera.source_uri}
-                    onChange={(e) => setNewCamera({ ...newCamera, source_uri: e.target.value })}
-                    placeholder="/dev/video0" className="input-field" required />
-                </div>
+                {detectError && (
+                  <p className="text-xs text-amber-400 mb-2">Could not scan devices: {detectError}</p>
+                )}
+                {!detectLoading && detectedDevices.length === 0 && !detectError && (
+                  <p className="text-xs text-slate-500 mb-2">No video devices found on this system</p>
+                )}
+                {detectedDevices.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
+                    {detectedDevices.map((device) => (
+                      <button
+                        key={device.path}
+                        type="button"
+                        disabled={device.in_use}
+                        onClick={() => selectDevice(device)}
+                        className={cn(
+                          'rounded-lg p-3 text-left transition-all duration-200',
+                          device.in_use
+                            ? 'opacity-50 cursor-not-allowed'
+                            : newCamera.source_uri === device.path
+                              ? 'ring-1 ring-horizon-500/50'
+                              : 'hover:border-slate-500/50 cursor-pointer'
+                        )}
+                        style={{
+                          background: newCamera.source_uri === device.path
+                            ? 'rgba(245, 158, 11, 0.06)'
+                            : 'rgba(12, 17, 29, 0.4)',
+                          border: `1px solid ${newCamera.source_uri === device.path ? 'rgba(245, 158, 11, 0.2)' : 'rgba(42, 53, 72, 0.4)'}`,
+                        }}
+                      >
+                        <div className="flex items-center gap-2">
+                          <Camera className={cn('w-4 h-4', device.in_use ? 'text-slate-600' : 'text-blue-400')} />
+                          <span className="text-sm font-medium text-slate-200 truncate">{device.name}</span>
+                        </div>
+                        <div className="flex items-center gap-2 mt-1">
+                          <code className="text-xs text-slate-400 font-mono">{device.path}</code>
+                          {device.in_use && <span className="text-xs text-slate-500">(already added)</span>}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-              <div className="flex gap-2 justify-end">
-                <button type="button" onClick={() => setShowAddCamera(false)} className="btn-ghost text-xs">Cancel</button>
-                <button type="submit" className="btn-primary text-xs py-2">Save Camera</button>
-              </div>
-            </form>
+
+              {/* Manual entry form */}
+              <form onSubmit={handleAddCamera} className="space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="section-label mb-1.5 block">Name</label>
+                    <input type="text" value={newCamera.name}
+                      onChange={(e) => setNewCamera({ ...newCamera, name: e.target.value })}
+                      placeholder="Front Door" className="input-field" required />
+                  </div>
+                  <div>
+                    <label className="section-label mb-1.5 block">Type</label>
+                    <select value={newCamera.source_type}
+                      onChange={(e) => setNewCamera({ ...newCamera, source_type: e.target.value })}
+                      className="input-field">
+                      <option value="usb">USB</option>
+                      <option value="csi">CSI</option>
+                      <option value="rtsp">RTSP</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="section-label mb-1.5 block">Source URI</label>
+                    <input type="text" value={newCamera.source_uri}
+                      onChange={(e) => setNewCamera({ ...newCamera, source_uri: e.target.value })}
+                      placeholder={newCamera.source_type === 'rtsp' ? 'rtsp://192.168.1.100:554/stream' : '/dev/video0'}
+                      className="input-field" required />
+                    {newCamera.source_type === 'rtsp' && (
+                      <p className="text-xs text-slate-500 mt-1">Format: rtsp://IP:PORT/path</p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Error display */}
+                {addError && (
+                  <div className="rounded-lg px-4 py-3 text-sm text-red-400 animate-slide-in-up"
+                       style={{ background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.15)' }}>
+                    {addError}
+                  </div>
+                )}
+
+                <div className="flex gap-2 justify-end">
+                  <button type="button" onClick={() => { setShowAddCamera(false); setAddError(null); }} className="btn-ghost text-xs">Cancel</button>
+                  <button type="submit" disabled={addLoading} className="btn-primary text-xs py-2 flex items-center gap-1.5">
+                    {addLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {addLoading ? 'Adding...' : 'Save Camera'}
+                  </button>
+                </div>
+              </form>
+            </div>
           )}
 
-          {cameraList.length === 0 ? (
+          {/* Camera list */}
+          {listLoading ? (
+            <div className="text-center py-10">
+              <Loader2 className="w-8 h-8 text-slate-600 mx-auto mb-3 animate-spin" />
+              <p className="text-slate-500 text-sm">Loading cameras...</p>
+            </div>
+          ) : listError ? (
+            <div className="text-center py-10">
+              <Camera className="w-10 h-10 text-red-500/50 mx-auto mb-3" />
+              <p className="text-red-400 font-medium text-sm">{listError}</p>
+              <button onClick={fetchCameras} className="btn-ghost text-xs mt-3">Retry</button>
+            </div>
+          ) : cameraList.length === 0 ? (
             <div className="text-center py-10">
               <Camera className="w-10 h-10 text-slate-700 mx-auto mb-3" />
               <p className="text-slate-400 font-medium">No cameras configured</p>
