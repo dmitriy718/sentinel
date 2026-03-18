@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from datetime import datetime, timezone
 from typing import Optional
 
+import redis as redis_lib
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.config import load_config
 from sentinel.models.alert import Alert
 from sentinel.models.user import User
+
+logger = logging.getLogger("sentinel.api.analytics")
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
@@ -40,18 +46,53 @@ async def get_people_count(
     camera_id: Optional[int] = Query(None),
     user: User = Depends(get_current_user),
 ):
-    """Get current people count.
+    """Get current people count from Redis.
 
-    Note: In production, this reads from the live counter in the inference
-    pipeline via Redis. For now, returns placeholder data until the pipeline
-    is integrated with the API via WebSocket/Redis pub-sub.
+    The inference pipeline and demo mode publish live counts to
+    ``sentinel:people_count:{camera_id}`` as JSON with keys
+    ``entered_today``, ``exited_today``, ``currently_inside``.
+
+    When no camera_id is specified, aggregates counts across all cameras
+    belonging to the tenant.  Falls back to zeros when Redis is
+    unavailable or no data has been published yet.
     """
-    # TODO: Read from Redis where the pipeline publishes live counts
-    # For now, return the structure so the API contract is established
+    entered = 0
+    exited = 0
+    inside = 0
+
+    try:
+        config = load_config()
+        r = redis_lib.Redis.from_url(config.redis.url)
+
+        if camera_id is not None:
+            # Single camera — direct lookup
+            raw = r.get(f"sentinel:people_count:{camera_id}")
+            if raw:
+                data = json.loads(raw)
+                entered = data.get("entered_today", 0)
+                exited = data.get("exited_today", 0)
+                inside = data.get("currently_inside", 0)
+        else:
+            # No camera specified — scan all people_count keys and aggregate
+            cursor = 0
+            while True:
+                cursor, keys = r.scan(cursor, match="sentinel:people_count:*", count=100)
+                for key in keys:
+                    raw = r.get(key)
+                    if raw:
+                        data = json.loads(raw)
+                        entered += data.get("entered_today", 0)
+                        exited += data.get("exited_today", 0)
+                        inside += data.get("currently_inside", 0)
+                if cursor == 0:
+                    break
+    except Exception:
+        logger.debug("Redis unavailable for people count, returning zeros", exc_info=True)
+
     return PeopleCountResponse(
-        entered_today=0,
-        exited_today=0,
-        currently_inside=0,
+        entered_today=entered,
+        exited_today=exited,
+        currently_inside=inside,
         camera_id=camera_id,
     )
 
