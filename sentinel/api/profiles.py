@@ -206,7 +206,10 @@ async def activate_profile(
     require_write_access(user)
     profile = await _get_profile_for_tenant(profile_id, user.tenant_id, session)
 
-    # Deactivate currently active profile(s) for this camera
+    # Deactivate currently active profile(s) for this camera.
+    # Flush deactivation BEFORE activating the new profile to avoid
+    # SQLite partial-unique-index violation from non-deterministic
+    # ORM flush ordering (the index checks per-statement, not per-txn).
     active_result = await session.execute(
         select(CameraProfile).where(
             CameraProfile.camera_id == profile.camera_id,
@@ -215,6 +218,7 @@ async def activate_profile(
     )
     for active in active_result.scalars().all():
         active.is_active = False
+    await session.flush()
 
     profile.is_active = True
 
