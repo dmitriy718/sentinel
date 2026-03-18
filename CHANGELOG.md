@@ -19,6 +19,7 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 - **marketing-vps-deploy.md** — Documented production layout on 203.0.113.193 (2026-03-18).
 - **Nova dashboard** — `dashboard.novabyhorizon.com` proxy + `nova.horizonsvc.com` HTTP redirect (DNS-dependent HTTPS); configs under `deploy/vps-marketing/`.
 - **Marketing site (`web/`)** — Service area copy: Central Florida → Greenville / Spartanburg / Upstate SC; Terms governing law and venue → South Carolina / Greenville County; placeholder phone area code 864.
+- **Marketing contact** — Enterprise-style inquiry form (organization, inquiry type, consent, TLS note) and contact page layout aligned with security vendor positioning.
 - **Marketing site** — Full dashboard feature coverage: demand-weighted feature cloud, expanded bento + Platform module catalog, Solutions/Compare/Dashboard preview aligned with product (alerts, search, heat maps, ALPR, incidents, digest, etc.).
 
 ---

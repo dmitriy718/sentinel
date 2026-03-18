@@ -1,61 +1,93 @@
 import { Badge } from '@/components/ui/Badge';
-import { Card } from '@/components/ui/Card';
 import { ContactForm } from '@/components/forms/ContactForm';
 import { COMPANY } from '@/lib/utils';
-import { Mail, Phone, MapPin, Clock } from 'lucide-react';
+import { Mail, Phone, MapPin, Clock, Building2, Shield } from 'lucide-react';
 
 const contactInfo = [
-  { icon: Mail, label: 'Email', value: COMPANY.email, href: `mailto:${COMPANY.email}` },
+  { icon: Mail, label: 'Business email', value: COMPANY.email, href: `mailto:${COMPANY.email}` },
   { icon: Phone, label: 'Phone', value: COMPANY.phone, href: `tel:${COMPANY.phone.replace(/[^\d+]/g, '')}` },
-  { icon: MapPin, label: 'Service Area', value: COMPANY.address, href: undefined },
-  { icon: Clock, label: 'Response Time', value: 'Within 1 business day', href: undefined },
+  { icon: MapPin, label: 'Service area', value: COMPANY.address, href: undefined },
+  { icon: Clock, label: 'Response SLA', value: 'Business inquiries: within 1 business day', href: undefined },
 ];
 
 export function Contact() {
   return (
-    <section className="pt-32 pb-20 bg-surface">
+    <section className="pt-28 pb-24 bg-slate-50 min-h-screen">
       <div className="max-w-7xl mx-auto px-5">
-        <div className="grid lg:grid-cols-2 gap-16">
-          {/* Left */}
-          <div>
-            <Badge variant="blue" dot className="mb-4">Contact</Badge>
-            <h1 className="font-display text-hero text-content mb-6">
-              Let's talk about your security.
-            </h1>
-            <p className="text-lg text-content-body leading-relaxed mb-10">
-              Whether you have questions about Sentinel, want to discuss a custom deployment,
-              or just want to learn more about edge AI surveillance — we're here. No chatbots,
-              no phone trees. Real people who built the product.
-            </p>
+        <div className="mb-12 max-w-2xl">
+          <Badge variant="blue" dot className="mb-4">
+            Contact
+          </Badge>
+          <h1 className="font-display text-4xl sm:text-5xl font-semibold text-slate-900 tracking-tight mb-4">
+            Business inquiries
+          </h1>
+          <p className="text-lg text-slate-600 leading-relaxed">
+            Horizon Services works directly with operators, integrators, and IT teams deploying Sentinel.
+            Use the secure form to reach our team — no third-party lead brokers, no outsourced call centers.
+          </p>
+        </div>
 
-            <div className="space-y-4">
-              {contactInfo.map(({ icon: Icon, label, value, href }) => (
-                <div key={label} className="flex items-center gap-4">
-                  <div className="w-10 h-10 rounded-xl bg-accent-blue-pale flex items-center justify-center flex-shrink-0">
-                    <Icon size={18} className="text-accent-blue" />
-                  </div>
-                  <div>
-                    <p className="text-xs text-content-muted font-heading uppercase tracking-wide">{label}</p>
-                    {href ? (
-                      <a href={href} className="text-sm font-medium text-content hover:text-accent-blue transition-colors no-underline">
-                        {value}
-                      </a>
-                    ) : (
-                      <p className="text-sm font-medium text-content">{value}</p>
-                    )}
-                  </div>
-                </div>
-              ))}
+        <div className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-start">
+          {/* Sidebar — corporate trust column */}
+          <aside className="lg:col-span-4 space-y-8">
+            <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+              <div className="flex items-center gap-2 text-slate-900 font-heading font-semibold text-sm mb-5">
+                <Building2 size={18} className="text-slate-500" />
+                Horizon Services
+              </div>
+              <ul className="space-y-5">
+                {contactInfo.map(({ icon: Icon, label, value, href }) => (
+                  <li key={label} className="flex gap-4">
+                    <div className="w-9 h-9 rounded-lg bg-slate-100 flex items-center justify-center flex-shrink-0">
+                      <Icon size={16} className="text-slate-600" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-[10px] font-heading font-semibold uppercase tracking-wider text-slate-500 mb-0.5">
+                        {label}
+                      </p>
+                      {href ? (
+                        <a
+                          href={href}
+                          className="text-sm font-medium text-slate-900 hover:text-accent-blue transition-colors no-underline break-all"
+                        >
+                          {value}
+                        </a>
+                      ) : (
+                        <p className="text-sm font-medium text-slate-800 leading-snug">{value}</p>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
             </div>
-          </div>
 
-          {/* Right: form */}
-          <div className="lg:sticky lg:top-28">
-            <Card padding="lg" className="shadow-elevated">
-              <h3 className="font-heading text-lg font-semibold text-content mb-1">Send Us a Message</h3>
-              <p className="text-sm text-content-muted mb-6">We'll get back to you within one business day.</p>
-              <ContactForm />
-            </Card>
+            <div className="rounded-xl border border-slate-200 bg-slate-900 text-slate-300 p-6">
+              <div className="flex items-center gap-2 text-white font-heading text-sm font-semibold mb-3">
+                <Shield size={18} className="text-amber-400" />
+                Security &amp; privacy
+              </div>
+              <p className="text-xs leading-relaxed text-slate-400">
+                Sentinel processes video on your premises. Questions about compliance, data handling, or
+                deployment architecture are handled by engineers familiar with your stack — not a script.
+              </p>
+            </div>
+          </aside>
+
+          {/* Main form panel */}
+          <div className="lg:col-span-8">
+            <div className="rounded-2xl border border-slate-200 bg-white shadow-[0_4px_24px_-4px_rgba(15,23,42,0.08)] overflow-hidden">
+              <div className="bg-slate-900 px-6 sm:px-8 py-5 sm:py-6">
+                <h2 className="font-heading text-lg sm:text-xl font-semibold text-white tracking-tight">
+                  Secure inquiry form
+                </h2>
+                <p className="text-sm text-slate-400 mt-1.5 leading-relaxed max-w-2xl">
+                  Complete all required fields. We use this information to route your request to the right specialist.
+                </p>
+              </div>
+              <div className="px-6 sm:px-8 py-8 sm:py-10">
+                <ContactForm />
+              </div>
+            </div>
           </div>
         </div>
       </div>
