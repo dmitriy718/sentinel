@@ -1,3 +1,4 @@
+import { SEO } from '@/components/SEO';
 import { Badge } from '@/components/ui/Badge';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Card } from '@/components/ui/Card';
@@ -43,6 +44,7 @@ const advantages = [
 export function Compare() {
   return (
     <>
+      <SEO title="Compare Sentinel AI vs Cloud Surveillance" description="See how Sentinel AI compares to Verkada, Rhombus, Spot AI, and Eagle Eye. 100% local processing, no cloud fees, lower total cost." path="/compare" />
       <section className="pt-32 pb-20 bg-surface">
         <div className="max-w-7xl mx-auto px-5">
           <div className="max-w-3xl mb-16">

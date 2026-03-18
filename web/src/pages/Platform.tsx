@@ -1,3 +1,4 @@
+import { SEO } from '@/components/SEO';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
@@ -89,6 +90,7 @@ const techSpecs = [
 export function Platform() {
   return (
     <>
+      <SEO title="Platform" description="Complete edge AI surveillance platform. Real-time alerts, people counting, parking management, smart search, and dashboard — all on NVIDIA Jetson." path="/platform" />
       <section className="pt-32 pb-20 bg-surface">
         <div className="max-w-7xl mx-auto px-5">
           <div className="max-w-3xl">

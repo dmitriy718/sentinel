@@ -1,3 +1,4 @@
+import { SEO } from '@/components/SEO';
 import { Badge } from '@/components/ui/Badge';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Card } from '@/components/ui/Card';
@@ -30,6 +31,7 @@ const values = [
 export function About() {
   return (
     <>
+      <SEO title="About Horizon Services" description="Horizon Services builds privacy-first edge AI surveillance for businesses. Based in the Greenville/Spartanburg, SC area." path="/about" />
       {/* Hero */}
       <section className="pt-32 pb-20 bg-surface">
         <div className="max-w-7xl mx-auto px-5">

@@ -269,3 +269,17 @@
   margin-left: auto;
   margin-right: auto;
 }
+
+/* Safe area for mobile sticky CTA (notch devices) */
+.safe-bottom {
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+
+/* Exit-intent fade-in */
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.animate-fade-in {
+  animation: fadeIn 0.2s ease-out;
+}

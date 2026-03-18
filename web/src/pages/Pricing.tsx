@@ -1,3 +1,4 @@
+import { SEO } from '@/components/SEO';
 import { useState } from 'react';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Card } from '@/components/ui/Card';
@@ -51,6 +52,7 @@ export function Pricing() {
 
   return (
     <>
+      <SEO title="Pricing" description="Transparent pricing for Sentinel AI edge surveillance. Three tiers starting at $149/month. Free 7-day trial, no credit card required." path="/pricing" />
       {/* Hero */}
       <section className="pt-32 pb-8 bg-surface">
         <div className="max-w-7xl mx-auto px-5 text-center">

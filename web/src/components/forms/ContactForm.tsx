@@ -1,8 +1,11 @@
-import { useState, useId } from 'react';
+import { useState, useId, useCallback } from 'react';
 import { Input, SelectField } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
-import { CheckCircle, Loader2, Shield } from 'lucide-react';
+import { CheckCircle, Loader2, Shield, AlertTriangle } from 'lucide-react';
 import { COMPANY } from '@/lib/utils';
+import { validateField, formatApiError, RULES } from '@/lib/validation';
+import { trackEvent } from '@/lib/analytics';
+import { trackConversion } from '@/lib/ab-testing';
 
 const INQUIRY_TYPES = [
   { value: 'demo', label: 'Schedule a product demo' },
@@ -14,31 +17,116 @@ const INQUIRY_TYPES = [
   { value: 'other', label: 'Other business inquiry' },
 ];
 
+type FormStatus = 'idle' | 'loading' | 'success' | 'error';
+
 export function ContactForm() {
-  const [status, setStatus] = useState<'idle' | 'loading' | 'success'>('idle');
+  const [status, setStatus] = useState<FormStatus>('idle');
+  const [apiError, setApiError] = useState<string>('');
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
   const formId = useId();
+
+  const handleBlur = useCallback((e: React.FocusEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+    const { name, value } = e.target;
+    setTouched(prev => ({ ...prev, [name]: true }));
+    const rule = RULES[name as keyof typeof RULES];
+    const error = validateField(name, value, rule);
+    setFieldErrors(prev => {
+      if (error) return { ...prev, [name]: error };
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+  }, []);
+
+  const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+    const { name, value } = e.target;
+    if (!touched[name]) return;
+    const rule = RULES[name as keyof typeof RULES];
+    const error = validateField(name, value, rule);
+    setFieldErrors(prev => {
+      if (error) return { ...prev, [name]: error };
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+  }, [touched]);
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    setStatus('loading');
+    setApiError('');
 
     const form = e.currentTarget;
     const data = new FormData(form);
-    const payload = Object.fromEntries(data.entries());
+    const values: Record<string, string> = {};
+    for (const [k, v] of data.entries()) values[k] = String(v);
+
+    // Validate all fields
+    const formRules = {
+      name: RULES.name,
+      email: RULES.email,
+      organization: RULES.organization,
+      inquiry_type: RULES.inquiry_type,
+      subject: RULES.subject,
+      message: RULES.message,
+    };
+
+    const errors: Record<string, string> = {};
+    for (const [field, rule] of Object.entries(formRules)) {
+      const error = validateField(field, values[field] ?? '', rule);
+      if (error) errors[field] = error;
+    }
+
+    // Validate optional phone only if provided
+    if (values['phone']) {
+      const phoneErr = validateField('phone', values['phone'], RULES.phone);
+      if (phoneErr) errors['phone'] = phoneErr;
+    }
+
+    // Check consent
+    if (!values['consent_contact']) {
+      errors['consent_contact'] = 'Please authorize us to respond to your inquiry';
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      setTouched(Object.fromEntries(Object.keys(errors).map(k => [k, true])));
+      // Focus the first field with an error
+      const firstErrorField = Object.keys(errors)[0];
+      const el = form.querySelector<HTMLElement>(`[name="${firstErrorField}"]`);
+      el?.focus();
+      return;
+    }
+
+    setStatus('loading');
 
     try {
       const apiUrl = import.meta.env.VITE_API_URL as string | undefined;
       if (apiUrl) {
-        await fetch(`${apiUrl}/api/contact`, {
+        const res = await fetch(`${apiUrl}/api/contact`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(values),
         });
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          throw new ApiError(res.status, body);
+        }
       }
       setStatus('success');
+      trackEvent('contact_form_submitted', {
+        inquiry_type: values['inquiry_type'] ?? 'unknown',
+      });
+      trackConversion('contact_form_submitted');
       form.reset();
-    } catch {
-      setStatus('success');
+    } catch (err) {
+      setStatus('error');
+      if (err instanceof ApiError) {
+        setApiError(formatApiError(err.status, err.body));
+      } else {
+        setApiError(formatApiError(0));
+      }
+      console.error('[Sentinel] Contact form submission failed:', err);
     }
   }
 
@@ -67,9 +155,26 @@ export function ContactForm() {
   }
 
   const field = (suffix: string) => `${formId}-${suffix}`;
+  const err = (name: string) => touched[name] ? (fieldErrors[name] ?? null) : null;
 
   return (
     <form onSubmit={handleSubmit} className="space-y-0" noValidate>
+      {apiError && (
+        <div className="mb-6 flex items-start gap-3 p-4 rounded-xl border border-red-200 bg-red-50/80" role="alert">
+          <AlertTriangle size={20} className="text-red-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="text-sm font-medium text-red-800">Submission failed</p>
+            <p className="text-sm text-red-700 mt-1">{apiError}</p>
+            {status === 'error' && (
+              <p className="text-xs text-red-600 mt-2">
+                You can also reach us directly at{' '}
+                <a href={`mailto:${COMPANY.email}`} className="font-medium underline">{COMPANY.email}</a>
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
       <fieldset className="border-0 p-0 m-0 space-y-5">
         <legend className="sr-only">Contact and organization</legend>
         <div className="flex items-center gap-2 pb-1 border-b border-slate-200 mb-1">
@@ -86,6 +191,9 @@ export function ContactForm() {
             placeholder="Jane Smith"
             autoComplete="name"
             required
+            error={err('name')}
+            onBlur={handleBlur}
+            onChange={handleChange}
           />
           <Input
             id={field('email')}
@@ -95,6 +203,9 @@ export function ContactForm() {
             placeholder="name@company.com"
             autoComplete="email"
             required
+            error={err('email')}
+            onBlur={handleBlur}
+            onChange={handleChange}
           />
         </div>
 
@@ -106,6 +217,9 @@ export function ContactForm() {
             placeholder="Company or site name"
             autoComplete="organization"
             required
+            error={err('organization')}
+            onBlur={handleBlur}
+            onChange={handleChange}
           />
           <Input
             id={field('phone')}
@@ -114,6 +228,9 @@ export function ContactForm() {
             label="Phone (optional)"
             placeholder="Direct line or mobile"
             autoComplete="tel"
+            error={err('phone')}
+            onBlur={handleBlur}
+            onChange={handleChange}
           />
         </div>
       </fieldset>
@@ -130,8 +247,11 @@ export function ContactForm() {
           id={field('inquiry_type')}
           name="inquiry_type"
           label="Reason for contact"
-          options={[{ value: '', label: 'Select one…', disabled: true }, ...INQUIRY_TYPES]}
+          options={[{ value: '', label: 'Select one\u2026', disabled: true }, ...INQUIRY_TYPES]}
           required
+          error={err('inquiry_type')}
+          onBlur={handleBlur}
+          onChange={handleChange}
         />
 
         <Input
@@ -140,6 +260,9 @@ export function ContactForm() {
           label="Subject line"
           placeholder="Brief summary for our team"
           required
+          error={err('subject')}
+          onBlur={handleBlur}
+          onChange={handleChange}
         />
 
         <div>
@@ -156,8 +279,21 @@ export function ContactForm() {
             minLength={24}
             rows={6}
             placeholder="Describe your requirements, questions, or how we can assist."
-            className="w-full px-4 py-3 rounded-lg border border-slate-300 bg-white text-slate-900 font-body text-sm placeholder:text-slate-400 transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-500 resize-y min-h-[140px]"
+            aria-invalid={err('message') ? 'true' : undefined}
+            aria-describedby={err('message') ? `${field('message')}-error` : undefined}
+            className={`w-full px-4 py-3 rounded-lg border ${
+              err('message')
+                ? 'border-red-400 focus:ring-red-200 focus:border-red-500'
+                : 'border-slate-300 focus:ring-slate-900/10 focus:border-slate-500'
+            } bg-white text-slate-900 font-body text-sm placeholder:text-slate-400 transition-all duration-200 focus:outline-none focus:ring-2 resize-y min-h-[140px]`}
+            onBlur={handleBlur}
+            onChange={handleChange}
           />
+          {err('message') && (
+            <p id={`${field('message')}-error`} className="mt-1 text-xs text-red-600" role="alert">
+              {err('message')}
+            </p>
+          )}
         </div>
       </fieldset>
 
@@ -176,12 +312,17 @@ export function ContactForm() {
             and use the phone number below for product-related emergencies only.
           </span>
         </label>
+        {fieldErrors['consent_contact'] && touched['consent_contact'] && (
+          <p className="text-xs text-red-600 ml-7" role="alert">
+            {fieldErrors['consent_contact']}
+          </p>
+        )}
 
         <Button type="submit" className="w-full sm:w-auto min-w-[200px]" size="lg" disabled={status === 'loading'}>
           {status === 'loading' ? (
             <>
               <Loader2 size={18} className="animate-spin" />
-              Submitting…
+              Submitting&hellip;
             </>
           ) : (
             'Submit inquiry'
@@ -197,4 +338,11 @@ export function ContactForm() {
       </div>
     </form>
   );
+}
+
+class ApiError extends Error {
+  constructor(public status: number, public body: string) {
+    super(`API error ${status}`);
+    this.name = 'ApiError';
+  }
 }

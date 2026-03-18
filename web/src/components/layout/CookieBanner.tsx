@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { Button } from '@/components/ui/Button';
 import { Cookie, X } from 'lucide-react';
+import { refreshAnalytics } from '@/lib/analytics';
 
 type Consent = {
   essential: true;
@@ -37,6 +38,8 @@ export function CookieBanner() {
   function save(consent: Consent) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(consent));
     setVisible(false);
+    // Load/unload analytics providers based on new consent
+    refreshAnalytics();
   }
 
   function acceptAll() {

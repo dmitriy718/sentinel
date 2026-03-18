@@ -1,3 +1,4 @@
+import { SEO } from '@/components/SEO';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { CtaBlock } from '@/components/sections/CtaBlock';
@@ -58,6 +59,7 @@ const articles = [
 export function Resources() {
   return (
     <>
+      <SEO title="Resources & Knowledge Base" description="Learn about edge AI surveillance, privacy-first security, and how Sentinel AI helps businesses protect what matters." path="/resources" />
       <section className="pt-32 pb-20 bg-surface">
         <div className="max-w-7xl mx-auto px-5">
           <div className="max-w-3xl mb-16">

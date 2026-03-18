@@ -1,3 +1,4 @@
+import { SEO } from '@/components/SEO';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
@@ -75,6 +76,7 @@ const verticals = [
 export function Solutions() {
   return (
     <>
+      <SEO title="Solutions by Industry" description="Edge AI surveillance solutions for retail, warehouses, parking lots, and corporate facilities. Industry-specific features and ROI." path="/solutions" />
       {/* Hero */}
       <section className="pt-32 pb-20 bg-surface">
         <div className="max-w-7xl mx-auto px-5">

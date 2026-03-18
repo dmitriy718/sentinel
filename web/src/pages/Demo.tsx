@@ -1,3 +1,4 @@
+import { SEO } from '@/components/SEO';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { DemoForm } from '@/components/forms/DemoForm';
@@ -13,6 +14,7 @@ const steps = [
 export function Demo() {
   return (
     <>
+      <SEO title="Request a Free Demo" description="Book a free on-site demo of Sentinel AI. We bring the hardware to your location, set it up with your cameras, and let you try it for 7 days free." path="/demo" />
       <section className="pt-32 pb-20 bg-surface">
         <div className="max-w-7xl mx-auto px-5">
           <div className="grid lg:grid-cols-2 gap-16 items-start">

@@ -1,3 +1,4 @@
+import { SEO } from '@/components/SEO';
 import { Badge } from '@/components/ui/Badge';
 import { ContactForm } from '@/components/forms/ContactForm';
 import { COMPANY } from '@/lib/utils';
@@ -12,6 +13,8 @@ const contactInfo = [
 
 export function Contact() {
   return (
+    <>
+    <SEO title="Contact Us" description="Contact Horizon Services about Sentinel AI edge surveillance. Business inquiries responded to within one business day." path="/contact" />
     <section className="pt-28 pb-24 bg-slate-50 min-h-screen">
       <div className="max-w-7xl mx-auto px-5">
         <div className="mb-12 max-w-2xl">
@@ -92,5 +95,6 @@ export function Contact() {
         </div>
       </div>
     </section>
+    </>
   );
 }

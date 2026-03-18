@@ -1,3 +1,4 @@
+import { SEO, OrganizationSchema, ProductSchema } from '@/components/SEO';
 import { Hero } from '@/components/sections/Hero';
 import { TrustBar } from '@/components/sections/TrustBar';
 import { FeatureDemandCloud } from '@/components/sections/FeatureDemandCloud';
@@ -12,6 +13,9 @@ import { CtaBlock } from '@/components/sections/CtaBlock';
 export function Home() {
   return (
     <>
+      <SEO path="/" />
+      <OrganizationSchema />
+      <ProductSchema />
       <Hero />
       <TrustBar />
       <FeatureDemandCloud />
