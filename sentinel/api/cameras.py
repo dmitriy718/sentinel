@@ -124,7 +124,13 @@ async def detect_devices(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Scan the system for available video devices (/dev/video*)."""
+    """Scan the system for available video capture devices (/dev/video*).
+
+    Filters out non-capture nodes (metadata, controls) that Linux creates
+    alongside the actual video capture device. Each physical USB camera
+    typically registers 2+ /dev/video* nodes but only one supports
+    VIDEO_CAPTURE — that's the one we surface.
+    """
     import glob
     import subprocess
 
@@ -141,19 +147,30 @@ async def detect_devices(
     configured_uris = {row[0] for row in result.all()}
 
     for path in video_paths:
-        # Try to get a friendly name via v4l2
         name = path
+        is_capture_device = False
+
         try:
             out = subprocess.run(
-                ["v4l2-ctl", "--device", path, "--info"],
+                ["v4l2-ctl", "--device", path, "--all"],
                 capture_output=True, text=True, timeout=3,
             )
+
+            # Check if this node supports VIDEO_CAPTURE capability.
+            # Non-capture nodes (metadata, controls) lack this and should
+            # be hidden — they can't produce video frames.
             for line in out.stdout.splitlines():
+                if "Video Capture" in line:
+                    is_capture_device = True
                 if "Card type" in line:
                     name = line.split(":", 1)[1].strip()
-                    break
+
         except Exception:
-            pass
+            # If v4l2-ctl fails, include the device anyway as a fallback
+            is_capture_device = True
+
+        if not is_capture_device:
+            continue
 
         devices.append(DetectedDevice(
             path=path,
