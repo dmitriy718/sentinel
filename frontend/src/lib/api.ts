@@ -403,9 +403,16 @@ export interface IncidentDetail extends Incident {
   }[];
 }
 
+interface IncidentListResponse {
+  items: Incident[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 export const incidents = {
   list: (params?: { status?: string; limit?: number }) =>
-    api.get<Incident[]>('/incidents', { params }),
+    api.get<IncidentListResponse>('/incidents', { params }),
   get: (id: number) => api.get<IncidentDetail>(`/incidents/${id}`),
   create: (data: { title: string; description?: string; alert_ids?: number[] }) =>
     api.post<Incident>('/incidents', data),

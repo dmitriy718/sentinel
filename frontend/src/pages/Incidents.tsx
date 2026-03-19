@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { FileStack, Plus, ChevronRight, AlertTriangle, Clock, X } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
+import { useToast } from '@/components/Toast';
 import { formatTimeAgo } from '@/lib/utils';
 import { incidents as incidentsApi, type Incident, type IncidentDetail } from '@/lib/api';
 
@@ -12,6 +13,7 @@ const STATUS_COLORS: Record<string, 'live' | 'high' | 'medium' | 'offline'> = {
 };
 
 export default function Incidents() {
+  const { addToast } = useToast();
   const [incidentList, setIncidentList] = useState<Incident[]>([]);
   const [selectedIncident, setSelectedIncident] = useState<IncidentDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -28,7 +30,10 @@ export default function Incidents() {
     setLoading(true);
     try {
       const res = await incidentsApi.list(statusFilter ? { status: statusFilter } : {});
-      setIncidentList(res.data);
+      setIncidentList(res.data.items);
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to load incidents', 'error');
     } finally {
       setLoading(false);
     }
@@ -36,23 +41,40 @@ export default function Incidents() {
 
   async function handleCreate() {
     if (!newTitle.trim()) return;
-    await incidentsApi.create({ title: newTitle, description: newDescription || undefined });
-    setShowForm(false);
-    setNewTitle('');
-    setNewDescription('');
-    loadIncidents();
+    try {
+      await incidentsApi.create({ title: newTitle, description: newDescription || undefined });
+      addToast('Incident created', 'success');
+      setShowForm(false);
+      setNewTitle('');
+      setNewDescription('');
+      loadIncidents();
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to create incident', 'error');
+    }
   }
 
   async function viewIncident(id: number) {
-    const res = await incidentsApi.get(id);
-    setSelectedIncident(res.data);
+    try {
+      const res = await incidentsApi.get(id);
+      setSelectedIncident(res.data);
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to load incident', 'error');
+    }
   }
 
   async function updateStatus(id: number, status: string) {
-    await incidentsApi.update(id, { status });
-    loadIncidents();
-    if (selectedIncident?.id === id) {
-      viewIncident(id);
+    try {
+      await incidentsApi.update(id, { status });
+      addToast(`Incident ${status === 'closed' ? 'closed' : status === 'open' ? 'reopened' : 'updated'}`, 'success');
+      loadIncidents();
+      if (selectedIncident?.id === id) {
+        viewIncident(id);
+      }
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to update incident', 'error');
     }
   }
 
