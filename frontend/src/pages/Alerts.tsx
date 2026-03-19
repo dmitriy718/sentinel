@@ -176,7 +176,7 @@ export default function Alerts() {
               <div className="aspect-video bg-slate-800/80 flex items-center justify-center">
                 {selectedAlert.clip_path ? (
                   <video
-                    src={`/clips/${selectedAlert.clip_path.split('/clips/')[1] || ''}`}
+                    src={selectedAlert.clip_path}
                     controls
                     className="w-full h-full object-contain"
                   />

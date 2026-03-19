@@ -26,15 +26,15 @@ router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 def _safe_path(path: str | None) -> str | None:
     """Strip absolute filesystem prefix from clip/thumbnail paths.
 
-    Converts /mnt/sentinel-data/clips/foo.mp4 -> clips/foo.mp4
-    so the frontend can access via /clips/ proxy without leaking server paths.
+    Converts /mnt/sentinel-data/clips/foo.mp4 -> /clips/foo.mp4
+    so the frontend can use as a direct URL via nginx /clips/ location.
     """
     if path is None:
         return None
-    # Strip everything up to and including the data root
+    # Strip everything up to and including the data root, keep leading /
     for prefix in ("/mnt/sentinel-data/", "/opt/sentinel/"):
         if path.startswith(prefix):
-            return path[len(prefix):]
+            return "/" + path[len(prefix):]
     return path.rsplit("/", 1)[-1] if "/" in path else path
 
 

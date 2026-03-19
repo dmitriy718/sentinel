@@ -200,7 +200,7 @@ export default function Search() {
                   <div className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
                     {alert.thumbnail_path ? (
                       <img
-                        src={`/clips/${alert.thumbnail_path.split('/clips/')[1] || ''}`}
+                        src={alert.thumbnail_path}
                         alt="Detection"
                         className="w-full h-full object-cover"
                       />
@@ -239,13 +239,13 @@ export default function Search() {
               <div className="aspect-video bg-slate-800/80 flex items-center justify-center">
                 {selectedAlert.clip_path ? (
                   <video
-                    src={`/clips/${selectedAlert.clip_path.split('/clips/')[1] || ''}`}
+                    src={selectedAlert.clip_path}
                     controls
                     className="w-full h-full object-contain"
                   />
                 ) : selectedAlert.thumbnail_path ? (
                   <img
-                    src={`/clips/${selectedAlert.thumbnail_path.split('/clips/')[1] || ''}`}
+                    src={selectedAlert.thumbnail_path}
                     alt="Detection"
                     className="w-full h-full object-contain"
                   />
