@@ -189,6 +189,16 @@ async def create_camera(
     )
     await session.commit()
     await session.refresh(camera)
+
+    # Register camera-to-tenant mapping in Redis for stream auth
+    try:
+        config = load_config()
+        r = redis_lib.Redis.from_url(config.redis.url)
+        r.set(f"sentinel:camera_tenant:{camera.id}", str(user.tenant_id))
+        r.close()
+    except Exception:
+        logger.warning("Failed to set camera_tenant Redis key for camera %d", camera.id)
+
     return camera
 
 
@@ -292,3 +302,17 @@ async def delete_camera(
         details={"name": camera.name},
     )
     await session.commit()
+
+    # Clean up Redis keys for deleted camera
+    try:
+        config = load_config()
+        r = redis_lib.Redis.from_url(config.redis.url)
+        r.delete(
+            f"sentinel:camera_tenant:{camera_id}",
+            f"sentinel:frame:{camera_id}",
+            f"sentinel:heartbeat:{camera_id}",
+            f"sentinel:preview:{camera_id}",
+        )
+        r.close()
+    except Exception:
+        logger.warning("Failed to clean up Redis keys for camera %d", camera_id)

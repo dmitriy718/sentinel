@@ -3,7 +3,7 @@ import { useParams, useNavigate } from "react-router-dom";
 import { ArrowLeft, ArrowRight, Check, Loader2, Pencil } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ZoneCanvas, { type ZoneShape } from "@/components/ZoneCanvas";
-import { useStreamTicket, getStreamUrl } from "@/hooks/useStreamTicket";
+import { useStreamTicket, getStreamUrl, getPreviewStreamUrl } from "@/hooks/useStreamTicket";
 import { profiles, zones as zonesApi, type CameraProfile } from "@/lib/api";
 
 // ── Template data (matches sentinel/profiles/templates.py) ──────────────────
@@ -316,6 +316,7 @@ export default function CameraSetup() {
           >
             <ZoneCanvas
               streamUrl={getStreamUrl(cameraId, streamTicket)}
+              previewStreamUrl={getPreviewStreamUrl(cameraId, streamTicket)}
               drawingTool={activeTool}
               zoneType={activeZoneType}
               onZonesChange={handleZonesChange}

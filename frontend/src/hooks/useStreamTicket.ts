@@ -38,3 +38,13 @@ export function getStreamUrl(cameraId: number, ticket: string | null): string {
   if (!ticket) return '';
   return `/api/stream/${cameraId}?ticket=${ticket}`;
 }
+
+/**
+ * Build a preview stream URL for zone setup.
+ * This captures frames directly from the camera device, bypassing the
+ * inference pipeline. Use this when the pipeline is not yet running.
+ */
+export function getPreviewStreamUrl(cameraId: number, ticket: string | null): string {
+  if (!ticket) return '';
+  return `/api/stream/${cameraId}/preview/stream?ticket=${ticket}`;
+}

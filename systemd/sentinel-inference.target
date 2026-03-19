@@ -1,0 +1,6 @@
+[Unit]
+Description=Sentinel AI — All Inference Pipelines
+After=network.target redis-server.service
+
+[Install]
+WantedBy=multi-user.target

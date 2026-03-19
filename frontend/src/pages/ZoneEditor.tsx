@@ -3,7 +3,7 @@ import { useParams, useNavigate } from "react-router-dom";
 import { ArrowLeft, Save, Loader2, AlertTriangle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ZoneCanvas, { type ZoneShape } from "@/components/ZoneCanvas";
-import { useStreamTicket, getStreamUrl } from "@/hooks/useStreamTicket";
+import { useStreamTicket, getStreamUrl, getPreviewStreamUrl } from "@/hooks/useStreamTicket";
 import {
   profiles,
   zones as zonesApi,
@@ -351,6 +351,7 @@ export default function ZoneEditor() {
       >
         <ZoneCanvas
           streamUrl={getStreamUrl(cameraId, streamTicket)}
+          previewStreamUrl={getPreviewStreamUrl(cameraId, streamTicket)}
           drawingTool={drawingTool}
           existingZones={existingForCanvas}
           zoneType={activeZoneType}

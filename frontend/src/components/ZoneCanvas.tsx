@@ -18,7 +18,8 @@ export interface ZoneShape {
 }
 
 interface ZoneCanvasProps {
-  streamUrl: string; // MJPEG feed URL
+  streamUrl: string; // MJPEG feed URL (pipeline stream)
+  previewStreamUrl?: string; // Fallback preview stream URL (direct capture)
   drawingTool: "rectangle" | "polygon" | "line";
   existingZones?: ZoneShape[];
   zoneType: string;
@@ -130,6 +131,7 @@ function genId(): string {
 
 export default function ZoneCanvas({
   streamUrl,
+  previewStreamUrl,
   drawingTool,
   existingZones,
   zoneType,
@@ -138,6 +140,11 @@ export default function ZoneCanvas({
   // ── Refs ──
   const containerRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
+
+  // ── Stream fallback state ──
+  const [usePreview, setUsePreview] = useState(false);
+  const streamErrorCount = useRef(0);
+  const activeUrl = usePreview && previewStreamUrl ? previewStreamUrl : streamUrl;
 
   // ── Canvas dimensions ──
   const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({
@@ -483,23 +490,40 @@ export default function ZoneCanvas({
   // ── Render ──
   return (
     <div ref={containerRef} className="relative w-full overflow-hidden rounded-lg bg-black" style={{ height: canvasSize.h }}>
-      {/* MJPEG camera feed */}
-      {streamUrl && (
+      {/* MJPEG camera feed — falls back to preview stream if pipeline unavailable */}
+      {activeUrl && (
         <img
           ref={imgRef}
-          src={streamUrl}
-          onLoad={handleImgLoad}
+          src={activeUrl}
+          onLoad={() => {
+            streamErrorCount.current = 0;
+            handleImgLoad();
+          }}
+          onError={() => {
+            streamErrorCount.current += 1;
+            // After 2 consecutive errors on the main stream, try the preview stream
+            if (!usePreview && previewStreamUrl && streamErrorCount.current >= 2) {
+              setUsePreview(true);
+              streamErrorCount.current = 0;
+            }
+          }}
           className="absolute inset-0 w-full"
           style={{ height: canvasSize.h, objectFit: "cover" }}
           alt="Camera feed"
           draggable={false}
         />
       )}
-      {!streamUrl && (
+      {!activeUrl && (
         <div
           className="absolute inset-0 flex items-center justify-center text-gray-400"
         >
           Connecting to camera...
+        </div>
+      )}
+      {/* Preview mode indicator */}
+      {usePreview && activeUrl && (
+        <div className="absolute top-2 left-2 z-10 px-2 py-1 rounded text-xs font-medium bg-amber-500/80 text-white">
+          Preview Mode — Pipeline not running
         </div>
       )}
 
