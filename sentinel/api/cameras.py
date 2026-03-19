@@ -152,16 +152,27 @@ async def detect_devices(
 
         try:
             out = subprocess.run(
-                ["v4l2-ctl", "--device", path, "--all"],
+                ["v4l2-ctl", "--device", path, "--info"],
                 capture_output=True, text=True, timeout=3,
             )
 
-            # Check if this node supports VIDEO_CAPTURE capability.
-            # Non-capture nodes (metadata, controls) lack this and should
-            # be hidden — they can't produce video frames.
+            # UVC cameras register 2+ /dev/video* nodes per physical device.
+            # The "Capabilities" line lists device-wide caps (includes all nodes),
+            # while "Device Caps" lists THIS node's specific caps.
+            # Only nodes with "Video Capture" in Device Caps can produce frames;
+            # the others are metadata-only nodes and must be filtered out.
+            in_device_caps = False
             for line in out.stdout.splitlines():
-                if "Video Capture" in line:
+                stripped = line.strip()
+                if stripped.startswith("Device Caps"):
+                    in_device_caps = True
+                elif in_device_caps and stripped.startswith("Video Capture"):
                     is_capture_device = True
+                    break
+                elif in_device_caps and not stripped.startswith("\t") and ":" in stripped:
+                    # Left the Device Caps section
+                    break
+
                 if "Card type" in line:
                     name = line.split(":", 1)[1].strip()
 
