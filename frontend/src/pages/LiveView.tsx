@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
-import { Video, Maximize2, X, AlertTriangle } from 'lucide-react';
+import { Video, Maximize2, X, AlertTriangle, Layers } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { Badge, StatusDot } from '@/components/ui/Badge';
@@ -23,6 +23,7 @@ export default function LiveView() {
   const [streamErrors, setStreamErrors] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [profileData, setProfileData] = useState<Record<number, CameraProfileData>>({});
+  const [showZones, setShowZones] = useState(false);
   const streamTicket = useStreamTicket();
 
   const fetchProfileData = useCallback(async (cameras: Camera[]) => {
@@ -132,6 +133,21 @@ export default function LiveView() {
                 ))}
               </select>
             )}
+            {expandedZones.length > 0 && (
+              <button
+                onClick={() => setShowZones((v) => !v)}
+                className={cn(
+                  'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all',
+                  showZones
+                    ? 'bg-horizon-600/15 text-horizon-400 border border-horizon-500/20'
+                    : 'btn-ghost'
+                )}
+                title={showZones ? 'Hide zone overlay' : 'Show zone overlay'}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                Zones
+              </button>
+            )}
             <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
               {!streamErrors[cam.id] ? 'Live' : 'Offline'}
             </Badge>
@@ -149,6 +165,7 @@ export default function LiveView() {
             streamErrors={streamErrors}
             setStreamErrors={setStreamErrors}
             zones={expandedZones}
+            showZones={showZones}
           />
         </div>
 
@@ -183,6 +200,19 @@ export default function LiveView() {
             {cameraList.length} camera{cameraList.length !== 1 ? 's' : ''} configured
           </p>
         </div>
+        <button
+          onClick={() => setShowZones((v) => !v)}
+          className={cn(
+            'flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all',
+            showZones
+              ? 'bg-horizon-600/15 text-horizon-400 border border-horizon-500/20'
+              : 'btn-ghost'
+          )}
+          title={showZones ? 'Hide zone overlays' : 'Show zone overlays'}
+        >
+          <Layers className="w-4 h-4" />
+          Zones
+        </button>
       </div>
 
       {cameraList.length === 0 ? (
@@ -217,6 +247,7 @@ export default function LiveView() {
                   setStreamErrors={setStreamErrors}
                   zones={camZones}
                   activeProfile={activeProf}
+                  showZones={showZones}
                   onExpand={() => handleExpand(cam.id)}
                 />
                 {camProfiles.length === 0 && (
@@ -263,7 +294,7 @@ function UnconfiguredBanner({ cameraId }: { cameraId: number }) {
 // ── Camera tile feed with zone overlay + profile badge ──────────────────────
 
 function CameraTileFeed({
-  cam, streamTicket, streamErrors, setStreamErrors, zones, activeProfile, onExpand,
+  cam, streamTicket, streamErrors, setStreamErrors, zones, activeProfile, showZones, onExpand,
 }: {
   cam: Camera;
   streamTicket: string | null;
@@ -271,6 +302,7 @@ function CameraTileFeed({
   setStreamErrors: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
   zones: Zone[];
   activeProfile: CameraProfile | null;
+  showZones: boolean;
   onExpand: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -302,8 +334,8 @@ function CameraTileFeed({
           onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
         />
       )}
-      {/* Zone overlay */}
-      {zones.length > 0 && dims.w > 0 && dims.h > 0 && (
+      {/* Zone overlay (off by default) */}
+      {showZones && zones.length > 0 && dims.w > 0 && dims.h > 0 && (
         <ZoneOverlay zones={zones} containerWidth={dims.w} containerHeight={dims.h} />
       )}
       {/* Profile badge */}
@@ -327,13 +359,14 @@ function CameraTileFeed({
 // ── Expanded feed with zone overlay ─────────────────────────────────────────
 
 function ExpandedFeed({
-  cam, streamTicket, streamErrors, setStreamErrors, zones,
+  cam, streamTicket, streamErrors, setStreamErrors, zones, showZones,
 }: {
   cam: Camera;
   streamTicket: string | null;
   streamErrors: Record<number, boolean>;
   setStreamErrors: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
   zones: Zone[];
+  showZones: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [dims, setDims] = useState({ w: 0, h: 0 });
@@ -364,7 +397,7 @@ function ExpandedFeed({
           onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
         />
       )}
-      {zones.length > 0 && dims.w > 0 && dims.h > 0 && (
+      {showZones && zones.length > 0 && dims.w > 0 && dims.h > 0 && (
         <ZoneOverlay zones={zones} containerWidth={dims.w} containerHeight={dims.h} />
       )}
     </div>
