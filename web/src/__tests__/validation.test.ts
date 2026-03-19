@@ -23,8 +23,8 @@ describe('validateField', () => {
   });
 
   it('validates phone format', () => {
-    expect(validateField('phone', '(864) 555-0199', RULES.phone)).toBeNull();
-    expect(validateField('phone', '+1-864-555-0199', RULES.phone)).toBeNull();
+    expect(validateField('phone', '(864) 305-3993', RULES.phone)).toBeNull();
+    expect(validateField('phone', '+1-864-305-3993', RULES.phone)).toBeNull();
     expect(validateField('phone', 'abc', RULES.phone)).toBe('Please enter a valid phone number');
   });
 
