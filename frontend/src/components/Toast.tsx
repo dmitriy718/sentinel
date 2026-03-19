@@ -21,29 +21,33 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 const TOAST_DURATION = 5000;
 const EXIT_ANIMATION_MS = 300;
 
-const toastConfig: Record<ToastType, { bg: string; border: string; iconColor: string; Icon: typeof CheckCircle }> = {
+const toastConfig: Record<ToastType, { bg: string; border: string; iconColor: string; accentBar: string; Icon: typeof CheckCircle }> = {
   success: {
-    bg: 'bg-emerald-950/90',
-    border: 'border-emerald-700/40',
-    iconColor: 'text-emerald-400',
+    bg: 'bg-slate-900/95',
+    border: 'border-amber-500/30',
+    iconColor: 'text-amber-400',
+    accentBar: 'bg-amber-500',
     Icon: CheckCircle,
   },
   error: {
-    bg: 'bg-red-950/90',
-    border: 'border-red-700/40',
+    bg: 'bg-slate-900/95',
+    border: 'border-red-500/40',
     iconColor: 'text-red-400',
+    accentBar: 'bg-red-500',
     Icon: XCircle,
   },
   info: {
-    bg: 'bg-blue-950/90',
-    border: 'border-blue-700/40',
+    bg: 'bg-slate-900/95',
+    border: 'border-blue-500/30',
     iconColor: 'text-blue-400',
+    accentBar: 'bg-blue-500',
     Icon: Info,
   },
   warning: {
-    bg: 'bg-amber-950/90',
-    border: 'border-amber-700/40',
+    bg: 'bg-slate-900/95',
+    border: 'border-amber-500/30',
     iconColor: 'text-amber-400',
+    accentBar: 'bg-amber-500',
     Icon: AlertTriangle,
   },
 };
@@ -104,35 +108,37 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext value={{ addToast }}>
       {children}
-      {/* Toast container — bottom-right, stacked */}
+      {/* Toast container — bottom-center, slide up */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-6 right-6 z-50 space-y-2 max-w-sm">
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 space-y-2 w-auto max-w-md min-w-[280px]">
           {toasts.map((toast) => {
-            const config = toastConfig[toast.type];
+            const cfg = toastConfig[toast.type];
             return (
               <div
                 key={toast.id}
                 className={cn(
-                  'flex items-start gap-3 p-4 rounded-lg border shadow-lg backdrop-blur-sm',
+                  'relative flex items-center gap-3 px-5 py-3.5 rounded-xl border shadow-2xl backdrop-blur-md overflow-hidden',
                   'transition-all duration-300 ease-out',
                   toast.exiting
-                    ? 'opacity-0 translate-x-4'
-                    : 'opacity-100 translate-x-0 animate-slide-in-right',
-                  config.bg,
-                  config.border,
+                    ? 'opacity-0 translate-y-3 scale-95'
+                    : 'opacity-100 translate-y-0 scale-100 animate-slide-in-up',
+                  cfg.bg,
+                  cfg.border,
                 )}
               >
-                <config.Icon
-                  className={cn('w-5 h-5 flex-shrink-0 mt-0.5', config.iconColor)}
+                {/* Accent bar on left edge */}
+                <div className={cn('absolute left-0 top-0 bottom-0 w-1 rounded-l-xl', cfg.accentBar)} />
+                <cfg.Icon
+                  className={cn('w-5 h-5 flex-shrink-0', cfg.iconColor)}
                 />
-                <p className="text-sm text-slate-200 flex-1 leading-relaxed">
+                <p className="text-sm text-slate-200 flex-1 leading-snug font-medium">
                   {toast.message}
                 </p>
                 <button
                   onClick={() => handleDismiss(toast.id)}
-                  className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-slate-200 flex-shrink-0 transition-colors duration-150"
+                  className="p-1 rounded-lg hover:bg-white/10 text-slate-500 hover:text-slate-200 flex-shrink-0 transition-colors duration-150"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             );

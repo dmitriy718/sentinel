@@ -9,6 +9,7 @@ import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge, StatusDot } from '@/components/ui/Badge';
+import { useToast } from '@/components/Toast';
 import {
   cameras as camerasApi, settings, type Camera as CameraType,
   type NotificationPrefs, type SystemConfig, type AccountInfo,
@@ -77,6 +78,7 @@ export default function Settings() {
 // ============================================================================
 function CamerasTab() {
   const navigate = useNavigate();
+  const { addToast } = useToast();
   const [cameraList, setCameraList] = useState<CameraType[]>([]);
   const [showAddCamera, setShowAddCamera] = useState(false);
   const [newCamera, setNewCamera] = useState({ name: '', source_type: 'usb', source_uri: '' });
@@ -130,10 +132,13 @@ function CamerasTab() {
     setDeleteError(null);
     try {
       await camerasApi.delete(camId);
+      addToast(`Camera "${camName}" deleted`, 'success');
       fetchCameras();
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
-      setDeleteError(e.response?.data?.detail || e.message || 'Failed to delete camera');
+      const msg = e.response?.data?.detail || e.message || 'Failed to delete camera';
+      setDeleteError(msg);
+      addToast(msg, 'error');
     }
   };
 
@@ -143,6 +148,7 @@ function CamerasTab() {
     setAddLoading(true);
     try {
       const { data: created } = await camerasApi.create(newCamera);
+      addToast(`Camera "${newCamera.name}" added successfully`, 'success');
       setNewCamera({ name: '', source_type: 'usb', source_uri: '' });
       setShowAddCamera(false);
       fetchCameras();
@@ -160,6 +166,7 @@ function CamerasTab() {
         msg = e.message;
       }
       setAddError(msg);
+      addToast(msg, 'error');
     } finally {
       setAddLoading(false);
     }
@@ -402,6 +409,7 @@ function CamerasTab() {
 // NOTIFICATIONS TAB
 // ============================================================================
 function NotificationsTab() {
+  const { addToast } = useToast();
   const [prefs, setPrefs] = useState<NotificationPrefs>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -420,6 +428,10 @@ function NotificationsTab() {
     setSaving(true);
     try {
       await settings.updateNotifications(prefs);
+      addToast('Notification settings saved', 'success');
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to save notification settings', 'error');
     } finally {
       setSaving(false);
     }
@@ -431,8 +443,10 @@ function NotificationsTab() {
     try {
       await settings.testChannel(channel);
       setTestResult({ channel, success: true });
+      addToast(`Test ${channel} notification sent`, 'success');
     } catch {
       setTestResult({ channel, success: false });
+      addToast(`Test ${channel} notification failed`, 'error');
     } finally {
       setTesting(null);
     }
@@ -599,6 +613,7 @@ function NotificationsTab() {
 // SYSTEM TAB
 // ============================================================================
 function SystemTab() {
+  const { addToast } = useToast();
   const [config, setConfig] = useState<SystemConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -622,9 +637,12 @@ function SystemTab() {
     setSaving(true);
     try {
       await settings.updateSystem(localConfig);
-      // Refresh
       const { data } = await settings.getSystem();
       setConfig(data);
+      addToast('System settings saved & applied', 'success');
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to save system settings', 'error');
     } finally {
       setSaving(false);
     }
@@ -646,9 +664,12 @@ function SystemTab() {
         await settings.toggleDetectAll(newVal);
       }
       setConfig({ ...config, [toggle]: newVal });
+      addToast(`${label} ${newVal ? 'enabled' : 'disabled'}`, 'success');
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
-      setToggleError(`Failed to toggle ${label}: ${e.response?.data?.detail || e.message || 'Unknown error'}`);
+      const msg = `Failed to toggle ${label}: ${e.response?.data?.detail || e.message || 'Unknown error'}`;
+      setToggleError(msg);
+      addToast(msg, 'error');
     } finally {
       setToggleLoading(null);
     }
@@ -905,6 +926,7 @@ function AccountTab() {
 // PASSWORD TAB
 // ============================================================================
 function PasswordTab() {
+  const { addToast } = useToast();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -927,12 +949,15 @@ function PasswordTab() {
     try {
       await settings.changePassword(currentPassword, newPassword);
       setResult({ success: true, message: 'Password changed successfully' });
+      addToast('Password changed successfully', 'success');
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
     } catch (e: unknown) {
       const err = e as { response?: { data?: { detail?: string } } };
-      setResult({ success: false, message: err.response?.data?.detail || 'Failed to change password' });
+      const msg = err.response?.data?.detail || 'Failed to change password';
+      setResult({ success: false, message: msg });
+      addToast(msg, 'error');
     } finally {
       setSaving(false);
     }
@@ -1023,6 +1048,7 @@ function PasswordTab() {
 // NOTIFICATION PREFERENCES TAB
 // ============================================================================
 function NotificationPreferencesTab() {
+  const { addToast } = useToast();
   const [prefs, setPrefs] = useState<NotificationTypePrefs | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -1037,7 +1063,15 @@ function NotificationPreferencesTab() {
   const handleSave = async () => {
     if (!prefs) return;
     setSaving(true);
-    try { await settings.updateNotificationTypes(prefs); } finally { setSaving(false); }
+    try {
+      await settings.updateNotificationTypes(prefs);
+      addToast('Alert preferences saved', 'success');
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to save preferences', 'error');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const toggle = (key: keyof NotificationTypePrefs) => {
