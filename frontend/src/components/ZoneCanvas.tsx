@@ -92,6 +92,22 @@ function dist(a: Pt, b: Pt): number {
   return Math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2);
 }
 
+function polygonAreaNormalized(pts: Pt[], canvasW: number, canvasH: number): number {
+  // Shoelace formula on normalized coordinates
+  const norm = pts.map(([x, y]) => [x / canvasW, y / canvasH] as Pt);
+  const n = norm.length;
+  if (n < 3) return 0;
+  let area = 0;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    area += norm[i]![0] * norm[j]![1];
+    area -= norm[j]![0] * norm[i]![1];
+  }
+  return Math.abs(area) / 2;
+}
+
+const MAX_ZONE_AREA = 0.80;
+
 function hexToRgba(hex: string, alpha: number): string {
   const r = parseInt(hex.slice(1, 3), 16);
   const g = parseInt(hex.slice(3, 5), 16);
@@ -304,6 +320,18 @@ export default function ZoneCanvas({
         // Require minimum 10px size
         if (maxX - minX < 10 || maxY - minY < 10) return null;
 
+        // Reject zones covering more than 80% of the frame
+        const zoneW = (maxX - minX) / canvasSize.w;
+        const zoneH = (maxY - minY) / canvasSize.h;
+        const zoneArea = zoneW * zoneH;
+        if (zoneArea > 0.80) {
+          alert(
+            `Zone covers ${Math.round(zoneArea * 100)}% of the frame — too large.\n\n` +
+            `Draw a smaller zone over just the area you want to monitor (max 80%).`
+          );
+          return null;
+        }
+
         const pts: Pt[] = [
           [minX, minY],
           [maxX, minY],
@@ -381,6 +409,15 @@ export default function ZoneCanvas({
             if (isSelfIntersecting(verts)) {
               return { ...prev, invalid: true };
             }
+            // Area check — reject zones covering >80% of frame
+            const area = polygonAreaNormalized(verts, canvasSize.w, canvasSize.h);
+            if (area > MAX_ZONE_AREA) {
+              alert(
+                `Zone covers ${Math.round(area * 100)}% of the frame — too large.\n\n` +
+                `Draw a smaller zone over just the area you want to monitor (max 80%).`
+              );
+              return null;
+            }
             const zone: ZoneShape = {
               id: genId(),
               name: `${zoneType} zone`,
@@ -414,6 +451,14 @@ export default function ZoneCanvas({
         if (verts.length < 3) return prev;
         if (isSelfIntersecting(verts)) {
           return { ...prev, invalid: true };
+        }
+        const area = polygonAreaNormalized(verts, canvasSize.w, canvasSize.h);
+        if (area > MAX_ZONE_AREA) {
+          alert(
+            `Zone covers ${Math.round(area * 100)}% of the frame — too large.\n\n` +
+            `Draw a smaller zone over just the area you want to monitor (max 80%).`
+          );
+          return null;
         }
         const zone: ZoneShape = {
           id: genId(),

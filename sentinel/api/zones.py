@@ -25,6 +25,28 @@ _ZONE_NAME_RE = re.compile(r"^[a-zA-Z0-9 _\-\.]+$")
 _MAX_POLYGON_POINTS = 100
 
 
+def _polygon_area(polygon: list[list[float]]) -> float:
+    """Calculate area of a polygon using the shoelace formula.
+
+    Assumes normalized 0-1 coordinates, so area 1.0 = entire frame.
+    """
+    n = len(polygon)
+    if n < 3:
+        return 0.0
+    area = 0.0
+    for i in range(n):
+        j = (i + 1) % n
+        area += polygon[i][0] * polygon[j][1]
+        area -= polygon[j][0] * polygon[i][1]
+    return abs(area) / 2.0
+
+
+# Maximum zone area as fraction of total frame (80%).
+# Zones larger than this are almost certainly accidental (user drew a
+# rectangle over the entire camera view instead of a specific area).
+_MAX_ZONE_AREA = 0.80
+
+
 def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
     """Validate polygon geometry.
 
@@ -32,6 +54,7 @@ def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
     - all other zone types need at least 3 points (a closed polygon)
     - all points must be normalized 0-1
     - maximum 100 points to prevent abuse
+    - polygon must not cover more than 80% of the frame
     """
     min_points = 2 if zone_type == "entry_line" else 3
     if len(polygon) < min_points:
@@ -54,6 +77,18 @@ def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
     for i in range(1, len(polygon)):
         if polygon[i] == polygon[i - 1]:
             raise ValueError(f"polygon has duplicate consecutive points at index {i}")
+
+    # Reject zones that cover too much of the frame (likely accidental).
+    # Lines (entry_line) are exempt since they have no area.
+    if zone_type != "entry_line":
+        area = _polygon_area(polygon)
+        if area > _MAX_ZONE_AREA:
+            pct = int(area * 100)
+            raise ValueError(
+                f"Zone covers {pct}% of the frame which is too large "
+                f"(maximum {int(_MAX_ZONE_AREA * 100)}%). "
+                f"Draw a smaller zone over just the area you want to monitor."
+            )
 
 
 class ZoneCreate(BaseModel):
