@@ -118,7 +118,10 @@ async def list_tenants(
     summaries = []
     for tenant in tenants:
         cam_count = await session.execute(
-            select(func.count(Camera.id)).where(Camera.tenant_id == tenant.id)
+            select(func.count(Camera.id)).where(
+                Camera.tenant_id == tenant.id,
+                Camera.deleted_at.is_(None),
+            )
         )
         from datetime import datetime, timedelta, timezone
         cutoff_7d = datetime.now(timezone.utc) - timedelta(days=7)

@@ -69,9 +69,12 @@ async def generate_digest(
         else None
     )
 
-    # Camera count
+    # Camera count (exclude soft-deleted)
     cam_result = await session.execute(
-        select(func.count(Camera.id)).where(Camera.tenant_id == tenant_id)
+        select(func.count(Camera.id)).where(
+            Camera.tenant_id == tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     total_cameras = cam_result.scalar() or 0
 
