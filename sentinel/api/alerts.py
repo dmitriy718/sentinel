@@ -48,6 +48,7 @@ class AlertResponse(BaseModel):
     status: str
     created_at: datetime
     thumbnail_path: str | None = None
+    clip_path: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -95,6 +96,7 @@ async def list_alerts(
         clip = clip_map.get(alert.id)
         if clip:
             resp.thumbnail_path = _safe_path(clip.thumbnail_path)
+            resp.clip_path = _safe_path(clip.file_path)
         response.append(resp)
 
     return response

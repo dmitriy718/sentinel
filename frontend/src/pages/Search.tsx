@@ -203,10 +203,15 @@ export default function Search() {
                         src={alert.thumbnail_path}
                         alt="Detection"
                         className="w-full h-full object-cover"
+                        onError={(e) => {
+                          (e.target as HTMLImageElement).style.display = 'none';
+                          (e.target as HTMLImageElement).parentElement?.querySelector('.img-fallback')?.classList.remove('hidden');
+                        }}
                       />
-                    ) : (
+                    ) : null}
+                    <div className={`img-fallback flex items-center justify-center ${alert.thumbnail_path ? 'hidden' : ''}`}>
                       <ImageIcon className="w-6 h-6 text-slate-600" />
-                    )}
+                    </div>
                     {alert.clip_path && (
                       <div className="absolute bottom-2 right-2 p-1 rounded bg-black/60">
                         <Play className="w-3 h-3 text-white" />

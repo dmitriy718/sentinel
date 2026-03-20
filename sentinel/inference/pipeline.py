@@ -17,8 +17,10 @@ import redis
 
 from sentinel.alert_engine import AlertEngine
 from sentinel.config import SentinelConfig
+from sentinel.inference.counter import PeopleCounter
 from sentinel.inference.engine import ModelManager
 from sentinel.inference.recorder import ClipRecorder
+from sentinel.inference.tracker import CentroidTracker
 from sentinel.inference.zones import point_in_polygon
 from sentinel.services.heatmap import record_detection
 
@@ -65,9 +67,12 @@ class DetectionPipeline:
             camera_id=camera_id,
         )
         self.redis_client = redis.Redis.from_url(config.redis.url)
+        self.tracker = CentroidTracker(max_disappeared=2.0, iou_threshold=0.3)
+        self.people_counter = PeopleCounter()
         self._model = None
         self._model_name = model_name
         self._last_heartbeat = 0.0
+        self._last_count_publish = 0.0
 
     def _load_model(self):
         from ultralytics import YOLO
@@ -140,9 +145,11 @@ class DetectionPipeline:
                 annotated = frame.copy()
                 if results and len(results) > 0:
                     self._process_detections(frame, results[0])
+                    self._track_and_count(frame, results[0])
                     annotated = self._draw_detections(frame, results[0])
 
                 self._publish_frame(annotated)
+                self._publish_people_count()
                 self._heartbeat()
 
         except Exception as e:
@@ -287,6 +294,57 @@ class DetectionPipeline:
                     bbox=bbox,
                     zone_id=None,
                 )
+
+    def _track_and_count(self, frame: np.ndarray, result) -> None:
+        """Feed detections into tracker and people counter for foot traffic."""
+        if result.boxes is None or len(result.boxes) == 0:
+            self.tracker.update([])
+            return
+
+        h, w = frame.shape[:2]
+        detections = []
+        for box in result.boxes:
+            cls_id = int(box.cls[0])
+            conf = float(box.conf[0])
+            x1, y1, x2, y2 = box.xyxy[0].tolist()
+            class_name = result.names.get(cls_id, "unknown")
+            cx = ((x1 + x2) / 2) / w
+            cy = ((y1 + y2) / 2) / h
+            detections.append({
+                "cx": cx, "cy": cy,
+                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                "class_name": class_name, "confidence": conf,
+            })
+
+        tracks = self.tracker.update(detections)
+
+        # Get entry_line zones for people counting
+        entry_lines = [z for z in self.zones if z.get("zone_type") == "entry_line"]
+        if entry_lines:
+            events = self.people_counter.process_tracks(tracks, entry_lines)
+            for event in events:
+                logger.info(
+                    f"Crossing event on camera {self.camera_id}: "
+                    f"track {event['track_id']} went {event['direction']} "
+                    f"at line {event['zone_id']}"
+                )
+
+    def _publish_people_count(self) -> None:
+        """Publish people count to Redis every 2 seconds."""
+        now = time.monotonic()
+        if now - self._last_count_publish < 2:
+            return
+        self._last_count_publish = now
+
+        try:
+            counts = self.people_counter.get_counts()
+            self.redis_client.set(
+                f"sentinel:people_count:{self.camera_id}",
+                json.dumps(counts),
+                ex=30,  # expire after 30s if pipeline stops
+            )
+        except Exception:
+            pass  # non-critical
 
     def _trigger_alert(
         self,
