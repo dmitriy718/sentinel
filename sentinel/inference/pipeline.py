@@ -67,12 +67,18 @@ class DetectionPipeline:
             camera_id=camera_id,
         )
         self.redis_client = redis.Redis.from_url(config.redis.url)
-        self.tracker = CentroidTracker(max_disappeared=2.0, iou_threshold=0.3)
+        self.tracker = CentroidTracker(max_disappeared=5.0, iou_threshold=0.15)
         self.people_counter = PeopleCounter()
         self._model = None
         self._model_name = model_name
         self._last_heartbeat = 0.0
         self._last_count_publish = 0.0
+        # Appearance-based people counting state
+        self._active_person_tracks: set[int] = set()
+        self._entered_count = 0
+        self._exited_count = 0
+        self._count_reset_date = ""
+        self._appearance_counts: dict | None = None
 
     def _load_model(self):
         from ultralytics import YOLO
@@ -296,9 +302,20 @@ class DetectionPipeline:
                 )
 
     def _track_and_count(self, frame: np.ndarray, result) -> None:
-        """Feed detections into tracker and people counter for foot traffic."""
+        """Feed detections into tracker and count people by appearance.
+
+        Uses a hybrid approach:
+        - If entry_line zones exist: count directional line crossings
+        - Always: count people by track appearance/disappearance as fallback
+        """
         if result.boxes is None or len(result.boxes) == 0:
+            prev_tracks = set(self.tracker.tracks.keys())
             self.tracker.update([])
+            # Check for disappeared person tracks
+            for tid in prev_tracks - set(self.tracker.tracks.keys()):
+                if tid in self._active_person_tracks:
+                    self._active_person_tracks.discard(tid)
+                    self._exited_count += 1
             return
 
         h, w = frame.shape[:2]
@@ -316,32 +333,76 @@ class DetectionPipeline:
                 "class_name": class_name, "confidence": conf,
             })
 
+        prev_track_ids = set(self.tracker.tracks.keys())
         tracks = self.tracker.update(detections)
+        curr_track_ids = set(self.tracker.tracks.keys())
 
-        # Get entry_line zones for people counting
+        # --- Appearance-based counting (always active) ---
+        # Daily reset
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if today != self._count_reset_date:
+            self._entered_count = 0
+            self._exited_count = 0
+            self._active_person_tracks.clear()
+            self._count_reset_date = today
+
+        # New person tracks = entered
+        for track in tracks:
+            if track.class_name == "person" and track.track_id not in self._active_person_tracks:
+                self._active_person_tracks.add(track.track_id)
+                self._entered_count += 1
+
+        # Disappeared person tracks = exited
+        disappeared = prev_track_ids - curr_track_ids
+        for tid in disappeared:
+            if tid in self._active_person_tracks:
+                self._active_person_tracks.discard(tid)
+                self._exited_count += 1
+
+        # Current person count = active person tracks
+        current_persons = sum(1 for t in tracks if t.class_name == "person")
+
+        # --- Line-crossing counting (if entry lines exist) ---
         entry_lines = [z for z in self.zones if z.get("zone_type") == "entry_line"]
         if entry_lines:
-            events = self.people_counter.process_tracks(tracks, entry_lines)
-            for event in events:
-                logger.info(
-                    f"Crossing event on camera {self.camera_id}: "
-                    f"track {event['track_id']} went {event['direction']} "
-                    f"at line {event['zone_id']}"
-                )
+            self.people_counter.process_tracks(tracks, entry_lines)
+
+        # Store appearance-based counts for publishing
+        self._appearance_counts = {
+            "entered_today": self._entered_count,
+            "exited_today": self._exited_count,
+            "currently_inside": current_persons,
+        }
 
     def _publish_people_count(self) -> None:
-        """Publish people count to Redis every 2 seconds."""
+        """Publish people count to Redis every 2 seconds.
+
+        Uses appearance-based counting (track creation/expiry) as the
+        primary source. Line-crossing counts are used when available
+        and higher than appearance counts (better directional accuracy).
+        """
         now = time.monotonic()
         if now - self._last_count_publish < 2:
             return
         self._last_count_publish = now
 
         try:
-            counts = self.people_counter.get_counts()
+            # Use appearance-based counts as primary
+            counts = getattr(self, '_appearance_counts', None)
+            if counts is None:
+                counts = self.people_counter.get_counts()
+            else:
+                # If line-crossing gave higher enter/exit, use those
+                lc = self.people_counter.get_counts()
+                if lc["entered_today"] > counts["entered_today"]:
+                    counts["entered_today"] = lc["entered_today"]
+                if lc["exited_today"] > counts["exited_today"]:
+                    counts["exited_today"] = lc["exited_today"]
+
             self.redis_client.set(
                 f"sentinel:people_count:{self.camera_id}",
                 json.dumps(counts),
-                ex=30,  # expire after 30s if pipeline stops
+                ex=30,
             )
         except Exception:
             pass  # non-critical
