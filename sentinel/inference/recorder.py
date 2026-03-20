@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 import threading
 import time
 import uuid
@@ -75,14 +76,20 @@ class ClipRecorder:
         pre_roll_frames: list[np.ndarray],
         trigger_frame: np.ndarray,
     ) -> None:
-        """Write pre-roll frames + post-roll to an MP4 file."""
+        """Write pre-roll frames + post-roll to a browser-playable H.264 MP4.
+
+        OpenCV writes raw MPEG-4 Part 2 first, then ffmpeg re-encodes to
+        H.264 + AAC in an MP4 container that browsers can play natively.
+        """
         try:
             if not pre_roll_frames:
                 pre_roll_frames = [trigger_frame]
 
             h, w = pre_roll_frames[0].shape[:2]
+            # Write raw clip with mp4v (reliable across all platforms)
+            raw_path = clip_path + ".raw.mp4"
             fourcc = cv2.VideoWriter.fourcc(*"mp4v")
-            writer = cv2.VideoWriter(clip_path, fourcc, self.fps, (w, h))
+            writer = cv2.VideoWriter(raw_path, fourcc, self.fps, (w, h))
 
             for frame in pre_roll_frames:
                 writer.write(frame)
@@ -95,7 +102,42 @@ class ClipRecorder:
                         writer.write(self._buffer[-1])
 
             writer.release()
+
+            # Re-encode to H.264 for browser playback
+            self._transcode_to_h264(raw_path, clip_path)
+
             file_size = Path(clip_path).stat().st_size
             logger.info(f"Clip saved: {clip_path} ({file_size / 1024:.0f} KB)")
         except Exception as e:
             logger.error(f"Clip recording failed: {e}")
+            # If transcode failed but raw exists, keep it as fallback
+            raw = Path(clip_path + ".raw.mp4")
+            if raw.exists() and not Path(clip_path).exists():
+                raw.rename(clip_path)
+
+    @staticmethod
+    def _transcode_to_h264(src: str, dst: str) -> None:
+        """Re-encode a clip from MPEG-4 Part 2 to H.264 using ffmpeg."""
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", src,
+                    "-c:v", "libx264",
+                    "-preset", "ultrafast",
+                    "-crf", "28",
+                    "-movflags", "+faststart",  # web-friendly: moov atom at start
+                    "-an",  # no audio
+                    dst,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=True,
+            )
+            # Remove raw file after successful transcode
+            Path(src).unlink(missing_ok=True)
+        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
+            logger.warning(f"H.264 transcode failed ({e}), keeping raw clip")
+            # Fall back to raw file
+            if Path(src).exists() and not Path(dst).exists():
+                Path(src).rename(dst)
