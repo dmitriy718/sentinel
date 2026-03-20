@@ -240,6 +240,16 @@ class DetectionPipeline:
 
         h, w = frame.shape[:2]
 
+        # Separate alert zones (polygons) from counting zones (entry lines)
+        # Entry lines are for people counting, not for triggering alerts
+        alert_zones = [
+            z for z in self.zones
+            if z.get("zone_type") != "entry_line"
+            and z.get("is_enabled", True)
+            and len(z.get("polygon", [])) >= 3
+        ]
+        has_alert_zones = len(alert_zones) > 0
+
         for box in result.boxes:
             cls_id = int(box.cls[0])
             conf = float(box.conf[0])
@@ -265,10 +275,8 @@ class DetectionPipeline:
                     zone_id=None,
                 )
 
-            # 1. Zone intrusions
-            for zone in self.zones:
-                if not zone.get("is_enabled", True):
-                    continue
+            # 1. Zone intrusions (only real polygon zones, not counting lines)
+            for zone in alert_zones:
                 if point_in_polygon(cx, cy, zone["polygon"]):
                     self._trigger_alert(
                         frame=frame,
@@ -290,8 +298,8 @@ class DetectionPipeline:
                     zone_id=None,
                 )
 
-            # 3. Detect-all mode: alert on any person/vehicle even without zones
-            elif self.detect_all and class_name in self.DETECT_ALL_CLASSES and not self.zones:
+            # 3. Detect-all mode: alert on any person/vehicle when no alert zones
+            elif self.detect_all and class_name in self.DETECT_ALL_CLASSES and not has_alert_zones:
                 self._trigger_alert(
                     frame=frame,
                     alert_type="detection",
