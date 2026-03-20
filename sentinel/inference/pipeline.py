@@ -36,6 +36,8 @@ class DetectionPipeline:
     SAFETY_CLASSES = {"smoke", "fire", "flame"}
     # Classes that trigger alerts when detect_all is True
     DETECT_ALL_CLASSES = {"person", "car", "truck", "bus", "motorcycle", "bicycle"}
+    # Classes whose bounding box should mask out person detections (e.g. TV)
+    SCREEN_CLASSES = {"tv", "laptop", "monitor"}
 
     def __init__(
         self,
@@ -79,6 +81,39 @@ class DetectionPipeline:
         self._exited_count = 0
         self._count_reset_date = ""
         self._appearance_counts: dict | None = None
+
+    @staticmethod
+    def _is_inside_box(
+        cx: float, cy: float, box: tuple[float, float, float, float],
+        margin: float = 0.02,
+    ) -> bool:
+        """Check if point (cx, cy) is inside bounding box with margin.
+
+        All values are normalized 0-1. Margin adds tolerance so detections
+        near the TV edge are also filtered.
+        """
+        bx1, by1, bx2, by2 = box
+        return (bx1 - margin) <= cx <= (bx2 + margin) and (by1 - margin) <= cy <= (by2 + margin)
+
+    def _get_screen_boxes(self, result, w: int, h: int) -> list[tuple[float, float, float, float]]:
+        """Extract normalized bounding boxes for TV/laptop/monitor detections."""
+        screens: list[tuple[float, float, float, float]] = []
+        if result.boxes is None:
+            return screens
+        for box in result.boxes:
+            cls_id = int(box.cls[0])
+            class_name = result.names.get(cls_id, "unknown")
+            if class_name in self.SCREEN_CLASSES:
+                x1, y1, x2, y2 = box.xyxy[0].tolist()
+                screens.append((x1 / w, y1 / h, x2 / w, y2 / h))
+        return screens
+
+    def _person_on_screen(
+        self, cx: float, cy: float,
+        screens: list[tuple[float, float, float, float]],
+    ) -> bool:
+        """Return True if a person detection is inside any TV/screen box."""
+        return any(self._is_inside_box(cx, cy, s) for s in screens)
 
     def _load_model(self):
         from ultralytics import YOLO
@@ -240,6 +275,9 @@ class DetectionPipeline:
 
         h, w = frame.shape[:2]
 
+        # Collect TV/laptop/monitor bounding boxes to filter out on-screen people
+        screen_boxes = self._get_screen_boxes(result, w, h)
+
         # Separate alert zones (polygons) from counting zones (entry lines)
         # Entry lines are for people counting, not for triggering alerts
         alert_zones = [
@@ -259,6 +297,10 @@ class DetectionPipeline:
             cy = ((y1 + y2) / 2) / h
             class_name = result.names.get(cls_id, "unknown")
             bbox = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+            # Skip person/vehicle detections that are inside a TV/screen
+            if class_name in (self.DETECT_ALL_CLASSES | {"person"}) and self._person_on_screen(cx, cy, screen_boxes):
+                continue
 
             # Record detection for heatmap (person class only)
             if class_name == "person":
@@ -327,6 +369,9 @@ class DetectionPipeline:
             return
 
         h, w = frame.shape[:2]
+        # Filter out people detected inside TV/screen bounding boxes
+        screen_boxes = self._get_screen_boxes(result, w, h)
+
         detections = []
         for box in result.boxes:
             cls_id = int(box.cls[0])
@@ -335,6 +380,11 @@ class DetectionPipeline:
             class_name = result.names.get(cls_id, "unknown")
             cx = ((x1 + x2) / 2) / w
             cy = ((y1 + y2) / 2) / h
+
+            # Skip people on TV screens — don't count them
+            if class_name == "person" and self._person_on_screen(cx, cy, screen_boxes):
+                continue
+
             detections.append({
                 "cx": cx, "cy": cy,
                 "x1": x1, "y1": y1, "x2": x2, "y2": y2,
