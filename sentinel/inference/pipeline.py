@@ -81,39 +81,88 @@ class DetectionPipeline:
         self._exited_count = 0
         self._count_reset_date = ""
         self._appearance_counts: dict | None = None
+        # Persistent screen box tracking — TVs don't move, so we remember
+        # their locations even when YOLO doesn't detect the TV every frame
+        self._known_screens: list[tuple[float, float, float, float]] = []
+        self._screen_last_seen: float = 0.0
+        # Minimum person bounding box area (normalized) to count as real
+        # A person on a small TV will have a tiny bounding box
+        self._min_person_area = 0.01  # 1% of frame
 
     @staticmethod
-    def _is_inside_box(
-        cx: float, cy: float, box: tuple[float, float, float, float],
-        margin: float = 0.02,
+    def _boxes_overlap(
+        box_a: tuple[float, float, float, float],
+        box_b: tuple[float, float, float, float],
+        threshold: float = 0.5,
     ) -> bool:
-        """Check if point (cx, cy) is inside bounding box with margin.
+        """Check if box_a overlaps box_b by at least `threshold` of box_a's area."""
+        ax1, ay1, ax2, ay2 = box_a
+        bx1, by1, bx2, by2 = box_b
+        ix1 = max(ax1, bx1)
+        iy1 = max(ay1, by1)
+        ix2 = min(ax2, bx2)
+        iy2 = min(ay2, by2)
+        if ix1 >= ix2 or iy1 >= iy2:
+            return False
+        inter = (ix2 - ix1) * (iy2 - iy1)
+        area_a = max((ax2 - ax1) * (ay2 - ay1), 1e-9)
+        return (inter / area_a) >= threshold
 
-        All values are normalized 0-1. Margin adds tolerance so detections
-        near the TV edge are also filtered.
+    def _update_screen_boxes(self, result, w: int, h: int) -> None:
+        """Track TV/screen positions persistently.
+
+        TVs are static objects — once detected, remember their position.
+        Refresh when re-detected, expire after 60 seconds of no detection.
         """
-        bx1, by1, bx2, by2 = box
-        return (bx1 - margin) <= cx <= (bx2 + margin) and (by1 - margin) <= cy <= (by2 + margin)
+        now = time.monotonic()
+        new_screens: list[tuple[float, float, float, float]] = []
+        if result.boxes is not None:
+            for box in result.boxes:
+                cls_id = int(box.cls[0])
+                class_name = result.names.get(cls_id, "unknown")
+                if class_name in self.SCREEN_CLASSES:
+                    x1, y1, x2, y2 = box.xyxy[0].tolist()
+                    new_screens.append((x1 / w, y1 / h, x2 / w, y2 / h))
 
-    def _get_screen_boxes(self, result, w: int, h: int) -> list[tuple[float, float, float, float]]:
-        """Extract normalized bounding boxes for TV/laptop/monitor detections."""
-        screens: list[tuple[float, float, float, float]] = []
-        if result.boxes is None:
-            return screens
-        for box in result.boxes:
-            cls_id = int(box.cls[0])
-            class_name = result.names.get(cls_id, "unknown")
-            if class_name in self.SCREEN_CLASSES:
-                x1, y1, x2, y2 = box.xyxy[0].tolist()
-                screens.append((x1 / w, y1 / h, x2 / w, y2 / h))
-        return screens
+        if new_screens:
+            self._known_screens = new_screens
+            self._screen_last_seen = now
+        elif now - self._screen_last_seen > 60:
+            # No TV detected for 60s — maybe it was turned off or moved
+            self._known_screens = []
 
-    def _person_on_screen(
-        self, cx: float, cy: float,
-        screens: list[tuple[float, float, float, float]],
+    def _is_on_screen(
+        self,
+        person_box: tuple[float, float, float, float],
     ) -> bool:
-        """Return True if a person detection is inside any TV/screen box."""
-        return any(self._is_inside_box(cx, cy, s) for s in screens)
+        """Check if a person detection overlaps with a known screen.
+
+        Uses two strategies:
+        1. Overlap: person box overlaps >= 50% with a screen box
+        2. Size: person box is smaller than the screen (person on TV is tiny)
+        """
+        px1, py1, px2, py2 = person_box
+        person_area = (px2 - px1) * (py2 - py1)
+
+        for screen in self._known_screens:
+            sx1, sy1, sx2, sy2 = screen
+            screen_area = (sx2 - sx1) * (sy2 - sy1)
+
+            # If person box overlaps significantly with screen box
+            if self._boxes_overlap(person_box, screen, threshold=0.4):
+                return True
+
+            # If person is fully inside the screen (with margin)
+            margin = 0.03
+            if (px1 >= sx1 - margin and py1 >= sy1 - margin
+                    and px2 <= sx2 + margin and py2 <= sy2 + margin):
+                return True
+
+            # If person is smaller than or similar size to TV and overlaps at all
+            if person_area <= screen_area * 1.2 and self._boxes_overlap(person_box, screen, threshold=0.2):
+                return True
+
+        return False
 
     def _load_model(self):
         from ultralytics import YOLO
@@ -185,6 +234,8 @@ class DetectionPipeline:
                 # Draw detections on frame and publish for live view
                 annotated = frame.copy()
                 if results and len(results) > 0:
+                    h, w = frame.shape[:2]
+                    self._update_screen_boxes(results[0], w, h)
                     self._process_detections(frame, results[0])
                     self._track_and_count(frame, results[0])
                     annotated = self._draw_detections(frame, results[0])
@@ -275,9 +326,6 @@ class DetectionPipeline:
 
         h, w = frame.shape[:2]
 
-        # Collect TV/laptop/monitor bounding boxes to filter out on-screen people
-        screen_boxes = self._get_screen_boxes(result, w, h)
-
         # Separate alert zones (polygons) from counting zones (entry lines)
         # Entry lines are for people counting, not for triggering alerts
         alert_zones = [
@@ -298,8 +346,10 @@ class DetectionPipeline:
             class_name = result.names.get(cls_id, "unknown")
             bbox = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
 
-            # Skip person/vehicle detections that are inside a TV/screen
-            if class_name in (self.DETECT_ALL_CLASSES | {"person"}) and self._person_on_screen(cx, cy, screen_boxes):
+            # Skip person/vehicle detections that overlap with a TV/screen
+            if class_name in self.DETECT_ALL_CLASSES and self._is_on_screen(
+                (x1 / w, y1 / h, x2 / w, y2 / h)
+            ):
                 continue
 
             # Record detection for heatmap (person class only)
@@ -369,8 +419,6 @@ class DetectionPipeline:
             return
 
         h, w = frame.shape[:2]
-        # Filter out people detected inside TV/screen bounding boxes
-        screen_boxes = self._get_screen_boxes(result, w, h)
 
         detections = []
         for box in result.boxes:
@@ -382,7 +430,9 @@ class DetectionPipeline:
             cy = ((y1 + y2) / 2) / h
 
             # Skip people on TV screens — don't count them
-            if class_name == "person" and self._person_on_screen(cx, cy, screen_boxes):
+            if class_name == "person" and self._is_on_screen(
+                (x1 / w, y1 / h, x2 / w, y2 / h)
+            ):
                 continue
 
             detections.append({
