@@ -126,6 +126,13 @@ export function DemoForm() {
         <p className="text-content-body text-sm">
           We'll reach out within 24 hours to schedule your on-site demo.
         </p>
+        <p className="text-xs text-content-subtle mt-3">
+          Prefer to schedule directly? Call{' '}
+          <a href={`tel:${COMPANY.phone.replace(/[^\d+]/g, '')}`} className="font-medium underline">
+            {COMPANY.phone}
+          </a>
+          .
+        </p>
       </div>
     );
   }
@@ -142,7 +149,9 @@ export function DemoForm() {
             <p className="text-sm text-red-700 mt-1">{apiError}</p>
             <p className="text-xs text-red-600 mt-2">
               You can also reach us at{' '}
-              <a href={`mailto:${COMPANY.email}`} className="font-medium underline">{COMPANY.email}</a>
+              <a href={`mailto:${COMPANY.email}`} className="font-medium underline">{COMPANY.email}</a>{' '}
+              or call{' '}
+              <a href={`tel:${COMPANY.phone.replace(/[^\d+]/g, '')}`} className="font-medium underline">{COMPANY.phone}</a>.
             </p>
           </div>
         </div>
@@ -201,7 +210,7 @@ export function DemoForm() {
         )}
       </Button>
       <p className="text-xs text-content-subtle text-center">
-        No credit card required. Full Standard tier included in your 7-day trial.
+        No credit card required. Full Standard tier included in your 7-day trial. Questions? Call {COMPANY.phone}.
       </p>
     </form>
   );

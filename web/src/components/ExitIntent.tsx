@@ -179,6 +179,9 @@ export function ExitIntent() {
             <p className="text-sm text-slate-600 mb-4">
               We'll send the Security Assessment Checklist to your email shortly.
             </p>
+            <p className="text-xs text-slate-500 mb-4">
+              Need to talk now? Call {COMPANY.phone} or email {COMPANY.email}.
+            </p>
             <button
               onClick={handleClose}
               className="text-sm text-blue-600 hover:underline"
@@ -238,7 +241,7 @@ export function ExitIntent() {
                   className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
                 />
                 <span className="text-[11px] text-slate-500 leading-relaxed">
-                  I authorize {COMPANY.name} to send me the checklist and follow up by email.
+                  I authorize {COMPANY.name} to send me the checklist and follow up by email or phone.
                 </span>
               </label>
               {fieldErrors['consent'] && (
@@ -252,7 +255,7 @@ export function ExitIntent() {
                 )}
               </Button>
               <p className="text-[10px] text-slate-400 text-center">
-                No spam. Unsubscribe anytime. {COMPANY.name} respects your privacy.
+                No spam. Unsubscribe anytime. {COMPANY.name} respects your privacy. Reach us at {COMPANY.phone}.
               </p>
             </form>
           </>

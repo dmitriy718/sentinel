@@ -5,7 +5,7 @@ import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { PLANS, createCheckoutSession } from '@/lib/stripe';
-import { formatPrice } from '@/lib/utils';
+import { COMPANY, formatPrice } from '@/lib/utils';
 import { Check, ArrowRight, HelpCircle, Minus, Plus } from 'lucide-react';
 
 const faqs = [
@@ -126,7 +126,9 @@ export function Pricing() {
             <Card hover={false} className="flex flex-col sm:flex-row items-center justify-between gap-4 bg-surface-alt" padding="md">
               <div>
                 <h3 className="font-heading text-base font-semibold text-content">Need more than 4 cameras?</h3>
-                <p className="text-sm text-content-body">Contact us for a custom deployment plan with volume pricing.</p>
+                <p className="text-sm text-content-body">
+                  Contact us for a custom deployment plan with volume pricing, or call {COMPANY.phone} to talk through scope.
+                </p>
               </div>
               <Button href="/contact" variant="secondary" size="sm" className="whitespace-nowrap">
                 Get Custom Quote
@@ -182,7 +184,9 @@ export function Pricing() {
         <div className="max-w-3xl mx-auto px-5 text-center scroll-reveal">
           <HelpCircle size={32} className="text-accent-blue mx-auto mb-4" />
           <h2 className="font-display text-2xl text-content mb-3">Still have questions?</h2>
-          <p className="text-content-body mb-6">Talk to a real person. No sales pressure, no chatbots.</p>
+          <p className="text-content-body mb-6">
+            Talk to a real person. No sales pressure, no chatbots. Call {COMPANY.phone} or send us a note.
+          </p>
           <div className="flex flex-wrap justify-center gap-4">
             <Button href="/demo">Request a Demo</Button>
             <Button href="/contact" variant="secondary">Contact Us</Button>

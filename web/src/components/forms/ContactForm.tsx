@@ -168,7 +168,9 @@ export function ContactForm() {
             {status === 'error' && (
               <p className="text-xs text-red-600 mt-2">
                 You can also reach us directly at{' '}
-                <a href={`mailto:${COMPANY.email}`} className="font-medium underline">{COMPANY.email}</a>
+                <a href={`mailto:${COMPANY.email}`} className="font-medium underline">{COMPANY.email}</a>{' '}
+                or call{' '}
+                <a href={`tel:${COMPANY.phone.replace(/[^\d+]/g, '')}`} className="font-medium underline">{COMPANY.phone}</a>.
               </p>
             )}
           </div>
@@ -309,7 +311,7 @@ export function ContactForm() {
           <span className="text-xs text-slate-600 leading-relaxed">
             I authorize Horizon Services to use the information above to respond to this inquiry.
             I understand this form is not for emergency dispatch — for urgent on-site incidents, contact local authorities
-            and use the phone number below for product-related emergencies only.
+            and use our support line at {COMPANY.phone} for product-related emergencies only.
           </span>
         </label>
         {fieldErrors['consent_contact'] && touched['consent_contact'] && (

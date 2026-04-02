@@ -14,7 +14,7 @@ export const COMPANY = {
   name: 'Horizon Services',
   product: 'Sentinel AI',
   email: 'support@horizonsvc.com',
-  phone: '(864) 305-3993',
+  phone: '1-866-218-1218',
   address: 'Greenville / Spartanburg, SC area',
   year: 2026,
 } as const;

@@ -26,7 +26,8 @@ export function Contact() {
           </h1>
           <p className="text-lg text-slate-600 leading-relaxed">
             Horizon Services works directly with operators, integrators, and IT teams deploying Sentinel.
-            Use the secure form to reach our team — no third-party lead brokers, no outsourced call centers.
+            Use the secure form to reach our team, or call {COMPANY.phone} if you want to speak with us directly.
+            No third-party lead brokers, no outsourced call centers.
           </p>
         </div>
 
@@ -71,7 +72,8 @@ export function Contact() {
               </div>
               <p className="text-xs leading-relaxed text-slate-400">
                 Sentinel processes video on your premises. Questions about compliance, data handling, or
-                deployment architecture are handled by engineers familiar with your stack — not a script.
+                deployment architecture are handled by engineers familiar with your stack — not a script. You can
+                also call {COMPANY.phone} for direct assistance.
               </p>
             </div>
           </aside>

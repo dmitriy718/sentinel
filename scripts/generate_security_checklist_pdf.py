@@ -519,7 +519,7 @@ def build_cover(styles):
          Paragraph("<b>Contact</b>", styles["TableCellCenter"]),
          Paragraph("<b>Online</b>", styles["TableCellCenter"])],
         [Paragraph("Horizon Services\nGreenville / Spartanburg, SC", styles["TableCellCenter"]),
-         Paragraph("(864) 305-3993\nsupport@horizonsvc.com", styles["TableCellCenter"]),
+         Paragraph("1-866-218-1218\nsupport@horizonsvc.com", styles["TableCellCenter"]),
          Paragraph("horizonsvc.com", styles["TableCellCenter"])],
     ]
     ct = Table(contact_data, colWidths=[2.2 * inch, 2.2 * inch, 2.2 * inch])
@@ -1527,7 +1527,7 @@ def build_summary(styles):
         )
     ], [
         Paragraph(
-            "<b>(864) 305-3993  |  support@horizonsvc.com  |  horizonsvc.com</b>",
+            "<b>1-866-218-1218  |  support@horizonsvc.com  |  horizonsvc.com</b>",
             ParagraphStyle("CTAContact", parent=styles["CTABold"], fontSize=11, textColor=NAVY)
         )
     ]]

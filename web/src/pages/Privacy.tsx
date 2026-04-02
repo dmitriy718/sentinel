@@ -115,7 +115,8 @@ export function Privacy() {
             </ul>
             <p className="mt-3">
               To exercise these rights, contact us at{' '}
-              <a href={`mailto:${COMPANY.email}`} className="text-accent-blue no-underline hover:underline">{COMPANY.email}</a>.
+              <a href={`mailto:${COMPANY.email}`} className="text-accent-blue no-underline hover:underline">{COMPANY.email}</a>{' '}
+              or call {COMPANY.phone}.
               We will respond within 30 days (GDPR) or 45 days (CCPA).
             </p>
           </div>

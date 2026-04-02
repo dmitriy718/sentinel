@@ -85,6 +85,13 @@ export class ErrorBoundary extends Component<Props, State> {
                 Contact support
               </a>
             </div>
+            <p className="text-xs text-slate-500 mt-4">
+              Email {COMPANY.email} or call{' '}
+              <a href={`tel:${COMPANY.phone.replace(/[^\d+]/g, '')}`} className="underline text-slate-700">
+                {COMPANY.phone}
+              </a>
+              .
+            </p>
           </div>
         </div>
       );

@@ -135,7 +135,8 @@ export function Cookies() {
             <h2 className="font-heading text-lg font-semibold text-content mb-3">8. Contact</h2>
             <p>
               For questions about our cookie practices, contact us at{' '}
-              <a href={`mailto:${COMPANY.email}`} className="text-accent-blue no-underline hover:underline">{COMPANY.email}</a>.
+              <a href={`mailto:${COMPANY.email}`} className="text-accent-blue no-underline hover:underline">{COMPANY.email}</a>{' '}
+              or call {COMPANY.phone}.
             </p>
           </div>
         </div>
