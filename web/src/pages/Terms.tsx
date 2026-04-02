@@ -5,7 +5,7 @@ export function Terms() {
     <section className="pt-32 pb-20 bg-surface">
       <div className="max-w-3xl mx-auto px-5">
         <h1 className="font-display text-4xl text-content mb-2">Terms of Service</h1>
-        <p className="text-sm text-content-muted mb-10">Last updated: March 17, 2026</p>
+        <p className="text-sm text-content-muted mb-10">Last updated: April 2, 2026</p>
 
         <div className="space-y-8 text-content-body leading-relaxed text-[15px]">
           <div>
@@ -198,7 +198,61 @@ export function Terms() {
           </div>
 
           <div>
-            <h2 className="font-heading text-lg font-semibold text-content mb-3">15. Contact</h2>
+            <h2 className="font-heading text-lg font-semibold text-content mb-3">15. SMS Terms of Service</h2>
+            <p>
+              If you provide your mobile phone number and consent to receive text messages from {COMPANY.name}, you
+              agree that we may send you SMS messages related to your account, installations, support requests,
+              billing, appointments, and service alerts. Message frequency varies based on your activity, system
+              events, and support needs.
+            </p>
+
+            <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">15.1 Consent to Receive Messages</h3>
+            <p>
+              By opting in to SMS communications, you represent that you are the authorized user of the mobile number
+              provided and that you consent to receive autodialed or non-autodialed text messages from us at that
+              number. Consent to receive SMS messages is not, by itself, a condition of purchasing our Services except
+              where SMS is required to deliver a requested alerting or support workflow.
+            </p>
+
+            <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">15.2 Message Charges and Frequency</h3>
+            <p>
+              Message and data rates may apply. Your wireless carrier may charge fees for SMS messages according to
+              your mobile plan. Message frequency may vary.
+            </p>
+
+            <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">15.3 Opt-Out Instructions</h3>
+            <p>
+              You may opt out of SMS messages at any time by replying <strong>STOP</strong> to any message. You may
+              also reply <strong>END</strong>, <strong>CANCEL</strong>, <strong>UNSUBSCRIBE</strong>, <strong>QUIT</strong>,
+              <strong>OPTOUT</strong>, or <strong>REVOKE</strong> when supported by your carrier and messaging route.
+              After we process your opt-out request, you may receive one final confirmation message. If you opt out,
+              we may be unable to send you account, service, or alert notifications by text.
+            </p>
+
+            <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">15.4 Help Instructions</h3>
+            <p>
+              For help, reply <strong>HELP</strong> to any SMS message from us or contact us at{' '}
+              <a href={`mailto:${COMPANY.email}`} className="text-accent-blue no-underline hover:underline">{COMPANY.email}</a>{' '}
+              or {COMPANY.phone}.
+            </p>
+
+            <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">15.5 Supported Use and Carriers</h3>
+            <p>
+              SMS is intended for conversational, transactional, and service-related communications connected to your
+              relationship with {COMPANY.name}. Carriers are not liable for delayed or undelivered messages. Delivery
+              is subject to effective transmission by your wireless carrier and third-party service providers.
+            </p>
+
+            <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">15.6 Privacy</h3>
+            <p>
+              Information collected in connection with SMS communications is handled in accordance with our Privacy
+              Policy. Do not send sensitive personal information by text message unless we specifically request it
+              through a secure process.
+            </p>
+          </div>
+
+          <div>
+            <h2 className="font-heading text-lg font-semibold text-content mb-3">16. Contact</h2>
             <div className="p-4 rounded-xl bg-surface-alt border border-border">
               <p className="font-heading font-semibold text-content">{COMPANY.name}</p>
               <p>Email: <a href={`mailto:${COMPANY.email}`} className="text-accent-blue no-underline hover:underline">{COMPANY.email}</a></p>

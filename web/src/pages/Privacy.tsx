@@ -12,7 +12,7 @@ export function Privacy() {
             <h2 className="font-heading text-lg font-semibold text-content mb-3">1. Introduction</h2>
             <p>
               {COMPANY.name} ("Company," "we," "us," or "our") operates the Sentinel AI edge surveillance platform
-              and this website (sentinelai.com). This Privacy Policy describes how we collect, use, disclose, and
+              and this website (horizonsvc.com). This Privacy Policy describes how we collect, use, disclose, and
               protect your personal information when you visit our website, use our services, or interact with us.
             </p>
             <p className="mt-3">
