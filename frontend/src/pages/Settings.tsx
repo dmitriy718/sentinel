@@ -287,7 +287,7 @@ function CamerasTab() {
                     <label className="section-label mb-1.5 block">Source URI</label>
                     <input type="text" value={newCamera.source_uri}
                       onChange={(e) => setNewCamera({ ...newCamera, source_uri: e.target.value })}
-                      placeholder={newCamera.source_type === 'rtsp' ? 'rtsp://192.168.1.100:554/stream' : '/dev/video0'}
+                      placeholder={newCamera.source_type === 'rtsp' ? 'rtsp://192.168.1.100:554/stream' : '0 or /dev/video0'}
                       className="input-field" required />
                     {newCamera.source_type === 'rtsp' && (
                       <p className="text-xs text-slate-500 mt-1">Format: rtsp://IP:PORT/path</p>

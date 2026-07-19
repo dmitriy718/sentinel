@@ -2,7 +2,6 @@
 
 import hashlib
 import hmac
-import json
 from unittest.mock import AsyncMock, patch
 
 import pytest

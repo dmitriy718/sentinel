@@ -1,6 +1,5 @@
 """Tests for natural language search API endpoints."""
 
-from datetime import datetime, timezone
 from unittest.mock import patch
 
 import numpy as np
@@ -75,7 +74,7 @@ async def test_filter_by_camera(db_engine):
     from tests.conftest import _make_client
     client = await _make_client(engine)
     with patch("sentinel.api.nl_search.embed_text", return_value=emb_vec):
-        resp = await client.get(f"/api/nl-search?q=test+query&camera_id=999")
+        resp = await client.get("/api/nl-search?q=test+query&camera_id=999")
     await client.aclose()
     from sentinel.main import app
     app.dependency_overrides.clear()

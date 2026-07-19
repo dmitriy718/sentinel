@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.config import load_config
+from sentinel.inference.capture import open_video_capture
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 
@@ -164,24 +165,7 @@ def _capture_preview_frame(source_uri: str, source_type: str) -> bytes:
     """
     import cv2
 
-    if source_type == "usb":
-        try:
-            idx = int(source_uri.replace("/dev/video", ""))
-        except ValueError:
-            idx = 0
-        cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
-    elif source_type == "rtsp":
-        cap = cv2.VideoCapture(source_uri)
-    elif source_type == "csi":
-        gst = (
-            "nvarguscamerasrc ! "
-            "video/x-raw(memory:NVMM),width=1920,height=1080,framerate=30/1 ! "
-            "nvvideoconvert ! video/x-raw,format=BGRx ! "
-            "videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
-        )
-        cap = cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
-    else:
-        cap = cv2.VideoCapture(source_uri)
+    cap = open_video_capture(source_uri, source_type)
 
     try:
         if not cap.isOpened():
@@ -327,24 +311,7 @@ async def preview_stream(
         source_uri = camera.source_uri
         source_type = camera.source_type
 
-        if source_type == "usb":
-            try:
-                idx = int(source_uri.replace("/dev/video", ""))
-            except ValueError:
-                idx = 0
-            cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
-        elif source_type == "rtsp":
-            cap = cv2.VideoCapture(source_uri)
-        elif source_type == "csi":
-            gst = (
-                "nvarguscamerasrc ! "
-                "video/x-raw(memory:NVMM),width=1920,height=1080,framerate=30/1 ! "
-                "nvvideoconvert ! video/x-raw,format=BGRx ! "
-                "videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
-            )
-            cap = cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
-        else:
-            cap = cv2.VideoCapture(source_uri)
+        cap = open_video_capture(source_uri, source_type)
 
         try:
             if not cap.isOpened():

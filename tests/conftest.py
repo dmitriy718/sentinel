@@ -14,7 +14,7 @@ from sentinel.models.user import User
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.hotkey import HotkeyBinding  # noqa: F401
-from sentinel.models.alert import Alert, AlertClip
+from sentinel.models.alert import Alert
 from sentinel.utils.security import hash_password
 
 

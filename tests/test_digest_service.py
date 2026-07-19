@@ -1,6 +1,5 @@
 """Tests for digest service — format_digest_text() and format_digest_html()."""
 
-import pytest
 from sentinel.services.digest import format_digest_text, format_digest_html
 
 

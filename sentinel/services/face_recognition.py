@@ -30,7 +30,6 @@ def _load_models() -> bool:
             return True
 
         try:
-            import insightface
             from insightface.app import FaceAnalysis
 
             _detector = FaceAnalysis(

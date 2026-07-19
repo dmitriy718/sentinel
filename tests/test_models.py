@@ -8,8 +8,7 @@ from sentinel.models.base import Base, get_engine, get_session
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.camera import Camera
-from sentinel.models.zone import Zone
-from sentinel.models.alert import Alert, AlertClip, AlertNotification
+from sentinel.models.alert import Alert, AlertClip
 
 
 @pytest.fixture

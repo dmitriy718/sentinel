@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import logging
-from datetime import datetime, timedelta, timezone
-from typing import Any
 
 import redis as redis_lib
 
-from sentinel.config import SentinelConfig
 
 logger = logging.getLogger("sentinel.services.heatmap")
 

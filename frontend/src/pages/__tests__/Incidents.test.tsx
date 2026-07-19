@@ -4,13 +4,16 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { http, HttpResponse } from 'msw'
 import { server } from '../../test/mocks/server'
+import { ToastProvider } from '../../components/Toast'
 import Incidents from '../Incidents'
 
 function renderIncidents() {
   localStorage.setItem('token', 'mock-jwt-token')
   return render(
     <MemoryRouter>
-      <Incidents />
+      <ToastProvider>
+        <Incidents />
+      </ToastProvider>
     </MemoryRouter>,
   )
 }
@@ -49,7 +52,12 @@ describe('Incidents', () => {
 
   it('shows empty state when no incidents', async () => {
     server.use(
-      http.get('/api/incidents', () => HttpResponse.json([])),
+      http.get('/api/incidents', () => HttpResponse.json({
+        items: [],
+        total: 0,
+        limit: 50,
+        offset: 0,
+      })),
     )
     renderIncidents()
     await waitFor(() => {

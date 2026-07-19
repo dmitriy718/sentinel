@@ -34,14 +34,15 @@ api.interceptors.response.use(
   async (error) => {
     const originalRequest = error.config;
 
-    // Don't attempt refresh for the refresh endpoint itself or if already retried
-    if (
-      error.response?.status === 401 &&
-      !originalRequest._retry &&
-      !originalRequest.url?.includes('/auth/refresh')
-    ) {
+    if (error.response?.status === 401) {
+      // Don't attempt refresh for the refresh endpoint itself or if already retried.
+      const canRefresh =
+        originalRequest &&
+        !originalRequest._retry &&
+        !originalRequest.url?.includes('/auth/refresh');
       const refreshToken = localStorage.getItem('refresh_token');
-      if (refreshToken) {
+
+      if (canRefresh && refreshToken) {
         if (isRefreshing) {
           // Queue this request until the refresh completes
           return new Promise((resolve, reject) => {

@@ -123,7 +123,7 @@ async def list_tenants(
                 Camera.deleted_at.is_(None),
             )
         )
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta
         cutoff_7d = datetime.now(timezone.utc) - timedelta(days=7)
         alert_count = await session.execute(
             select(func.count(Alert.id)).where(

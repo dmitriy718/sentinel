@@ -6,6 +6,7 @@ contact info, subscription tier, add-ons) which require contacting Horizon Servi
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -468,8 +469,6 @@ async def get_account_info(
 
 
 # --- Password Change ---
-
-import re
 
 PASSWORD_RULES = {
     "min_length": 12,

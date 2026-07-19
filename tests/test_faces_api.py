@@ -1,9 +1,6 @@
 """Tests for face recognition API endpoints."""
 
-import base64
-from datetime import datetime, timezone
 
-import numpy as np
 import pytest
 
 from sentinel.models.base import get_session

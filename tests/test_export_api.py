@@ -2,13 +2,9 @@
 
 import csv
 import io
-from datetime import datetime, timezone
 
 import pytest
 
-from sentinel.models.alert import Alert
-from sentinel.models.base import get_session
-from sentinel.models.zone import Zone
 
 
 @pytest.mark.asyncio

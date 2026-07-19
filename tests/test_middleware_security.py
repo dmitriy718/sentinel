@@ -1,14 +1,11 @@
 """Tests for security middleware — request ID, security headers, rate limiting, input validation."""
 
-import re
 import uuid
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sentinel.middleware.rate_limit import _get_limit_for_path
-from sentinel.middleware.request_id import RequestIDMiddleware
-from sentinel.middleware.security_headers import SecurityHeadersMiddleware
 
 
 # ---------------------------------------------------------------------------

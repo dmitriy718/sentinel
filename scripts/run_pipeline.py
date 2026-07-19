@@ -42,7 +42,7 @@ async def load_zones(camera_id: int) -> tuple[list[dict], dict]:
         profile_result = await session.execute(
             select(CameraProfile).where(
                 CameraProfile.camera_id == camera_id,
-                CameraProfile.is_active == True,
+                CameraProfile.is_active.is_(True),
             )
         )
         profile = profile_result.scalar_one_or_none()
@@ -56,7 +56,7 @@ async def load_zones(camera_id: int) -> tuple[list[dict], dict]:
         result = await session.execute(
             select(Zone).where(
                 Zone.profile_id == profile.id,
-                Zone.is_enabled == True,
+                Zone.is_enabled.is_(True),
             )
         )
         for zone in result.scalars().all():
@@ -108,8 +108,11 @@ def main():
     parser.add_argument("--model", type=str, default="yolov8s")
     args = parser.parse_args()
 
-    setup_logging("sentinel.pipeline")
     config = load_config()
+    setup_logging(
+        "sentinel.pipeline",
+        log_file=Path(config.storage.logs_dir) / "pipeline.log",
+    )
 
     # Load zones from database
     zones, profile_config = asyncio.run(load_zones(args.camera_id))

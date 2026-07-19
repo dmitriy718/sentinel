@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from sentinel.inference.tracker import Track
 from sentinel.inference.zones import point_in_polygon
@@ -150,8 +150,9 @@ class ParkingManager:
                 status = "occupied"
             else:
                 # Check if verification timeout has passed
-                elapsed = now - (spot.vehicle_detected_at or now)
-                if elapsed > self.verification_timeout_s:
+                detected_at = spot.vehicle_detected_at
+                elapsed = now - detected_at if detected_at is not None else 0.0
+                if elapsed >= self.verification_timeout_s:
                     status = "unverified"
                 else:
                     status = "waiting"

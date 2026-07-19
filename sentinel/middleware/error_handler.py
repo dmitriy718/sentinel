@@ -73,7 +73,6 @@ def _queue_error_notification(context: dict) -> None:
     try:
         from sentinel.notifications.tasks import send_notification
 
-        subject = f"[Sentinel Error] {context['error_type']} on {context['method']} {context['path']}"
         body = (
             f"🚨 Sentinel System Error\n\n"
             f"Time: {context['timestamp']}\n"

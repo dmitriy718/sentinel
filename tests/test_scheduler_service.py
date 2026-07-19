@@ -1,6 +1,5 @@
 """Tests for scheduler service _time_in_range() logic."""
 
-import pytest
 from sentinel.services.scheduler import _time_in_range
 
 

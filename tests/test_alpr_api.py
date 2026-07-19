@@ -1,11 +1,10 @@
 """Tests for ALPR API endpoints."""
 
-from datetime import datetime, timezone
 
 import pytest
 
 from sentinel.models.base import get_session
-from sentinel.models.plate_read import PlateRead, VehicleOfInterest
+from sentinel.models.plate_read import PlateRead
 
 
 @pytest.mark.asyncio

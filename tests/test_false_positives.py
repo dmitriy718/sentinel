@@ -1,6 +1,5 @@
 """Tests for false positive collection and YOLO export."""
 
-import tempfile
 from pathlib import Path
 
 from sentinel.storage.false_positives import save_false_positive, export_yolo_dataset

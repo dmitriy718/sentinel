@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from sentinel.models.alert import Alert
-from sentinel.models.base import Base, get_engine, get_session
+from sentinel.models.base import get_session
 from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident
-from sentinel.models.tenant import Tenant
-from sentinel.models.user import User
-from sentinel.utils.security import hash_password
 
 from tests.conftest import _setup_db, _seed_base, _make_client
 

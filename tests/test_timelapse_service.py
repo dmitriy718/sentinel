@@ -1,9 +1,7 @@
 """Tests for timelapse service — directory management and listing."""
 
-from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
 
 from sentinel.services.timelapse import get_timelapse_dir, list_timelapses
 

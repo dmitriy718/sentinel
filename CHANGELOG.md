@@ -24,6 +24,31 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [1.2.1] — 2026-07-19
+
+### Added
+
+- Native Windows USB camera discovery using DirectShow camera indices.
+- Cross-platform capture helpers shared by preview, inference, and batch processing.
+- Windows camera-index validation and automated coverage.
+
+### Changed
+
+- Local inference logging now follows the configured Sentinel logs directory.
+- Camera setup accepts Windows indices such as `0` as well as Linux paths such as `/dev/video0`.
+- Version bumped to 1.2.1 across the API, dashboard package, and health endpoint.
+
+### Fixed
+
+- Missing `fakeredis` backend test dependency.
+- Missing Ultralytics and Windows OpenCV runtime dependencies.
+- Passlib authentication failures caused by incompatible newer bcrypt releases.
+- Stale frontend incident and dashboard test fixtures.
+- Authentication interceptor cleanup when a 401 response lacks request metadata.
+- Zero-second parking verification timeouts reporting `waiting` instead of `unverified`.
+
+---
+
 ## [1.2.0] — 2026-03-15
 
 ### Added

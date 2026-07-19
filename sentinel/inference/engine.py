@@ -38,7 +38,7 @@ class ModelManager:
         logger.info(f"Downloading {model_name}...")
         from ultralytics import YOLO
 
-        model = YOLO(f"{model_name}.pt")
+        YOLO(f"{model_name}.pt")
         downloaded = Path(f"{model_name}.pt")
         if downloaded.exists():
             downloaded.rename(pt_path)

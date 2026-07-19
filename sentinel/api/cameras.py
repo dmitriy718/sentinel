@@ -29,8 +29,8 @@ _RTSP_URI_RE = re.compile(
     r"^rtsp://[a-zA-Z0-9._\-]+(:\d{1,5})?(/[a-zA-Z0-9._\-/%&?=]*)?$"
 )
 
-# USB device path: /dev/video followed by digits only
-_USB_PATH_RE = re.compile(r"^/dev/video\d+$")
+# USB device: Linux /dev/video path or a non-negative Windows camera index
+_USB_PATH_RE = re.compile(r"^(/dev/video\d+|\d+)$")
 
 # CSI device path: device index (integer string) or /dev/video path
 _CSI_PATH_RE = re.compile(r"^(\d+|/dev/video\d+)$")
@@ -70,7 +70,8 @@ class CameraCreate(BaseModel):
         if self.source_type == "usb":
             if not _USB_PATH_RE.match(uri):
                 raise ValueError(
-                    "USB source_uri must be a valid device path (e.g. /dev/video0)"
+                    "USB source_uri must be a camera index (e.g. 0) or "
+                    "Linux device path (e.g. /dev/video0)"
                 )
 
         if self.source_type == "csi":
@@ -124,18 +125,16 @@ async def detect_devices(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Scan the system for available video capture devices (/dev/video*).
+    """Scan the system for available video capture devices.
 
-    Filters out non-capture nodes (metadata, controls) that Linux creates
-    alongside the actual video capture device. Each physical USB camera
-    typically registers 2+ /dev/video* nodes but only one supports
-    VIDEO_CAPTURE — that's the one we surface.
+    Windows cameras are probed by DirectShow index. Linux devices are
+    filtered to V4L2 VIDEO_CAPTURE nodes.
     """
     import glob
+    import os
     import subprocess
 
     devices: list[DetectedDevice] = []
-    video_paths = sorted(glob.glob("/dev/video*"))
 
     # Find which devices are already configured
     result = await session.execute(
@@ -146,6 +145,28 @@ async def detect_devices(
     )
     configured_uris = {row[0] for row in result.all()}
 
+    if os.name == "nt":
+        import cv2
+
+        for index in range(10):
+            cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+            try:
+                if not cap.isOpened():
+                    continue
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                path = str(index)
+                devices.append(DetectedDevice(
+                    path=path,
+                    name=f"Windows Camera {index}",
+                    in_use=path in configured_uris,
+                ))
+            finally:
+                cap.release()
+        return devices
+
+    video_paths = sorted(glob.glob("/dev/video*"))
     for path in video_paths:
         name = path
         is_capture_device = False

@@ -2,7 +2,10 @@
 
 ## Overview
 
-Sentinel AI is an edge AI surveillance and business analytics platform that runs entirely on an NVIDIA Jetson Orin Nano 8GB. No cloud dependency. All processing, storage, and serving happens on the device itself.
+Sentinel AI is an edge AI surveillance and business analytics platform. The
+production appliance runs on an NVIDIA Jetson Orin Nano 8GB; development and
+live demonstrations can also run locally on Windows with an NVIDIA RTX GPU.
+No cloud dependency is required for inference, storage, or serving.
 
 The system detects people, vehicles, and weapons in real time from security cameras, generates alerts with video clips, and sends notifications via Telegram, email, SMS, and WhatsApp.
 
@@ -11,6 +14,7 @@ The system detects people, vehicles, and weapons in real time from security came
 - **NVIDIA Jetson Orin Nano 8GB** — ARM64, 1024-core GPU, 8GB shared CPU/GPU memory
 - **Storage:** External SSD or SD card mounted at `/mnt/sentinel-data`
 - **Cameras:** USB (V4L2), CSI (MIPI ribbon), or RTSP (IP cameras over network)
+- **Windows demo camera:** USB webcam by DirectShow index (for example `0`)
 
 ## Component Stack
 

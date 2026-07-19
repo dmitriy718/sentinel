@@ -17,6 +17,7 @@ import redis
 
 from sentinel.alert_engine import AlertEngine
 from sentinel.config import SentinelConfig
+from sentinel.inference.capture import open_video_capture
 from sentinel.inference.counter import PeopleCounter
 from sentinel.inference.engine import ModelManager
 from sentinel.inference.recorder import ClipRecorder
@@ -181,24 +182,7 @@ class DetectionPipeline:
                 self._model = YOLO(f"{self._model_name}.pt")
 
     def _open_camera(self) -> cv2.VideoCapture:
-        if self.source_type == "usb":
-            try:
-                idx = int(self.source_uri.replace("/dev/video", ""))
-            except ValueError:
-                idx = 0
-            cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
-        elif self.source_type == "rtsp":
-            cap = cv2.VideoCapture(self.source_uri)
-        elif self.source_type == "csi":
-            gst = (
-                "nvarguscamerasrc ! "
-                "video/x-raw(memory:NVMM),width=1920,height=1080,framerate=30/1 ! "
-                "nvvideoconvert ! video/x-raw,format=BGRx ! "
-                "videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
-            )
-            cap = cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
-        else:
-            cap = cv2.VideoCapture(self.source_uri)
+        cap = open_video_capture(self.source_uri, self.source_type)
 
         if not cap.isOpened():
             raise RuntimeError(f"Cannot open camera: {self.source_uri}")

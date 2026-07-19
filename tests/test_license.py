@@ -13,7 +13,6 @@ from sentinel.license import (
     get_device_id,
     validate_license,
     GRACE_PERIOD_DAYS,
-    KEYS_DIR,
 )
 
 

@@ -109,7 +109,6 @@ def test_is_available_success():
 
 
 def test_is_available_failure():
-    import sys
     # Ensure insightface is not importable
     with patch.dict("sys.modules", {"insightface": None}):
         # The import will raise ImportError when module value is None

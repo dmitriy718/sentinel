@@ -1,6 +1,6 @@
 """Tests for centroid tracker."""
 
-from sentinel.inference.tracker import CentroidTracker, Track, _iou
+from sentinel.inference.tracker import CentroidTracker, _iou
 
 
 def test_iou_identical_boxes():

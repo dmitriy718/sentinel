@@ -14,6 +14,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from sentinel.inference.capture import open_video_capture
+
 logger = logging.getLogger("sentinel.inference.batch")
 
 
@@ -38,14 +40,7 @@ class MultiStreamBatcher:
         """Open all camera sources."""
         for src in self.sources:
             cam_id = src["camera_id"]
-            if src["type"] == "usb":
-                try:
-                    idx = int(src["uri"].replace("/dev/video", ""))
-                except ValueError:
-                    idx = 0
-                cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
-            else:
-                cap = cv2.VideoCapture(src["uri"])
+            cap = open_video_capture(src["uri"], src["type"])
 
             if cap.isOpened():
                 self.captures[cam_id] = cap

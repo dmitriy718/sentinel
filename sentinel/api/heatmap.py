@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any
 
 import redis as redis_lib
 from fastapi import APIRouter, Depends, Query

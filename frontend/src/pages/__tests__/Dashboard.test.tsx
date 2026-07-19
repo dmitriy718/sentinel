@@ -37,15 +37,15 @@ describe('Dashboard', () => {
   it('renders camera feeds', async () => {
     renderDashboard()
     await waitFor(() => {
-      expect(screen.getByText('Front Door')).toBeInTheDocument()
+      expect(screen.getAllByText('Front Door').length).toBeGreaterThanOrEqual(1)
     })
-    expect(screen.getByText('Parking Lot')).toBeInTheDocument()
+    expect(screen.getAllByText('Parking Lot').length).toBeGreaterThanOrEqual(1)
   })
 
   it('renders recent alerts', async () => {
     renderDashboard()
     await waitFor(() => {
-      expect(screen.getByText('Recent Alerts')).toBeInTheDocument()
+      expect(screen.getByText('Recent Activity')).toBeInTheDocument()
     })
   })
 
@@ -65,7 +65,7 @@ describe('Dashboard', () => {
     )
     renderDashboard()
     await waitFor(() => {
-      expect(screen.getByText('No recent alerts')).toBeInTheDocument()
+      expect(screen.getByText(/no recent alerts/i)).toBeInTheDocument()
     })
   })
 

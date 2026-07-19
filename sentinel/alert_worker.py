@@ -68,7 +68,7 @@ async def dispatch_notifications(
         result = await session.execute(
             select(User).where(
                 User.tenant_id == alert_data["tenant_id"],
-                User.is_active == True,
+                User.is_active.is_(True),
             )
         )
         users = result.scalars().all()

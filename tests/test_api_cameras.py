@@ -70,3 +70,24 @@ async def test_list_cameras(authed_client):
     resp = await authed_client.get("/api/cameras")
     assert resp.status_code == 200
     assert len(resp.json()) == 1
+
+
+@pytest.mark.asyncio
+async def test_create_windows_camera_index(authed_client):
+    resp = await authed_client.post("/api/cameras", json={
+        "name": "Laptop Camera",
+        "source_type": "usb",
+        "source_uri": "0",
+    })
+    assert resp.status_code == 201
+    assert resp.json()["source_uri"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_reject_invalid_usb_camera_index(authed_client):
+    resp = await authed_client.post("/api/cameras", json={
+        "name": "Bad Camera",
+        "source_type": "usb",
+        "source_uri": "-1",
+    })
+    assert resp.status_code == 422

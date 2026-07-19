@@ -5,7 +5,6 @@ from httpx import ASGITransport, AsyncClient
 
 from sentinel.models.base import Base, get_engine, get_session
 from sentinel.models.camera import Camera
-from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.utils.security import hash_password
@@ -156,6 +155,7 @@ async def test_activate_deactivates_previous(authed_client):
         f"/api/cameras/{camera_id}/profiles",
         json={"template": "restricted_area"},
     )
+    assert r2.status_code == 201
     pid1 = r1.json()["id"]
     pid2 = r2.json()["id"]
 
@@ -199,6 +199,7 @@ async def test_delete_profile_with_multiple(authed_client):
         f"/api/cameras/{camera_id}/profiles",
         json={"template": "restricted_area"},
     )
+    assert r2.status_code == 201
     pid1 = r1.json()["id"]
 
     resp = await authed_client.delete(f"/api/profiles/{pid1}")

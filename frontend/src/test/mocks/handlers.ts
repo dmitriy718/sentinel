@@ -116,9 +116,14 @@ export const handlers = [
 
   // Incidents
   http.get('/api/incidents', () => {
-    return HttpResponse.json([
-      { id: 1, title: 'Break-in Attempt', description: 'Suspicious activity', status: 'open', severity: 'critical', alert_ids: [1, 2], camera_ids: [1], alert_count: 2, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), closed_at: null },
-    ])
+    return HttpResponse.json({
+      items: [
+        { id: 1, title: 'Break-in Attempt', description: 'Suspicious activity', status: 'open', severity: 'critical', alert_ids: [1, 2], camera_ids: [1], alert_count: 2, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), closed_at: null },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    })
   }),
 
   http.get('/api/incidents/:id', ({ params }) => {
