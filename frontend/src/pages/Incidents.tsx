@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { FileStack, Plus, ChevronRight, AlertTriangle, Clock, X } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
-import { useToast } from '@/components/Toast';
+import { useToast } from '@/components/ToastContext';
 import { formatTimeAgo } from '@/lib/utils';
 import { incidents as incidentsApi, type Incident, type IncidentDetail } from '@/lib/api';
 
@@ -22,11 +22,7 @@ export default function Incidents() {
   const [newDescription, setNewDescription] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
 
-  useEffect(() => {
-    loadIncidents();
-  }, [statusFilter]);
-
-  async function loadIncidents() {
+  const loadIncidents = useCallback(async () => {
     setLoading(true);
     try {
       const res = await incidentsApi.list(statusFilter ? { status: statusFilter } : {});
@@ -37,7 +33,12 @@ export default function Incidents() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [addToast, statusFilter]);
+
+  useEffect(() => {
+    const task = setTimeout(() => void loadIncidents(), 0);
+    return () => clearTimeout(task);
+  }, [loadIncidents]);
 
   async function handleCreate() {
     if (!newTitle.trim()) return;

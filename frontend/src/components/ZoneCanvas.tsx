@@ -305,7 +305,7 @@ export default function ZoneCanvas({
   );
 
   const handleMouseUp = useCallback(
-    (_e: Konva.KonvaEventObject<MouseEvent>) => {
+    () => {
       if (drawingTool !== "rectangle" || !isDragging.current) return;
       isDragging.current = false;
 
@@ -357,7 +357,7 @@ export default function ZoneCanvas({
         return null;
       });
     },
-    [drawingTool, zoneType, colorFor, emitZones],
+    [drawingTool, zoneType, colorFor, emitZones, canvasSize.h, canvasSize.w],
   );
 
   // ── Click handler (polygon & line tools) ──
@@ -438,12 +438,12 @@ export default function ZoneCanvas({
         });
       }
     },
-    [drawingTool, zoneType, colorFor, emitZones, getPos],
+    [drawingTool, zoneType, colorFor, emitZones, getPos, canvasSize.h, canvasSize.w],
   );
 
   // ── Double-click to close polygon ──
   const handleDblClick = useCallback(
-    (_e: Konva.KonvaEventObject<MouseEvent>) => {
+    () => {
       if (drawingTool !== "polygon") return;
       setDrawing((prev) => {
         if (!prev || prev.tool !== "polygon") return prev;
@@ -476,7 +476,7 @@ export default function ZoneCanvas({
         return null;
       });
     },
-    [drawingTool, zoneType, colorFor, emitZones],
+    [drawingTool, zoneType, colorFor, emitZones, canvasSize.h, canvasSize.w],
   );
 
   // ── Handle drag on zone vertices ──

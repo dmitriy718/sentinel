@@ -7,6 +7,7 @@ from sentinel.models.base import Base, get_engine, get_session
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.utils.security import hash_password
+from sentinel.api import cameras as cameras_module
 
 
 @pytest.fixture
@@ -91,3 +92,51 @@ async def test_reject_invalid_usb_camera_index(authed_client):
         "source_uri": "-1",
     })
     assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_detect_cameras_returns_prefill_details(authed_client, monkeypatch):
+    await authed_client.post("/api/cameras", json={
+        "name": "Laptop Camera",
+        "source_type": "usb",
+        "source_uri": "0",
+    })
+
+    monkeypatch.setattr(cameras_module, "_is_windows", lambda: True)
+
+    def fake_detect(configured_uris):
+        return [cameras_module.DetectedDevice(
+            path="0",
+            name="Integrated Webcam",
+            resolution="1280x720",
+            fps=30,
+            in_use="0" in configured_uris,
+        )]
+
+    monkeypatch.setattr(cameras_module, "_detect_windows_devices", fake_detect)
+
+    resp = await authed_client.get("/api/cameras/detect")
+
+    assert resp.status_code == 200
+    assert resp.json() == [{
+        "path": "0",
+        "name": "Integrated Webcam",
+        "source_type": "usb",
+        "resolution": "1280x720",
+        "fps": 30,
+        "in_use": True,
+    }]
+
+
+def test_capture_details_uses_frame_size_and_camera_fps():
+    class FakeCapture:
+        def get(self, _property):
+            return 29.97
+
+    class FakeFrame:
+        shape = (720, 1280, 3)
+
+    assert cameras_module._capture_details(FakeCapture(), FakeFrame()) == (
+        "1280x720",
+        30,
+    )

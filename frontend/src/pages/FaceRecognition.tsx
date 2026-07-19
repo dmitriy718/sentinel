@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { UserCheck, UserX, Plus, Trash2, Search, Shield, Eye } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
@@ -29,13 +29,7 @@ export default function FaceRecognition() {
   const [newAlert, setNewAlert] = useState(false);
   const [newNotes, setNewNotes] = useState('');
 
-  useEffect(() => {
-    loadData();
-    const interval = setInterval(loadLogs, 15000);
-    return () => clearInterval(interval);
-  }, []);
-
-  async function loadData() {
+  const loadData = useCallback(async () => {
     try {
       const [facesRes, logsRes, statsRes] = await Promise.all([
         faces.listKnown(),
@@ -48,9 +42,9 @@ export default function FaceRecognition() {
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
 
-  async function loadLogs() {
+  const loadLogs = useCallback(async () => {
     try {
       const [logsRes, statsRes] = await Promise.all([
         faces.log({ recognized_only: showRecognizedOnly, name: nameFilter || undefined }),
@@ -59,7 +53,16 @@ export default function FaceRecognition() {
       setLogs(logsRes.data);
       setStats(statsRes.data);
     } catch { /* polling failure is non-critical */ }
-  }
+  }, [nameFilter, showRecognizedOnly]);
+
+  useEffect(() => {
+    const initialLoad = setTimeout(() => void loadData(), 0);
+    const interval = setInterval(() => void loadLogs(), 15000);
+    return () => {
+      clearTimeout(initialLoad);
+      clearInterval(interval);
+    };
+  }, [loadData, loadLogs]);
 
   async function handleDelete(id: number) {
     await faces.deleteKnown(id);

@@ -1,0 +1,102 @@
+import { describe, expect, it } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router-dom'
+import { http, HttpResponse } from 'msw'
+import { ToastProvider } from '@/components/Toast'
+import { server } from '../../test/mocks/server'
+import Settings from '../Settings'
+
+function renderSettings() {
+  localStorage.setItem('token', 'mock-jwt-token')
+  return render(
+    <MemoryRouter>
+      <ToastProvider>
+        <Settings />
+      </ToastProvider>
+    </MemoryRouter>,
+  )
+}
+
+describe('Settings camera scan', () => {
+  it('makes scanning the primary camera action', async () => {
+    renderSettings()
+
+    expect(await screen.findByRole('button', { name: /scan for cameras/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /add manually/i })).toBeInTheDocument()
+  })
+
+  it('shows detected camera details without requiring manual paths', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    await user.click(await screen.findByRole('button', { name: /scan for cameras/i }))
+
+    expect(await screen.findByText('Laptop Camera')).toBeInTheDocument()
+    expect(screen.getByText('USB · 1280x720 @ 30 FPS · Source 0')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Add Laptop Camera' })).toBeInTheDocument()
+  })
+
+  it('adds a scanned camera with discovered settings in one click', async () => {
+    let requestBody: unknown
+    server.use(
+      http.post('/api/cameras', async ({ request }) => {
+        requestBody = await request.json()
+        return HttpResponse.json({
+          id: 9,
+          ...(requestBody as object),
+          is_enabled: true,
+          is_online: false,
+        }, { status: 201 })
+      }),
+    )
+
+    const user = userEvent.setup()
+    renderSettings()
+    await user.click(await screen.findByRole('button', { name: /scan for cameras/i }))
+    await user.click(await screen.findByRole('button', { name: 'Add Laptop Camera' }))
+
+    await waitFor(() => {
+      expect(requestBody).toEqual({
+        name: 'Laptop Camera',
+        source_type: 'usb',
+        source_uri: '0',
+        resolution: '1280x720',
+        fps: 30,
+      })
+    })
+    expect(await screen.findByText('Camera Added!')).toBeInTheDocument()
+  })
+})
+
+describe('Settings About panel', () => {
+  it('shows the current host hardware and API version', async () => {
+    server.use(
+      http.get('/api/settings/account', () => HttpResponse.json({
+        tenant_name: 'Sentinel Demo',
+        subscription_tier: 'basic',
+        storage_quota_gb: 100,
+        user_email: 'admin@sentinel.com',
+        user_role: 'admin',
+        support_contact: 'support@horizonsvc.com',
+        support_phone: '864-555-0100',
+      })),
+      http.get('/api/system/info', () => HttpResponse.json({
+        version: '1.3.0',
+        hardware_profile: 'Intel Core Ultra 9 275HX · NVIDIA GeForce RTX 5090 Laptop GPU · 64 GB RAM',
+        cpu: 'Intel Core Ultra 9 275HX',
+        gpu: 'NVIDIA GeForce RTX 5090 Laptop GPU',
+        memory_gb: 64,
+        operating_system: 'Windows 11',
+      })),
+    )
+
+    const user = userEvent.setup()
+    renderSettings()
+    await user.click(screen.getByRole('button', { name: 'Account' }))
+
+    expect(await screen.findByText('Sentinel by Horizon v1.3.0')).toBeInTheDocument()
+    expect(screen.getByText(/Intel Core Ultra 9 275HX.*RTX 5090.*64 GB RAM/)).toBeInTheDocument()
+    expect(screen.queryByText('NVIDIA Jetson Orin Nano 8GB')).not.toBeInTheDocument()
+  })
+})

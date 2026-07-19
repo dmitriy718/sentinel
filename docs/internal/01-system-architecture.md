@@ -16,6 +16,23 @@ The system detects people, vehicles, and weapons in real time from security came
 - **Cameras:** USB (V4L2), CSI (MIPI ribbon), or RTSP (IP cameras over network)
 - **Windows demo camera:** USB webcam by DirectShow index (for example `0`)
 
+### Camera discovery
+
+`GET /api/cameras/detect` probes usable capture devices and excludes configured
+sources. Windows uses DirectShow indices; Linux filters V4L2 nodes to capture
+devices. The response includes source type, resolution, and FPS so the React
+camera-management page can create a complete camera record with one click.
+Manual entry remains available for RTSP, CSI, and known device paths.
+
+### Hardware identity
+
+`GET /api/system/info` returns the running API version and a concise hardware
+profile generated on the host. Windows CPU identity comes from the system
+registry, NVIDIA GPU identity comes from `nvidia-smi`, memory comes from
+`psutil`, and Jetson identity comes from the device tree. The Settings About
+panel consumes this response; it must never identify every installation as a
+Jetson unconditionally.
+
 ## Component Stack
 
 ```

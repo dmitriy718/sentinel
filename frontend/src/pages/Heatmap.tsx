@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Flame, RefreshCw } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { cameras as camerasApi, heatmap as heatmapApi, type Camera, type HeatmapData } from '@/lib/api';
@@ -61,15 +61,7 @@ export default function Heatmap() {
     }).finally(() => setLoading(false));
   }, []);
 
-  useEffect(() => {
-    if (selectedCamera) loadHeatmap();
-    const interval = setInterval(() => {
-      if (selectedCamera) loadHeatmap();
-    }, 15000);
-    return () => clearInterval(interval);
-  }, [selectedCamera]);
-
-  async function loadHeatmap() {
+  const loadHeatmap = useCallback(async () => {
     if (!selectedCamera) return;
     try {
       const res = await heatmapApi.get(selectedCamera);
@@ -77,7 +69,16 @@ export default function Heatmap() {
     } catch {
       setHeatmapData(null);
     }
-  }
+  }, [selectedCamera]);
+
+  useEffect(() => {
+    const initialLoad = setTimeout(() => void loadHeatmap(), 0);
+    const interval = setInterval(() => void loadHeatmap(), 15000);
+    return () => {
+      clearTimeout(initialLoad);
+      clearInterval(interval);
+    };
+  }, [loadHeatmap]);
 
   if (loading) {
     return (

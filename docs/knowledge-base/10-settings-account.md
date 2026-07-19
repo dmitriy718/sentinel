@@ -31,11 +31,15 @@ Contact them to update your subscription, business name, system location, user e
 
 ### About
 At the bottom of the Account tab, the system version and hardware information are displayed:
-- Product name and version (e.g., "Sentinel by Horizon v1.0.0")
-- Hardware model (e.g., "NVIDIA Jetson Orin Nano 8GB")
+- Product name and the currently running API version
+- A summary detected from the current host, including CPU, GPU, and memory
+  where available (for example, an Intel Core Ultra processor with an NVIDIA
+  RTX laptop GPU, or an NVIDIA Jetson model)
 - Product description ("Edge AI Surveillance & Business Analytics")
 
-Include this information when contacting support so they can assist you more quickly.
+The values are read from the machine rather than hard-coded for a Jetson.
+Include this information when contacting support so they can assist you more
+quickly.
 
 ## Tradeoffs
 - The trade-off for read-only fields is that you cannot make quick changes yourself. This is intentional: subscription and identity fields require verification to prevent unauthorized modifications.
@@ -46,6 +50,7 @@ Include this information when contacting support so they can assist you more qui
 | Issue | Fix |
 |-------|-----|
 | Account tab shows "Loading account information..." indefinitely | The backend may be unreachable. Refresh the page. If it persists, the API service may need a restart — contact Horizon Services. |
+| About shows "Detecting system hardware..." | The hardware-information request did not complete. Refresh the page and verify the Sentinel API is running. |
 | Business name or email is wrong | Contact Horizon Services at support@horizonsvc.com or 1-800-HORIZON to correct it. |
 | Role shows "Viewer" but I should be an admin | Your account was provisioned with viewer-level access. Ask the account owner to contact Horizon Services to upgrade your role. |
 | "Unknown" appears for the business name | The tenant record may not be fully set up. Contact Horizon Services with your system serial number and login email. |

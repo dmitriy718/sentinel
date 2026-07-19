@@ -16,12 +16,29 @@ Sentinel needs to know which cameras to pull video from and how to connect to th
    - **Source info** — Type (USB, CSI, or RTSP), source URI, resolution, and FPS.
    - **Enabled badge** — Green "Enabled" or gray "Disabled".
 
-### Adding a new camera
-1. Click the **Add Camera** button in the top-right corner of the Cameras card.
+### Adding a laptop or USB camera
+
+1. Click **Scan for cameras**.
+2. Wait a few seconds while Sentinel checks the laptop and connected USB
+   devices.
+3. Review the detected name, connection type, resolution, and frame rate.
+4. Click **Add camera** next to the device you want.
+
+Sentinel fills in the source type, device path or Windows camera index,
+resolution, and FPS automatically. A camera already configured in Sentinel is
+labeled **Already added** and cannot be added twice.
+
+### Adding a camera manually
+
+Use this fallback for an RTSP camera, CSI camera, or a device path you already
+know:
+
+1. Click **Add manually**.
 2. Fill in the form:
    - **Name** — A descriptive name (e.g., "Parking Lot", "Rear Entrance"). Required.
    - **Type** — Select the connection type:
-     - **USB** — For USB webcams or capture devices. Source URI must start with `/dev/video` (e.g., `/dev/video0`).
+     - **USB** — For USB webcams or capture devices. Use a Windows index such
+       as `0` or a Linux path such as `/dev/video0`.
      - **CSI** — For MIPI CSI ribbon-cable cameras (common with Jetson). Source URI format varies by camera module.
      - **RTSP** — For IP cameras streaming RTSP. Source URI must start with `rtsp://` (e.g., `rtsp://192.168.1.50:554/stream1`).
    - **Source URI** — The device path, Windows camera index, or network address. Required.
@@ -32,10 +49,9 @@ Sentinel needs to know which cameras to pull video from and how to connect to th
 
 1. Confirm the Windows Camera app shows a real image and that any physical or
    electronic privacy shutter is open.
-2. In Sentinel, go to **Settings → Cameras → Add Camera**.
-3. Select the detected **Windows Camera 0** entry. Sentinel fills in source
-   type **USB** and source URI **0** automatically.
-4. Save the camera, then open **Live View**.
+2. In Sentinel, go to **Settings → Cameras → Scan for cameras**.
+3. Click **Add camera** beside the laptop camera.
+4. Open **Live View**.
 
 On Windows, USB source URIs are numeric DirectShow indices such as `0` or `1`.
 On Jetson/Linux, they remain V4L2 paths such as `/dev/video0`.
@@ -48,7 +64,8 @@ New cameras are created with these defaults:
 These can be adjusted through the API if needed.
 
 ## Tradeoffs
-- There is currently no "Edit Camera" or "Delete Camera" button in the UI. To modify or remove a camera, contact Horizon Services or use the API directly.
+- Cameras can be deleted from the list, but connection details cannot currently
+  be edited in place. Delete and re-add a camera to change its source.
 - USB cameras must be physically connected before adding them. If you add a USB camera entry but the device is not plugged in, it will show as offline.
 - RTSP cameras are accessed over the network. Firewalls, VLANs, or incorrect credentials in the RTSP URL can prevent connection. The system validates that the URI starts with `rtsp://` but does not test connectivity at creation time.
 - Adding many cameras increases CPU and GPU load. Monitor system health in Analytics after adding cameras.
@@ -57,6 +74,7 @@ These can be adjusted through the API if needed.
 
 | Issue | Fix |
 |-------|-----|
+| Scan finds no cameras | Confirm the camera is enabled in BIOS/firmware and Windows privacy settings, close other camera applications, then click **Scan again**. |
 | Camera shows red "Offline" dot | Check the physical connection (USB cable, network cable). For RTSP cameras, verify the URL is correct and accessible from the Jetson's network. |
 | "Add Camera" form rejects my source URI | On Windows, use a non-negative camera index such as `0`. On Linux, use `/dev/videoN`. RTSP URIs must start with `rtsp://`. |
 | Windows feed shows a lock icon | Open the laptop's camera privacy shutter and enable **Settings → Privacy & security → Camera → Let desktop apps access your camera**. |

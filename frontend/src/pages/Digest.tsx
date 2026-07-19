@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { FileText, AlertTriangle, Clock, Video, RefreshCw } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
@@ -11,11 +11,7 @@ export default function Digest() {
   const [loading, setLoading] = useState(true);
   const [textPreview, setTextPreview] = useState('');
 
-  useEffect(() => {
-    loadDigest();
-  }, [hours]);
-
-  async function loadDigest() {
+  const loadDigest = useCallback(async () => {
     setLoading(true);
     try {
       const [digestRes, textRes] = await Promise.all([
@@ -27,7 +23,12 @@ export default function Digest() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [hours]);
+
+  useEffect(() => {
+    const task = setTimeout(() => void loadDigest(), 0);
+    return () => clearTimeout(task);
+  }, [loadDigest]);
 
   const severityColor = (sev: string) => ({
     critical: 'text-red-400', high: 'text-orange-400', medium: 'text-yellow-400', low: 'text-blue-400',

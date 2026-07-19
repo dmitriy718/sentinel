@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
+from typing import Any
 
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -117,7 +118,54 @@ class CameraResponse(BaseModel):
 class DetectedDevice(BaseModel):
     path: str
     name: str
+    source_type: str = "usb"
+    resolution: str = "1920x1080"
+    fps: int = 30
     in_use: bool = False
+
+
+def _capture_details(cap: Any, frame: Any) -> tuple[str, int]:
+    """Return safe resolution and FPS values from an OpenCV capture."""
+    import cv2
+
+    height, width = frame.shape[:2]
+    raw_fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = round(raw_fps) if raw_fps and 1 <= raw_fps <= 120 else 30
+    return f"{width}x{height}", fps
+
+
+def _detect_windows_devices(configured_uris: set[str]) -> list[DetectedDevice]:
+    """Probe DirectShow camera indices and return devices that produce frames."""
+    import cv2
+
+    devices: list[DetectedDevice] = []
+    for index in range(10):
+        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+        try:
+            if not cap.isOpened():
+                continue
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+
+            path = str(index)
+            resolution, fps = _capture_details(cap, frame)
+            devices.append(DetectedDevice(
+                path=path,
+                name=f"Camera {index + 1}",
+                resolution=resolution,
+                fps=fps,
+                in_use=path in configured_uris,
+            ))
+        finally:
+            cap.release()
+    return devices
+
+
+def _is_windows() -> bool:
+    import os
+
+    return os.name == "nt"
 
 
 @router.get("/detect", response_model=list[DetectedDevice])
@@ -131,7 +179,6 @@ async def detect_devices(
     filtered to V4L2 VIDEO_CAPTURE nodes.
     """
     import glob
-    import os
     import subprocess
 
     devices: list[DetectedDevice] = []
@@ -145,31 +192,15 @@ async def detect_devices(
     )
     configured_uris = {row[0] for row in result.all()}
 
-    if os.name == "nt":
-        import cv2
-
-        for index in range(10):
-            cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-            try:
-                if not cap.isOpened():
-                    continue
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    continue
-                path = str(index)
-                devices.append(DetectedDevice(
-                    path=path,
-                    name=f"Windows Camera {index}",
-                    in_use=path in configured_uris,
-                ))
-            finally:
-                cap.release()
-        return devices
+    if _is_windows():
+        return _detect_windows_devices(configured_uris)
 
     video_paths = sorted(glob.glob("/dev/video*"))
     for path in video_paths:
         name = path
         is_capture_device = False
+        resolution = "1920x1080"
+        fps = 30
 
         try:
             out = subprocess.run(
@@ -197,6 +228,25 @@ async def detect_devices(
                 if "Card type" in line:
                     name = line.split(":", 1)[1].strip()
 
+            details = subprocess.run(
+                ["v4l2-ctl", "--device", path, "--get-fmt-video", "--get-parm"],
+                capture_output=True, text=True, timeout=3,
+            )
+            size_match = re.search(
+                r"Width/Height\s*:\s*(\d+)\s*/\s*(\d+)",
+                details.stdout,
+            )
+            fps_match = re.search(
+                r"Frames per second\s*:\s*([\d.]+)",
+                details.stdout,
+            )
+            if size_match:
+                resolution = f"{size_match.group(1)}x{size_match.group(2)}"
+            if fps_match:
+                parsed_fps = round(float(fps_match.group(1)))
+                if 1 <= parsed_fps <= 120:
+                    fps = parsed_fps
+
         except Exception:
             # If v4l2-ctl fails, include the device anyway as a fallback
             is_capture_device = True
@@ -207,6 +257,8 @@ async def detect_devices(
         devices.append(DetectedDevice(
             path=path,
             name=name,
+            resolution=resolution,
+            fps=fps,
             in_use=path in configured_uris,
         ))
 

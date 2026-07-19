@@ -1,9 +1,8 @@
-import { createContext, useCallback, useContext, useState, useEffect, useRef } from 'react';
+import { useCallback, useState, useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { X, CheckCircle, AlertTriangle, Info, XCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
-
-type ToastType = 'success' | 'error' | 'info' | 'warning';
+import { ToastContext, type ToastType } from '@/components/ToastContext';
 
 interface Toast {
   id: number;
@@ -11,12 +10,6 @@ interface Toast {
   type: ToastType;
   exiting: boolean;
 }
-
-interface ToastContextValue {
-  addToast: (message: string, type?: ToastType) => void;
-}
-
-const ToastContext = createContext<ToastContextValue | null>(null);
 
 const TOAST_DURATION = 5000;
 const EXIT_ANIMATION_MS = 300;
@@ -147,12 +140,4 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       )}
     </ToastContext>
   );
-}
-
-export function useToast(): ToastContextValue {
-  const context = useContext(ToastContext);
-  if (!context) {
-    throw new Error('useToast must be used within a ToastProvider');
-  }
-  return context;
 }

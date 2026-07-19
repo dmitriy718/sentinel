@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -12,6 +13,73 @@ from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident
 
 from tests.conftest import _setup_db, _seed_base, _make_client
+
+
+# ---------------------------------------------------------------------------
+# /api/system/info — requires auth
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_system_info_reports_actual_profile(authed_client, monkeypatch):
+    from sentinel.api import system as system_module
+    from sentinel.main import app
+
+    monkeypatch.setattr(system_module, "collect_hardware_info", lambda: {
+        "hardware_profile": (
+            "Intel Core Ultra 9 275HX · "
+            "NVIDIA GeForce RTX 5090 Laptop GPU · 64 GB RAM"
+        ),
+        "cpu": "Intel Core Ultra 9 275HX",
+        "gpu": "NVIDIA GeForce RTX 5090 Laptop GPU",
+        "memory_gb": 64,
+        "operating_system": "Windows 11",
+    })
+
+    resp = await authed_client.get("/api/system/info")
+
+    assert resp.status_code == 200
+    assert resp.json()["version"] == app.version
+    assert "RTX 5090" in resp.json()["hardware_profile"]
+    assert "Jetson" not in resp.json()["hardware_profile"]
+
+
+@pytest.mark.asyncio
+async def test_system_info_requires_auth():
+    from sentinel.main import app
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get("/api/system/info")
+
+    assert resp.status_code == 401
+
+
+def test_collect_hardware_info_builds_summary(monkeypatch):
+    from sentinel.api import system as system_module
+
+    system_module.collect_hardware_info.cache_clear()
+    monkeypatch.setattr(system_module, "_get_cpu_name", lambda: "Test CPU")
+    monkeypatch.setattr(system_module, "_get_gpu_name", lambda: "Test GPU")
+    monkeypatch.setattr(system_module, "_get_device_model", lambda: None)
+    monkeypatch.setattr(
+        system_module.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=32 * 1024 ** 3),
+    )
+
+    info = system_module.collect_hardware_info()
+
+    assert info["hardware_profile"] == "Test CPU · Test GPU · 32 GB RAM"
+    assert info["memory_gb"] == 32
+    system_module.collect_hardware_info.cache_clear()
+
+
+def test_installed_memory_normalizes_hardware_reserved_capacity():
+    from sentinel.api.system import _installed_memory_gb
+
+    assert _installed_memory_gb(int(31.1 * 1024 ** 3)) == 32
 
 
 # ---------------------------------------------------------------------------

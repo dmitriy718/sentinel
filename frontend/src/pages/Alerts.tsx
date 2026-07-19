@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Bell, AlertTriangle, Eye, X } from 'lucide-react';
 import { cn, formatTimeAgo } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
@@ -29,22 +29,27 @@ export default function Alerts() {
   const [cameraFilter, setCameraFilter] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(true);
 
-  const fetchAlerts = () => {
+  const fetchAlerts = useCallback(async () => {
     setLoading(true);
     const params: { severity?: string; camera_id?: number; limit?: number } = { limit: 50 };
     if (filter) params.severity = filter;
     if (cameraFilter) params.camera_id = cameraFilter;
-    alertsApi.list(params).then(({ data }) => {
+    try {
+      const { data } = await alertsApi.list(params);
       setAlertList(data);
+    } finally {
       setLoading(false);
-    });
-  };
+    }
+  }, [filter, cameraFilter]);
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => setCameraList(data)).catch(() => {});
   }, []);
 
-  useEffect(() => { fetchAlerts(); }, [filter, cameraFilter]);
+  useEffect(() => {
+    const task = setTimeout(() => void fetchAlerts(), 0);
+    return () => clearTimeout(task);
+  }, [fetchAlerts]);
 
   const handleStatusUpdate = async (alertId: number, status: string) => {
     await alertsApi.updateStatus(alertId, status);

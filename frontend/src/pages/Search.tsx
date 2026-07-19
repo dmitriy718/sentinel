@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Search as SearchIcon, SlidersHorizontal, X, Play, Image as ImageIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
@@ -24,24 +24,28 @@ export default function Search() {
     camerasApi.list().then(({ data }) => setCameraList(data)).catch(() => {});
   }, []);
 
-  const handleSearch = () => {
+  const handleSearch = useCallback(async () => {
     setLoading(true);
     const params: Record<string, unknown> = { limit: 100 };
     if (objectType !== 'All Types') params.alert_type = objectType;
     if (cameraId) params.camera_id = cameraId;
-    alertsApi.list(params as { camera_id?: number; severity?: string; limit?: number })
-      .then(({ data }) => {
-        let filtered = data;
-        if (minConfidence > 0) {
-          filtered = filtered.filter(a => a.confidence * 100 >= minConfidence);
-        }
-        setAlertList(filtered);
-        setLoading(false);
-      })
-      .catch(() => setLoading(false));
-  };
+    try {
+      const { data } = await alertsApi.list(
+        params as { camera_id?: number; severity?: string; limit?: number },
+      );
+      const filtered = minConfidence > 0
+        ? data.filter(a => a.confidence * 100 >= minConfidence)
+        : data;
+      setAlertList(filtered);
+    } finally {
+      setLoading(false);
+    }
+  }, [cameraId, minConfidence, objectType]);
 
-  useEffect(() => { handleSearch(); }, []);
+  useEffect(() => {
+    const task = setTimeout(() => void handleSearch(), 0);
+    return () => clearTimeout(task);
+  }, [handleSearch]);
 
   const clearFilters = () => {
     setObjectType('All Types');

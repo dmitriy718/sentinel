@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState } from 'react';
 import { stream } from '@/lib/api';
 
 /**
@@ -8,23 +8,24 @@ import { stream } from '@/lib/api';
  */
 export function useStreamTicket() {
   const [ticket, setTicket] = useState<string | null>(null);
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const fetchTicket = async () => {
-    try {
-      const { data } = await stream.getTicket();
-      setTicket(data.ticket);
-    } catch {
-      setTicket(null);
-    }
-  };
 
   useEffect(() => {
-    fetchTicket();
+    let active = true;
+    const fetchTicket = async () => {
+      try {
+        const { data } = await stream.getTicket();
+        if (active) setTicket(data.ticket);
+      } catch {
+        if (active) setTicket(null);
+      }
+    };
+
+    void fetchTicket();
     // Refresh ticket every 50 seconds (tickets expire at 60s)
-    intervalRef.current = setInterval(fetchTicket, 50_000);
+    const interval = setInterval(() => void fetchTicket(), 50_000);
     return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
+      active = false;
+      clearInterval(interval);
     };
   }, []);
 

@@ -129,6 +129,15 @@ export interface SystemHealth {
   safe_mode: boolean;
 }
 
+export interface SystemInfo {
+  version: string;
+  hardware_profile: string;
+  cpu: string;
+  gpu: string | null;
+  memory_gb: number;
+  operating_system: string;
+}
+
 export interface ParkingSummary {
   total_spots: number;
   occupied: number;
@@ -196,12 +205,21 @@ export const auth = {
 export interface DetectedDevice {
   path: string;
   name: string;
+  source_type: string;
+  resolution: string;
+  fps: number;
   in_use: boolean;
 }
 
 export const cameras = {
   list: () => api.get<Camera[]>('/cameras'),
-  create: (data: { name: string; source_type: string; source_uri: string }) =>
+  create: (data: {
+    name: string;
+    source_type: string;
+    source_uri: string;
+    resolution?: string;
+    fps?: number;
+  }) =>
     api.post<Camera>('/cameras', data),
   delete: (cameraId: number) => api.delete(`/cameras/${cameraId}`),
   detect: () => api.get<DetectedDevice[]>('/cameras/detect'),
@@ -228,6 +246,7 @@ export const parking = {
 
 export const systemApi = {
   health: () => api.get<SystemHealth>('/system/health'),
+  info: () => api.get<SystemInfo>('/system/info'),
 };
 
 export const stream = {

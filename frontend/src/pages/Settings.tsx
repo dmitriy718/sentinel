@@ -3,20 +3,21 @@ import {
   Camera, Plus, Bell, Info, Mail, MessageSquare, Send, Phone,
   Cpu, HardDrive, Sliders, Shield, CheckCircle,
   Loader2, ChevronDown, ChevronUp, ExternalLink, Lock,
-  Key, BellRing, X, Check, Settings2, Trash2
+  Key, BellRing, X, Check, Settings2, Trash2, Search, Usb
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge, StatusDot } from '@/components/ui/Badge';
-import { useToast } from '@/components/Toast';
+import { useToast } from '@/components/ToastContext';
 import {
-  cameras as camerasApi, settings, type Camera as CameraType,
+  cameras as camerasApi, settings, systemApi, type Camera as CameraType,
   type NotificationPrefs, type SystemConfig, type AccountInfo,
-  type NotificationTypePrefs, type DetectedDevice,
+  type NotificationTypePrefs, type DetectedDevice, type SystemInfo,
 } from '@/lib/api';
 
 type SettingsTab = 'cameras' | 'notifications' | 'preferences' | 'system' | 'password' | 'account';
+const PASSWORD_SYMBOLS = `!@#$%^&*()_+-=[]{};':"\\|,.<>/?`;
 
 export default function Settings() {
   const [activeTab, setActiveTab] = useState<SettingsTab>('cameras');
@@ -80,6 +81,7 @@ function CamerasTab() {
   const navigate = useNavigate();
   const { addToast } = useToast();
   const [cameraList, setCameraList] = useState<CameraType[]>([]);
+  const [showScanner, setShowScanner] = useState(false);
   const [showAddCamera, setShowAddCamera] = useState(false);
   const [newCamera, setNewCamera] = useState({ name: '', source_type: 'usb', source_uri: '' });
   const [setupPromptCameraId, setSetupPromptCameraId] = useState<number | null>(null);
@@ -89,6 +91,7 @@ function CamerasTab() {
   const [detectedDevices, setDetectedDevices] = useState<DetectedDevice[]>([]);
   const [detectLoading, setDetectLoading] = useState(false);
   const [detectError, setDetectError] = useState<string | null>(null);
+  const [addingDevicePath, setAddingDevicePath] = useState<string | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -105,27 +108,62 @@ function CamerasTab() {
     });
   };
 
-  const fetchDevices = () => {
+  const fetchDevices = async () => {
     setDetectLoading(true);
     setDetectError(null);
-    camerasApi.detect().then(({ data }) => {
+    try {
+      const { data } = await camerasApi.detect();
       setDetectedDevices(data);
-      setDetectLoading(false);
-    }).catch((err) => {
-      const msg = err.response?.data?.detail || err.message || 'Failed to detect devices';
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      const msg = e.response?.data?.detail || e.message || 'Failed to detect devices';
       setDetectError(msg);
+    } finally {
       setDetectLoading(false);
-    });
+    }
+  };
+
+  const startScan = () => {
+    setShowScanner(true);
+    setShowAddCamera(false);
+    setAddError(null);
+    void fetchDevices();
+  };
+
+  const detectedCameraName = (device: DetectedDevice) => (
+    device.name.replace(/[^a-zA-Z0-9 _.-]/g, '').trim()
+    || `Camera ${device.path.replace('/dev/video', '')}`
+  );
+
+  const handleAddDetectedCamera = async (device: DetectedDevice) => {
+    const name = detectedCameraName(device);
+    setAddingDevicePath(device.path);
+    setAddError(null);
+    try {
+      const { data: created } = await camerasApi.create({
+        name,
+        source_type: device.source_type,
+        source_uri: device.path,
+        resolution: device.resolution,
+        fps: device.fps,
+      });
+      setDetectedDevices((current) => current.map((item) => (
+        item.path === device.path ? { ...item, in_use: true } : item
+      )));
+      addToast(`Camera "${name}" added successfully`, 'success');
+      fetchCameras();
+      setSetupPromptCameraId(created.id);
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      const msg = e.response?.data?.detail || e.message || 'Failed to add camera';
+      setAddError(msg);
+      addToast(msg, 'error');
+    } finally {
+      setAddingDevicePath(null);
+    }
   };
 
   useEffect(() => { fetchCameras(); }, []);
-
-  // Load detected devices when add form opens
-  useEffect(() => {
-    if (showAddCamera) {
-      fetchDevices();
-    }
-  }, [showAddCamera]);
 
   const handleDeleteCamera = async (camId: number, camName: string) => {
     if (!confirm(`Delete camera "${camName}"? This will also delete all its profiles, zones, and associated data. This cannot be undone.`)) return;
@@ -172,15 +210,6 @@ function CamerasTab() {
     }
   };
 
-  const selectDevice = (device: DetectedDevice) => {
-    setNewCamera({
-      ...newCamera,
-      source_uri: device.path,
-      source_type: 'usb',
-      name: newCamera.name || device.name.replace(/[^a-zA-Z0-9 _\-\.]/g, '').trim() || `Camera ${device.path.replace('/dev/video', '')}`,
-    });
-  };
-
   return (
     <div className="space-y-4">
       {/* Global errors */}
@@ -197,71 +226,153 @@ function CamerasTab() {
           <CardTitle className="flex items-center gap-2">
             <Camera className="w-4 h-4 text-horizon-500" /> Camera Management
           </CardTitle>
-          <button
-            onClick={() => { setShowAddCamera(!showAddCamera); setAddError(null); }}
-            className="btn-primary text-xs flex items-center gap-1.5 py-2"
-          >
-            <Plus className="w-3.5 h-3.5" /> Add Camera
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={startScan}
+              disabled={detectLoading}
+              className="btn-primary text-xs flex items-center gap-1.5 py-2"
+            >
+              {detectLoading
+                ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                : <Search className="w-3.5 h-3.5" />}
+              {detectLoading ? 'Scanning...' : 'Scan for cameras'}
+            </button>
+            <button
+              onClick={() => {
+                setShowAddCamera(!showAddCamera);
+                setShowScanner(false);
+                setAddError(null);
+              }}
+              className="btn-ghost text-xs flex items-center gap-1.5 py-2"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add manually
+            </button>
+          </div>
         </CardHeader>
         <CardContent className="space-y-3">
+          {showScanner && (
+            <div className="rounded-lg p-4 space-y-4 animate-slide-in-up"
+                 style={{ background: 'rgba(12, 17, 29, 0.5)', border: '1px solid rgba(42, 53, 72, 0.5)' }}>
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                    <Search className="w-4 h-4 text-horizon-500" />
+                    Camera scan
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Choose a camera and Sentinel will configure its connection automatically.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowScanner(false)}
+                  className="text-slate-500 hover:text-slate-300 transition-colors"
+                  aria-label="Close camera scan"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {detectLoading ? (
+                <div className="text-center py-8">
+                  <Loader2 className="w-8 h-8 text-horizon-500 mx-auto mb-3 animate-spin" />
+                  <p className="text-sm text-slate-300">Looking for laptop and USB cameras...</p>
+                  <p className="text-xs text-slate-500 mt-1">This usually takes a few seconds.</p>
+                </div>
+              ) : detectError ? (
+                <div className="rounded-lg px-4 py-4 text-center"
+                     style={{ background: 'rgba(245, 158, 11, 0.05)', border: '1px solid rgba(245, 158, 11, 0.14)' }}>
+                  <p className="text-sm text-amber-400">Camera scan could not finish</p>
+                  <p className="text-xs text-slate-500 mt-1">{detectError}</p>
+                  <button type="button" onClick={() => void fetchDevices()} className="btn-ghost text-xs mt-3">
+                    Try again
+                  </button>
+                </div>
+              ) : detectedDevices.length === 0 ? (
+                <div className="rounded-lg px-4 py-7 text-center"
+                     style={{ background: 'rgba(15, 22, 35, 0.35)', border: '1px dashed rgba(71, 85, 105, 0.35)' }}>
+                  <Camera className="w-9 h-9 text-slate-600 mx-auto mb-3" />
+                  <p className="text-sm font-medium text-slate-300">No available cameras found</p>
+                  <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                    Connect a USB camera or enable your laptop camera, then scan again.
+                  </p>
+                  <button type="button" onClick={() => void fetchDevices()} className="btn-primary text-xs mt-4">
+                    Scan again
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-xs text-emerald-400 flex items-center gap-1.5">
+                    <CheckCircle className="w-3.5 h-3.5" />
+                    Found {detectedDevices.length} {detectedDevices.length === 1 ? 'camera' : 'cameras'}
+                  </p>
+                  {detectedDevices.map((device) => (
+                    <div
+                      key={device.path}
+                      className="rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      style={{
+                        background: 'rgba(12, 17, 29, 0.45)',
+                        border: '1px solid rgba(42, 53, 72, 0.45)',
+                      }}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0"
+                             style={{ background: 'rgba(59, 130, 246, 0.1)' }}>
+                          <Usb className="w-4 h-4 text-blue-400" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-slate-200 truncate">{device.name}</p>
+                          <p className="text-xs text-slate-500">
+                            {device.source_type.toUpperCase()} · {device.resolution} @ {device.fps} FPS · Source {device.path}
+                          </p>
+                        </div>
+                      </div>
+                      {device.in_use ? (
+                        <Badge variant="success" className="self-start sm:self-auto">Already added</Badge>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleAddDetectedCamera(device)}
+                          disabled={addingDevicePath !== null}
+                          className="btn-primary text-xs py-2 flex items-center justify-center gap-1.5 flex-shrink-0"
+                          aria-label={`Add ${device.name}`}
+                        >
+                          {addingDevicePath === device.path
+                            ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            : <Plus className="w-3.5 h-3.5" />}
+                          {addingDevicePath === device.path ? 'Adding...' : 'Add camera'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => void fetchDevices()}
+                    className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1.5 pt-1 transition-colors"
+                  >
+                    <Search className="w-3.5 h-3.5" /> Scan again
+                  </button>
+                </div>
+              )}
+
+              {addError && (
+                <div className="rounded-lg px-4 py-3 text-sm text-red-400"
+                     style={{ background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.15)' }}>
+                  {addError}
+                </div>
+              )}
+            </div>
+          )}
+
           {showAddCamera && (
             <div className="rounded-lg p-4 space-y-4 animate-slide-in-up"
                  style={{ background: 'rgba(12, 17, 29, 0.5)', border: '1px solid rgba(42, 53, 72, 0.5)' }}>
 
-              {/* Detected Devices Section */}
               <div>
-                <div className="flex items-center justify-between mb-2">
-                  <label className="section-label flex items-center gap-1.5">
-                    <HardDrive className="w-3.5 h-3.5" /> Detected Devices
-                  </label>
-                  <button onClick={fetchDevices} disabled={detectLoading}
-                    className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 transition-colors">
-                    <Loader2 className={cn('w-3 h-3', detectLoading ? 'animate-spin' : 'hidden')} />
-                    {detectLoading ? 'Scanning...' : 'Rescan'}
-                  </button>
-                </div>
-                {detectError && (
-                  <p className="text-xs text-amber-400 mb-2">Could not scan devices: {detectError}</p>
-                )}
-                {!detectLoading && detectedDevices.length === 0 && !detectError && (
-                  <p className="text-xs text-slate-500 mb-2">No video devices found on this system</p>
-                )}
-                {detectedDevices.length > 0 && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
-                    {detectedDevices.map((device) => (
-                      <button
-                        key={device.path}
-                        type="button"
-                        disabled={device.in_use}
-                        onClick={() => selectDevice(device)}
-                        className={cn(
-                          'rounded-lg p-3 text-left transition-all duration-200',
-                          device.in_use
-                            ? 'opacity-50 cursor-not-allowed'
-                            : newCamera.source_uri === device.path
-                              ? 'ring-1 ring-horizon-500/50'
-                              : 'hover:border-slate-500/50 cursor-pointer'
-                        )}
-                        style={{
-                          background: newCamera.source_uri === device.path
-                            ? 'rgba(245, 158, 11, 0.06)'
-                            : 'rgba(12, 17, 29, 0.4)',
-                          border: `1px solid ${newCamera.source_uri === device.path ? 'rgba(245, 158, 11, 0.2)' : 'rgba(42, 53, 72, 0.4)'}`,
-                        }}
-                      >
-                        <div className="flex items-center gap-2">
-                          <Camera className={cn('w-4 h-4', device.in_use ? 'text-slate-600' : 'text-blue-400')} />
-                          <span className="text-sm font-medium text-slate-200 truncate">{device.name}</span>
-                        </div>
-                        <div className="flex items-center gap-2 mt-1">
-                          <code className="text-xs text-slate-400 font-mono">{device.path}</code>
-                          {device.in_use && <span className="text-xs text-slate-500">(already added)</span>}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
+                <h3 className="text-sm font-semibold text-slate-100">Add camera manually</h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  Use this for RTSP, CSI, or a known device path.
+                </p>
               </div>
 
               {/* Manual entry form */}
@@ -330,7 +441,10 @@ function CamerasTab() {
             <div className="text-center py-10">
               <Camera className="w-10 h-10 text-slate-700 mx-auto mb-3" />
               <p className="text-slate-400 font-medium">No cameras configured</p>
-              <p className="text-slate-500 text-xs mt-1">Click "Add Camera" to get started</p>
+              <p className="text-slate-500 text-xs mt-1">Scan for a laptop or USB camera to get started</p>
+              <button onClick={startScan} className="btn-primary text-xs mt-4 flex items-center gap-1.5 mx-auto">
+                <Search className="w-3.5 h-3.5" /> Scan for cameras
+              </button>
             </div>
           ) : (
             <div className="space-y-2">
@@ -766,7 +880,7 @@ function SystemTab() {
                 onChange={(e) => setLocalConfig({ ...localConfig, precision: e.target.value })}
                 className="input-field"
               >
-                <option value="fp16">FP16 (Recommended for Jetson)</option>
+                <option value="fp16">FP16 (Recommended for NVIDIA GPUs)</option>
                 <option value="fp32">FP32 (Higher precision, slower)</option>
                 <option value="int8">INT8 (Fastest, lower precision)</option>
               </select>
@@ -832,6 +946,7 @@ function SystemTab() {
 // ============================================================================
 function AccountTab() {
   const [account, setAccount] = useState<AccountInfo | null>(null);
+  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -839,6 +954,9 @@ function AccountTab() {
       setAccount(data);
       setLoading(false);
     }).catch(() => setLoading(false));
+    systemApi.info().then(({ data }) => {
+      setSystemInfo(data);
+    }).catch(() => setSystemInfo(null));
   }, []);
 
   if (loading || !account) {
@@ -911,8 +1029,10 @@ function AccountTab() {
         </CardHeader>
         <CardContent>
           <div className="text-sm text-slate-400 space-y-1">
-            <p className="font-display font-semibold text-slate-200">Sentinel by Horizon v1.1.0</p>
-            <p>NVIDIA Jetson Orin Nano 8GB</p>
+            <p className="font-display font-semibold text-slate-200">
+              Sentinel by Horizon {systemInfo ? `v${systemInfo.version}` : ''}
+            </p>
+            <p>{systemInfo?.hardware_profile || 'Detecting system hardware...'}</p>
             <p>Edge AI Surveillance & Business Analytics</p>
             <p className="pt-2 text-xs text-slate-600">A product of Horizon Services</p>
           </div>
@@ -937,7 +1057,7 @@ function PasswordTab() {
     min_length: newPassword.length >= 12,
     has_uppercase: /[A-Z]/.test(newPassword),
     has_number: /\d/.test(newPassword),
-    has_symbol: /[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?]/.test(newPassword),
+    has_symbol: [...newPassword].some((character) => PASSWORD_SYMBOLS.includes(character)),
     passwords_match: newPassword === confirmPassword && newPassword.length > 0,
   };
   const allValid = validation.min_length && validation.has_uppercase && validation.has_number && validation.has_symbol && validation.passwords_match;

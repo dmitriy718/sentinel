@@ -245,7 +245,7 @@ app = FastAPI(
         "A product of **Horizon Services** — "
         "[horizonsvc.com](https://horizonsvc.com)"
     ),
-    version="1.2.1",
+    version="1.3.0",
     terms_of_service="https://horizonsvc.com/terms",
     contact={
         "name": "Horizon Services Support",

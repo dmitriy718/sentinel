@@ -5,11 +5,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import platform as platform_lib
+import re
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+import psutil
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +30,137 @@ from sentinel.models.user import User
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/system", tags=["system"])
+
+
+# ---------------------------------------------------------------------------
+# Hardware identity — requires auth
+# ---------------------------------------------------------------------------
+
+class SystemInfoResponse(BaseModel):
+    version: str
+    hardware_profile: str
+    cpu: str
+    gpu: str | None
+    memory_gb: int
+    operating_system: str
+
+
+def _clean_hardware_name(value: str) -> str:
+    value = value.replace("(R)", "").replace("(TM)", "")
+    value = re.sub(r"\s+", " ", value)
+    return value.strip(" ,")
+
+
+def _get_cpu_name() -> str:
+    if os.name == "nt":
+        try:
+            import winreg
+
+            key_path = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+                value, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if value:
+                    return _clean_hardware_name(str(value))
+        except OSError:
+            pass
+
+    try:
+        cpuinfo = Path("/proc/cpuinfo")
+        if cpuinfo.exists():
+            for line in cpuinfo.read_text(errors="ignore").splitlines():
+                if line.lower().startswith(("model name", "hardware")):
+                    return _clean_hardware_name(line.split(":", 1)[1])
+    except (OSError, IndexError):
+        pass
+
+    fallback = platform_lib.processor() or platform_lib.machine()
+    return _clean_hardware_name(fallback) or "Unknown CPU"
+
+
+def _get_gpu_name() -> str | None:
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        names = [
+            _clean_hardware_name(line)
+            for line in result.stdout.splitlines()
+            if line.strip()
+        ]
+        if names:
+            return " + ".join(dict.fromkeys(names))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _get_device_model() -> str | None:
+    model_path = Path("/proc/device-tree/model")
+    try:
+        if model_path.exists():
+            model = model_path.read_text(errors="ignore").replace("\x00", "").strip()
+            return _clean_hardware_name(model) if model else None
+    except OSError:
+        pass
+    return None
+
+
+def _installed_memory_gb(total_bytes: int) -> int:
+    """Normalize usable memory to the nearest standard installed capacity."""
+    usable_gb = total_bytes / (1024 ** 3)
+    standard_sizes = (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
+    nearest = min(standard_sizes, key=lambda size: abs(size - usable_gb))
+    if abs(nearest - usable_gb) <= max(1, nearest * 0.1):
+        return nearest
+    return max(1, round(usable_gb))
+
+
+@lru_cache(maxsize=1)
+def collect_hardware_info() -> dict[str, str | int | None]:
+    """Collect a concise, user-facing summary of the current machine."""
+    cpu = _get_cpu_name()
+    gpu = _get_gpu_name()
+    device_model = _get_device_model()
+    memory_gb = _installed_memory_gb(psutil.virtual_memory().total)
+
+    if device_model and "jetson" in device_model.lower():
+        profile = device_model
+        if f"{memory_gb}gb" not in profile.lower().replace(" ", ""):
+            profile = f"{profile} · {memory_gb} GB RAM"
+    else:
+        profile_parts = [cpu]
+        if gpu:
+            profile_parts.append(gpu)
+        profile_parts.append(f"{memory_gb} GB RAM")
+        profile = " · ".join(profile_parts)
+
+    return {
+        "hardware_profile": profile,
+        "cpu": cpu,
+        "gpu": gpu,
+        "memory_gb": memory_gb,
+        "operating_system": f"{platform_lib.system()} {platform_lib.release()}",
+    }
+
+
+@router.get("/info", response_model=SystemInfoResponse)
+async def get_system_info(
+    request: Request,
+    user: User = Depends(get_current_user),
+):
+    """Return the application version and actual host hardware profile."""
+    return SystemInfoResponse(
+        version=request.app.version,
+        **collect_hardware_info(),
+    )
 
 
 # ---------------------------------------------------------------------------

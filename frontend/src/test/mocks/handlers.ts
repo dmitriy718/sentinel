@@ -27,6 +27,22 @@ export const handlers = [
     ])
   }),
 
+  http.get('/api/cameras/detect', () => {
+    return HttpResponse.json([
+      { path: '0', name: 'Laptop Camera', source_type: 'usb', resolution: '1280x720', fps: 30, in_use: false },
+    ])
+  }),
+
+  http.post('/api/cameras', async ({ request }) => {
+    const body = (await request.json()) as Record<string, string | number>
+    return HttpResponse.json({
+      id: 3,
+      ...body,
+      is_enabled: true,
+      is_online: false,
+    }, { status: 201 })
+  }),
+
   // Alerts
   http.get('/api/alerts', () => {
     return HttpResponse.json([

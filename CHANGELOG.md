@@ -24,6 +24,26 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [1.3.0] — 2026-07-19
+
+### Added
+
+- One-click **Scan for cameras** workflow on the camera management page.
+- Discovered camera resolution and frame-rate metadata on Windows and Linux.
+- Direct **Add camera** action that supplies the detected source, resolution,
+  and FPS without manual device-path entry.
+- Dynamic About-panel hardware identity sourced from the current host CPU,
+  GPU, memory, operating system, and running API version.
+- Backend and frontend coverage for scanned-camera setup.
+
+### Changed
+
+- Manual RTSP, CSI, and device-path entry remains available as a secondary
+  **Add manually** action.
+- Version bumped to 1.3.0 across the API, dashboard package, and health endpoint.
+
+---
+
 ## [1.2.1] — 2026-07-19
 
 ### Added

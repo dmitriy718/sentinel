@@ -58,16 +58,13 @@ const colorMap = {
 };
 
 function useCountUp(target: number, duration = 600) {
-  const [count, setCount] = useState(0);
+  const [count, setCount] = useState(target);
   const prevTarget = useRef(target);
 
   useEffect(() => {
     const start = prevTarget.current;
     prevTarget.current = target;
-    if (start === target) {
-      setCount(target);
-      return;
-    }
+    if (start === target) return;
 
     const startTime = performance.now();
     const step = (now: number) => {

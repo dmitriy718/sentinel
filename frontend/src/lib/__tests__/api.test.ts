@@ -1,6 +1,18 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import api from '../api'
 
+interface TestRequestConfig {
+  headers: Record<string, string>
+}
+
+type RequestInterceptor = {
+  fulfilled?: (config: TestRequestConfig) => TestRequestConfig | Promise<TestRequestConfig>
+}
+
+type ResponseInterceptor = {
+  rejected?: (error: unknown) => Promise<never>
+}
+
 describe('API client', () => {
   beforeEach(() => {
     localStorage.clear()
@@ -12,7 +24,7 @@ describe('API client', () => {
 
   it('adds auth header when token exists', async () => {
     localStorage.setItem('token', 'my-token')
-    const handlers = api.interceptors.request.handlers as { fulfilled?: (config: any) => any }[]
+    const handlers = api.interceptors.request.handlers as unknown as RequestInterceptor[]
     const config = await handlers[0]!.fulfilled!({
       headers: {} as Record<string, string>,
     })
@@ -20,7 +32,7 @@ describe('API client', () => {
   })
 
   it('omits auth header when no token', async () => {
-    const handlers = api.interceptors.request.handlers as { fulfilled?: (config: any) => any }[]
+    const handlers = api.interceptors.request.handlers as unknown as RequestInterceptor[]
     const config = await handlers[0]!.fulfilled!({
       headers: {} as Record<string, string>,
     })
@@ -29,7 +41,7 @@ describe('API client', () => {
 
   it('clears token on 401 response', async () => {
     localStorage.setItem('token', 'stale-token')
-    const handlers = api.interceptors.response.handlers as { rejected?: (error: any) => any }[]
+    const handlers = api.interceptors.response.handlers as unknown as ResponseInterceptor[]
     const errorHandler = handlers[0]!.rejected!
 
     const originalHref = window.location.href
@@ -48,7 +60,7 @@ describe('API client', () => {
   })
 
   it('propagates non-401 errors', async () => {
-    const handlers = api.interceptors.response.handlers as { rejected?: (error: any) => any }[]
+    const handlers = api.interceptors.response.handlers as unknown as ResponseInterceptor[]
     const errorHandler = handlers[0]!.rejected!
     const error = { response: { status: 500 } }
 

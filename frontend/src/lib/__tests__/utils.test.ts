@@ -7,7 +7,8 @@ describe('cn()', () => {
   })
 
   it('handles conditional classes', () => {
-    expect(cn('base', false && 'hidden')).toBe('base')
+    const isHidden = false
+    expect(cn('base', isHidden && 'hidden')).toBe('base')
   })
 
   it('deduplicates tailwind classes', () => {
