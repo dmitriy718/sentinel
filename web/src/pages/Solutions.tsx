@@ -5,9 +5,8 @@ import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { CtaBlock } from '@/components/sections/CtaBlock';
 import {
-  Store, Warehouse, ParkingSquare, Building2, ShieldAlert,
-  Users, Car, Search, BellRing, BarChart3, Eye, ArrowRight,
-  Flame, Sparkles, FileStack, FileText,
+  Store, Warehouse, Building2, ShieldAlert, Users, Search, BellRing,
+  Eye, ArrowRight, Flame, FileStack, FileText,
 } from 'lucide-react';
 
 const verticals = [
@@ -15,106 +14,93 @@ const verticals = [
     id: 'retail',
     icon: Store,
     title: 'Retail & Shops',
-    tagline: 'Stop shrinkage. Understand traffic. Staff smarter.',
-    description: 'Retail theft costs US businesses $112 billion annually. Sentinel detects shoplifting in progress, counts every customer through the door, and identifies your true peak hours — so you can staff based on data instead of guesses.',
+    tagline: 'Understand traffic and review exceptions faster.',
+    description: 'Sentinel gives store teams local people counts, heat maps, zone events, and searchable evidence without making internet access part of the core video path.',
     features: [
-      { icon: ShieldAlert, text: 'Real-time theft, loitering, and queue-wait alerts with video clips' },
-      { icon: Users, text: 'People counting, occupancy, and peak-hour analytics' },
-      { icon: Flame, text: 'Heat maps — see where shoppers actually linger in the aisle' },
-      { icon: Sparkles, text: 'AI video search: “red jacket at checkout” without scrubbing DVR' },
-      { icon: BellRing, text: 'After-hours motion + daily digest to email or Telegram' },
+      { icon: ShieldAlert, text: 'Supported object and restricted-zone alerts with event clips' },
+      { icon: Users, text: 'People counting, occupancy, and peak-period analytics' },
+      { icon: Flame, text: 'Activity heat maps for monitored spaces' },
+      { icon: Search, text: 'Structured search by camera, time, object, and severity' },
+      { icon: BellRing, text: 'After-hours profiles and scheduled operational digests' },
     ],
-    stat: { value: '$112B', label: 'Annual US retail shrinkage (NRF, 2025)' },
+    emphasis: { value: 'Local', label: 'Core video inference and event storage' },
   },
   {
     id: 'warehouse',
     icon: Warehouse,
     title: 'Warehouses & Logistics',
-    tagline: 'Secure your inventory. Monitor your docks. Protect your team.',
-    description: 'Warehouses face unique security challenges: large perimeters, multiple access points, high-value inventory, and safety compliance requirements. Sentinel monitors it all with AI that understands the difference between a forklift operator and an unauthorized person in a restricted zone.',
+    tagline: 'Watch access points and preserve investigation context.',
+    description: 'Large sites need reliable camera health, clear zone rules, and durable evidence. Sentinel centralizes those workflows while keeping workloads bounded for the installed edge hardware.',
     features: [
-      { icon: Eye, text: 'Perimeter and restricted-zone detection with instant alerts' },
-      { icon: ShieldAlert, text: 'Smoke & fire awareness for early visual warning in large spaces' },
-      { icon: Sparkles, text: 'AI + smart search to reconstruct incidents in minutes' },
-      { icon: FileStack, text: 'Incident cases — group related alerts with timeline export' },
-      { icon: Car, text: 'Dock and yard vehicle visibility with ALPR where needed' },
+      { icon: Eye, text: 'Perimeter and restricted-zone object detection' },
+      { icon: ShieldAlert, text: 'Severity, acknowledgement, and review workflows' },
+      { icon: Search, text: 'Bounded event search across authorized cameras' },
+      { icon: FileStack, text: 'Incident cases that protect linked evidence from cleanup' },
+      { icon: BellRing, text: 'Camera, service, storage, GPU, and thermal health visibility' },
     ],
-    stat: { value: '23%', label: 'Of inventory shrinkage is from theft (NSI, 2025)' },
-  },
-  {
-    id: 'parking',
-    icon: ParkingSquare,
-    title: 'Parking Management',
-    tagline: 'Every spot tracked. Every vehicle identified. Every hour accounted for.',
-    description: 'Whether you manage a retail parking lot, office garage, or multi-use facility, Sentinel tracks occupancy at the individual spot level. Know which vehicles belong to your customers and which have been sitting there for days. No gate hardware, no tickets, no sensors in the pavement.',
-    features: [
-      { icon: Car, text: 'Full ALPR: reads, search, and vehicle-of-interest watch lists' },
-      { icon: Eye, text: 'Per-spot occupancy and duration — no pavement sensors' },
-      { icon: BarChart3, text: 'Utilization trends and peak lot hours' },
-      { icon: BellRing, text: 'Alerts when stays exceed policy; multi-channel notify' },
-      { icon: Search, text: 'Smart search by plate or time range across cameras' },
-    ],
-    stat: { value: '30%', label: 'Average parking utilization improvement with data' },
+    emphasis: { value: 'Durable', label: 'Clip finalization and incident evidence handling' },
   },
   {
     id: 'corporate',
     icon: Building2,
-    title: 'Offices & Corporate',
-    tagline: 'Professional security that respects privacy.',
-    description: 'Corporate environments need security that doesn\'t feel intrusive. Sentinel monitors lobbies, server rooms, and restricted areas without sending footage to third-party clouds. All processing stays on-premises — your IT team controls the data, and your privacy policy remains bulletproof.',
+    title: 'Offices & Facilities',
+    tagline: 'Useful operations data with explicit privacy controls.',
+    description: 'Facilities teams can monitor entrances and restricted spaces, measure occupancy trends, mask private regions, and set retention without handing the core video workload to a mandatory cloud service.',
     features: [
-      { icon: ShieldAlert, text: 'Lobby, server room, and after-hours intrusion alerts' },
+      { icon: ShieldAlert, text: 'Entrance, server-room, and after-hours zone rules' },
       { icon: Users, text: 'Occupancy and traffic analytics for space planning' },
-      { icon: Sparkles, text: 'Investigations: natural-language search across all cameras' },
-      { icon: FileText, text: 'Daily digest for facilities — no need to log in every morning' },
-      { icon: Eye, text: '100% on-prem — your IT policy and privacy posture stay intact' },
+      { icon: Search, text: 'Structured investigation search with tenant isolation' },
+      { icon: FileText, text: 'Scheduled summaries through configured channels' },
+      { icon: Eye, text: 'Privacy zones and operator-managed evidence retention' },
     ],
-    stat: { value: '100%', label: 'Data stays on your premises — guaranteed' },
+    emphasis: { value: 'Explicit', label: 'Local and optional external data paths' },
   },
 ];
 
 export function Solutions() {
   return (
     <>
-      <SEO title="Solutions by Industry" description="Edge AI surveillance solutions for retail, warehouses, parking lots, and corporate facilities. Industry-specific features and ROI." path="/solutions" />
-      {/* Hero */}
+      <SEO
+        title="Solutions by Industry"
+        description="Edge-first camera operations for retail, warehouses, and facilities using local alerts, people analytics, structured search, and incident evidence."
+        path="/solutions"
+      />
       <section className="pt-32 pb-20 bg-surface">
         <div className="max-w-7xl mx-auto px-5">
           <div className="max-w-3xl">
             <Badge variant="blue" dot className="mb-4">Solutions</Badge>
             <h1 className="font-display text-hero text-content mb-6">
-              Built for the businesses that can't afford to miss a thing.
+              A simple operating layer for cameras your team already understands.
             </h1>
             <p className="text-lg text-content-body leading-relaxed">
-              Every business is different. A retail store needs people counting. A warehouse needs perimeter detection.
-              A parking lot needs occupancy tracking. Sentinel handles all of it — with the same hardware,
-              the same dashboard, and zero cloud dependency.
+              Deploy only the capabilities your site needs. Sentinel uses the same guarded camera,
+              alert, search, incident, analytics, and health workflows across supported edge hardware,
+              while each installation retains control of its configuration and data paths.
             </p>
           </div>
         </div>
       </section>
 
-      {/* Verticals */}
-      {verticals.map((v, i) => (
-        <section key={v.id} id={v.id} className={`py-20 ${i % 2 === 0 ? 'bg-surface-alt' : 'bg-surface'}`}>
+      {verticals.map((vertical, index) => (
+        <section key={vertical.id} id={vertical.id} className={`py-20 ${index % 2 === 0 ? 'bg-surface-alt' : 'bg-surface'}`}>
           <div className="max-w-7xl mx-auto px-5">
             <div className="grid lg:grid-cols-2 gap-12 items-start">
               <div className="scroll-reveal">
                 <div className="flex items-center gap-3 mb-4">
                   <div className="w-10 h-10 rounded-xl bg-accent-blue-pale flex items-center justify-center">
-                    <v.icon size={20} className="text-accent-blue" />
+                    <vertical.icon size={20} className="text-accent-blue" />
                   </div>
-                  <SectionLabel className="mb-0">{v.title}</SectionLabel>
+                  <SectionLabel className="mb-0">{vertical.title}</SectionLabel>
                 </div>
-                <h2 className="font-display text-section text-content mb-4">{v.tagline}</h2>
-                <p className="text-content-body leading-relaxed mb-8">{v.description}</p>
+                <h2 className="font-display text-section text-content mb-4">{vertical.tagline}</h2>
+                <p className="text-content-body leading-relaxed mb-8">{vertical.description}</p>
                 <Button href="/demo" size="sm">
                   Request a Demo <ArrowRight size={14} />
                 </Button>
               </div>
 
               <div className="scroll-reveal space-y-4">
-                {v.features.map(({ icon: Icon, text }) => (
+                {vertical.features.map(({ icon: Icon, text }) => (
                   <Card key={text} hover={false} padding="sm" className="flex items-center gap-4">
                     <div className="w-9 h-9 rounded-lg bg-accent-blue-pale flex items-center justify-center flex-shrink-0">
                       <Icon size={16} className="text-accent-blue" />
@@ -123,8 +109,8 @@ export function Solutions() {
                   </Card>
                 ))}
                 <div className="mt-6 p-4 rounded-xl bg-accent-blue-pale border border-blue-100">
-                  <span className="font-heading text-2xl font-bold text-accent-blue">{v.stat.value}</span>
-                  <p className="text-xs text-content-muted mt-1">{v.stat.label}</p>
+                  <span className="font-heading text-2xl font-bold text-accent-blue">{vertical.emphasis.value}</span>
+                  <p className="text-xs text-content-muted mt-1">{vertical.emphasis.label}</p>
                 </div>
               </div>
             </div>

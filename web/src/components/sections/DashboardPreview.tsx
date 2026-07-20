@@ -1,13 +1,13 @@
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Button } from '@/components/ui/Button';
 import {
-  Monitor, Activity, Users, Bell, Car, Eye, ArrowRight, Sparkles, FileText, ParkingCircle,
+  Monitor, Activity, Users, Bell, Eye, ArrowRight, Search, FileText, CalendarClock,
 } from 'lucide-react';
 
 const screens = [
   {
     title: 'Live Dashboard & Health',
-    desc: 'Cameras, occupancy, alerts, parking, Redis/API status — one glance at operations.',
+    desc: 'Cameras, occupancy, alerts, and service health — one glance at local operations.',
     icon: Monitor,
     prominent: true,
   },
@@ -18,9 +18,9 @@ const screens = [
     prominent: true,
   },
   {
-    title: 'AI + Smart Search',
-    desc: 'Natural language or structured filters — find the moment without scrubbing.',
-    icon: Sparkles,
+    title: 'Structured Search',
+    desc: 'Filter by time, camera, object, and severity without scrubbing an entire recording.',
+    icon: Search,
     prominent: true,
   },
   {
@@ -30,14 +30,14 @@ const screens = [
     prominent: false,
   },
   {
-    title: 'Parking & ALPR',
-    desc: 'Lot occupancy and license plate log, search, and watch lists.',
-    icon: ParkingCircle,
+    title: 'Profiles & Schedules',
+    desc: 'Apply supported detection profiles automatically by time and day.',
+    icon: CalendarClock,
     prominent: false,
   },
   {
-    title: 'Digest & Faces',
-    desc: 'Scheduled summaries plus face galleries and match history.',
+    title: 'Digests & Retention',
+    desc: 'Scheduled operational summaries with configurable local evidence retention.',
     icon: FileText,
     prominent: false,
   },
@@ -50,11 +50,11 @@ export function DashboardPreview() {
         <div className="text-center mb-16 scroll-reveal">
           <SectionLabel center>The Dashboard</SectionLabel>
           <h2 className="font-display text-section text-content mx-auto max-w-3xl mt-3">
-            Twenty-plus modules. One login. Same edge device.
+            Core camera operations. One login. One edge-managed system.
           </h2>
           <p className="text-sm text-content-muted mt-4 max-w-2xl mx-auto">
-            Everything in the sidebar ships today: live view, digests, incidents, both search modes,
-            heat maps, parking, plates, faces, schedules, hotkeys, ROI, zones, and timelapse.
+            The navigation is capability-aware: operators see the tools enabled and supported by
+            their installed license, hardware, and runtime.
           </p>
         </div>
 
@@ -75,7 +75,7 @@ export function DashboardPreview() {
                   { icon: Users, label: 'People Inside', value: '12', color: 'text-amber-400' },
                   { icon: Bell, label: 'Alerts Today', value: '3', color: 'text-cyan-400' },
                   { icon: Eye, label: 'Cameras Online', value: '4/4', color: 'text-emerald-400' },
-                  { icon: Car, label: 'Parking Open', value: '18/24', color: 'text-violet-400' },
+                  { icon: Activity, label: 'Services Healthy', value: '5/5', color: 'text-violet-400' },
                 ].map(({ icon: Icon, label, value, color }) => (
                   <div key={label} className="bg-slate-800/60 rounded-xl p-4 border border-slate-700/50">
                     <div className="flex items-center gap-2 mb-2">
@@ -110,8 +110,8 @@ export function DashboardPreview() {
                 <div className="bg-slate-800/40 rounded-lg border border-slate-700/50 p-3">
                   <h4 className="text-[10px] text-slate-500 uppercase tracking-wide mb-3">Recent Alerts</h4>
                   {[
-                    { type: 'Queue threshold', time: '2m ago', severity: 'bg-amber-500' },
-                    { type: 'Plate watch list', time: '12m ago', severity: 'bg-red-500' },
+                    { type: 'Restricted-zone entry', time: '2m ago', severity: 'bg-amber-500' },
+                    { type: 'Person detected', time: '12m ago', severity: 'bg-red-500' },
                     { type: 'After-hours motion', time: '1h ago', severity: 'bg-orange-500' },
                   ].map((alert) => (
                     <div
@@ -126,7 +126,7 @@ export function DashboardPreview() {
                     </div>
                   ))}
                   <div className="mt-3 pt-2 border-t border-slate-700/40 flex flex-wrap gap-1">
-                    {['Heat map', 'ALPR', 'AI search', 'Digest'].map((t) => (
+                    {['Heat map', 'Search', 'Incidents', 'Digest'].map((t) => (
                       <span key={t} className="text-[8px] px-1.5 py-0.5 rounded bg-slate-700/60 text-slate-400">
                         {t}
                       </span>

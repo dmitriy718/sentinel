@@ -13,9 +13,6 @@ import { Privacy } from '@/pages/Privacy';
 import { Terms } from '@/pages/Terms';
 import { Cookies } from '@/pages/Cookies';
 import { NotFound } from '@/pages/NotFound';
-import { Signup } from '@/pages/account/Signup';
-import { Login } from '@/pages/account/Login';
-import { ABTesting } from '@/pages/admin/ABTesting';
 
 export function App() {
   return (
@@ -36,11 +33,6 @@ export function App() {
         {/* Catch-all 404 within layout */}
         <Route path="*" element={<NotFound />} />
       </Route>
-      {/* Account pages without main layout */}
-      <Route path="account/signup" element={<Signup />} />
-      <Route path="account/login" element={<Login />} />
-      {/* Admin pages — no main layout, not indexed */}
-      <Route path="admin/ab-testing" element={<ABTesting />} />
     </Routes>
   );
 }

@@ -5,7 +5,10 @@ import { CheckCircle, Loader2, Shield, AlertTriangle } from 'lucide-react';
 import { COMPANY } from '@/lib/utils';
 import { validateField, formatApiError, RULES } from '@/lib/validation';
 import { trackEvent } from '@/lib/analytics';
-import { trackConversion } from '@/lib/ab-testing';
+import {
+  MarketingApiError,
+  postMarketingForm,
+} from '@/lib/marketing-api';
 
 const INQUIRY_TYPES = [
   { value: 'demo', label: 'Schedule a product demo' },
@@ -101,32 +104,19 @@ export function ContactForm() {
     setStatus('loading');
 
     try {
-      const apiUrl = import.meta.env.VITE_API_URL as string | undefined;
-      if (apiUrl) {
-        const res = await fetch(`${apiUrl}/api/contact`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(values),
-        });
-        if (!res.ok) {
-          const body = await res.text().catch(() => '');
-          throw new ApiError(res.status, body);
-        }
-      }
+      await postMarketingForm('/api/contact', values);
       setStatus('success');
       trackEvent('contact_form_submitted', {
         inquiry_type: values['inquiry_type'] ?? 'unknown',
       });
-      trackConversion('contact_form_submitted');
       form.reset();
     } catch (err) {
       setStatus('error');
-      if (err instanceof ApiError) {
-        setApiError(formatApiError(err.status, err.body));
+      if (err instanceof MarketingApiError) {
+        setApiError(formatApiError(err.status, err.responseBody));
       } else {
         setApiError(formatApiError(0));
       }
-      console.error('[Sentinel] Contact form submission failed:', err);
     }
   }
 
@@ -340,11 +330,4 @@ export function ContactForm() {
       </div>
     </form>
   );
-}
-
-class ApiError extends Error {
-  constructor(public status: number, public body: string) {
-    super(`API error ${status}`);
-    this.name = 'ApiError';
-  }
 }

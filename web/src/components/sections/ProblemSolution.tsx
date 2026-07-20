@@ -4,13 +4,13 @@ import { AlertTriangle, Eye, Clock, DollarSign, Search, BellRing } from 'lucide-
 const problems = [
   { icon: AlertTriangle, text: 'You only check footage after something bad already happened' },
   { icon: Clock, text: 'Scrubbing through hours of video to find a 30-second incident' },
-  { icon: DollarSign, text: 'Paying $200+/month per camera for cloud processing you don\'t need' },
+  { icon: DollarSign, text: 'Paying for services without a clear map of where video is processed and stored' },
 ];
 
 const solutions = [
-  { icon: Eye, text: 'AI detects threats in real-time and alerts you before the event is over' },
-  { icon: Search, text: '"Show me the person in a red jacket near the back door" — plain English search' },
-  { icon: BellRing, text: 'Smart alerts that learn your patterns and stop crying wolf' },
+  { icon: Eye, text: 'Supported object and zone events appear with locally recorded evidence' },
+  { icon: Search, text: 'Filter event history by time, camera, object type, severity, and status' },
+  { icon: BellRing, text: 'Tune rules, schedules, and confidence thresholds for each monitored area' },
 ];
 
 export function ProblemSolution() {
@@ -20,9 +20,9 @@ export function ProblemSolution() {
         <div className="text-center mb-16 scroll-reveal">
           <SectionLabel center>The Problem</SectionLabel>
           <h2 className="font-display text-section text-content max-w-3xl mx-auto text-balance">
-            Most security cameras are{' '}
-            <span className="text-content-muted italic">expensive paperweights</span>.
-            They record everything and tell you nothing.
+            Recording is useful. Turning recordings into{' '}
+            <span className="text-content-muted italic">reviewable events</span>{' '}
+            makes them easier to operate.
           </h2>
         </div>
 

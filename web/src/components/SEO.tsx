@@ -9,8 +9,8 @@ interface SEOProps {
 }
 
 const SITE_URL = 'https://horizonsvc.com';
-const DEFAULT_TITLE = `${COMPANY.product} \u2014 Privacy-First Edge AI Surveillance | ${COMPANY.name}`;
-const DEFAULT_DESC = 'AI-powered security cameras that process everything locally. No cloud. No data leaks. Edge AI surveillance for businesses that value privacy.';
+const DEFAULT_TITLE = `${COMPANY.product} \u2014 Edge-First Camera Intelligence | ${COMPANY.name}`;
+const DEFAULT_DESC = 'Local camera alerts, structured event search, people analytics, incidents, and device health for supported ARM64 Jetson and x86 CUDA deployments.';
 
 export function SEO({ title, description, path = '', noIndex }: SEOProps) {
   const fullTitle = title ? `${title} | ${COMPANY.product}` : DEFAULT_TITLE;
@@ -81,34 +81,9 @@ export function ProductSchema() {
     '@context': 'https://schema.org',
     '@type': 'Product',
     name: COMPANY.product,
-    description: 'Edge AI surveillance platform for businesses. Real-time camera monitoring, people counting, parking management, and smart search \u2014 all processed locally on NVIDIA Jetson with zero cloud dependency.',
+    description: 'Edge-first camera operations with local object detection, structured search, people analytics, incident evidence, and device health on supported ARM64 Jetson or x86 CUDA hardware.',
     brand: { '@type': 'Brand', name: COMPANY.name },
-    offers: [
-      {
-        '@type': 'Offer',
-        name: 'Basic',
-        price: '149',
-        priceCurrency: 'USD',
-        priceValidUntil: '2027-12-31',
-        availability: 'https://schema.org/InStock',
-      },
-      {
-        '@type': 'Offer',
-        name: 'Standard',
-        price: '299',
-        priceCurrency: 'USD',
-        priceValidUntil: '2027-12-31',
-        availability: 'https://schema.org/InStock',
-      },
-      {
-        '@type': 'Offer',
-        name: 'Premium',
-        price: '499',
-        priceCurrency: 'USD',
-        priceValidUntil: '2027-12-31',
-        availability: 'https://schema.org/InStock',
-      },
-    ],
+    category: 'Edge camera operations software',
   };
 
   return (

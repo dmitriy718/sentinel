@@ -5,19 +5,16 @@ import { X, ShieldCheck, Loader2 } from 'lucide-react';
 import { COMPANY } from '@/lib/utils';
 import { trackEvent } from '@/lib/analytics';
 import { validateField, formatApiError, RULES } from '@/lib/validation';
+import {
+  MarketingApiError,
+  postMarketingForm,
+} from '@/lib/marketing-api';
 
 const SESSION_KEY = 'sentinel-exit-intent-shown';
 const PAGEVIEW_KEY = 'sentinel-pageview-count';
 
 /** Pages where the exit-intent popup is allowed */
 const ALLOWED_PATHS = ['/pricing', '/demo', '/contact', '/compare', '/'];
-
-class ApiError extends Error {
-  constructor(public status: number, public body: string) {
-    super(`API error ${status}`);
-    this.name = 'ApiError';
-  }
-}
 
 /**
  * Exit-intent popup that offers a lead magnet to recover abandoning visitors.
@@ -54,7 +51,7 @@ export function ExitIntent() {
       // Check marketing consent
       try {
         const stored = JSON.parse(localStorage.getItem('sentinel-cookie-consent') ?? '{}');
-        if (stored.marketing === false) return;
+        if (stored.marketing !== true) return;
       } catch {
         return; // Don't show if consent state is corrupted
       }
@@ -118,37 +115,25 @@ export function ExitIntent() {
     setStatus('loading');
 
     try {
-      const apiUrl = import.meta.env.VITE_API_URL as string | undefined;
-      if (apiUrl) {
-        const res = await fetch(`${apiUrl}/api/contact`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name,
-            email,
-            organization: 'N/A',
-            inquiry_type: 'demo',
-            subject: 'Exit-intent lead magnet: Security Assessment Checklist',
-            message: 'User requested the free security assessment checklist via exit-intent popup.',
-            consent_contact: 'yes',
-            source: 'exit-intent',
-          }),
-        });
-        if (!res.ok) {
-          const body = await res.text().catch(() => '');
-          throw new ApiError(res.status, body);
-        }
-      }
+      await postMarketingForm('/api/contact', {
+        name,
+        email,
+        organization: 'N/A',
+        inquiry_type: 'demo',
+        subject: 'Security Assessment Checklist request',
+        message: 'User requested the security assessment checklist.',
+        consent_contact: 'yes',
+        source: 'exit-intent',
+      });
       setStatus('success');
       trackEvent('exit_intent_converted', { path: window.location.pathname });
     } catch (err) {
-      if (err instanceof ApiError) {
-        setError(formatApiError(err.status, err.body));
+      if (err instanceof MarketingApiError) {
+        setError(formatApiError(err.status, err.responseBody));
       } else {
         setError(formatApiError(0));
       }
       setStatus('idle');
-      console.error('[Sentinel] Exit-intent form submission failed:', err);
     }
   }, [consent]);
 

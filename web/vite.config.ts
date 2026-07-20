@@ -12,13 +12,18 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
-    minify: 'esbuild',
+    minify: 'oxc',
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom', 'react-router-dom'],
-          stripe: ['@stripe/stripe-js', '@stripe/react-stripe-js'],
-          motion: ['framer-motion'],
+        manualChunks(id) {
+          if (id.includes('/node_modules/framer-motion/')) return 'motion';
+          if (
+            id.includes('/node_modules/react/') ||
+            id.includes('/node_modules/react-dom/') ||
+            id.includes('/node_modules/react-router')
+          ) {
+            return 'vendor';
+          }
         },
       },
     },

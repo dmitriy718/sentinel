@@ -41,8 +41,8 @@ export function Footer() {
           <div className="lg:col-span-2">
             <Logo dark size="lg" className="mb-4" />
             <p className="text-sm text-slate-400 max-w-xs leading-relaxed mb-6">
-              AI-powered surveillance that processes everything on-site.
-              Your footage never leaves your building. Ever.
+              Edge-first camera operations with local capture, inference, and storage.
+              Optional external notification paths stay under operator control.
             </p>
             <div className="flex flex-col gap-2 text-sm">
               <a href={`mailto:${COMPANY.email}`} className="flex items-center gap-2 text-slate-400 hover:text-white transition-colors no-underline">
@@ -85,12 +85,20 @@ export function Footer() {
           <div className="flex items-center gap-4 text-xs text-slate-500">
             <span className="flex items-center gap-1.5">
               <Shield size={12} className="text-accent-blue" />
-              100% On-Premise Processing
+              Edge-first local processing
             </span>
             <span>&middot;</span>
-            <span>NDAA Compliant Hardware</span>
-            <span>&middot;</span>
-            <span>SOC 2 Ready</span>
+            <button
+              type="button"
+              className="hover:text-white transition-colors"
+              onClick={() =>
+                window.dispatchEvent(
+                  new Event('sentinel:open-cookie-settings'),
+                )
+              }
+            >
+              Cookie Settings
+            </button>
           </div>
         </div>
       </div>

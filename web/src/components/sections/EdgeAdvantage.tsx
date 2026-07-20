@@ -3,20 +3,20 @@ import { Check, Cpu } from 'lucide-react';
 
 const points = [
   {
-    title: 'Sub-second response',
-    desc: 'No round-trip to the cloud. AI runs locally so threats are detected in under one second.',
+    title: 'Local response path',
+    desc: 'Capture and inference do not require a video round-trip to a cloud service. Actual latency depends on the camera, model, hardware, and configuration.',
   },
   {
     title: 'Works without internet',
-    desc: 'Network down? Sentinel keeps working. Detection, recording, and alerting continue uninterrupted.',
+    desc: 'Local capture, inference, event storage, and dashboard access can continue on the LAN. Internet-based notification providers naturally require connectivity.',
   },
   {
-    title: 'Zero cloud fees',
-    desc: 'Competitors charge $199+/month per camera for cloud processing. Sentinel\'s AI runs on hardware you own.',
+    title: 'No mandatory video-processing cloud',
+    desc: 'Core inference runs on installed hardware. Any support, notification, networking, or third-party service costs remain visible deployment choices.',
   },
   {
-    title: 'Complete privacy',
-    desc: 'Your footage never leaves your building. No third-party servers, no data mining, no leaks.',
+    title: 'Explicit data paths',
+    desc: 'Local video stays local by default. Operators decide whether configured notification channels may transmit alert metadata or evidence.',
   },
 ];
 
@@ -27,7 +27,7 @@ export function EdgeAdvantage() {
         <div className="scroll-reveal mb-12">
           <SectionLabel>The Edge Advantage</SectionLabel>
           <h2 className="font-display text-section text-content max-w-2xl">
-            A device the size of a deck of cards that outthinks cloud cameras.
+            Edge software that scales from a compact Jetson to a CUDA workstation.
           </h2>
         </div>
 
@@ -51,7 +51,7 @@ export function EdgeAdvantage() {
                 <span className="font-heading text-[10px] tracking-[0.15em] uppercase text-content-muted font-semibold">
                   Sentinel &middot; Processing
                 </span>
-                <span className="font-mono text-[9px] text-content-subtle mt-1">NVIDIA Jetson Orin Nano</span>
+                <span className="font-mono text-[9px] text-content-subtle mt-1">ARM64 Jetson · x86 CUDA</span>
               </div>
             </div>
           </div>

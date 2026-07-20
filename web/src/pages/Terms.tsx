@@ -5,7 +5,7 @@ export function Terms() {
     <section className="pt-32 pb-20 bg-surface">
       <div className="max-w-3xl mx-auto px-5">
         <h1 className="font-display text-4xl text-content mb-2">Terms of Service</h1>
-        <p className="text-sm text-content-muted mb-10">Last updated: April 2, 2026</p>
+        <p className="text-sm text-content-muted mb-10">Last updated: July 19, 2026</p>
 
         <div className="space-y-8 text-content-body leading-relaxed text-[15px]">
           <div>
@@ -21,12 +21,13 @@ export function Terms() {
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">2. Description of Service</h2>
             <p>
-              Sentinel AI is an edge-based artificial intelligence surveillance platform that runs on locally-installed
-              hardware (NVIDIA Jetson). The Service includes:
+              Sentinel AI is edge-first camera operations software that runs on supported locally installed
+              ARM64 Jetson or x86 CUDA hardware. The exact Service is defined by the applicable written proposal
+              or order and may include:
             </p>
             <ul className="list-disc pl-5 space-y-1 mt-2">
-              <li>Hardware: NVIDIA Jetson Orin Nano device and compatible cameras, installed at your premises.</li>
-              <li>Software: Sentinel AI software including detection algorithms, dashboard interface, alerting system, and analytics.</li>
+              <li>Hardware: A supported edge appliance, storage, and compatible cameras specified for the installation.</li>
+              <li>Software: Licensed Sentinel software and the capabilities identified for that installation.</li>
               <li>Subscription: Ongoing software updates, feature releases, and customer support.</li>
               <li>Installation: Professional on-site installation and configuration by our team.</li>
             </ul>
@@ -35,14 +36,14 @@ export function Terms() {
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">3. Account Registration</h2>
             <p>
-              To access certain features of the Service, you must create an account. You agree to provide accurate,
-              current, and complete information during registration and to keep your account information updated. You
+              To access the installed Sentinel dashboard, an administrator provisions an appliance account. You
               are responsible for maintaining the confidentiality of your account credentials and for all activities
               that occur under your account.
             </p>
             <p className="mt-3">
-              Password requirements: minimum 12 characters, at least one uppercase letter, one number, and one
-              special character.
+              Administrators must replace temporary bootstrap credentials, use a unique strong password that
+              satisfies the policy displayed by the installed release, and promptly revoke access that is no
+              longer required.
             </p>
           </div>
 
@@ -50,58 +51,57 @@ export function Terms() {
             <h2 className="font-heading text-lg font-semibold text-content mb-3">4. Subscription and Payment</h2>
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">4.1 Pricing</h3>
             <p>
-              The Service is offered under monthly subscription plans (Basic, Standard, Premium) as described on our
-              pricing page. Prices are in US Dollars and do not include applicable taxes.
+              Indicative plans may be described on our pricing page. The applicable written proposal or order
+              controls scope, prices, taxes, term, support, and renewal.
             </p>
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">4.2 Setup Fee</h3>
             <p>
-              A one-time setup fee covers hardware, cameras, and professional installation. This fee is non-refundable
-              after installation is complete, except during the 7-day trial period.
+              Any setup fee and the equipment or services it covers are stated in the applicable written proposal
+              or order, including cancellation and refund terms.
             </p>
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">4.3 Billing</h3>
             <p>
-              Subscription fees are billed monthly in advance through Stripe. You authorize us to charge your
-              designated payment method on each billing date. Failed payments may result in service suspension
-              after a 7-day grace period.
+              Billing method, timing, payment authorization, late-payment treatment, and any grace period are
+              stated in the applicable written proposal or order.
             </p>
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">4.4 Free Trial</h3>
             <p>
-              New customers are eligible for a 7-day free trial with Standard tier features. During the trial,
-              we install the hardware at your premises at no charge. If you choose not to continue after the trial
-              period, we will remove the hardware at no cost. No credit card is required to begin a trial.
+              A trial is available only when confirmed in writing. Its equipment, enabled capabilities, duration,
+              responsibilities, removal, damage, and conversion terms are stated in the trial agreement.
             </p>
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">4.5 Cancellation</h3>
             <p>
-              You may cancel your subscription at any time. Upon cancellation:
+              Cancellation and post-cancellation rights are governed by the applicable written proposal, order,
+              license, and law. Unless those documents state otherwise:
             </p>
             <ul className="list-disc pl-5 space-y-1 mt-2">
-              <li>Service continues through the end of the current billing period.</li>
-              <li>Hardware installed at your premises remains your property.</li>
-              <li>Core detection and recording functionality continues to operate.</li>
-              <li>Software updates, new features, and customer support are discontinued.</li>
-              <li>No refunds are issued for partial billing periods.</li>
+              <li>Services continue only through the paid or agreed termination date.</li>
+              <li>Hardware ownership depends on the purchase, lease, or trial terms.</li>
+              <li>Licensed software functionality depends on the installed license and applicable agreement.</li>
+              <li>Updates and support may stop when the support or subscription term ends.</li>
             </ul>
           </div>
 
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">5. Hardware Ownership</h2>
             <p>
-              The Sentinel hardware (Jetson device and cameras) becomes your property upon payment of the setup fee.
-              You are responsible for the physical security of the hardware after installation. Damage or theft of
-              hardware is not covered by the subscription; replacement hardware can be purchased separately.
+              Hardware ownership and risk of loss are stated in the applicable written proposal or order. You are
+              responsible for the physical security, suitable power, environment, network, and storage of hardware
+              placed under your control unless a written agreement says otherwise.
             </p>
           </div>
 
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">6. Data Ownership and Privacy</h2>
             <p>
-              You own all data generated by the Sentinel system on your premises, including video footage, detection
-              logs, analytics data, and alert records. We do not access, collect, store, or transmit any of this data.
-              All processing occurs locally on hardware under your physical control.
+              As between you and {COMPANY.name}, you retain rights in camera footage and operational data generated
+              for your installation, subject to applicable law and third-party rights. Core capture, inference, and
+              storage run locally. If you enable email, messaging, remote access, backup, or other integrations,
+              configured data may be transmitted to those providers under their terms.
             </p>
             <p className="mt-3">
               You are responsible for compliance with all applicable privacy laws, regulations, and notice requirements
@@ -126,10 +126,10 @@ export function Terms() {
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">8. Service Availability</h2>
             <p>
-              Because Sentinel operates on local hardware, service availability is determined by the health of your
-              installed hardware and local network — not by our server uptime. We do not guarantee availability of
-              remote features (software updates, remote dashboard access) during maintenance periods, which we will
-              announce with reasonable notice.
+              Local availability depends on cameras, power, hardware, storage, software, configuration, and the
+              local network. Internet-based notifications, remote access, updates, and third-party integrations
+              additionally depend on external networks and providers. No availability commitment applies unless
+              it is stated in a signed service-level agreement.
             </p>
           </div>
 
@@ -191,9 +191,8 @@ export function Terms() {
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">14. Changes to Terms</h2>
             <p>
-              We reserve the right to modify these Terms at any time. We will provide at least 30 days' notice
-              of material changes via email to registered users and by posting updated Terms on this page. Your
-              continued use of the Service after the effective date of changes constitutes acceptance.
+              We may modify these Terms by posting an updated version and, when required, providing additional
+              notice to affected customers. A signed agreement controls if it conflicts with these website Terms.
             </p>
           </div>
 

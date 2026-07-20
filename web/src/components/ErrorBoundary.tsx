@@ -27,22 +27,11 @@ export class ErrorBoundary extends Component<Props, State> {
       name: error.name,
       componentStack: info.componentStack,
       timestamp: new Date().toISOString(),
-      url: window.location.href,
-      userAgent: navigator.userAgent,
+      path: window.location.pathname,
     };
 
-    console.error('[Sentinel] React Error Boundary caught an error:', sanitized);
-
-    // Log to server if API is available
-    const apiUrl = import.meta.env.VITE_API_URL as string | undefined;
-    if (apiUrl) {
-      fetch(`${apiUrl}/api/client-errors`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(sanitized),
-      }).catch(() => {
-        // Server logging failed — already logged to console
-      });
+    if (import.meta.env.DEV) {
+      console.error('[Sentinel] React Error Boundary caught an error:', sanitized);
     }
   }
 
@@ -68,8 +57,8 @@ export class ErrorBoundary extends Component<Props, State> {
               Something went wrong
             </h2>
             <p className="text-sm text-slate-600 mb-6 leading-relaxed">
-              An unexpected error occurred while loading this page. Our team has been notified.
-              Please try refreshing, or contact us if the problem persists.
+              An unexpected error occurred while loading this page.
+              Please try again, or contact us if the problem persists.
             </p>
             <div className="flex flex-col sm:flex-row gap-3 justify-center">
               <button

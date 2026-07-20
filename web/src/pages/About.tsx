@@ -9,17 +9,17 @@ const values = [
   {
     icon: Lock,
     title: 'Privacy by Design',
-    desc: 'We built Sentinel because we believe businesses deserve security without surveillance of their own data. Your footage is yours. Period.',
+    desc: 'Core video operations stay on installed hardware, while any outbound integration is explicit and controlled by the operator.',
   },
   {
     icon: Target,
     title: 'Simplicity Over Complexity',
-    desc: 'Enterprise-grade AI shouldn\'t require an enterprise IT department. Sentinel works out of the box with zero cloud configuration, zero network architecture, and zero ongoing maintenance.',
+    desc: 'Camera setup, capability discovery, health checks, and guarded defaults reduce routine complexity while leaving deployment choices visible.',
   },
   {
     icon: Lightbulb,
     title: 'Honest Technology',
-    desc: 'No buzzwords, no vaporware. Every feature on our website is running in production today. If it\'s not built yet, we don\'t list it.',
+    desc: 'The product and this website distinguish supported features from unavailable capabilities, and performance is measured on the actual installation.',
   },
   {
     icon: Heart,
@@ -41,9 +41,9 @@ export function About() {
               We built the security system we couldn't find anywhere else.
             </h1>
             <p className="text-lg text-content-body leading-relaxed">
-              Horizon Services started with a simple frustration: every AI security camera on the market
-              required sending footage to someone else's cloud. For businesses that handle sensitive
-              operations, that's not security — it's a liability. So we built Sentinel.
+              Horizon Services started with a practical question: could useful camera intelligence run
+              close to the cameras, with clear data paths and hardware the operator understands? Sentinel
+              is our answer to that deployment problem.
             </p>
           </div>
         </div>
@@ -60,24 +60,24 @@ export function About() {
               </h2>
               <div className="space-y-4 text-content-body leading-relaxed">
                 <p>
-                  In 2024, a client asked us to recommend an AI camera system that would process footage locally —
-                  no cloud uploads, no third-party data handling, no recurring cloud processing fees. We searched
-                  the market and found nothing.
+                  Sentinel began as an edge prototype on an NVIDIA Jetson Orin Nano. That constraint shaped
+                  the product: shared inference resources, bounded queues, local storage policies, and an
+                  interface that stays approachable on a compact appliance.
                 </p>
                 <p>
-                  Every solution either required mandatory cloud subscriptions (Verkada charges up to $1,799/camera/year),
-                  sent footage to third-party servers for processing, or locked you into proprietary hardware
-                  that became useless if you stopped paying.
+                  The runtime now supports both ARM64 Jetson deployments and supported x86 CUDA workstations.
+                  It summarizes the hardware it is actually running on instead of presenting the development
+                  board as a permanent product identity.
                 </p>
                 <p>
-                  So we built what we couldn't buy. Sentinel runs on NVIDIA Jetson — a palm-sized AI computer that
-                  processes video feeds locally with the same neural network models used by cloud providers,
-                  but without ever sending a single frame off-premises.
+                  Core camera capture, inference, event storage, and dashboard access are local. Notifications
+                  and other external integrations remain optional, and their data paths are documented rather
+                  than being hidden behind an absolute privacy claim.
                 </p>
                 <p>
-                  Today, Sentinel protects businesses across Greenville, Spartanburg, and the Upstate SC area — from retail shops tracking foot traffic
-                  to warehouses monitoring 24/7 perimeter security. Every deployment runs entirely on-site, and every
-                  customer owns their data completely.
+                  We are developing Sentinel for straightforward installations in Greenville, Spartanburg,
+                  and the surrounding Upstate SC area, with deployment sizing and validation performed against
+                  each site's cameras, network, storage, and hardware.
                 </p>
               </div>
             </div>
@@ -85,9 +85,9 @@ export function About() {
               <Card hover={false} padding="lg" className="bg-surface-dark border-slate-700">
                 <div className="space-y-6">
                   {[
-                    { icon: Cpu, stat: 'NVIDIA Jetson Orin Nano', label: 'Edge AI processor' },
-                    { icon: Eye, stat: 'YOLOv8 + TensorRT', label: 'Detection framework' },
-                    { icon: Shield, stat: '100% On-Premise', label: 'Data processing' },
+                    { icon: Cpu, stat: 'ARM64 Jetson · x86 CUDA', label: 'Supported deployment classes' },
+                    { icon: Eye, stat: 'Provisioned model artifact', label: 'Explicit inference dependency' },
+                    { icon: Shield, stat: 'Edge-first', label: 'Core data processing' },
                     { icon: MapPin, stat: 'Greenville / Spartanburg, SC', label: 'Based and operated' },
                   ].map(({ icon: Icon, stat, label }) => (
                     <div key={stat} className="flex items-center gap-4">

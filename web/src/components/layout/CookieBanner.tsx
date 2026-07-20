@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { Button } from '@/components/ui/Button';
 import { Cookie, X } from 'lucide-react';
-import { refreshAnalytics } from '@/lib/analytics';
+import { analyticsWereLoaded, refreshAnalytics } from '@/lib/analytics';
 
 type Consent = {
   essential: true;
@@ -16,7 +16,17 @@ function getStored(): Consent | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as Consent;
+    const value: unknown = JSON.parse(raw);
+    if (
+      typeof value === 'object' &&
+      value !== null &&
+      (value as Partial<Consent>).essential === true &&
+      typeof (value as Partial<Consent>).analytics === 'boolean' &&
+      typeof (value as Partial<Consent>).marketing === 'boolean'
+    ) {
+      return value as Consent;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -35,10 +45,30 @@ export function CookieBanner() {
     }
   }, []);
 
+  useEffect(() => {
+    const open = () => {
+      const current = getStored();
+      setAnalytics(current?.analytics ?? false);
+      setMarketing(current?.marketing ?? false);
+      setShowPrefs(true);
+      setVisible(true);
+    };
+    window.addEventListener('sentinel:open-cookie-settings', open);
+    return () => window.removeEventListener('sentinel:open-cookie-settings', open);
+  }, []);
+
   function save(consent: Consent) {
+    const previous = getStored();
+    const revoked =
+      analyticsWereLoaded() &&
+      ((previous?.analytics === true && !consent.analytics) ||
+        (previous?.marketing === true && !consent.marketing));
     localStorage.setItem(STORAGE_KEY, JSON.stringify(consent));
     setVisible(false);
-    // Load/unload analytics providers based on new consent
+    if (revoked) {
+      window.location.reload();
+      return;
+    }
     refreshAnalytics();
   }
 

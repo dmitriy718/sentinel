@@ -4,14 +4,14 @@ import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
-import { PLANS, createCheckoutSession } from '@/lib/stripe';
+import { PLANS } from '@/lib/plans';
 import { COMPANY, formatPrice } from '@/lib/utils';
 import { Check, ArrowRight, HelpCircle, Minus, Plus } from 'lucide-react';
 
 const faqs = [
   {
     q: 'What\'s included in the setup fee?',
-    a: 'The setup fee covers the NVIDIA Jetson Orin Nano hardware, cameras (quantity depends on your plan), on-site professional installation, initial camera positioning and calibration, AI model configuration for your specific environment, and a walkthrough of the dashboard with your team.',
+    a: 'The setup fee covers the selected edge appliance, cameras (quantity depends on your plan), on-site professional installation, initial camera positioning and calibration, model configuration for your environment, and a dashboard walkthrough.',
   },
   {
     q: 'Is there really a free trial?',
@@ -23,7 +23,7 @@ const faqs = [
   },
   {
     q: 'Do I need internet for Sentinel to work?',
-    a: 'No. All AI processing, recording, and local alerting works completely offline. Internet is only needed if you want to receive Telegram, SMS, or email alerts, or access the dashboard remotely. The core surveillance and detection system is fully independent.',
+    a: 'Core detection, recording, and the local dashboard continue on the edge when internet access is unavailable. Outbound email, Telegram, SMS, WhatsApp, remote support, and software updates require network connectivity.',
   },
   {
     q: 'Can I add more cameras later?',
@@ -31,7 +31,7 @@ const faqs = [
   },
   {
     q: 'How does Sentinel compare to cloud camera costs?',
-    a: 'Cloud-based systems like Verkada charge $199-$1,799 per camera per year in recurring license fees on top of hardware costs. Over 5 years with 4 cameras, a typical cloud setup costs $60,000+. Sentinel\'s total 5-year cost for the Premium tier is $32,400 — with no data leaving your building.',
+    a: 'Sentinel performs core inference locally, so it does not require a per-camera cloud video-processing plan. We provide a deployment-specific total-cost comparison during your consultation.',
   },
 ];
 
@@ -39,15 +39,9 @@ export function Pricing() {
   const [openFaq, setOpenFaq] = useState<number | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
 
-  async function handleCheckout(planId: string) {
+  function handleCheckout(planId: string) {
     setLoading(planId);
-    const url = await createCheckoutSession(planId);
-    if (url) {
-      window.location.href = url;
-    } else {
-      window.location.href = '/demo';
-    }
-    setLoading(null);
+    window.location.assign(`/demo?plan=${encodeURIComponent(planId)}`);
   }
 
   return (
@@ -61,7 +55,7 @@ export function Pricing() {
             Simple pricing. No surprises.
           </h1>
           <p className="text-lg text-content-body max-w-xl mx-auto">
-            Hardware included. Installation included. No cloud fees. Cancel anytime.
+            Edge hardware and installation included. No mandatory cloud video-processing plan.
           </p>
         </div>
       </section>
@@ -138,14 +132,14 @@ export function Pricing() {
         </div>
       </section>
 
-      {/* Zero cloud fees callout */}
+      {/* Deployment-cost callout */}
       <section className="py-16 bg-accent-blue-pale border-y border-blue-100">
         <div className="max-w-3xl mx-auto px-5 text-center scroll-reveal">
-          <h2 className="font-display text-2xl text-content mb-3">$0 monthly cloud fees. Forever.</h2>
+          <h2 className="font-display text-2xl text-content mb-3">Price the whole deployment.</h2>
           <p className="text-content-body">
-            Unlike Verkada ($199-$1,799/camera/year), Rhombus ($149/camera/year), and other cloud providers,
-            Sentinel processes everything locally. Your subscription covers software updates, support, and new features —
-            never cloud processing or data storage fees.
+            Sentinel does not require a cloud video-processing plan for core inference. Your written
+            proposal identifies hardware, installation, software, support, storage, networking, and any
+            optional third-party notification costs for your actual site.
           </p>
         </div>
       </section>

@@ -25,10 +25,6 @@ export function Nav() {
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
-  useEffect(() => {
-    setMobileOpen(false);
-  }, [location.pathname]);
-
   return (
     <>
       <nav
@@ -50,6 +46,7 @@ export function Nav() {
               <Link
                 key={l.to}
                 to={l.to}
+                onClick={() => setMobileOpen(false)}
                 className={cn(
                   'font-heading text-sm font-medium transition-colors duration-200 no-underline',
                   location.pathname === l.to
@@ -98,7 +95,7 @@ export function Nav() {
               </Link>
             ))}
             <div className="mt-6">
-              <Button href="/demo" className="w-full" glow>
+              <Button href="/demo" className="w-full" glow onClick={() => setMobileOpen(false)}>
                 Request Demo
               </Button>
             </div>

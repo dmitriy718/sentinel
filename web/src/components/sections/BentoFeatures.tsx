@@ -1,35 +1,34 @@
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Card } from '@/components/ui/Card';
 import {
-  ShieldAlert, Users, Car, Search, BellRing, Lock, Flame, Sparkles,
-  FileStack, FileText, UserCheck, Calculator, Video,
+  ShieldAlert, Users, Search, BellRing, Lock, Flame,
+  FileStack, FileText, CalendarClock, Video,
 } from 'lucide-react';
 
-/** Larger bento cells = highest buyer demand (alerts, privacy, AI search, people analytics). */
 const features = [
   {
     icon: ShieldAlert,
-    title: 'Real-Time AI Alerts',
+    title: 'Object & Zone Alerts',
     description:
-      'Weapons, loitering, intrusion, smoke & fire, queue wait times, and plate reads — with video clips. Telegram, email, SMS, and WhatsApp. Your rules, your thresholds.',
+      'Detect supported object classes in operator-drawn areas and preserve the matching event clip. Tune each camera to the rules that matter at that location.',
     className: 'bento-wide',
     color: 'text-red-500',
     bg: 'bg-red-50',
   },
   {
     icon: Lock,
-    title: 'Zero Cloud. Zero Data Fees.',
+    title: 'Edge-First Processing',
     description:
-      'Everything runs on your NVIDIA Jetson. No footage leaves the building. Works without internet. Full privacy for regulated and security-conscious teams.',
+      'Core capture and inference run on hardware you control. Remote notifications are optional, explicit, and configurable instead of being required for operation.',
     className: 'bento-wide',
     color: 'text-emerald-600',
     bg: 'bg-emerald-50',
   },
   {
-    icon: Sparkles,
-    title: 'AI Video Search + Smart Search',
+    icon: Search,
+    title: 'Structured Event Search',
     description:
-      'Plain English: “person in red jacket at the back door.” Plus structured smart search by time, camera, and object type — find incidents in seconds, not hours.',
+      'Filter recorded events by time, camera, object type, and severity so operators can reach the relevant evidence without scrubbing an entire day.',
     className: 'bento-wide',
     color: 'text-violet-600',
     bg: 'bg-violet-50',
@@ -44,17 +43,9 @@ const features = [
   },
   {
     icon: Flame,
-    title: 'Heat Maps & Dwell',
+    title: 'Activity Heat Maps',
     description:
-      'See where people actually go. Color-coded activity density per camera to optimize layout, displays, and high-traffic zones.',
-    color: 'text-orange-500',
-    bg: 'bg-orange-50',
-  },
-  {
-    icon: Car,
-    title: 'Parking & License Plates',
-    description:
-      'Per-spot occupancy, duration, and ALPR — log plates, search reads, and watch lists with instant alerts. No in-pavement sensors.',
+      'Aggregate on-frame activity into color-coded density views that help teams understand how monitored spaces are being used.',
     color: 'text-teal-500',
     bg: 'bg-teal-50',
   },
@@ -67,10 +58,10 @@ const features = [
     bg: 'bg-indigo-50',
   },
   {
-    icon: UserCheck,
-    title: 'Face Recognition & Schedules',
+    icon: CalendarClock,
+    title: 'Profiles & Schedules',
     description:
-      'Known-face galleries and match history. Auto-switch detection profiles by time and day — retail by day, hardened security by night.',
+      'Save detection settings and activate them on a schedule, while rejecting profiles that depend on capabilities unavailable on the installed device.',
     color: 'text-sky-600',
     bg: 'bg-sky-50',
   },
@@ -78,34 +69,26 @@ const features = [
     icon: Video,
     title: 'Live View · Zones · Timelapse',
     description:
-      'Multi-camera live feeds with overlays. Draw detection zones (queue, ALPR, smoke/fire). Compress overnight footage into quick timelapses.',
+      'View connected cameras, draw detection and privacy zones, and create compact timelapse summaries from locally managed footage.',
     className: 'bento-wide',
     color: 'text-cyan-600',
     bg: 'bg-cyan-50',
   },
   {
-    icon: Calculator,
-    title: 'ROI Calculator & Hotkeys',
+    icon: BellRing,
+    title: 'Health & Resource Limits',
     description:
-      'Model savings vs. cloud per-camera fees. Power users jump to any screen with custom keyboard shortcuts.',
+      'Track camera, storage, service, GPU, memory, and thermal health with bounded workloads designed for edge hardware.',
     color: 'text-slate-600',
     bg: 'bg-slate-100',
   },
   {
-    icon: BellRing,
-    title: 'System Health',
+    icon: FileText,
+    title: 'Retention & Privacy Controls',
     description:
-      'GPU, disk, thermals, and service status in the dashboard — know before hardware becomes an outage.',
+      'Set footage retention, mask private areas, and keep incident evidence protected from routine cleanup.',
     color: 'text-blue-500',
     bg: 'bg-blue-50',
-  },
-  {
-    icon: FileText,
-    title: 'Settings & Compliance',
-    description:
-      'Privacy zones, retention, notification preferences, and audit-friendly controls — IT stays in charge.',
-    color: 'text-slate-500',
-    bg: 'bg-slate-50',
   },
 ];
 
@@ -116,7 +99,7 @@ export function BentoFeatures() {
         <div className="scroll-reveal mb-12">
           <SectionLabel>Capabilities</SectionLabel>
           <h2 className="font-display text-section text-content max-w-3xl">
-            One dashboard. Every module your team expects from a modern AI VMS — without the cloud bill.
+            Practical camera operations in one dashboard, sized for hardware at the edge.
           </h2>
         </div>
 

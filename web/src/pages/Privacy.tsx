@@ -5,7 +5,7 @@ export function Privacy() {
     <section className="pt-32 pb-20 bg-surface">
       <div className="max-w-3xl mx-auto px-5">
         <h1 className="font-display text-4xl text-content mb-2">Privacy Policy</h1>
-        <p className="text-sm text-content-muted mb-10">Last updated: March 17, 2026</p>
+        <p className="text-sm text-content-muted mb-10">Last updated: July 19, 2026</p>
 
         <div className="space-y-8 text-content-body leading-relaxed text-[15px]">
           <div>
@@ -16,10 +16,10 @@ export function Privacy() {
               protect your personal information when you visit our website, use our services, or interact with us.
             </p>
             <p className="mt-3">
-              We are fundamentally a privacy-first company. Our core product processes all video surveillance data
-              locally on customer-owned hardware — no footage is transmitted to our servers or any third-party cloud
-              infrastructure. This Privacy Policy covers our website and business operations, not the data processed
-              by the Sentinel device on your premises (which never leaves your building).
+              Sentinel's core camera capture, inference, and event storage run on installed edge hardware.
+              Operators may separately enable notification providers that receive the alert metadata or evidence
+              they configure. This Privacy Policy covers our website and business operations; the operator of a
+              Sentinel installation is responsible for the camera data processed at that site.
             </p>
           </div>
 
@@ -27,23 +27,23 @@ export function Privacy() {
             <h2 className="font-heading text-lg font-semibold text-content mb-3">2. Information We Collect</h2>
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">2.1 Information You Provide</h3>
             <ul className="list-disc pl-5 space-y-1">
-              <li><strong>Contact information:</strong> Name, email address, phone number, and business name when you request a demo, contact us, or create an account.</li>
-              <li><strong>Account credentials:</strong> Email address and encrypted password when you create a customer account.</li>
-              <li><strong>Payment information:</strong> Billing details processed securely through Stripe. We do not store credit card numbers on our servers.</li>
+              <li><strong>Contact information:</strong> Name, email address, phone number, and business name when you request a demo or contact us.</li>
+              <li><strong>Appliance account credentials:</strong> Sentinel dashboard credentials are stored by the installed appliance and are not created through this marketing website.</li>
+              <li><strong>Commercial information:</strong> Proposal, installation, support, and billing information provided during a direct customer relationship.</li>
               <li><strong>Communications:</strong> Content of messages you send us via contact forms, email, or phone.</li>
             </ul>
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">2.2 Information Collected Automatically</h3>
             <ul className="list-disc pl-5 space-y-1">
-              <li><strong>Usage data:</strong> Pages visited, time spent, referring URL, and interaction patterns on our website.</li>
+              <li><strong>Usage data:</strong> When you consent and an analytics provider is configured, pages visited, referring URL, and website interactions.</li>
               <li><strong>Device data:</strong> Browser type, operating system, screen resolution, and language preference.</li>
               <li><strong>IP address:</strong> Used for security, fraud prevention, and approximate geographic location (country/region level only).</li>
             </ul>
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">2.3 Information We Do NOT Collect</h3>
             <ul className="list-disc pl-5 space-y-1">
-              <li><strong>Video footage:</strong> Sentinel processes all video data locally on customer hardware. We never receive, access, store, or transmit any surveillance footage.</li>
-              <li><strong>Biometric data:</strong> We do not collect facial recognition data, fingerprints, or other biometric identifiers through our website or services.</li>
+              <li><strong>Marketing-site video:</strong> This website does not collect camera footage from Sentinel appliances.</li>
+              <li><strong>Marketing-site biometric data:</strong> This website does not request facial templates, fingerprints, or other biometric identifiers.</li>
               <li><strong>Third-party tracking:</strong> We do not sell, rent, or share your personal information with data brokers, advertisers, or marketing platforms.</li>
             </ul>
           </div>
@@ -54,7 +54,7 @@ export function Privacy() {
             <ul className="list-disc pl-5 space-y-1 mt-2">
               <li>To respond to demo requests and customer inquiries</li>
               <li>To provide, maintain, and improve our services</li>
-              <li>To process payments and manage subscriptions</li>
+              <li>To prepare proposals, coordinate installations, provide support, and administer customer relationships</li>
               <li>To send service-related communications (system updates, security notices, billing)</li>
               <li>To detect and prevent fraud, abuse, and security incidents</li>
               <li>To comply with legal obligations</li>
@@ -80,7 +80,7 @@ export function Privacy() {
             <h2 className="font-heading text-lg font-semibold text-content mb-3">5. Data Sharing and Disclosure</h2>
             <p>We share personal information only in the following circumstances:</p>
             <ul className="list-disc pl-5 space-y-1 mt-2">
-              <li><strong>Service providers:</strong> Stripe (payment processing), email delivery services for transactional communications. These providers are contractually required to protect your data.</li>
+              <li><strong>Service providers:</strong> Website hosting, form delivery, email, analytics enabled with consent, and business administration providers used for the stated purposes.</li>
               <li><strong>Legal requirements:</strong> When required by law, subpoena, court order, or government request.</li>
               <li><strong>Business transfers:</strong> In connection with a merger, acquisition, or sale of assets, with notice to affected users.</li>
               <li><strong>With your consent:</strong> When you explicitly authorize sharing.</li>
@@ -91,13 +91,14 @@ export function Privacy() {
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">6. Data Retention</h2>
             <p>
-              We retain personal information only as long as necessary for the purposes described in this policy:
+              We retain personal information only as long as reasonably necessary for the purposes described
+              in this policy, the applicable customer relationship, security, dispute resolution, and legal
+              obligations. Retention may vary by record type and jurisdiction:
             </p>
             <ul className="list-disc pl-5 space-y-1 mt-2">
-              <li><strong>Account data:</strong> Retained while your account is active, plus 30 days after deletion request.</li>
-              <li><strong>Contact form submissions:</strong> Retained for 12 months, then deleted.</li>
-              <li><strong>Payment records:</strong> Retained for 7 years as required by tax and accounting regulations.</li>
-              <li><strong>Website analytics:</strong> Aggregated and anonymized after 90 days.</li>
+              <li><strong>Contact and proposal records:</strong> Retained while an inquiry or customer relationship is active and for a reasonable follow-up period.</li>
+              <li><strong>Commercial records:</strong> Retained as required for accounting, tax, warranty, support, and legal obligations.</li>
+              <li><strong>Website analytics:</strong> Subject to consent and the configured provider's retention settings.</li>
             </ul>
           </div>
 
@@ -143,14 +144,15 @@ export function Privacy() {
               For transparency, we want to clearly explain how the Sentinel product handles surveillance data:
             </p>
             <ul className="list-disc pl-5 space-y-1 mt-2">
-              <li>All video processing occurs on the NVIDIA Jetson device located on your premises.</li>
-              <li>No video footage, detection images, or AI inference results are transmitted to {COMPANY.name} servers.</li>
-              <li>Alert notifications (Telegram, email, SMS) contain metadata and short clips but are sent directly from the device — they do not pass through our infrastructure.</li>
-              <li>The device does not phone home, send telemetry, or transmit usage analytics to us.</li>
-              <li>Software updates are downloaded by the device; no data is uploaded during updates.</li>
+              <li>Core capture and inference occur on the supported ARM64 Jetson or x86 CUDA hardware assigned to the installation.</li>
+              <li>Camera streams and event evidence are stored locally by default and are not required to pass through {COMPANY.name} infrastructure.</li>
+              <li>Configured alert providers may receive metadata or evidence directly from the appliance; their privacy and security terms also apply.</li>
+              <li>The current runtime does not require product-usage telemetry for local operation.</li>
+              <li>Software and model updates are explicit operator or administrator actions and should be obtained through documented channels.</li>
             </ul>
             <p className="mt-3">
-              In short: your footage stays on your hardware. We have no technical ability to access it.
+              Administrators should review enabled integrations, remote-access configuration, backups, and
+              network controls to verify the actual data path for their installation.
             </p>
           </div>
 
@@ -158,8 +160,8 @@ export function Privacy() {
             <h2 className="font-heading text-lg font-semibold text-content mb-3">10. Security</h2>
             <p>
               We implement appropriate technical and organizational measures to protect personal information,
-              including encryption in transit (TLS 1.3), encryption at rest, access controls, and regular
-              security assessments. However, no method of transmission over the Internet is 100% secure.
+              including transport encryption, protected credentials, access controls, bounded sessions, and
+              software security review. However, no system or method of transmission is completely secure.
             </p>
           </div>
 
@@ -177,7 +179,7 @@ export function Privacy() {
             <p>
               We may update this Privacy Policy from time to time. We will notify you of material changes by
               posting the updated policy on this page with a revised "Last updated" date. For significant changes,
-              we will provide notice via email to registered users.
+              we will provide additional notice when appropriate for affected customers.
             </p>
           </div>
 

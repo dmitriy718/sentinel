@@ -1,11 +1,14 @@
 # Marketing site — VPS deploy (horizonsvc.com / novabyhorizon.com)
 
-Deploy the repo’s **`web/`** React marketing build to **horizonsvc.com**, and move the **current** horizonsvc.com files to **novabyhorizon.com** on the same VPS (**203.0.113.193**).
+Deploy the repo’s **`web/`** React marketing build to the approved marketing
+host. Keep hostnames, addresses, and credentials in the deployment operator's
+private inventory rather than committing them to this repository.
 
 ## Prerequisites
 
-- Root SSH: `ssh root@203.0.113.193`
-- DNS **A records** for `novabyhorizon.com` and `www.novabyhorizon.com` → `203.0.113.193` (add at registrar before TLS).
+- A dedicated, unprivileged deployment account with narrowly scoped `sudo`
+  access. Direct root SSH must be disabled.
+- DNS records for the approved public names pointed to `<marketing-host>`.
 - Nginx + Certbot on the VPS.
 - **Build locally** with production API URL (forms need this at build time):
 
@@ -28,34 +31,34 @@ Deploy the repo’s **`web/`** React marketing build to **horizonsvc.com**, and 
 2. Upload **`dist/`** from your machine to the server (example):
 
    ```bash
-   rsync -avz --delete ./web/dist/ root@203.0.113.193:/tmp/sentinel-marketing-dist/
+   rsync -avz --delete ./web/dist/ deploy@<marketing-host>:/tmp/sentinel-marketing-dist/
    ```
 
 3. On the server, run the migrate script (set the path you discovered):
 
    ```bash
-   scp deploy/vps-marketing/remote-migrate-and-install.sh root@203.0.113.193:/root/
-   ssh root@203.0.113.193
-   chmod +x /root/remote-migrate-and-install.sh
+   scp deploy/vps-marketing/remote-migrate-and-install.sh deploy@<marketing-host>:/tmp/
+   ssh deploy@<marketing-host>
+   chmod +x /tmp/remote-migrate-and-install.sh
    export LEGACY_HORIZON_ROOT="/var/www/REPLACE_WITH_ACTUAL_PATH"
    export NEW_MARKETING_DIST="/tmp/sentinel-marketing-dist"
-   ./remote-migrate-and-install.sh
+   sudo --preserve-env=LEGACY_HORIZON_ROOT,NEW_MARKETING_DIST /tmp/remote-migrate-and-install.sh
    ```
 
 4. Copy `deploy/vps-marketing/*.conf` to the server, then:
 
    ```bash
-   cp /root/vps-marketing/nginx-horizonsvc-marketing.conf /etc/nginx/sites-available/horizonsvc-marketing.conf
-   cp /root/vps-marketing/nginx-novabyhorizon-legacy.conf /etc/nginx/sites-available/novabyhorizon-legacy.conf
-   ln -sf /etc/nginx/sites-available/horizonsvc-marketing.conf /etc/nginx/sites-enabled/
-   ln -sf /etc/nginx/sites-available/novabyhorizon-legacy.conf /etc/nginx/sites-enabled/
-   nginx -t && systemctl reload nginx
+   sudo cp /tmp/vps-marketing/nginx-horizonsvc-marketing.conf /etc/nginx/sites-available/horizonsvc-marketing.conf
+   sudo cp /tmp/vps-marketing/nginx-novabyhorizon-legacy.conf /etc/nginx/sites-available/novabyhorizon-legacy.conf
+   sudo ln -sf /etc/nginx/sites-available/horizonsvc-marketing.conf /etc/nginx/sites-enabled/
+   sudo ln -sf /etc/nginx/sites-available/novabyhorizon-legacy.conf /etc/nginx/sites-enabled/
+   sudo nginx -t && sudo systemctl reload nginx
    ```
 
 5. TLS for **novabyhorizon.com** (horizonsvc.com may already have a cert):
 
    ```bash
-   certbot --nginx -d novabyhorizon.com -d www.novabyhorizon.com
+   sudo certbot --nginx -d novabyhorizon.com -d www.novabyhorizon.com
    ```
 
 6. If the marketing site should call the API on the same host, uncomment the **`/api/`** `location` block in `nginx-horizonsvc-marketing.conf` and set `proxy_pass` to your FastAPI upstream; then use `VITE_API_URL=https://horizonsvc.com` in `web/.env.production` and rebuild.

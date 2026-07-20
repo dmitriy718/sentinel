@@ -1,14 +1,10 @@
-import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Shield, ArrowRight } from 'lucide-react';
 
-const headline = 'AI that watches your business. Not your data.';
+const headline = 'Useful camera intelligence. Kept close to home.';
 
 export function Hero() {
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => { setMounted(true); }, []);
-
   return (
     <section className="relative min-h-[100vh] flex items-center hero-gradient grain-overlay-dark overflow-hidden">
       {/* Ambient glow orbs */}
@@ -28,7 +24,7 @@ export function Hero() {
       <div className="relative z-10 max-w-7xl mx-auto px-5 py-32 md:py-0">
         <div className="max-w-2xl">
           {/* Badge */}
-          <div className={`transition-all duration-700 ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4'}`}>
+          <div className="animate-fade-in">
             <Badge variant="blue" dot className="mb-6 border-blue-400/30 bg-blue-500/10 text-blue-300">
               Now accepting installations in Greenville and Spartanburg, SC
             </Badge>
@@ -49,16 +45,16 @@ export function Hero() {
 
           {/* Subheadline */}
           <p
-            className={`text-lg text-slate-300 max-w-xl mb-8 leading-relaxed transition-all duration-700 delay-700 ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4'}`}
+            className="text-lg text-slate-300 max-w-xl mb-8 leading-relaxed animate-fade-in"
           >
-            Real-time alerts, AI video search, people analytics, heat maps, parking &amp; ALPR, incident cases,
-            daily digests, and more &mdash; every module runs on a palm-sized NVIDIA Jetson. No cloud. No monthly
-            data fees. No third party ever sees your footage.
+            Turn existing USB or RTSP cameras into local alerts, searchable events, people analytics,
+            heat maps, incident cases, and operational digests. Core video inference runs on your own
+            supported Jetson or CUDA workstation; optional notification channels remain under your control.
           </p>
 
           {/* CTAs */}
           <div
-            className={`flex flex-wrap gap-4 transition-all duration-700 delay-1000 ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4'}`}
+            className="flex flex-wrap gap-4 animate-fade-in"
           >
             <Button href="/demo" size="lg" glow>
               Request a Demo <ArrowRight size={18} />
@@ -70,12 +66,12 @@ export function Hero() {
 
           {/* Trust micro-stats */}
           <div
-            className={`flex flex-wrap gap-8 mt-12 transition-all duration-700 delay-[1200ms] ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4'}`}
+            className="flex flex-wrap gap-8 mt-12 animate-fade-in"
           >
             {[
-              { value: '<1s', label: 'Detection speed' },
-              { value: '100%', label: 'Local processing' },
-              { value: '$0', label: 'Monthly data fees' },
+              { value: 'Local', label: 'Core inference' },
+              { value: 'ARM64 + x86', label: 'Deployment options' },
+              { value: 'Optional', label: 'Cloud notifications' },
             ].map((stat) => (
               <div key={stat.label}>
                 <div className="font-heading text-2xl font-bold text-white">{stat.value}</div>

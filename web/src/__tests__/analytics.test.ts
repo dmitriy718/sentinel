@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { getUtmParams } from '@/lib/analytics';
 
 describe('Analytics UTM Capture', () => {

@@ -12,23 +12,24 @@ const HIDDEN_PATHS = ['/demo', '/contact', '/privacy', '/terms', '/cookies'];
 export function MobileStickyCta() {
   const [visible, setVisible] = useState(false);
   const { pathname } = useLocation();
+  const hidden = HIDDEN_PATHS.includes(pathname);
 
   useEffect(() => {
-    if (HIDDEN_PATHS.includes(pathname)) {
-      setVisible(false);
-      return;
-    }
+    if (hidden) return;
 
     function handleScroll() {
       setVisible(window.scrollY > 300);
     }
 
     window.addEventListener('scroll', handleScroll, { passive: true });
-    handleScroll();
-    return () => window.removeEventListener('scroll', handleScroll);
-  }, [pathname]);
+    const frame = window.requestAnimationFrame(handleScroll);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener('scroll', handleScroll);
+    };
+  }, [hidden]);
 
-  if (!visible) return null;
+  if (hidden || !visible) return null;
 
   return (
     <div className="fixed bottom-0 left-0 right-0 z-40 md:hidden p-3 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-lg safe-bottom">

@@ -7,6 +7,7 @@ import { CookieBanner } from '@/components/layout/CookieBanner';
 // Mock analytics refresh
 vi.mock('@/lib/analytics', () => ({
   refreshAnalytics: vi.fn(),
+  analyticsWereLoaded: vi.fn(() => false),
 }));
 
 function renderBanner() {
