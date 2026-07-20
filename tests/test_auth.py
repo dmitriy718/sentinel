@@ -41,6 +41,41 @@ async def app():
     await engine.dispose()
 
 
+@pytest.fixture
+async def temporary_password_app():
+    """Application with an account that must rotate its assigned password."""
+    from sentinel.main import app as fastapi_app
+    from sentinel.api.deps import get_db_session
+
+    engine = get_engine("sqlite+aiosqlite:///")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async for session in get_session(engine):
+        tenant = Tenant(name="Temporary", slug="temporary")
+        session.add(tenant)
+        await session.flush()
+        session.add(
+            User(
+                tenant_id=tenant.id,
+                email="temporary@test.com",
+                password_hash=hash_password("Assigned-Edge9!"),
+                role="owner",
+                password_change_required=True,
+            )
+        )
+        await session.commit()
+
+    async def override_get_db():
+        async for session in get_session(engine):
+            yield session
+
+    fastapi_app.dependency_overrides[get_db_session] = override_get_db
+    yield fastapi_app
+    fastapi_app.dependency_overrides.clear()
+    await engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_login_success(app):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -52,6 +87,117 @@ async def test_login_success(app):
     data = resp.json()
     assert "access_token" in data
     assert "refresh_token" in data
+    assert data["password_change_required"] is False
+
+
+@pytest.mark.asyncio
+async def test_temporary_password_blocks_dashboard_apis_until_changed(
+    temporary_password_app,
+):
+    async with AsyncClient(
+        transport=ASGITransport(app=temporary_password_app),
+        base_url="http://test",
+    ) as client:
+        login = await client.post(
+            "/api/auth/login",
+            json={
+                "email": "temporary@test.com",
+                "password": "Assigned-Edge9!",
+            },
+        )
+        assert login.status_code == 200
+        assert login.json()["password_change_required"] is True
+        token = login.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        me = await client.get("/api/auth/me", headers=headers)
+        assert me.status_code == 200
+        assert me.json()["password_change_required"] is True
+
+        blocked = await client.get("/api/cameras", headers=headers)
+        assert blocked.status_code == 403
+        assert blocked.json()["detail"]["code"] == "password_change_required"
+
+        policy = await client.post(
+            "/api/settings/password/validate",
+            json={"password": "Replacement-Edge8!"},
+            headers=headers,
+        )
+        assert policy.status_code == 200
+        assert policy.json()["valid"] is True
+
+        weak_change = await client.post(
+            "/api/settings/password/change",
+            json={
+                "current_password": "Assigned-Edge9!",
+                "new_password": "short!",
+            },
+            headers=headers,
+        )
+        assert weak_change.status_code == 400
+
+        changed = await client.post(
+            "/api/settings/password/change",
+            json={
+                "current_password": "Assigned-Edge9!",
+                "new_password": "Replacement-Edge8!",
+            },
+            headers=headers,
+        )
+        assert changed.status_code == 200
+        assert changed.json() == {"status": "password_changed"}
+
+        revoked = await client.get("/api/auth/me", headers=headers)
+        assert revoked.status_code == 401
+
+        old_login = await client.post(
+            "/api/auth/login",
+            json={
+                "email": "temporary@test.com",
+                "password": "Assigned-Edge9!",
+            },
+        )
+        assert old_login.status_code == 401
+
+        new_login = await client.post(
+            "/api/auth/login",
+            json={
+                "email": "temporary@test.com",
+                "password": "Replacement-Edge8!",
+            },
+        )
+        assert new_login.status_code == 200
+        assert new_login.json()["password_change_required"] is False
+        active_headers = {
+            "Authorization": f"Bearer {new_login.json()['access_token']}"
+        }
+        unblocked = await client.get("/api/cameras", headers=active_headers)
+        assert unblocked.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_temporary_password_cannot_be_reused(temporary_password_app):
+    async with AsyncClient(
+        transport=ASGITransport(app=temporary_password_app),
+        base_url="http://test",
+    ) as client:
+        login = await client.post(
+            "/api/auth/login",
+            json={
+                "email": "temporary@test.com",
+                "password": "Assigned-Edge9!",
+            },
+        )
+        response = await client.post(
+            "/api/settings/password/change",
+            json={
+                "current_password": "Assigned-Edge9!",
+                "new_password": "Assigned-Edge9!",
+            },
+            headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+        )
+    assert response.status_code == 400
+    assert "different" in response.json()["detail"].lower()
 
 
 @pytest.mark.asyncio

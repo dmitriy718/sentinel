@@ -15,7 +15,7 @@ from sentinel.api.deps import (
     create_access_token,
     create_refresh_token,
     decode_token,
-    get_current_user,
+    get_authenticated_user,
     get_db_session,
     token_digest,
 )
@@ -63,6 +63,7 @@ class LoginRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str
+    password_change_required: bool
     token_type: str = "bearer"
 
 
@@ -73,6 +74,7 @@ class UserResponse(BaseModel):
     tenant_id: int
     is_active: bool
     is_platform_admin: bool
+    password_change_required: bool
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -149,6 +151,7 @@ async def login(
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token_value,
+        password_change_required=user.password_change_required,
     )
 
 
@@ -251,6 +254,7 @@ async def refresh_token(
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token_value,
+        password_change_required=user.password_change_required,
     )
 
 
@@ -259,7 +263,7 @@ async def logout(
     body: RefreshRequest,
     request: Request,
     response: Response,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_authenticated_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Revoke the current refresh-token session."""
@@ -288,5 +292,5 @@ async def logout(
 
 
 @router.get("/me", response_model=UserResponse)
-async def get_me(user: User = Depends(get_current_user)):
+async def get_me(user: User = Depends(get_authenticated_user)):
     return user

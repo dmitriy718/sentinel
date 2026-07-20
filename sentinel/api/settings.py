@@ -7,15 +7,17 @@ contact info, subscription tier, add-ons) which require contacting Horizon Servi
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import (
+    get_authenticated_user,
     get_current_user,
     get_db_session,
     require_platform_admin,
@@ -23,6 +25,7 @@ from sentinel.api.deps import (
 )
 from sentinel.config import load_config
 from sentinel.inference.recommendation import SUPPORTED_DETECTORS
+from sentinel.models.auth_session import AuthSession
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.notifications.preferences import (
@@ -561,7 +564,7 @@ class PasswordValidateRequest(BaseModel):
 @router.post("/password/validate", response_model=PasswordValidation)
 async def validate_password_endpoint(
     body: PasswordValidateRequest,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_authenticated_user),
 ):
     """Live password validation — returns which rules pass/fail."""
     return validate_password(body.password)
@@ -570,7 +573,8 @@ async def validate_password_endpoint(
 @router.post("/password/change")
 async def change_password(
     body: PasswordChangeRequest,
-    user: User = Depends(get_current_user),
+    response: Response,
+    user: User = Depends(get_authenticated_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Change password with full validation."""
@@ -579,6 +583,11 @@ async def change_password(
     # Verify current password
     if not verify_password(body.current_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
+    if verify_password(body.new_password, user.password_hash):
+        raise HTTPException(
+            status_code=400,
+            detail="New password must be different from the current password",
+        )
 
     # Validate new password
     validation = validate_password(body.new_password)
@@ -592,7 +601,16 @@ async def change_password(
 
     # Update password
     user.password_hash = hash_password(body.new_password)
+    user.password_change_required = False
     user.token_version += 1
+    await session.execute(
+        update(AuthSession)
+        .where(
+            AuthSession.user_id == user.id,
+            AuthSession.revoked_at.is_(None),
+        )
+        .values(revoked_at=datetime.now(timezone.utc))
+    )
     await log_audit(
         session, user.tenant_id, user.id,
         action="password.change", resource_type="user",
@@ -600,6 +618,8 @@ async def change_password(
         details={"email": user.email},
     )
     await session.commit()
+    response.delete_cookie("sentinel_access", path="/api")
+    response.delete_cookie("sentinel_refresh", path="/api/auth")
 
     # Audit: notify about password change
     _send_audit_notification(user.email, "Password changed", "User changed their account password")

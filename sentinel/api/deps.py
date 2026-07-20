@@ -149,12 +149,12 @@ def decode_token(token: str, *, expected_type: str | None = None) -> dict[str, A
     return payload
 
 
-async def get_current_user(
+async def get_authenticated_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_security),
     session: AsyncSession = Depends(get_db_session),
 ) -> User:
-    """Dependency: extract and validate JWT, return current user."""
+    """Validate a session without granting access beyond password recovery."""
     token = (
         credentials.credentials
         if credentials is not None
@@ -209,6 +209,21 @@ async def get_current_user(
                 detail="Token session has been revoked",
             )
 
+    return user
+
+
+async def get_current_user(
+    user: User = Depends(get_authenticated_user),
+) -> User:
+    """Return a fully activated user or enforce the initial password change."""
+    if user.password_change_required:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "password_change_required",
+                "message": "Change the temporary password before using Sentinel",
+            },
+        )
     return user
 
 

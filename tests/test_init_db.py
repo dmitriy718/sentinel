@@ -42,6 +42,7 @@ async def test_init_db_is_idempotent_and_does_not_reset_password(
             assert verify_password("Original-Edge9!", user.password_hash)
             assert not verify_password("Different-Edge8!", user.password_hash)
             assert user.is_platform_admin
+            assert user.password_change_required
             break
     finally:
         await engine.dispose()

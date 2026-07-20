@@ -123,6 +123,7 @@ async def init_db(
                             password_hash=hash_password(admin_password),
                             role="admin",
                             is_platform_admin=platform_admin,
+                            password_change_required=True,
                         )
                     )
                     created = True

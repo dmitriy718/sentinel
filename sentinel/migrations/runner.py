@@ -308,6 +308,35 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             )
             applied_now.append("009")
 
+        if "010" not in applied:
+            user_columns = await _column_names(connection, "users")
+            if "password_change_required" not in user_columns:
+                await connection.exec_driver_sql(
+                    "ALTER TABLE users ADD COLUMN "
+                    "password_change_required BOOLEAN NOT NULL DEFAULT 0"
+                )
+            # Existing system administrators predate temporary-password
+            # tracking. Require one deliberate rotation after this upgrade so
+            # a legacy appliance password cannot silently remain in service.
+            await connection.exec_driver_sql(
+                """
+                UPDATE users
+                SET password_change_required = 1
+                WHERE is_platform_admin = 1
+                  AND tenant_id IN (
+                      SELECT id FROM tenants WHERE slug = 'system'
+                  )
+                """
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "010", "applied_at": _migration_timestamp()},
+            )
+            applied_now.append("010")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now

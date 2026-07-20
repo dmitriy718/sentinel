@@ -28,6 +28,9 @@ class User(Base):
         Boolean, default=False, nullable=False
     )
     token_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    password_change_required: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
     notification_prefs: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(

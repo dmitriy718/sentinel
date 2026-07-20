@@ -106,6 +106,7 @@ class UserResponse(BaseModel):
     tenant_id: int
     is_active: bool
     is_platform_admin: bool
+    password_change_required: bool
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -199,6 +200,7 @@ async def create_user(
         email=body.email,
         password_hash=hash_password(body.password),
         role=body.role,
+        password_change_required=True,
     )
     session.add(new_user)
     await session.flush()
