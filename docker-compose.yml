@@ -1,7 +1,7 @@
 name: sentinel
 
 x-core-service: &core-service
-  image: sentinel-core:2.1.0
+  image: sentinel-core:2.2.0
   build:
     context: .
     dockerfile: Dockerfile
@@ -26,7 +26,7 @@ x-core-service: &core-service
 
 services:
   data-init:
-    image: sentinel-core:2.1.0
+    image: sentinel-core:2.2.0
     build:
       context: .
       dockerfile: Dockerfile
@@ -108,7 +108,7 @@ services:
     mem_limit: 512m
 
   inference:
-    image: sentinel-inference:2.1.0
+    image: sentinel-inference:2.2.0
     build:
       context: .
       dockerfile: Dockerfile.inference

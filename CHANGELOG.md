@@ -12,6 +12,52 @@ No unreleased changes.
 
 ---
 
+## [2.2.0] — 2026-07-20
+
+### Added
+
+- Hardware-aware detector recommendations based on accelerator type, available
+  accelerator memory, host architecture, system memory, and enabled-camera
+  count.
+- A one-click, platform-admin model installation flow in Settings > System
+  that provisions an exact allow-listed artifact, verifies its pinned SHA-256
+  digest and size, updates the inference configuration atomically, records an
+  audit event, and requests a clean inference restart.
+- A pinned YOLO11 detector catalog covering Nano, Small, Medium, Large, and
+  Extra Large variants without allowing arbitrary download hosts.
+- Explicit `Ready`, `Upgrade Available`, `Hardware Limited`, and
+  `Module Required` profile-template states.
+- Full visibility for all eleven camera profile templates, including honest
+  explanations when hardware, policy, or a specialist module prevents use.
+- Regression tests for workstation, Jetson, ARM CPU, camera-density,
+  authorization, artifact-integrity, and disabled-template behavior.
+
+### Changed
+
+- Sentinel now recommends YOLO11 Extra Large in FP16 Detail mode for the
+  validated RTX 5090 Laptop GPU and scales down for denser camera workloads or
+  smaller edge devices.
+- Camera Setup keeps unavailable capabilities visible in a subdued,
+  struck-through presentation rather than hiding them.
+- Model readiness now requires the artifact, checksum sidecar, and provenance
+  sidecar together.
+- Model selection accepts the pinned YOLO11 family while retaining supported
+  legacy YOLOv8 configurations.
+- Minor version advanced because hardware recommendation, secure provisioning,
+  and capability discovery are backward-compatible product capabilities.
+
+### Security
+
+- Recommended model downloads are HTTPS-only, host-allow-listed, bounded,
+  streamed to a temporary file, flushed before replacement, and rejected on
+  any exact-size or SHA-256 mismatch.
+- The recommendation and installation endpoints require platform-admin
+  authorization; installation is audit logged.
+- A larger general detector never unlocks specialist ALPR, face, weapon,
+  smoke/fire, queue, checkout, parking, or loitering claims by implication.
+
+---
+
 ## [2.1.0] — 2026-07-20
 
 ### Added

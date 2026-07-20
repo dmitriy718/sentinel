@@ -5,7 +5,7 @@ workstations and ARM64 NVIDIA Jetson edge devices. It provides authenticated
 camera management, live preview, shared-model inference, event clips, alerts,
 analytics, operational health, and optional notification integrations.
 
-Current release: **2.1.0**
+Current release: **2.2.0**
 
 ## Supported deployment profiles
 
@@ -50,10 +50,11 @@ $env:SENTINEL_SECURITY__SECRET_DIR = "$data\secrets"
 $env:SENTINEL_ENVIRONMENT = "development"
 ```
 
-Provision the model explicitly, create an administrator, then run the API:
+Provision the hardware recommendation explicitly, create an administrator,
+then run the API:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\download_models.py --model yolov8s
+.\.venv\Scripts\python.exe scripts\download_models.py --recommended --camera-count 1 --apply
 .\.venv\Scripts\python.exe scripts\init_db.py
 .\.venv\Scripts\python.exe scripts\start_api.py
 ```
@@ -65,6 +66,12 @@ or filename does not match.
 Open `http://127.0.0.1:8000`. Start Redis and
 `scripts\run_all_pipelines.py` in separate terminals when running live
 inference.
+
+After signing in as a platform administrator, **Settings > System** shows the
+same recommendation and can install it with one click. The recommendation
+uses detected accelerator memory, architecture, system memory, and enabled
+camera count; it does not imply that a general detector supplies specialist
+ALPR, face, weapon, fire, checkout, parking, or queue models.
 
 ## Add a laptop or USB camera
 

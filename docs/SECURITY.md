@@ -50,6 +50,14 @@ supply-chain inputs. Verify origin, declared license, acquisition method,
 checksum, and target compatibility. Review dependency audits and container
 scans before release.
 
+The hardware-aware installer accepts only catalog entries pinned to an HTTPS
+Ultralytics GitHub release. Downloads are streamed with a timeout and maximum
+size into a temporary file, then rejected unless both the exact expected byte
+count and SHA-256 digest match. Replacement and configuration updates are
+atomic. Recommendation and apply endpoints require platform-admin privilege,
+and successful changes are audit logged. Inference never downloads a missing
+model on its own.
+
 Sentinel is distributed under AGPL-3.0-or-later because the default
 Ultralytics runtime and model assets use that license. A closed-source
 distribution must document compatible commercial rights before release.

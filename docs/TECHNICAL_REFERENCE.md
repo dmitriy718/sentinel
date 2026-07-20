@@ -1,4 +1,4 @@
-# Sentinel 2.1 Technical Reference
+# Sentinel 2.2 Technical Reference
 
 ## Runtime architecture
 
@@ -100,6 +100,26 @@ explicitly, uses atomic replacement, and stores SHA-256 and provenance
 sidecars. Runtime model resolution verifies both records and does not contact
 the network.
 
+`recommendation.py` exposes a fixed YOLO11 Nano/Small/Medium/Large/Extra Large
+catalog with exact release URLs, artifact sizes, and SHA-256 digests. Its
+deterministic policy considers:
+
+- accelerator name and reported memory;
+- shared-memory Jetson constraints;
+- host architecture and installed memory; and
+- enabled-camera count.
+
+The policy selects model, precision, input size, and Efficiency/Balanced/Detail
+mode together. Camera-density thresholds preserve decode, tracking, recording,
+and thermal headroom instead of spending the entire device budget on one
+detector. Generic ARM CPU paths use the compact detector in FP32. Jetson 8 GB
+starts with Nano or Small depending on camera count.
+
+The recommendation is separate from `capabilities.py`. Detector rank may move a
+general profile from `upgrade_available` to `ready`, but specialist profiles
+remain `module_required` until their own pipeline/model and any relevant policy
+are present.
+
 Selection order:
 
 1. verified `<model>_<precision>.engine`
@@ -188,6 +208,9 @@ must be protected by the site's offline backup policy.
 - `/api/system/health`: CPU, memory, disk, GPU, and temperature
 - `/api/system/status`: service status
 - `/api/system/capabilities`: optional feature availability
+- `/api/system/model-recommendation`: detected-hardware detector recommendation
+- `/api/system/model-recommendation/apply`: verified install, atomic
+  configuration update, audit, and clean inference restart
 - `/api/system/storage`: storage estimate
 - `/api/system/readiness`: actionable tenant readiness center
 - `/api/system/continuity`: queue and delivery continuity ledger

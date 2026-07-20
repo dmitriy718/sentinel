@@ -1,4 +1,4 @@
-# Sentinel 2.1 Quick Start
+# Sentinel 2.2 Quick Start
 
 This guide covers a laptop/workstation demo and an installed edge appliance.
 Sentinel detects the hardware it is actually running on; it is not tied to a
@@ -38,17 +38,24 @@ If no laptop camera appears:
 
 ## 3. Verify the model
 
-Sentinel never silently downloads a model at inference startup. An operator
-provisions a model once:
+Sentinel never silently downloads a model at inference startup. A platform
+administrator can review and install the recommendation under **Settings >
+System**. For unattended or offline provisioning, an operator can install the
+same hardware-aware recommendation from the command line:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\download_models.py --model yolov8s
+.\.venv\Scripts\python.exe scripts\download_models.py --recommended --camera-count 1 --apply
 ```
 
 The command installs the artifact atomically and writes SHA-256 and provenance
 sidecars. Inference refuses missing, changed, or origin-unrecorded artifacts.
 On a disconnected site, copy the verified artifact, its `.sha256` sidecar, and
 its `.provenance.json` record into the configured models directory.
+
+Use the site's expected enabled-camera count. Larger is not automatically
+better: Sentinel reserves headroom for decoding, tracking, recording, and
+thermal stability. A general detector upgrade also does not install specialist
+ALPR, face, weapon, smoke/fire, checkout, parking, or queue modules.
 
 ## 4. Start live inference
 
@@ -84,9 +91,10 @@ channels remain disabled until configured.
 ## 6. Check system status
 
 Open **Settings > About** for the current CPU, GPU, memory, operating system,
-architecture, and Sentinel version. Use the Readiness Center for model,
-database, Redis, camera, storage, and resource-mode status. Commission every
-camera until its capture heartbeat and first live frame are ready.
+architecture, and Sentinel version. Open **Settings > System** for the
+hardware-aware AI recommendation and the Readiness Center's model, database,
+Redis, camera, storage, and resource-mode status. Commission every camera
+until its capture heartbeat and first live frame are ready.
 
 ## Deployment expectations
 

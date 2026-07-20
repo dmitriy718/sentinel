@@ -1,13 +1,13 @@
-# Sentinel 2.1.0 Release Checklist
+# Sentinel 2.2.0 Release Checklist
 
 Validation date: 2026-07-20
 
 Detailed commands, measurements, and the one external target gate are recorded
-in `docs/releases/2.1.0-validation.md`.
+in `docs/releases/2.2.0-validation.md`.
 
 ## Code and data
 
-- [x] Version follows Semantic Versioning and is synchronized at 2.1.0.
+- [x] Version follows Semantic Versioning and is synchronized at 2.2.0.
 - [x] Database migrations are idempotent and tested from the prior schema.
 - [x] Tenant, role, media, session, and platform-admin boundaries have
       regression tests.
@@ -26,6 +26,10 @@ in `docs/releases/2.1.0-validation.md`.
       Jetson. AMD64-hosted ARM64 emulation cannot validate CUDA, CSI, thermal
       behavior, NVIDIA runtime integration, or reboot persistence.
 - [x] The workstation runtime loads one verified model shared across cameras.
+- [x] Recommendation policy covers accelerator memory, architecture, host
+      memory, and enabled-camera density with conservative Jetson/ARM paths.
+- [x] The exact recommended RTX model is provisioned, verified, loaded, and
+      measured against a current camera frame.
 - [x] Workstation storage, live camera, sustained-load, high-memory restart,
       and reconnect/recovery checks pass.
 - [ ] Complete the documented 60-minute thermal, camera-interruption, and reboot
@@ -39,6 +43,8 @@ in `docs/releases/2.1.0-validation.md`.
 - [x] Container bases and third-party service images are pinned by digest.
 - [x] Model origin, acquisition method, license, checksum, and provenance are
       recorded and runtime-verified.
+- [x] Pinned model downloads reject non-HTTPS origins, unexpected hosts,
+      oversized payloads, exact-size mismatches, and digest mismatches.
 - [x] TLS configuration, secret handling, license behavior, backup verification,
       tamper rejection, and restore procedures are tested.
 - [x] The repository and images contain no temporary credentials or development
@@ -52,6 +58,8 @@ in `docs/releases/2.1.0-validation.md`.
 - [x] Default, local-camera, and Jetson Compose renderings pass.
 - [x] Changelog and release notes list the features, fixes, migrations, and
       known target limitation.
+- [x] All eleven camera templates remain discoverable; unavailable templates
+      have accurate hardware/module reasons and fail closed on mutation.
 - [x] Quick start, technical reference, troubleshooting, ARM64 guide, platform
       matrix, and recovery instructions match observable behavior.
 - [x] Marketing statements are traceable to implemented behavior and avoid

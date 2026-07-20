@@ -2,7 +2,7 @@
 
 ## Support target
 
-Sentinel 2.1 has an ARM64 control plane and architecture-specific inference
+Sentinel 2.2 has an ARM64 control plane and architecture-specific inference
 locks. The accelerated Jetson profile targets JetPack 6.1 with NVIDIA's
 `24.12-py3-igpu` PyTorch container pinned by digest. That base publishes an
 ARM64 image and supplies the CUDA-integrated Torch stack.
@@ -49,8 +49,14 @@ an offline site, stage the model, verified `.sha256` sidecar, and
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
-  run --rm inference python scripts/download_models.py --model yolov8s
+  run --rm inference python scripts/download_models.py \
+  --recommended --camera-count 1 --apply
 ```
+
+Use the planned enabled-camera count. An Orin Nano 8 GB recommendation is
+deliberately more conservative than a discrete workstation GPU recommendation.
+Do not override it with the largest artifact until the exact camera workload
+passes the sustained on-device soak below.
 
 Start services:
 
@@ -128,7 +134,7 @@ Jetson image. Rebuild against a documented NVIDIA base when JetPack changes.
 
 ## Existing model migration
 
-Sentinel 2.1 requires provenance in addition to the checksum. After verifying
+Sentinel 2.2 requires provenance in addition to the checksum. After verifying
 the existing artifact's source, create the record explicitly:
 
 ```bash
