@@ -1,175 +1,202 @@
-# Sentinel AI — Technical Reference
+# Sentinel 2.1 Technical Reference
 
-## How TensorRT Optimization Works
+## Runtime architecture
 
-When you run `model.export(format="engine")`, here's what happens:
+Sentinel separates orchestration from inference so the control plane remains
+small on edge devices:
 
-**Step 1: PyTorch → ONNX**
-The YOLO model (a PyTorch neural network) is exported to ONNX format. ONNX is an open interchange format that represents the computation graph — every matrix multiplication, convolution, and activation function — as a portable graph of operations.
+```text
+camera sources -> shared inference runtime -> Redis frames/events
+                                             |          |
+                                             v          v
+                                        FastAPI      alert worker
+                                             |
+                                        React dashboard
+```
 
-**Step 2: ONNX → TensorRT Engine**
-TensorRT reads the ONNX graph and applies aggressive optimizations:
+- **API**: authentication, tenant-scoped configuration, media authorization,
+  analytics, system information, and the dashboard.
+- **Inference**: one model instance shared across enabled cameras; each camera
+  retains separate capture, tracker, profile, zone, recorder, and retry state.
+- **Redis**: bounded current-frame data and durable consumer-group event
+  streams. Production uses append-only persistence and `noeviction`.
+- **Worker**: consumes alert events through a Redis consumer group, persists
+  alerts/outboxes before acknowledgement, periodically reclaims abandoned
+  entries, quarantines poison events, and services bounded due deliveries.
+- **Watchdog**: monitors process and resource health.
+- **SQLite**: durable site configuration and analytics with foreign keys, WAL,
+  busy timeout, migrations, and transactional writes.
 
-- **Layer fusion:** Combines multiple operations into one. For example, Conv → BatchNorm → ReLU (three separate GPU kernel launches) becomes a single fused kernel. This reduces memory transfers and kernel launch overhead.
+## Architecture and packaging
 
-- **Precision calibration:** Converts 32-bit floating point (FP32) weights and activations to FP16 or INT8. Half the bits = half the memory, double the throughput on GPU tensor cores.
+Core dependencies are hash-locked in `requirements-core.lock`. Inference uses
+separate universal locks:
 
-- **Kernel auto-tuning:** TensorRT has a library of hundreds of GPU kernel implementations for each operation. It benchmarks each one on YOUR specific GPU (Orin Nano) and picks the fastest. This is why engine files are device-specific — an engine built on one GPU won't work on a different model.
+- `requirements-inference-amd64.lock`
+- `requirements-inference-arm64.lock`
 
-- **Memory optimization:** Plans the entire inference execution to minimize GPU memory allocation and reuse buffers between layers.
+Linux images install headless OpenCV and omit dashboard/API-only packages from
+inference. The Jetson image uses NVIDIA's JetPack 6.1 PyTorch iGPU base, pinned
+by digest, and does not replace its CUDA-integrated Torch stack.
 
-- **Dynamic shape optimization:** Pre-compiles execution plans for specific input shapes (640x640 in our case) so there's zero overhead at runtime.
+The generic multi-architecture image is CPU-oriented. Jetson GPU acceleration
+uses `Dockerfile.jetson`; Windows CUDA demos normally use the native virtual
+environment. TensorRT engines are hardware/runtime-specific and must be
+generated and validated on their target Jetson.
 
-The result: a `.engine` file that's a fully optimized, GPU-native binary. On the Orin Nano, this typically gives a **3-5x speedup** over running the same model through PyTorch.
+## Configuration
 
-## FP32 vs FP16 vs INT8
+Configuration priority is:
 
-These refer to the numerical precision used for model weights and computations:
+1. `SENTINEL_*` environment variables
+2. explicit constructor values
+3. YAML
+4. defaults
 
-### FP32 (32-bit floating point)
-- **Range:** ±3.4 × 10³⁸ with 7 decimal digits of precision
-- **Memory:** 4 bytes per value
-- **Speed:** Baseline (1x)
-- **Accuracy:** Maximum — this is what the model was originally trained in
-- **Use when:** Training models, debugging accuracy issues
+Nested names use a double underscore, for example:
 
-### FP16 (16-bit floating point)
-- **Range:** ±65,504 with 3-4 decimal digits of precision
-- **Memory:** 2 bytes per value (50% less than FP32)
-- **Speed:** ~2x faster on GPUs with tensor cores (Orin Nano has these)
-- **Accuracy:** Negligible loss for detection tasks — typically <0.5% mAP drop
-- **Use when:** **This is our default.** Best balance of speed and accuracy for edge inference
+```text
+SENTINEL_DATABASE__URL
+SENTINEL_STORAGE__MODELS_DIR
+SENTINEL_SECURITY__SECRET_DIR
+SENTINEL_INFERENCE__INPUT_SIZE
+SENTINEL_INFERENCE__RESOURCE_MODE
+```
 
-### INT8 (8-bit integer)
-- **Range:** -128 to 127 (or 0-255 unsigned)
-- **Memory:** 1 byte per value (75% less than FP32)
-- **Speed:** ~4x faster than FP32
-- **Accuracy:** Noticeable loss (1-3% mAP) — requires careful calibration
-- **Calibration needed:** You must run a representative dataset through the model to determine the optimal scaling factors that map FP32 ranges to INT8 ranges
-- **Use when:** You need maximum FPS and can tolerate some accuracy loss, or when running 4+ camera streams
+Legacy single-underscore names are mapped only when unambiguous. Production
+sets `SENTINEL_ENVIRONMENT=production`, which enables stricter secret and
+license requirements.
 
-**Why we use FP16:** On the Orin Nano with 8GB shared memory, FP16 gives us 31.8 FPS on YOLOv8s — well above our 25 FPS target. The accuracy loss is negligible. INT8 would give ~40+ FPS but requires calibration data and has measurable accuracy impact for small objects.
+## Identity, tenancy, and sessions
 
-## How Object Tracking Works
+Users authenticate with an email address. Password hashes use bcrypt. Short
+access tokens and rotated, server-tracked refresh sessions separate normal API
+traffic from session continuation. Logout and password changes revoke the
+appropriate sessions. Authorization checks include role, platform-admin state,
+tenant identity, and ownership of requested records/media.
 
-Our system uses a centroid-based tracker (with IoU matching). Here's the concept:
+The explicit bootstrap command reads passwords from a TTY or standard input;
+it never accepts a password argument. Re-running it does not reset an existing
+account.
 
-### The Problem
-YOLO detects objects frame-by-frame. It tells you "there's a person at (x, y)" but it doesn't know if it's the SAME person as the previous frame. Without tracking:
-- People counter would count the same person 30 times per second
-- Loitering detection couldn't work (need to know how long ONE person stays)
-- Alert dedup would be impossible
+## Camera sources
 
-### How Tracking Works
+Supported source forms:
 
-**Frame 1:** YOLO detects 2 people. Tracker creates Track #1 and Track #2.
+- Windows DirectShow integer indices such as `0`
+- Linux V4L2 device paths such as `/dev/video0`
+- Jetson CSI/GStreamer sources after site-specific validation
+- RTSP URLs with encrypted-at-rest credentials
 
-**Frame 2:** YOLO detects 2 people at slightly different positions. Tracker needs to match them:
+Discovery performs bounded probes and returns only usable local devices.
+Network source validation rejects loopback, link-local, multicast, unspecified,
+and disallowed private targets unless deployment policy explicitly permits the
+site network.
 
-1. **IoU matching:** Compute the overlap (Intersection over Union) between each detection's bounding box and each existing track's last known box. High overlap = same object.
+## Inference and model lifecycle
 
-2. **Assignment:** Greedily match detections to tracks by highest IoU. If IoU > threshold (0.3), it's a match. Update the track with the new position.
+`ModelManager` accepts validated artifact names, provisions downloads
+explicitly, uses atomic replacement, and stores SHA-256 and provenance
+sidecars. Runtime model resolution verifies both records and does not contact
+the network.
 
-3. **New tracks:** Detections with no matching track (IoU too low with all existing tracks) create new tracks.
+Selection order:
 
-4. **Lost tracks:** Tracks with no matching detection for N seconds (2s default) are removed.
+1. verified `<model>_<precision>.engine`
+2. verified portable `<model>.pt`
 
-### ByteTrack (the algorithm in DeepStream)
-ByteTrack improves on simple IoU matching by also considering LOW-confidence detections. The idea: even if YOLO is only 30% confident about a detection, if it overlaps with a known track, it's probably the same object temporarily occluded. This dramatically reduces track fragmentation.
+INT8 requires a calibrated TensorRT engine. FP16 is used only when supported by
+the selected artifact and CUDA runtime; otherwise inference falls back safely.
 
-### Track History
-Each track maintains a history of positions. This enables:
-- **Line crossing:** Did the centroid cross the entry line? In which direction?
-- **Loitering:** Has this track been in the same zone for >60 seconds?
-- **Speed estimation:** How fast is the object moving? (used for fight detection)
+Camera capture runs concurrently so one slow source does not block every feed.
+Input batching is bounded. Backoff limits repeated camera-open failures.
+Pre-roll frames are JPEG-compressed and bounded by both count and bytes; one
+writer per camera prevents clip-write storms. FFmpeg H.264 conversion is
+optional, invoked only through a resolved executable path, and falls back to
+MP4V without losing the clip.
 
-## Common Failure Modes & Troubleshooting
+## Edge sizing
 
-### 1. False Positives (detecting objects that aren't there)
+Do not derive camera capacity from GPU marketing specifications. Benchmark:
 
-**Symptoms:** Alerts fire for shadows, reflections, patterns on walls, TV screens showing people.
+- exact source codecs and resolutions
+- intended model artifact and input size
+- peak simultaneous motion
+- clip and notification activity
+- shared RAM and storage pressure
+- sustained temperatures and configured power mode
 
-**Causes:**
-- The model was trained on photos, not surveillance footage
-- Unusual lighting creates patterns that resemble objects
-- TV/monitors in frame show people that aren't physically present
+For an 8 GB shared-memory device, start with a compact model, batch size 1,
+Efficiency or Balanced mode, 720p sources where acceptable, and a small camera
+count. Increase only after a sustained soak test. Resource mode adjusts frame
+sampling; thermal protection applies the more conservative divisor. Optional
+face and natural-language models are disabled until explicitly installed
+because they increase storage and memory.
 
-**Fixes:**
-- Raise confidence threshold (0.5 → 0.7)
-- Use restricted zones to limit detection to areas where real objects appear
-- Collect false positives and retrain (see Model Retraining Guide)
-- Avoid pointing cameras at TV screens or reflective surfaces
+## Data and storage
 
-### 2. False Negatives (missing real objects)
+Runtime data belongs under the configured storage root:
 
-**Symptoms:** People walk through frame without being detected.
+```text
+analytics/  SQLite database
+clips/      tenant/camera/date evidence
+models/     weights, engines, checksums, and provenance records
+logs/       structured service logs
+backups/    database/config backups
+exports/    operator-requested exports
+secrets/    generated JWT and encryption material
+```
 
-**Causes:**
-- Camera too far away (people are tiny in the frame)
-- Poor lighting (too dark, extreme backlight)
-- Unusual angles (top-down view, extreme wide-angle)
-- Confidence threshold too high
+Media is served through authenticated API routes, not a public static clips
+directory. Retention and deletion remain tenant-scoped.
 
-**Fixes:**
-- Lower confidence threshold (0.5 → 0.3) — more detections but more false positives
-- Improve lighting or camera positioning
-- Use a higher resolution camera or crop to the area of interest
-- Consider YOLOv8m (medium) if you have GPU headroom
+## Backup and restore
 
-### 3. Tracking Fragmentation (one person gets multiple track IDs)
+The watchdog creates one nightly backup set under `backups/<UTC timestamp>`.
+SQLite is copied with its online backup API so committed WAL transactions are
+included. Each set contains the database when present, the configuration when
+present, bounded regular key files from `secrets/`, and a SHA-256
+`manifest.json`. Seven sets are retained by default.
 
-**Symptoms:** People counter over-counts, same person triggers multiple alerts.
+Verification is read-only:
 
-**Causes:**
-- Object moves too fast between frames (IoU drops below threshold)
-- Temporary occlusion (person walks behind a pole)
-- Low FPS causes large position jumps between frames
+```bash
+python scripts/restore_backup.py /mnt/sentinel-data/backups/<timestamp>
+```
 
-**Fixes:**
-- Lower IoU threshold (0.3 → 0.2) — more lenient matching
-- Increase `max_disappeared` timeout (2s → 5s) — keep tracks alive longer
-- Ensure pipeline is running at >15 FPS
+A restore requires API, worker, inference, and watchdog to be stopped:
 
-### 4. GPU Thermal Throttling
+```bash
+python scripts/restore_backup.py /path/to/verified/backup \
+  --data-dir /mnt/sentinel-data --restore --confirm-services-stopped
+```
 
-**Symptoms:** FPS drops suddenly, GPU temperature reported >80°C.
+The restore rejects absolute, traversing, unlisted, oversized, altered, or
+nonregular members and checks SQLite integrity before writing anything. Secret
+keys are restored before the database, with atomic replacement and private
+permissions; the database is restored last. If a database exists, Sentinel
+first writes a timestamped online copy beside the backup sets. Configuration
+is retained in the backup for comparison but is never restored automatically.
+Models and evidence are intentionally outside these compact nightly sets and
+must be protected by the site's offline backup policy.
 
-**Causes:**
-- Poor ventilation around the Jetson
-- Ambient temperature too high
-- Running multiple camera streams maxing out the GPU
+## Operational endpoints
 
-**Fixes:**
-- Ensure the Jetson has adequate airflow (not enclosed in a tight box)
-- Add a small fan if in a warm environment
-- The watchdog automatically reduces FPS when temperature exceeds thresholds
-- Consider using YOLOv8n (nano) for less GPU load
+- `/api/health`: liveness
+- `/api/ready`: dependency readiness
+- `/api/system/info`: dynamic hardware and version identity
+- `/api/system/health`: CPU, memory, disk, GPU, and temperature
+- `/api/system/status`: service status
+- `/api/system/capabilities`: optional feature availability
+- `/api/system/storage`: storage estimate
+- `/api/system/readiness`: actionable tenant readiness center
+- `/api/system/continuity`: queue and delivery continuity ledger
+- `/api/system/outbound-map`: sanitized configured outbound categories
+- `/api/system/commissioning-report`: installer handoff JSON
+- `/api/system/support-bundle`: allow-listed diagnostic ZIP
+- `/api/system/license`: license state
+- `/api/cameras/{id}/commissioning`: capture and first-frame preflight
+- `/api/alerts/{id}/receipt`: local evidence digest verification
 
-### 5. Camera Frame Drops
-
-**Symptoms:** Video feed is choppy, frames skip.
-
-**Causes:**
-- USB bandwidth saturation (multiple USB cameras)
-- Camera resolution too high for the pipeline to keep up
-- CPU bottleneck in frame decode
-
-**Fixes:**
-- Use one USB camera + one CSI camera (CSI bypasses USB bus)
-- Reduce camera resolution to 720p if using 1080p
-- Check CPU usage — if >80%, the bottleneck is decode, not inference
-
-### 6. Memory Exhaustion
-
-**Symptoms:** System becomes unresponsive, processes killed by OOM.
-
-**Causes:**
-- Pre-roll buffers consuming too much memory
-- Memory leak in long-running pipeline
-- Too many services running (GNOME desktop, Docker, etc.)
-
-**Fixes:**
-- Disable GNOME desktop for production: `sudo systemctl set-default multi-user.target`
-- Disable Docker if not using it: `sudo systemctl disable docker`
-- The watchdog monitors memory and restarts the pipeline if >90%
-- Reduce pre-roll buffer duration (10s → 5s) to save ~15MB per camera
+OpenAPI is available at `/docs` only outside production. Production sets
+`openapi_url`, Swagger, and ReDoc to disabled.

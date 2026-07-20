@@ -1,225 +1,74 @@
-# YOLO Model Retraining Guide
+# Sentinel Model Evaluation and Update Guide
 
-## Overview
+Model training is a separate, controlled workflow. Sentinel does not retrain
+itself when a user marks a false positive.
 
-This guide walks you through fine-tuning the YOLOv8s model using false positive data collected by Sentinel, then deploying the improved model to your Jetson fleet.
+## 1. Define the acceptance test
 
-## Prerequisites
+Document target classes, camera conditions, minimum precision/recall, acceptable
+latency, hardware profile, privacy basis, artifact origin, and rollback
+criteria. Use a held-out dataset that represents day/night, weather, placement,
+occlusion, and known hard negatives.
 
-- A machine with a GPU for training (your desktop with NVIDIA GPU, or a cloud instance)
-- Python 3.10+
-- Collected false positive data from deployed Sentinel devices
+## 2. Prepare data safely
 
-## Step 1: Export False Positive Data
+- Export only approved samples.
+- Remove unrelated personal data and credentials.
+- Keep train, validation, and test subjects/scenes separated.
+- Version annotations and class mappings.
+- Record dataset provenance, consent/authority, retention, and access.
+- Never email raw customer footage or commit it to this repository.
 
-On each Jetson device, export the collected false positives:
+## 3. Train outside production
 
-```bash
-ssh jetson
-cd /opt/sentinel
-sudo -u sentinel /opt/sentinel/venv/bin/python scripts/export_false_positives.py \
-  --output /mnt/sentinel-data/exports/fp_dataset
-```
+Use an isolated, pinned training environment on appropriate hardware. Start
+from an approved base artifact and retain the full command, dependency lock,
+random seed, dataset revision, metrics, and produced SHA-256.
 
-Then copy the dataset to your training machine:
-```bash
-scp -r jetson:/mnt/sentinel-data/exports/fp_dataset ./training_data/
-```
+Do not install training frameworks into the compact production core image.
 
-## Step 2: Set Up Training Environment
+## 4. Evaluate
 
-On your training machine (desktop GPU or cloud):
+Compare the candidate against the currently deployed artifact on the unchanged
+held-out set:
 
-```bash
-# Create a training environment
-python -m venv yolo_training
-source yolo_training/bin/activate
-pip install ultralytics
+- per-class precision, recall, and confusion
+- false positives by site condition
+- small/occluded object performance
+- inference latency distribution, not only an average
+- peak RAM/VRAM and sustained temperature
+- camera throughput and alert/clip behavior under burst load
 
-# Verify GPU
-python -c "import torch; print(f'CUDA: {torch.cuda.is_available()}')"
-```
+Reject a model that improves one headline metric while causing an unacceptable
+regression elsewhere.
 
-## Step 3: Prepare the Training Dataset
+## 5. Stage the portable artifact
 
-The false positive export contains negative samples (frames where the model incorrectly detected objects). Merge these with the original COCO dataset:
-
-```bash
-# Download COCO subset for YOLO (person, vehicle classes)
-yolo detect train data=coco128.yaml model=yolov8s.pt epochs=0  # downloads data
-
-# Copy false positive images into the training set
-cp training_data/fp_dataset/images/*.jpg datasets/coco128/images/train/
-cp training_data/fp_dataset/labels/*.txt datasets/coco128/labels/train/
-
-# The empty label files teach YOLO "nothing should be detected here"
-```
-
-For a custom dataset with your own annotations:
-
-```yaml
-# custom_dataset.yaml
-path: ./datasets/sentinel
-train: images/train
-val: images/val
-
-names:
-  0: person
-  1: bicycle
-  2: car
-  3: motorcycle
-  5: bus
-  7: truck
-  24: backpack
-  43: knife
-```
-
-## Step 4: Fine-Tune the Model
+Copy the candidate `.pt` file into the configured models directory under a new,
+validated name. After independently verifying its source:
 
 ```bash
-# Fine-tune YOLOv8s starting from the pre-trained weights
-yolo detect train \
-  data=custom_dataset.yaml \
-  model=yolov8s.pt \
-  epochs=50 \
-  imgsz=640 \
-  batch=16 \
-  lr0=0.001 \
-  name=sentinel_v2
-
-# Results saved to runs/detect/sentinel_v2/
+python scripts/download_models.py --model candidate_name --trust-existing \
+  --source-url https://approved-model-registry.example/candidate_name.pt
 ```
 
-Key training parameters:
-- `epochs=50` — Start with 50, increase if validation loss is still decreasing
-- `lr0=0.001` — Lower learning rate for fine-tuning (default 0.01 is for training from scratch)
-- `batch=16` — Adjust based on your GPU memory (8 for 8GB GPU, 32 for 24GB)
-- `imgsz=640` — Must match what we use on the Jetson
+This writes the required checksum and provenance record. Preserve the old
+artifact and both sidecars. The source must be the verified registry or release
+URL, not a guessed value.
 
-## Step 5: Evaluate the New Model
+## 6. Export target-specific acceleration
 
-```bash
-# Run validation
-yolo detect val \
-  model=runs/detect/sentinel_v2/weights/best.pt \
-  data=custom_dataset.yaml
+TensorRT engines must be exported on and for the target Jetson/runtime. Record
+model, precision, input size, JetPack, CUDA, TensorRT, GPU, and checksum. INT8
+also requires a representative calibration dataset.
 
-# Compare with original
-yolo detect val \
-  model=yolov8s.pt \
-  data=custom_dataset.yaml
-```
+Never distribute one device's engine as a universal artifact.
 
-Check the metrics:
-- **mAP50** should be similar or better than the original
-- **False positive rate** should be lower (the whole point of retraining)
-- Look at `confusion_matrix.png` for per-class accuracy
+## 7. Commission and roll back
 
-## Step 6: Export and Deploy to Jetson
+Run the candidate on a staging camera or controlled maintenance window. Verify
+accuracy, camera reconnects, clips, event delivery, memory, storage, and
+temperature. Update the site config only after acceptance.
 
-```bash
-# Copy the new weights to the Jetson
-scp runs/detect/sentinel_v2/weights/best.pt jetson:/mnt/sentinel-data/models/yolov8s_v2.pt
-
-# On the Jetson: build the TensorRT engine
-ssh jetson
-cd /opt/sentinel
-sudo -u sentinel /opt/sentinel/venv/bin/python -c "
-from ultralytics import YOLO
-model = YOLO('/mnt/sentinel-data/models/yolov8s_v2.pt')
-model.export(format='engine', half=True, imgsz=640, device=0)
-"
-
-# Move the engine to the models directory
-sudo -u sentinel mv /mnt/sentinel-data/models/yolov8s_v2.engine \
-  /mnt/sentinel-data/models/yolov8s_v2_fp16.engine
-```
-
-## Step 7: A/B Test Before Switching
-
-Use the built-in A/B testing framework to compare models side-by-side:
-
-```bash
-ssh jetson
-cd /opt/sentinel
-sudo -u sentinel /opt/sentinel/venv/bin/python -c "
-from sentinel.inference.ab_testing import ABTestRunner
-
-runner = ABTestRunner(
-    model_a_path='/mnt/sentinel-data/models/yolov8s_fp16.engine',
-    model_b_path='/mnt/sentinel-data/models/yolov8s_v2_fp16.engine',
-    every_n_frames=5,
-)
-runner.load_models()
-
-import cv2
-cap = cv2.VideoCapture(0, cv2.CAP_V4L2)
-for i in range(100):
-    ret, frame = cap.read()
-    if ret:
-        result = runner.process_frame(frame)
-        if result:
-            print(f'Frame {result[\"frame\"]}: A={result[\"model_a_count\"]}, B={result[\"model_b_count\"]}, matches={result[\"matches\"]}')
-cap.release()
-
-print()
-print('Summary:')
-import json
-print(json.dumps(runner.get_summary(), indent=2))
-runner.save_results()
-"
-```
-
-## Step 8: Switch to the New Model
-
-If the A/B test shows improvement:
-
-```bash
-# Update the config to use the new model
-ssh jetson
-sudo -u sentinel sed -i 's/yolov8s/yolov8s_v2/' /opt/sentinel/config/sentinel.yaml
-
-# Restart the pipeline
-sudo systemctl restart sentinel-inference
-```
-
-To rollback:
-```bash
-sudo -u sentinel sed -i 's/yolov8s_v2/yolov8s/' /opt/sentinel/config/sentinel.yaml
-sudo systemctl restart sentinel-inference
-```
-
-## Step 9: Rolling Update Across Fleet
-
-For updating multiple deployed devices:
-
-```bash
-# For each device in your fleet:
-for DEVICE in jetson1 jetson2 jetson3; do
-  echo "Updating $DEVICE..."
-
-  # Copy new model
-  scp yolov8s_v2.pt $DEVICE:/mnt/sentinel-data/models/
-
-  # Build engine and restart (runs in background)
-  ssh $DEVICE 'cd /opt/sentinel && \
-    sudo -u sentinel /opt/sentinel/venv/bin/python -c "
-from ultralytics import YOLO
-m = YOLO(\"/mnt/sentinel-data/models/yolov8s_v2.pt\")
-m.export(format=\"engine\", half=True, imgsz=640, device=0)
-" && \
-    sudo -u sentinel mv /mnt/sentinel-data/models/yolov8s_v2.engine \
-      /mnt/sentinel-data/models/yolov8s_v2_fp16.engine && \
-    sudo systemctl restart sentinel-inference'
-
-  echo "$DEVICE updated"
-done
-```
-
-## Tips
-
-- **Start small:** Fine-tune on 50-100 false positive images first, evaluate, then collect more
-- **Balance the dataset:** Don't let negative samples overwhelm positive ones (aim for ~20% negatives)
-- **Test in staging:** Always A/B test on one device before rolling out to the fleet
-- **Keep old models:** Never delete old engine files — you may need to rollback
-- **Monitor after deploy:** Watch the false positive rate for a week after switching models
+Rollback restores the prior config and verified artifact. A rollback test is
+part of release acceptance, not an emergency improvisation.

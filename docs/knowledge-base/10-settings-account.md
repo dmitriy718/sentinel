@@ -25,7 +25,7 @@ Each field is shown with a lock icon to make the read-only status clear.
 Below the account fields, a "Need Changes?" card provides contact information for Horizon Services:
 
 - **Email**: support@horizonsvc.com
-- **Phone**: 1-800-HORIZON
+- **Support**: use the verified contact displayed for your deployment
 
 Contact them to update your subscription, business name, system location, user email, user role, or add-ons.
 
@@ -43,7 +43,8 @@ quickly.
 
 ## Tradeoffs
 - The trade-off for read-only fields is that you cannot make quick changes yourself. This is intentional: subscription and identity fields require verification to prevent unauthorized modifications.
-- If you need urgent changes (e.g., locking out a former employee's email), call the support phone number rather than emailing for faster turnaround.
+- For urgent access changes, contact the verified deployment support channel
+  and state that account revocation is required.
 
 ## Troubleshooting
 
@@ -51,7 +52,7 @@ quickly.
 |-------|-----|
 | Account tab shows "Loading account information..." indefinitely | The backend may be unreachable. Refresh the page. If it persists, the API service may need a restart — contact Horizon Services. |
 | About shows "Detecting system hardware..." | The hardware-information request did not complete. Refresh the page and verify the Sentinel API is running. |
-| Business name or email is wrong | Contact Horizon Services at support@horizonsvc.com or 1-800-HORIZON to correct it. |
+| Business name or email is wrong | Contact the verified support address shown on this page. |
 | Role shows "Viewer" but I should be an admin | Your account was provisioned with viewer-level access. Ask the account owner to contact Horizon Services to upgrade your role. |
 | "Unknown" appears for the business name | The tenant record may not be fully set up. Contact Horizon Services with your system serial number and login email. |
 | I want to change my subscription tier | Contact Horizon Services. They will update your tier and adjust storage quota and feature access accordingly. |

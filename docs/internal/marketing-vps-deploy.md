@@ -1,6 +1,6 @@
 # Marketing website — VPS deployment
 
-**VPS:** 203.0.113.193 (root SSH)  
+**VPS:** `<marketing-host>` (dedicated unprivileged deploy account; no root SSH)
 **Primary domain:** https://horizonsvc.com — React app from repo `web/`  
 **Legacy domain:** https://novabyhorizon.com — former horizonsvc.com content
 
@@ -8,9 +8,9 @@
 
 | Host | Record | Value |
 |------|--------|-------|
-| horizonsvc.com | A | 203.0.113.193 |
+| horizonsvc.com | A | `<marketing-host>` |
 | www.horizonsvc.com | A or CNAME | as needed |
-| novabyhorizon.com | A | 203.0.113.193 |
+| novabyhorizon.com | A | `<marketing-host>` |
 | www.novabyhorizon.com | A or CNAME | as needed |
 
 ## Operator checklist
@@ -28,7 +28,7 @@ Backups are written to `/var/backups/horizonsvc-pre-migrate-YYYYMMDD-HHMMSS/` by
 
 ---
 
-## Live deployment (2026-03-18) — 203.0.113.193
+## Deployment record template
 
 | Host | Serves |
 |------|--------|
@@ -47,7 +47,7 @@ Backups are written to `/var/backups/horizonsvc-pre-migrate-YYYYMMDD-HHMMSS/` by
 | URL | Role |
 |-----|------|
 | **https://dashboard.novabyhorizon.com** | Nova by Horizon login (reverse-proxied to legacy host `198.51.100.68` with SNI `nova.horizonsvc.com`; cookies/redirects rewritten). Nginx: `sites-available/dashboard-novabyhorizon.conf`. |
-| **http://nova.horizonsvc.com** | After **A record** `nova.horizonsvc.com` → `203.0.113.193`, HTTP redirects to `https://dashboard.novabyhorizon.com`. |
+| **http://nova.horizonsvc.com** | After the approved **A record** points to `<marketing-host>`, HTTP redirects to `https://dashboard.novabyhorizon.com`. |
 
 **HTTPS bookmarks to nova.horizonsvc.com:** After DNS cutover, run  
 `certbot certonly --webroot -w /var/www/certbot -d nova.horizonsvc.com`  

@@ -3,14 +3,14 @@
 ## System Won't Load / Blank Screen
 1. Clear your browser cache (Ctrl+Shift+Delete)
 2. Try a different browser
-3. Check if the Jetson is powered on and connected to the network
+3. Check if the Sentinel host is powered on and connected to the network
 4. Try accessing the dashboard at `https://<jetson-ip>:8443`
 5. If still blank, the API may be down. Contact Horizon Services.
 
 ## Can't Log In
 1. Verify your email and password are correct (check caps lock)
 2. If you get "Too many login attempts", wait 60 seconds and try again
-3. If you forgot your password, contact Horizon Services to reset it
+3. If you forgot your password, use the approved recovery/support process
 4. Clear browser cookies and try again
 
 ## Camera Shows "Stream Unavailable"
@@ -18,7 +18,7 @@
 2. Go to Settings > Cameras and verify the camera shows "Enabled"
 3. Check that the camera's source URI is correct (e.g., `/dev/video0` for USB)
 4. Restart the system: this often resolves intermittent issues
-5. If the camera is RTSP, verify the RTSP URL is accessible from the Jetson
+5. If the camera is RTSP, verify it is reachable from the Sentinel host
 
 ## Not Receiving Notifications
 1. Go to Settings > Notifications and check that your channel shows "Active" (green badge)
@@ -50,5 +50,5 @@
 ## Still Need Help?
 Contact Horizon Services:
 - **Email**: support@horizonsvc.com
-- **Phone**: 1-800-HORIZON
+- **Support**: use the verified contact shown in **Settings > Account**
 - Include your system version (shown in Settings > Account > About) and a description of the issue

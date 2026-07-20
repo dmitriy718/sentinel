@@ -23,10 +23,14 @@ Sentinel needs to know which cameras to pull video from and how to connect to th
    devices.
 3. Review the detected name, connection type, resolution, and frame rate.
 4. Click **Add camera** next to the device you want.
+5. Leave the commissioning card open until Broker, Capture, and Live View show
+   ready, or follow the specific corrective action displayed.
 
 Sentinel fills in the source type, device path or Windows camera index,
 resolution, and FPS automatically. A camera already configured in Sentinel is
-labeled **Already added** and cannot be added twice.
+labeled **Already added** and cannot be added twice. Commissioning reads the
+inference heartbeat and published frame; it does not open the camera a second
+time.
 
 ### Adding a camera manually
 
@@ -75,9 +79,9 @@ These can be adjusted through the API if needed.
 | Issue | Fix |
 |-------|-----|
 | Scan finds no cameras | Confirm the camera is enabled in BIOS/firmware and Windows privacy settings, close other camera applications, then click **Scan again**. |
-| Camera shows red "Offline" dot | Check the physical connection (USB cable, network cable). For RTSP cameras, verify the URL is correct and accessible from the Jetson's network. |
+| Camera shows red "Offline" dot | Check the physical connection. For RTSP cameras, verify the source is reachable from the Sentinel host without exposing credentials in logs. |
 | "Add Camera" form rejects my source URI | On Windows, use a non-negative camera index such as `0`. On Linux, use `/dev/videoN`. RTSP URIs must start with `rtsp://`. |
 | Windows feed shows a lock icon | Open the laptop's camera privacy shutter and enable **Settings → Privacy & security → Camera → Let desktop apps access your camera**. |
-| Camera is online but no feed on the Dashboard | The camera may be disabled. Check that the Enabled badge shows green. If it shows "Disabled", the camera was turned off in configuration. |
+| Camera is online but no feed on the Dashboard | Open commissioning. If Capture is ready but Live View is waiting, allow a few seconds for the first published frame and inspect inference logs if it never arrives. |
 | USB camera shows wrong device number | Linux may assign different `/dev/video` numbers after a reboot if multiple cameras are connected. Unplug and replug cameras in a consistent order, or use udev rules for persistent naming. |
-| RTSP stream is choppy or delayed | This is usually a network bandwidth issue. Reduce the RTSP stream resolution at the camera itself, or ensure the Jetson is on a wired (not Wi-Fi) connection. |
+| RTSP stream is choppy or delayed | Check network loss, codec/decode load, camera resolution, and host utilization. Prefer a wired path and test a lower-resolution substream. |

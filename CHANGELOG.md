@@ -8,19 +8,225 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ## [Unreleased]
 
+No unreleased changes.
+
+---
+
+## [2.1.0] — 2026-07-20
+
 ### Added
 
-- **Marketing VPS deploy** — `deploy/vps-marketing/` (legacy horizonsvc.com → novabyhorizon.com; new `web/` SPA on horizonsvc.com), `docs/internal/marketing-vps-deploy.md`, `web/.env.production.example`.
-- **Live VPS configs** — `live-horizonalerts-static.conf`, `live-novabyhorizon-legacy.conf`, `update_horizon_env.py` for `/root/horizon` Docker stack.
+- A tenant-scoped Readiness Center with actionable database, Redis, model,
+  camera, storage, architecture, and edge-resource checks.
+- Camera commissioning after one-click discovery, including source, broker,
+  capture-heartbeat, and first-live-frame results without opening the camera a
+  second time in the API process.
+- Evidence integrity receipts that compare each finalized clip's recorded and
+  observed SHA-256 digest.
+- Measured storage runway based on the tenant's recent clip sizes and alert
+  rate, bounded by both physical free space and tenant quota.
+- A continuity ledger for pending stream work, dead letters, notifications,
+  and webhook deliveries without exposing payloads.
+- A sanitized outbound-data map, commissioning report, and one-click support
+  bundle that omit credentials, footage, biometric data, plates, and evidence.
+- Efficiency, Balanced, and Detail resource modes. Frame sampling combines the
+  selected mode with thermal throttling so edge protection always wins.
+- Per-channel notification alert budgets for noncritical events; critical
+  alerts bypass the budget.
+- Durable webhook outbox delivery, scheduled notification retries, periodic
+  Redis pending-entry reclaim, poison-message dead letters, and bounded
+  inference outage spooling.
+- Complete privacy export coverage across operational, audit, incident,
+  notification, webhook, schedule, plate, face, and evidence-inventory records.
+- Runtime model provenance records, a repository license, third-party notices,
+  and checked-in CI validation for backend, dashboard, marketing, Compose, and
+  shell contracts.
+- Digest-pinned GitHub Actions, a synchronized-version gate, and AMD64/ARM64
+  portable image builds with read-only-root smoke imports in CI.
+- Focused regression coverage for the alert worker, evidence finalization,
+  model provenance, camera commissioning UI, and hardened delivery behavior.
 
 ### Changed
 
-- Marketing site OpenGraph URL: `https://horizonsvc.com`.
-- **marketing-vps-deploy.md** — Documented production layout on 203.0.113.193 (2026-03-18).
-- **Nova dashboard** — `dashboard.novabyhorizon.com` proxy + `nova.horizonsvc.com` HTTP redirect (DNS-dependent HTTPS); configs under `deploy/vps-marketing/`.
-- **Marketing site (`web/`)** — Service area copy: Central Florida → Greenville / Spartanburg / Upstate SC; Terms governing law and venue → South Carolina / Greenville County; placeholder phone area code 864.
-- **Marketing contact** — Enterprise-style inquiry form (organization, inquiry type, consent, TLS note) and contact page layout aligned with security vendor positioning.
-- **Marketing site** — Full dashboard feature coverage: demand-weighted feature cloud, expanded bento + Platform module catalog, Solutions/Compare/Dashboard preview aligned with product (alerts, search, heat maps, ALPR, incidents, digest, etc.).
+- Minor version advanced because the release adds backward-compatible
+  commissioning, continuity, integrity, privacy, and edge-control capabilities.
+- The About panel continues to report the current host dynamically rather than
+  naming the original Jetson development hardware.
+- Core dashboard storage statistics use indexed clip metadata instead of a
+  recursive filesystem scan.
+- Jetson installs now use an ARM64 hash lock for Sentinel/Ultralytics packages
+  while retaining NVIDIA's JetPack-matched Torch, CUDA, TensorRT, NumPy, and
+  OpenCV stack.
+- Portable AMD64 and ARM64 inference locks use Pillow 12.3.0. Jetson uses
+  Pillow 12.3.0, Requests 2.34.2, and Ultralytics 8.4.102.
+- Camera/profile setup renders the backend's single capability-filtered
+  template contract instead of maintaining dashboard copies.
+- User removal is a recoverable deactivation that revokes sessions and
+  preserves audits and historical attribution.
+- Alert and incident exports are bounded and streamed; timelapse generation,
+  retention reconciliation, compression, and false-positive storage now use
+  bounded or tenant-scoped operations.
+
+### Fixed
+
+- Reuse of a consumed stream ticket for preview fallback.
+- Core-image preview failures caused by attempting OpenCV capture inside the
+  API container.
+- Demo-mode OpenCV imports, rejected event fields, fabricated production
+  health, and cross-tenant demo state.
+- Race conditions and unbounded reads in the inference outage spool.
+- Access tokens remaining usable after their authentication session was
+  revoked.
+- Audit failures poisoning a caller's database transaction.
+- Negative or unbounded pagination, date windows, privacy exports, CSV
+  exports, and timelapse input.
+- Cross-tenant false-positive paths and dataset aggregation.
+- Stale ready-clip rows after retention removed files.
+- Partial or larger FFmpeg outputs replacing original evidence.
+- Windows backup-root derivation and ambient executable discovery.
+- Notification validation drift and raw provider exception disclosure.
+- Generic zone creation bypassing the profile template contract.
+- Nullable camera references breaking alert and search responses.
+- Per-frame Ultralytics precision deprecation warnings that caused unbounded
+  inference log growth; prediction and TensorRT export now use the current
+  unified quantization option.
+- Native workstation launches returning an API 404 at the documented dashboard
+  URL; the packaged SPA is now served directly when Nginx is not present.
+- SQLite reconciliation creating and closing an asyncio loop every five
+  seconds, which could race aiosqlite worker callbacks and flood edge storage
+  with closed-loop tracebacks.
+- Native inference remaining stopped after a watchdog memory-recovery request,
+  and repeated restart requests during one sustained pressure episode. The
+  runtime now replaces itself after a clean shutdown and the watchdog rearms
+  only after memory recovers below its hysteresis threshold.
+- Backups that copied a live SQLite file without its WAL or offered no
+  integrity-checked restore path. Backup sets now use SQLite's online backup
+  API, include bounded local key files, carry a SHA-256 manifest, reject
+  tampering, and restore the database only after every input is verified.
+- Migration timestamps relying on Python's deprecated process-global SQLite
+  datetime adapter; textual migration statements now bind explicit UTC ISO
+  values.
+- Nginx's deprecated HTTP/2 listen syntax and Ultralytics attempting to place
+  runtime settings under the read-only inference container home.
+- Repository ignore rules that did not independently exclude local virtual
+  environments, coverage data, TypeScript build metadata, or Sentinel runtime
+  state containing footage and secrets.
+- Obsolete cron review and split-test scripts with hard-coded paths, stale test
+  counts, automatic repository mutation, and unrestricted third-party CLI
+  execution. CI and the documented full-suite commands are now the single
+  validation contract.
+- Real VPS addresses and root-SSH instructions committed to deployment docs.
+- Interactive OpenAPI documentation remaining enabled in production.
+
+### Security and licensing
+
+- Sentinel is declared AGPL-3.0-or-later to remain compatible with the default
+  Ultralytics runtime/model license. Closed-source distribution requires
+  separately documented compatible commercial rights.
+- Model startup now requires both a matching SHA-256 sidecar and a bounded
+  provenance record containing artifact, source, acquisition method, license,
+  and digest.
+- Webhook delivery remains SSRF-validated, redirect-free, signed, timed out,
+  sanitized, persisted, and independently retried.
+- Production support artifacts contain only allow-listed operational fields.
+
+---
+
+## [2.0.0] — 2026-07-19
+
+### Added
+
+- Rotating refresh-session records with replay rejection, logout revocation,
+  and password-change revocation.
+- Explicit platform-administrator privilege separated from tenant roles.
+- Tenant-scoped audit records for sensitive administrative and configuration
+  operations.
+- Authenticated, short-lived stream tickets and authorized alert/face media
+  routes.
+- Encrypted-at-rest camera source credentials with safe redaction.
+- Windows DirectShow and Linux V4L2 camera scan, bounded probes, measured
+  resolution/FPS, and one-click camera creation.
+- Dynamic CPU, GPU, RAM, OS, architecture, and version reporting in About.
+- Readiness and optional-capability reporting that distinguishes unavailable
+  dependencies from core service failure.
+- Durable Redis Streams alert delivery with consumer groups,
+  acknowledgement, pending-message recovery, and dead-letter handling.
+- One shared inference model across isolated per-camera pipelines.
+- Explicit model provisioning with atomic installation and SHA-256 sidecars;
+  runtime inference performs no download.
+- Compressed byte-bounded clip pre-roll, serialized writers, completion
+  callbacks, and safe MP4V fallback when FFmpeg is absent.
+- Universal hash-locked core requirements and architecture-specific AMD64 and
+  ARM64 inference locks.
+- Separate compact core and inference images plus a JetPack 6.1 ARM64 image.
+- Camera, migration, session, tenant, media, queue, bootstrap, recorder,
+  optional-capability, and form-transport regression coverage.
+- Canonical quick start, ARM64/Jetson, security, development, release,
+  capability, troubleshooting, support, sales, and release-note documents.
+
+### Changed
+
+- Major version advanced because authentication/session semantics, deployment
+  topology, packaging, migrations, and operational contracts changed.
+- Core API/worker dependencies are isolated from inference dependencies.
+- Linux inference uses headless OpenCV and one bounded runtime process.
+- Generic inference supports AMD64 and ARM64 CPU deployment; Jetson retains
+  NVIDIA's CUDA-integrated Torch stack rather than replacing it from PyPI.
+- Python, Redis, NGINX, and Jetson container bases are pinned; production
+  Python installs use hashed locks where portable.
+- Containers run non-root with read-only roots, dropped capabilities,
+  `no-new-privileges`, bounded tmpfs, persistent Redis AOF, and explicit memory
+  ceilings.
+- SQLite enables foreign keys, WAL, busy timeout, and transactional migrations.
+- Camera capture reads concurrently with bounded workers and exponential retry,
+  preventing one slow camera from stalling every source.
+- Marketing copy and forms now distinguish implemented, optional, measured,
+  and proposal-specific behavior; forms require an explicit HTTPS API target,
+  use idempotency keys, and surface client/server/offline failures.
+- Provisioning reads passwords from a TTY or stdin, enforces the production
+  policy, validates identity fields, and never resets an existing account.
+- Deployment scripts validate untrusted fields, avoid credential logging,
+  minimize permissions, and fail closed on unsuccessful verification.
+
+### Fixed
+
+- Cross-tenant and cross-role access weaknesses across admin, alerts, cameras,
+  profiles, zones, analytics, parking, schedules, incidents, faces, ALPR,
+  exports, privacy, settings, and media.
+- Refresh tokens remaining reusable after rotation, logout, or password change.
+- Weak/device-derived secret behavior and ambiguous production configuration.
+- Camera, webhook, and remote-management SSRF paths, redirect behavior,
+  unbounded reads, and credential-bearing log messages.
+- Destructive startup migrations and partially applied schema upgrades.
+- Lost or duplicated alert work caused by ephemeral pub/sub semantics.
+- Per-camera model duplication and unbounded frame/clip memory use.
+- Camera discovery assuming Linux/Jetson paths on Windows.
+- About always claiming NVIDIA Jetson Orin Nano 8GB.
+- Inference silently downloading missing model weights.
+- Ambient-PATH FFmpeg execution and partial transcode output handling.
+- Unpinned and architecture-dependent dependency resolution.
+- Misleading generic-container CUDA configuration and duplicate GUI/headless
+  OpenCV packages.
+- Stale operational documentation with unsafe password-reset commands,
+  hard-coded hardware, and unsupported performance/sales claims.
+
+### Security
+
+- Added ownership checks to all customer media and exports.
+- Added bounded authentication throttling and normalized authentication errors.
+- Hardened cookies/tokens, security headers, proxy trust, path handling, URL
+  validation, file permissions, and secret initialization.
+- Audits completed with zero known npm vulnerabilities at release validation.
+
+### Edge validation
+
+- Core image measured approximately 89 MB.
+- Generic inference image measured approximately 446 MB after removing the
+  duplicate GUI OpenCV distribution.
+- Core and generic inference images build and smoke-import on AMD64.
+- ARM64 dependency resolution and Compose topology validate off-device.
+- Jetson CUDA execution is an explicit on-device release gate because NVIDIA's
+  iGPU image is ARM64-only.
 
 ---
 

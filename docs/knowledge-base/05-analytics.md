@@ -50,5 +50,5 @@ System health data refreshes every 10 seconds.
 | People count shows 0 for everything | The live counting pipeline may not be connected yet, or no entry/exit lines are configured. Check that entry_line zones exist in your camera ROI settings. |
 | Alert summary chart is empty | No alerts have been generated in the last 7 days. This can happen if the confidence threshold is very high or no cameras are active. |
 | System health panel does not appear | The health API endpoint may be unreachable. Refresh the page. If it persists, the backend service may need a restart — contact Horizon Services. |
-| GPU temp shows "N/A" | GPU temperature is read from the Jetson's thermal sensors. If the sensor is unavailable (e.g., running in a VM during development), this is expected. |
-| Mode shows "SAFE" | The system has entered thermal throttling mode because the GPU or CPU exceeded safe temperatures. Ensure the Jetson has adequate ventilation and is not in direct sunlight. Performance will be reduced until temperatures drop. |
+| GPU temp shows "N/A" | The current GPU or operating-system interface did not expose a temperature sensor. This can be normal on Windows, virtual machines, or unsupported drivers. |
+| Mode shows "SAFE" | Sentinel detected resource or thermal pressure and reduced work. Check airflow, host power mode, CPU/GPU memory, and the actual camera/model workload. |

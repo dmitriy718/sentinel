@@ -23,4 +23,4 @@ Welcome to the Sentinel knowledge base. Here you'll find guides for every featur
 ## Need Help?
 If you can't find your answer here, contact Horizon Services:
 - **Email**: support@horizonsvc.com
-- **Phone**: 1-800-HORIZON
+- **Support**: use the verified contact shown in **Settings > Account**

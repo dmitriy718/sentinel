@@ -1,72 +1,47 @@
-# Sentinel AI — Sales One-Pager Content
+# Sentinel by Horizon — Sales One-Pager
 
-*Use this content in your designed sales sheet. All copy is ready to use.*
+## Local camera intelligence without a cloud video-processing dependency
 
----
+Sentinel adds an authenticated analytics and alerting layer to supported local,
+USB, CSI, and network cameras. Detection runs on the installed edge computer,
+while the dashboard helps a customer review live feeds, events, clips, traffic
+patterns, zones, and system health.
 
-## Headline
+## What buyers can evaluate in a live demonstration
 
-**AI-Powered Security That Thinks, Not Just Records**
+- Scan and add a laptop or USB camera with minimal manual setup.
+- See the product report the actual workstation or edge hardware.
+- Run a verified local object-detection model.
+- Draw camera-specific zones and tune confidence.
+- Review tenant-scoped alerts, clips, search, and analytics.
+- Test configured email, Telegram, SMS, or WhatsApp delivery.
+- Observe operational and storage health without uploading the live feed to a
+  cloud inference service.
 
-## Subheadline
+## Why edge deployment matters
 
-Your cameras are watching. But is anyone paying attention? Sentinel AI turns your security cameras into an intelligent monitoring system that detects threats, counts customers, and manages your parking lot — all on a device the size of a deck of cards.
+- Core video processing can continue during an Internet outage.
+- Camera footage stays under the site's storage and access policy unless an
+  operator configures an outbound integration.
+- Workloads can be placed on compact ARM64 Jetson hardware or a larger supported
+  workstation according to camera and model needs.
+- Storage retention and hardware can be sized for the installation instead of
+  hidden behind a universal performance promise.
 
-## Key Features
+## Honest deployment fit
 
-**Instant Threat Detection**
-Know the moment something happens — not hours later reviewing footage. Sentinel detects intrusions, weapons, theft, and suspicious behavior in real-time, sending you an alert with a video clip before the event is even over.
+Camera compatibility, accuracy, latency, capacity, retention, and notification
+delivery are validated during commissioning with the buyer's actual sources and
+conditions. Optional biometric, natural-language, provider, and acceleration
+features require explicit dependencies, configuration, and policy review.
 
-**Smart People Counting**
-Know exactly how many customers are in your store right now. Track peak hours, measure foot traffic trends, and make staffing decisions based on data, not guesswork.
+Pricing, warranty, support response, trial terms, remote-management scope, and
+service area belong in the customer's current written proposal. Do not copy
+historical prices or competitor claims into a proposal without current,
+source-backed review.
 
-**Parking Intelligence**
-See every spot at a glance — occupied, available, or suspicious. Know which parked cars belong to actual customers and which have been sitting there for hours without anyone coming inside.
+## Call to action
 
-**Works on Your Network, Not the Cloud**
-Your footage never leaves your building. No monthly cloud fees, no internet dependency, no data privacy concerns. The AI runs entirely on a small device at your location.
-
-**Alerts That Matter**
-Get notified via Telegram, email, SMS, or WhatsApp. The system learns your business patterns and stops crying wolf — alerts during your normal rush hour get filtered, while unusual after-hours activity gets flagged immediately.
-
-## Pricing Tiers
-
-| | Basic | Standard | Premium |
-|---|---|---|---|
-| **Monthly** | $149/mo | $299/mo | $499/mo |
-| Cameras | 1 | 2 | 4 |
-| Detection | Person & vehicle | + Theft & loitering | + Fighting & vandalism |
-| People counting | — | Included | Included |
-| Parking mgmt | — | — | Included |
-| Notifications | Telegram | All channels | All channels + priority |
-| Clip storage | 7 days | 30 days | 90 days |
-| Support | Email | Phone + email | Dedicated + remote mgmt |
-
-*Setup fee: $999 (Basic), $1,499 (Standard), $2,499 (Premium) — includes hardware + installation*
-
-**Free 7-Day Trial** — Full Standard tier, no commitment. We install it, you try it. If you're not impressed, we take it back, no questions asked.
-
-## How We Compare
-
-| Feature | Traditional Cameras | Verkada | **Sentinel AI** |
-|---------|-------------------|---------|-----------------|
-| Real-time AI detection | No | Yes | **Yes** |
-| People counting | No | Limited | **Yes** |
-| Parking management | No | No | **Yes** |
-| Cloud dependency | Some | Required | **None** |
-| Monthly data fees | $0-50 | $199+ | **$0** |
-| Your data stays local | Sometimes | No | **Always** |
-| Works without internet | Maybe | No | **Yes** |
-| Theft detection | No | Basic | **Advanced** |
-| Custom zone alerts | No | Limited | **Fully custom** |
-| Setup time | Days | Hours | **< 1 hour** |
-
-## Call to Action
-
-**See it in action — book a 15-minute demo**
-
-We'll bring a Sentinel AI unit to your location and show you exactly what it sees in YOUR space, with YOUR cameras. No slideshow, no promises — just the real system running live.
-
-[Your contact info here]
-[Your website here]
-[QR code to booking page]
+Book a site-specific demonstration. We will test a representative camera,
+measure the intended edge device, and provide a capability and sizing summary
+based on what was actually observed.

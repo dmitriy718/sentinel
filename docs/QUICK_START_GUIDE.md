@@ -1,118 +1,99 @@
-# Sentinel AI — Quick Start Guide
+# Sentinel 2.1 Quick Start
 
-## What's in the Box
+This guide covers a laptop/workstation demo and an installed edge appliance.
+Sentinel detects the hardware it is actually running on; it is not tied to a
+single Jetson model.
 
-- NVIDIA Jetson Orin Nano 8GB
-- Power adapter (USB-C or barrel jack)
-- Ethernet cable
-- Camera(s) — USB and/or CSI ribbon cable
+## 1. Sign in
 
-## Step 1: Physical Setup
+Open the URL given by the installer. A native local demo normally uses
+`http://127.0.0.1:8000`; the hardened container deployment uses
+`https://DEVICE-IP:8443`.
 
-1. **Connect camera(s):**
-   - **USB camera:** Plug into any USB port on the Jetson
-   - **CSI camera:** Connect the ribbon cable to the CSI connector (contacts facing the board)
+Use the administrator email and password provisioned for the site. Change any
+temporary demo password before exposing Sentinel beyond the local machine.
 
-2. **Connect Ethernet** from the Jetson to your router/switch
+## 2. Scan for a camera
 
-3. **Connect power.** The system boots automatically (takes ~30 seconds)
+1. Open **Settings**.
+2. Select **Cameras**.
+3. Choose **Scan for cameras**.
+4. Wait while Sentinel tests the local camera interfaces.
+5. Select a working color camera, name it, and choose **Add camera**.
 
-## Step 2: Find Your Device
+The detected source identifier, resolution, and frame rate are populated for
+you. Use **Add manually** for an RTSP URL, a Jetson CSI source, or a known device
+path.
 
-Once powered on, find the Jetson's IP address:
-- Check your router's connected devices list
-- Or connect a monitor to see the IP displayed on screen
+If no laptop camera appears:
 
-## Step 3: Open the Dashboard
+- Close Camera, Teams, Zoom, OBS, browsers, and other camera consumers.
+- In Windows, enable **Camera access**, **Let apps access your camera**, and
+  **Let desktop apps access your camera**.
+- If Windows selects a linked phone, disable that camera under Windows Bluetooth
+  and mobile-device camera settings, then scan again.
+- Windows Hello infrared cameras are commonly separate from the color webcam
+  and may not be exposed to desktop applications.
+- Unplug and reconnect USB cameras; avoid unpowered hubs.
 
-1. Open a web browser on your phone or computer
-2. Go to: **https://YOUR-JETSON-IP:8443**
-3. You'll see a security warning (self-signed certificate) — click **Advanced** → **Proceed**
-4. Log in with the credentials provided by your installer
+## 3. Verify the model
 
-## Step 4: Setup Wizard
+Sentinel never silently downloads a model at inference startup. An operator
+provisions a model once:
 
-On first login, you'll be guided through:
+```powershell
+.\.venv\Scripts\python.exe scripts\download_models.py --model yolov8s
+```
 
-1. **Camera Detection** — The system finds connected cameras automatically. Give each camera a name (e.g., "Front Door", "Parking Lot")
+The command installs the artifact atomically and writes SHA-256 and provenance
+sidecars. Inference refuses missing, changed, or origin-unrecorded artifacts.
+On a disconnected site, copy the verified artifact, its `.sha256` sidecar, and
+its `.provenance.json` record into the configured models directory.
 
-2. **Zone Setup** — Draw areas on the camera view that you want monitored:
-   - **Restricted Area** — Get alerts when someone enters this zone
-   - **Entry Line** — Count people entering and exiting
-   - **Parking Spots** — Monitor which spots are occupied
+## 4. Start live inference
 
-3. **Notification Setup** — Choose how to receive alerts:
-   - **Telegram** (recommended) — Instant alerts with photos and video clips
-   - **Email** — HTML alerts with thumbnails
-   - **SMS** — Text message alerts
-   - **WhatsApp** — Alerts with images
+The API presents the dashboard. Redis carries current frames and durable alert
+events between inference, API, and worker processes.
 
-## Step 5: Set Up Telegram Notifications (Recommended)
+Native development terminals:
 
-Telegram is the easiest notification channel to set up:
+```powershell
+redis-server
+.\.venv\Scripts\python.exe scripts\start_api.py
+.\.venv\Scripts\python.exe scripts\run_all_pipelines.py
+.\.venv\Scripts\python.exe -m sentinel.alert_worker
+```
 
-1. Open Telegram and search for **@BotFather**
-2. Send `/newbot` and follow the prompts to create a bot
-3. Copy the **bot token** (looks like `123456:ABC-DEF...`)
-4. Send a message to your new bot, then visit:
-   `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates`
-5. Find your **chat_id** in the response
-6. Enter the bot token and chat ID in Sentinel's Settings page
+Container deployment:
 
-## Dashboard Pages
+```bash
+docker compose up -d
+docker compose ps
+```
 
-### Live View
-See live camera feeds with AI detections highlighted:
-- **Orange boxes** = People detected
-- **Red boxes** = Weapons detected
-- **Cyan boxes** = Vehicles detected
+Open **Live View**. The inference service reconciles enabled cameras and loads
+one verified model shared across their isolated tracking pipelines.
 
-### Alerts & Clips
-Review all security alerts with video clips:
-- Each alert includes 10 seconds before and 20 seconds after the event
-- Mark alerts as **Reviewed** or **False Positive**
-- Filter by severity: Critical, High, Medium
+## 5. Configure useful alerts
 
-### Parking
-See which parking spots are occupied, available, or unverified:
-- **Green** = Available
-- **Red** = Occupied (person verified entering business)
-- **Yellow** = Unverified (car parked but no one entered)
+Create or activate a camera profile, draw only the zones that matter, then tune
+confidence using real footage. Start conservative and test both daytime and
+nighttime conditions. Notification credentials are optional and outbound
+channels remain disabled until configured.
 
-### Analytics
-- **People Counter** — How many people entered/exited today
-- **Alert Summary** — Types and frequency of alerts
-- **System Health** — CPU, GPU temperature, disk space
+## 6. Check system status
 
-### Settings
-- Add or remove cameras
-- Configure notification channels
-- View system information
+Open **Settings > About** for the current CPU, GPU, memory, operating system,
+architecture, and Sentinel version. Use the Readiness Center for model,
+database, Redis, camera, storage, and resource-mode status. Commission every
+camera until its capture heartbeat and first live frame are ready.
 
-## Frequently Asked Questions
+## Deployment expectations
 
-**Q: The camera feed shows "Stream unavailable"**
-The detection pipeline may not be running. Contact your installer or restart the service.
-
-**Q: I'm getting too many false alerts**
-Go to Settings → adjust the confidence threshold higher (e.g., from 0.5 to 0.7). This makes the system more selective.
-
-**Q: How long are video clips stored?**
-By default, 30 days. Your installer can adjust this based on your storage capacity.
-
-**Q: Can I access the system from outside my network?**
-By default, Sentinel is only accessible on your local network. For remote access, ask your installer about VPN or Tailscale setup.
-
-**Q: The system seems slow or cameras are choppy**
-Check the Analytics page → System Health. If GPU temperature is above 80°C, the system automatically reduces frame rate to prevent overheating. Ensure adequate ventilation.
-
-**Q: How do I change my password?**
-Contact your installer to reset your password.
-
-## Support
-
-For technical support, contact your Sentinel AI installer.
-
----
-
-*Sentinel AI v0.1.0 — Edge AI Surveillance & Business Analytics*
+- Keep the dashboard local or behind a trusted VPN.
+- Use a valid TLS certificate for network access.
+- Use unique, strong administrator credentials.
+- Back up the database, secrets, license, configuration, model checksums, and
+  model provenance records.
+- Measure the exact camera/model workload on the target hardware.
+- Preserve airflow and thermal headroom on compact edge devices.
