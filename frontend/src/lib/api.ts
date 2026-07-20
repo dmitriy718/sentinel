@@ -243,12 +243,33 @@ export const cameras = {
 };
 
 export const alerts = {
-  list: (params?: { camera_id?: number; severity?: string; limit?: number }) =>
+  list: (params?: {
+    camera_id?: number;
+    severity?: string;
+    alert_type?: string;
+    limit?: number;
+  }) =>
     api.get<Alert[]>('/alerts', { params }),
   get: (id: number) => api.get<Alert>(`/alerts/${id}`),
   updateStatus: (id: number, status: string) =>
     api.patch(`/alerts/${id}/status?new_status=${status}`),
   receipt: (id: number) => api.get<EvidenceReceipt>(`/alerts/${id}/receipt`),
+};
+
+export interface DetectionSearchParams {
+  alert_type?: string;
+  camera_id?: number;
+  date_from?: string;
+  date_to?: string;
+  min_confidence?: number;
+  severity?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export const detectionSearch = {
+  list: (params: DetectionSearchParams) =>
+    api.get<Alert[]>('/search', { params }),
 };
 
 export const analytics = {

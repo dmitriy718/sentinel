@@ -2,9 +2,29 @@ import { useCallback, useEffect, useState } from 'react';
 import { Search as SearchIcon, SlidersHorizontal, X, Play, Image as ImageIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
-import { alerts as alertsApi, cameras as camerasApi, type Alert, type Camera as CameraType } from '@/lib/api';
+import {
+  detectionSearch,
+  cameras as camerasApi,
+  type Alert,
+  type Camera as CameraType,
+  type DetectionSearchParams,
+} from '@/lib/api';
 
 const objectTypes = ['All Types', 'person', 'vehicle', 'car', 'truck', 'bicycle', 'animal', 'package'];
+
+function localDayBoundary(value: string, endOfDay: boolean): string {
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(
+    year,
+    month - 1,
+    day,
+    endOfDay ? 23 : 0,
+    endOfDay ? 59 : 0,
+    endOfDay ? 59 : 0,
+    endOfDay ? 999 : 0,
+  );
+  return date.toISOString();
+}
 
 export default function Search() {
   const [alertList, setAlertList] = useState<Alert[]>([]);
@@ -26,21 +46,21 @@ export default function Search() {
 
   const handleSearch = useCallback(async () => {
     setLoading(true);
-    const params: Record<string, unknown> = { limit: 100 };
+    const params: DetectionSearchParams = {
+      limit: 100,
+      min_confidence: minConfidence / 100,
+    };
     if (objectType !== 'All Types') params.alert_type = objectType;
     if (cameraId) params.camera_id = cameraId;
+    if (dateFrom) params.date_from = localDayBoundary(dateFrom, false);
+    if (dateTo) params.date_to = localDayBoundary(dateTo, true);
     try {
-      const { data } = await alertsApi.list(
-        params as { camera_id?: number; severity?: string; limit?: number },
-      );
-      const filtered = minConfidence > 0
-        ? data.filter(a => a.confidence * 100 >= minConfidence)
-        : data;
-      setAlertList(filtered);
+      const { data } = await detectionSearch.list(params);
+      setAlertList(data);
     } finally {
       setLoading(false);
     }
-  }, [cameraId, minConfidence, objectType]);
+  }, [cameraId, dateFrom, dateTo, minConfidence, objectType]);
 
   useEffect(() => {
     const task = setTimeout(() => void handleSearch(), 0);
@@ -78,10 +98,11 @@ export default function Search() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* Object Type */}
             <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
+              <label htmlFor="search-object-type" className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
                 Object Type
               </label>
               <select
+                id="search-object-type"
                 value={objectType}
                 onChange={(e) => setObjectType(e.target.value)}
                 className="input-field"
@@ -94,10 +115,11 @@ export default function Search() {
 
             {/* Camera */}
             <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
+              <label htmlFor="search-camera" className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
                 Camera
               </label>
               <select
+                id="search-camera"
                 value={cameraId ?? ''}
                 onChange={(e) => setCameraId(e.target.value ? Number(e.target.value) : undefined)}
                 className="input-field"
@@ -111,10 +133,11 @@ export default function Search() {
 
             {/* Date From */}
             <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
+              <label htmlFor="search-date-from" className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
                 From
               </label>
               <input
+                id="search-date-from"
                 type="date"
                 value={dateFrom}
                 onChange={(e) => setDateFrom(e.target.value)}
@@ -124,10 +147,11 @@ export default function Search() {
 
             {/* Date To */}
             <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
+              <label htmlFor="search-date-to" className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
                 To
               </label>
               <input
+                id="search-date-to"
                 type="date"
                 value={dateTo}
                 onChange={(e) => setDateTo(e.target.value)}
@@ -138,10 +162,11 @@ export default function Search() {
 
           {/* Confidence slider */}
           <div className="flex items-center gap-4">
-            <label className="text-xs font-medium text-slate-400 uppercase tracking-wider whitespace-nowrap">
+            <label htmlFor="search-confidence" className="text-xs font-medium text-slate-400 uppercase tracking-wider whitespace-nowrap">
               Min Confidence: {minConfidence}%
             </label>
             <input
+              id="search-confidence"
               type="range"
               min={0}
               max={100}

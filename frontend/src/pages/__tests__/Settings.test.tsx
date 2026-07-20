@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { http, HttpResponse } from 'msw'
@@ -120,5 +120,33 @@ describe('Settings hardware-aware model recommendation', () => {
     expect(screen.getByText(/YOLO11 Extra Large/)).toBeInTheDocument()
     expect(screen.getByText(/23\.9 GB VRAM/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /install & apply/i })).toBeEnabled()
+  })
+
+  it('saves appliance and tenant changes in separate protected requests', async () => {
+    const requestBodies: Array<Record<string, unknown>> = []
+    server.use(
+      http.put('/api/settings/system', async ({ request }) => {
+        requestBodies.push(await request.json() as Record<string, unknown>)
+        return HttpResponse.json({
+          status: 'applied',
+          changes: requestBodies.at(-1),
+          restart_required: requestBodies.length === 1,
+        })
+      }),
+    )
+    const user = userEvent.setup()
+    renderSettings()
+
+    await user.click(screen.getByRole('button', { name: 'System' }))
+    const confidence = await screen.findByLabelText('Confidence Threshold')
+    const retention = screen.getByLabelText('Clip Retention (Days)')
+    fireEvent.change(confidence, { target: { value: '0.55' } })
+    await user.clear(retention)
+    await user.type(retention, '45')
+    await user.click(screen.getByRole('button', { name: 'Save & Apply' }))
+
+    await waitFor(() => expect(requestBodies).toHaveLength(2))
+    expect(requestBodies[0]).toEqual({ confidence_threshold: 0.55 })
+    expect(requestBodies[1]).toEqual({ retention_days: 45 })
   })
 })

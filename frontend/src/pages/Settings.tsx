@@ -845,16 +845,60 @@ function SystemTab() {
     if (!config) return;
     setSaving(true);
     try {
-      const update = config.can_manage_appliance
-        ? localConfig
-        : {
-            retention_days: localConfig.retention_days,
-            timezone: localConfig.timezone,
-          };
-      await settings.updateSystem(update);
+      const tenantUpdate: Partial<SystemConfig> = {};
+      if (localConfig.retention_days !== config.retention_days) {
+        tenantUpdate.retention_days = localConfig.retention_days;
+      }
+      if (localConfig.timezone !== config.timezone) {
+        tenantUpdate.timezone = localConfig.timezone;
+      }
+
+      const inferenceUpdate: Partial<SystemConfig> = {};
+      if (config.can_manage_appliance) {
+        if (localConfig.confidence_threshold !== config.confidence_threshold) {
+          inferenceUpdate.confidence_threshold = localConfig.confidence_threshold;
+        }
+        if (localConfig.model_name !== config.model_name) {
+          inferenceUpdate.model_name = localConfig.model_name;
+        }
+        if (localConfig.precision !== config.precision) {
+          inferenceUpdate.precision = localConfig.precision;
+        }
+        if (localConfig.input_size !== config.input_size) {
+          inferenceUpdate.input_size = localConfig.input_size;
+        }
+        if (localConfig.resource_mode !== config.resource_mode) {
+          inferenceUpdate.resource_mode = localConfig.resource_mode;
+        }
+      }
+
+      const inferenceChanged = Object.keys(inferenceUpdate).length > 0;
+      const tenantChanged = Object.keys(tenantUpdate).length > 0;
+      if (inferenceChanged) {
+        await settings.updateSystem(inferenceUpdate);
+      }
+      if (tenantChanged) {
+        await settings.updateSystem(tenantUpdate);
+      }
       const { data } = await settings.getSystem();
       setConfig(data);
-      addToast('System settings saved & applied', 'success');
+      setLocalConfig({
+        confidence_threshold: data.confidence_threshold,
+        retention_days: data.retention_days,
+        model_name: data.model_name,
+        precision: data.precision,
+        input_size: data.input_size,
+        resource_mode: data.resource_mode,
+        timezone: data.timezone,
+      });
+      addToast(
+        inferenceChanged
+          ? 'System settings saved; restart inference to apply AI changes'
+          : tenantChanged
+            ? 'System settings saved'
+            : 'System settings are already up to date',
+        'success',
+      );
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
       addToast(e.response?.data?.detail || e.message || 'Failed to save system settings', 'error');
@@ -1101,9 +1145,10 @@ function SystemTab() {
           )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="section-label mb-1.5 block">Confidence Threshold</label>
+              <label htmlFor="system-confidence" className="section-label mb-1.5 block">Confidence Threshold</label>
               <div className="flex items-center gap-3">
                 <input
+                  id="system-confidence"
                   type="range"
                   min={0.1}
                   max={0.95}
@@ -1120,8 +1165,9 @@ function SystemTab() {
               <p className="text-xs text-slate-500 mt-1">Higher = fewer false alarms, may miss some events</p>
             </div>
             <div>
-              <label className="section-label mb-1.5 block">Model</label>
+              <label htmlFor="system-model" className="section-label mb-1.5 block">Model</label>
               <select
+                id="system-model"
                 value={localConfig.model_name ?? 'yolov8s'}
                 onChange={(e) => setLocalConfig({ ...localConfig, model_name: e.target.value })}
                 disabled={!config.can_manage_appliance}
@@ -1138,8 +1184,9 @@ function SystemTab() {
               </select>
             </div>
             <div>
-              <label className="section-label mb-1.5 block">Precision</label>
+              <label htmlFor="system-precision" className="section-label mb-1.5 block">Precision</label>
               <select
+                id="system-precision"
                 value={localConfig.precision ?? 'fp16'}
                 onChange={(e) => setLocalConfig({ ...localConfig, precision: e.target.value })}
                 disabled={!config.can_manage_appliance}
@@ -1151,8 +1198,9 @@ function SystemTab() {
               </select>
             </div>
             <div>
-              <label className="section-label mb-1.5 block">Input Resolution</label>
+              <label htmlFor="system-input-size" className="section-label mb-1.5 block">Input Resolution</label>
               <select
+                id="system-input-size"
                 value={localConfig.input_size ?? 640}
                 onChange={(e) => setLocalConfig({ ...localConfig, input_size: Number(e.target.value) })}
                 disabled={!config.can_manage_appliance}
@@ -1164,8 +1212,9 @@ function SystemTab() {
               </select>
             </div>
             <div>
-              <label className="section-label mb-1.5 block">Edge Resource Mode</label>
+              <label htmlFor="system-resource-mode" className="section-label mb-1.5 block">Edge Resource Mode</label>
               <select
+                id="system-resource-mode"
                 value={localConfig.resource_mode ?? 'balanced'}
                 onChange={(e) => setLocalConfig({
                   ...localConfig,
@@ -1194,8 +1243,9 @@ function SystemTab() {
         <CardContent>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="section-label mb-1.5 block">Clip Retention (Days)</label>
+              <label htmlFor="system-retention" className="section-label mb-1.5 block">Clip Retention (Days)</label>
               <input
+                id="system-retention"
                 type="number"
                 min={1}
                 max={365}
@@ -1214,8 +1264,9 @@ function SystemTab() {
               <p className="text-xs text-slate-500 mt-1">Contact Horizon Services to change</p>
             </div>
             <div>
-              <label className="section-label mb-1.5 block">Schedule Timezone</label>
+              <label htmlFor="system-timezone" className="section-label mb-1.5 block">Schedule Timezone</label>
               <input
+                id="system-timezone"
                 type="text"
                 value={localConfig.timezone ?? 'UTC'}
                 onChange={(e) => setLocalConfig({ ...localConfig, timezone: e.target.value })}
