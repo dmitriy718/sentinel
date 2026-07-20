@@ -2,28 +2,21 @@ import axios from 'axios';
 
 const api = axios.create({
   baseURL: '/api',
-});
-
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('token');
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
-  return config;
+  withCredentials: true,
 });
 
 let isRefreshing = false;
 let pendingRequests: Array<{
-  resolve: (token: string) => void;
+  resolve: () => void;
   reject: (error: unknown) => void;
 }> = [];
 
-function processQueue(error: unknown, token: string | null) {
+function processQueue(error: unknown) {
   pendingRequests.forEach(({ resolve, reject }) => {
     if (error) {
       reject(error);
     } else {
-      resolve(token!);
+      resolve();
     }
   });
   pendingRequests = [];
@@ -40,15 +33,12 @@ api.interceptors.response.use(
         originalRequest &&
         !originalRequest._retry &&
         !originalRequest.url?.includes('/auth/refresh');
-      const refreshToken = localStorage.getItem('refresh_token');
-
-      if (canRefresh && refreshToken) {
+      if (canRefresh) {
         if (isRefreshing) {
           // Queue this request until the refresh completes
           return new Promise((resolve, reject) => {
             pendingRequests.push({
-              resolve: (token: string) => {
-                originalRequest.headers.Authorization = `Bearer ${token}`;
+              resolve: () => {
                 resolve(api(originalRequest));
               },
               reject,
@@ -60,18 +50,15 @@ api.interceptors.response.use(
         isRefreshing = true;
 
         try {
-          const { data } = await axios.post('/api/auth/refresh', {
-            refresh_token: refreshToken,
-          });
-          localStorage.setItem('token', data.access_token);
-          localStorage.setItem('refresh_token', data.refresh_token);
-          originalRequest.headers.Authorization = `Bearer ${data.access_token}`;
-          processQueue(null, data.access_token);
+          await axios.post(
+            '/api/auth/refresh',
+            {},
+            { withCredentials: true },
+          );
+          processQueue(null);
           return api(originalRequest);
         } catch (refreshError) {
-          processQueue(refreshError, null);
-          localStorage.removeItem('token');
-          localStorage.removeItem('refresh_token');
+          processQueue(refreshError);
           window.location.href = '/login';
           return Promise.reject(refreshError);
         } finally {
@@ -79,8 +66,6 @@ api.interceptors.response.use(
         }
       }
 
-      localStorage.removeItem('token');
-      localStorage.removeItem('refresh_token');
       window.location.href = '/login';
     }
     return Promise.reject(error);
@@ -94,7 +79,7 @@ export interface LoginResponse {
 
 export interface Alert {
   id: number;
-  camera_id: number;
+  camera_id: number | null;
   zone_id: number | null;
   alert_type: string;
   severity: string;
@@ -129,6 +114,18 @@ export interface SystemHealth {
   safe_mode: boolean;
 }
 
+export interface EvidenceReceipt {
+  alert_id: number;
+  clip_id: number;
+  algorithm: string;
+  recorded_sha256: string;
+  observed_sha256: string;
+  verified: boolean;
+  size_bytes: number;
+  finalized_at: string | null;
+  checked_at: string;
+}
+
 export interface SystemInfo {
   version: string;
   hardware_profile: string;
@@ -155,6 +152,7 @@ export interface NotificationPrefs {
 
 export interface ChannelConfig {
   enabled?: boolean;
+  hourly_budget?: number;
   // Email
   to_email?: string;
   smtp_host?: string;
@@ -179,9 +177,12 @@ export interface SystemConfig {
   model_name: string;
   precision: string;
   input_size: number;
+  resource_mode: 'efficiency' | 'balanced' | 'detail';
   subscription_tier: string;
   storage_quota_gb: number;
   tenant_name: string;
+  can_manage_appliance: boolean;
+  timezone: string;
 }
 
 export interface AccountInfo {
@@ -197,8 +198,8 @@ export interface AccountInfo {
 export const auth = {
   login: (email: string, password: string) =>
     api.post<LoginResponse>('/auth/login', { email, password }),
-  refresh: (refreshToken: string) =>
-    api.post<LoginResponse>('/auth/refresh', { refresh_token: refreshToken }),
+  refresh: () => api.post<LoginResponse>('/auth/refresh', {}),
+  logout: () => api.post('/auth/logout', {}),
   me: () => api.get('/auth/me'),
 };
 
@@ -209,6 +210,17 @@ export interface DetectedDevice {
   resolution: string;
   fps: number;
   in_use: boolean;
+}
+
+export interface CameraCommissioning {
+  camera_id: number;
+  status: 'ready' | 'waiting' | 'attention';
+  checks: Array<{
+    key: string;
+    passed: boolean;
+    detail: string;
+    action: string | null;
+  }>;
 }
 
 export const cameras = {
@@ -223,6 +235,8 @@ export const cameras = {
     api.post<Camera>('/cameras', data),
   delete: (cameraId: number) => api.delete(`/cameras/${cameraId}`),
   detect: () => api.get<DetectedDevice[]>('/cameras/detect'),
+  commissioning: (cameraId: number) =>
+    api.get<CameraCommissioning>(`/cameras/${cameraId}/commissioning`),
 };
 
 export const alerts = {
@@ -231,12 +245,23 @@ export const alerts = {
   get: (id: number) => api.get<Alert>(`/alerts/${id}`),
   updateStatus: (id: number, status: string) =>
     api.patch(`/alerts/${id}/status?new_status=${status}`),
+  receipt: (id: number) => api.get<EvidenceReceipt>(`/alerts/${id}/receipt`),
 };
 
 export const analytics = {
   peopleCount: () => api.get('/analytics/people-count'),
   alertSummary: (days?: number) =>
     api.get('/analytics/alert-summary', { params: { days } }),
+  dashboardSummary: () => api.get<{
+    alerts_today: number;
+    unreviewed_alerts: number;
+    critical_alerts_today: number;
+  }>('/analytics/dashboard-summary'),
+  activityHeatmap: () => api.get<{
+    days: string[];
+    hours: number[];
+    counts: number[][];
+  }>('/analytics/activity-heatmap'),
 };
 
 export const parking = {
@@ -247,18 +272,60 @@ export const parking = {
 export const systemApi = {
   health: () => api.get<SystemHealth>('/system/health'),
   info: () => api.get<SystemInfo>('/system/info'),
+  capabilities: () => api.get<CapabilityManifest>('/system/capabilities'),
+  readiness: () => api.get<{
+    ready: boolean;
+    architecture: string;
+    resource_mode: string;
+    checks: Array<{ key: string; ready: boolean; detail: string; action: string | null }>;
+  }>('/system/readiness'),
+  continuity: () => api.get<{
+    alert_stream: { pending: number | null; dead_letter: number | null; reachable: boolean };
+    notifications_pending: number;
+    webhooks_pending: number;
+    webhooks_failed: number;
+    data_loss_detected: boolean;
+  }>('/system/continuity'),
+  commissioningReportUrl: '/api/system/commissioning-report',
+  supportBundleUrl: '/api/system/support-bundle',
 };
 
+export interface ProductCapability {
+  key: string;
+  available: boolean;
+  ready: boolean;
+  label: string;
+  reason: string | null;
+}
+
+export interface CapabilityManifest {
+  architecture: string;
+  model: string;
+  precision: string;
+  model_ready: boolean;
+  capabilities: ProductCapability[];
+  profile_templates: string[];
+}
+
 export const stream = {
-  getTicket: () => api.post<{ ticket: string; expires_in: number }>('/stream/ticket'),
+  getTicket: (cameraId: number, purpose: 'stream' | 'preview' = 'stream') =>
+    api.post<{ ticket: string; expires_in: number }>(
+      '/stream/ticket',
+      { camera_id: cameraId, purpose },
+    ),
 };
 
 export interface PasswordValidation {
   valid: boolean;
   min_length: boolean;
+  within_max_bytes: boolean;
   has_uppercase: boolean;
+  has_lowercase: boolean;
   has_number: boolean;
   has_symbol: boolean;
+  has_no_whitespace: boolean;
+  min_characters: number;
+  max_utf8_bytes: number;
 }
 
 export interface NotificationTypePrefs {
@@ -305,6 +372,19 @@ export interface CameraProfile {
   updated_at: string;
 }
 
+export interface ProfileTemplate {
+  key: string;
+  name: string;
+  description: string;
+  icon: string;
+  color: string;
+  drawing_tool: 'line' | 'rectangle_polygon';
+  zone_types: string[];
+  min_zones: number;
+  max_zones: number;
+  instructions: string;
+}
+
 export interface Zone {
   id: number;
   profile_id: number;
@@ -317,9 +397,22 @@ export interface Zone {
 }
 
 export const profiles = {
+  templates: () => api.get<ProfileTemplate[]>('/profile-templates'),
   list: (cameraId: number) => api.get<CameraProfile[]>(`/cameras/${cameraId}/profiles`),
   create: (cameraId: number, data: { template: string; name?: string }) =>
     api.post<CameraProfile>(`/cameras/${cameraId}/profiles`, data),
+  apply: (
+    cameraId: number,
+    data: {
+      template: string;
+      name?: string;
+      zones: Array<{
+        name: string;
+        zone_type: string;
+        polygon: [number, number][];
+      }>;
+    },
+  ) => api.post<CameraProfile>(`/cameras/${cameraId}/profiles/apply`, data),
   update: (profileId: number, data: { name?: string; config?: Record<string, unknown> }) =>
     api.patch<CameraProfile>(`/profiles/${profileId}`, data),
   activate: (profileId: number) => api.post<CameraProfile>(`/profiles/${profileId}/activate`, {}),
@@ -333,6 +426,17 @@ export const zones = {
     api.post<Zone>('/zones', data),
   update: (zoneId: number, data: Partial<Zone>) => api.patch<Zone>(`/zones/${zoneId}`, data),
   delete: (zoneId: number) => api.delete(`/zones/${zoneId}`),
+  replaceProfile: (
+    profileId: number,
+    data: Array<{
+      id?: number;
+      name: string;
+      zone_type: string;
+      polygon: [number, number][];
+      config?: Record<string, unknown> | null;
+      is_enabled?: boolean;
+    }>,
+  ) => api.put<Zone[]>(`/profiles/${profileId}/zones`, data),
 };
 
 // --- Schedules ---
@@ -447,7 +551,7 @@ export const incidents = {
 
 export interface TimelapseInfo {
   filename: string;
-  path: string;
+  url: string;
   camera_id: number | null;
   size_bytes: number;
   created_at: string;
@@ -558,6 +662,13 @@ export interface FaceStats {
 export const faces = {
   listKnown: (params?: { label?: string; active_only?: boolean }) =>
     api.get<KnownFace[]>('/faces/known', { params }),
+  createKnown: (data: {
+    name: string;
+    label: string;
+    image_b64: string;
+    alert_on_sight: boolean;
+    notes?: string;
+  }) => api.post<KnownFace>('/faces/known', data),
   getKnown: (id: number) => api.get<KnownFace>(`/faces/known/${id}`),
   updateKnown: (id: number, data: Partial<KnownFace>) =>
     api.patch<KnownFace>(`/faces/known/${id}`, data),
@@ -565,7 +676,12 @@ export const faces = {
   log: (params?: { camera_id?: number; recognized_only?: boolean; name?: string; hours?: number }) =>
     api.get<FaceLog[]>('/faces/log', { params }),
   stats: () => api.get<FaceStats>('/faces/stats'),
-  status: () => api.get<{ available: boolean; model: string }>('/faces/status'),
+  status: () => api.get<{
+    available: boolean;
+    enabled: boolean;
+    model: string;
+    reason: string | null;
+  }>('/faces/status'),
 };
 
 // --- Hotkeys ---

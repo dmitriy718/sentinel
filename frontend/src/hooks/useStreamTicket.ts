@@ -6,14 +6,21 @@ import { stream } from '@/lib/api';
  * Fetches a ticket on mount and refreshes it before expiry.
  * Returns the ticket string for use in img src URLs.
  */
-export function useStreamTicket() {
+export function useStreamTicket(
+  cameraId: number | null | undefined,
+  purpose: 'stream' | 'preview' = 'stream',
+) {
   const [ticket, setTicket] = useState<string | null>(null);
+  const validCameraId = Boolean(
+    cameraId && Number.isInteger(cameraId) && cameraId > 0,
+  );
 
   useEffect(() => {
     let active = true;
+    if (!validCameraId || !cameraId) return;
     const fetchTicket = async () => {
       try {
-        const { data } = await stream.getTicket();
+        const { data } = await stream.getTicket(cameraId, purpose);
         if (active) setTicket(data.ticket);
       } catch {
         if (active) setTicket(null);
@@ -21,15 +28,15 @@ export function useStreamTicket() {
     };
 
     void fetchTicket();
-    // Refresh ticket every 50 seconds (tickets expire at 60s)
-    const interval = setInterval(() => void fetchTicket(), 50_000);
+    // Refresh before expiry. Each URL receives its own camera-bound ticket.
+    const interval = setInterval(() => void fetchTicket(), 45_000);
     return () => {
       active = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [cameraId, purpose, validCameraId]);
 
-  return ticket;
+  return validCameraId ? ticket : null;
 }
 
 /**

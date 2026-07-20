@@ -42,9 +42,6 @@ export function useHotkeyListener() {
   }, []);
 
   useEffect(() => {
-    const token = localStorage.getItem('token');
-    if (!token) return;
-
     loadBindings();
     // Refresh bindings every 60 seconds
     const interval = setInterval(loadBindings, 60000);

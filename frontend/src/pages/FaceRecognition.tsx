@@ -22,23 +22,34 @@ export default function FaceRecognition() {
   const [showForm, setShowForm] = useState(false);
   const [nameFilter, setNameFilter] = useState('');
   const [showRecognizedOnly, setShowRecognizedOnly] = useState(false);
+  const [modelStatus, setModelStatus] = useState<{
+    available: boolean;
+    enabled: boolean;
+    model: string;
+    reason: string | null;
+  } | null>(null);
 
   // Form
   const [newName, setNewName] = useState('');
   const [newLabel, setNewLabel] = useState('employee');
   const [newAlert, setNewAlert] = useState(false);
   const [newNotes, setNewNotes] = useState('');
+  const [newPhoto, setNewPhoto] = useState<File | null>(null);
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
-      const [facesRes, logsRes, statsRes] = await Promise.all([
+      const [facesRes, logsRes, statsRes, statusRes] = await Promise.all([
         faces.listKnown(),
         faces.log(),
         faces.stats(),
+        faces.status(),
       ]);
       setKnownFaces(facesRes.data);
       setLogs(logsRes.data);
       setStats(statsRes.data);
+      setModelStatus(statusRes.data);
     } finally {
       setLoading(false);
     }
@@ -72,6 +83,50 @@ export default function FaceRecognition() {
   async function handleToggleActive(face: KnownFace) {
     await faces.updateKnown(face.id, { is_active: !face.is_active });
     loadData();
+  }
+
+  async function handleEnrollment(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setFormError('');
+    if (!newPhoto || !newName.trim()) {
+      setFormError('Choose one clear face photo and enter a name.');
+      return;
+    }
+    if (newPhoto.size > 5 * 1024 * 1024) {
+      setFormError('The enrollment photo must be 5 MB or smaller.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const imageData = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Could not read the selected photo.'));
+        reader.readAsDataURL(newPhoto);
+      });
+      await faces.createKnown({
+        name: newName.trim(),
+        label: newLabel,
+        image_b64: imageData,
+        alert_on_sight: newAlert,
+        notes: newNotes.trim() || undefined,
+      });
+      setNewName('');
+      setNewLabel('employee');
+      setNewAlert(false);
+      setNewNotes('');
+      setNewPhoto(null);
+      setShowForm(false);
+      await loadData();
+    } catch (error) {
+      const detail = (
+        error as { response?: { data?: { detail?: string } } }
+      ).response?.data?.detail;
+      setFormError(detail || 'Face enrollment failed. Try a clear, front-facing photo.');
+    } finally {
+      setSaving(false);
+    }
   }
 
   if (loading) {
@@ -111,7 +166,7 @@ export default function FaceRecognition() {
         </div>
       )}
 
-      {/* Create Face - placeholder since real enrollment requires camera capture */}
+      {/* Face samples are converted to embeddings on the edge device. */}
       {showForm && (
         <Card variant="glass">
           <CardHeader>
@@ -119,64 +174,93 @@ export default function FaceRecognition() {
           </CardHeader>
           <CardContent>
             <p className="text-xs text-slate-500 mb-3">
-              Face enrollment requires capturing a photo from a camera feed. The enrollment flow will
-              detect the face, generate an embedding, and register it in the database.
+              Select or take one clear, front-facing photo. Sentinel validates the image and
+              creates the biometric template locally on this device.
             </p>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Name</label>
-                <input
-                  type="text"
-                  value={newName}
-                  onChange={e => setNewName(e.target.value)}
-                  placeholder="Full name..."
-                  className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
-                />
+            {modelStatus && !modelStatus.available && (
+              <div className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300">
+                Enrollment unavailable: {modelStatus.reason}
               </div>
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Label</label>
-                <select
-                  value={newLabel}
-                  onChange={e => setNewLabel(e.target.value)}
-                  className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
-                >
-                  <option value="employee">Employee</option>
-                  <option value="vip">VIP</option>
-                  <option value="banned">Banned</option>
-                  <option value="visitor">Visitor</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Notes</label>
-                <input
-                  type="text"
-                  value={newNotes}
-                  onChange={e => setNewNotes(e.target.value)}
-                  placeholder="Optional notes..."
-                  className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
-                />
-              </div>
-              <div className="flex items-end">
-                <label className="flex items-center gap-2 text-sm text-slate-300">
+            )}
+            <form onSubmit={handleEnrollment}>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">Name</label>
                   <input
-                    type="checkbox"
-                    checked={newAlert}
-                    onChange={e => setNewAlert(e.target.checked)}
-                    className="rounded border-slate-600"
+                    type="text"
+                    value={newName}
+                    onChange={e => setNewName(e.target.value)}
+                    maxLength={100}
+                    required
+                    placeholder="Full name..."
+                    className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200"
                   />
-                  Alert on sight
-                </label>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">Label</label>
+                  <select
+                    value={newLabel}
+                    onChange={e => setNewLabel(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200"
+                  >
+                    <option value="employee">Employee</option>
+                    <option value="vip">VIP</option>
+                    <option value="banned">Banned</option>
+                    <option value="visitor">Visitor</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">Face photo</label>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    capture="user"
+                    required
+                    onChange={event => setNewPhoto(event.target.files?.[0] || null)}
+                    className="block w-full text-xs text-slate-400 file:mr-3 file:rounded-md file:border-0 file:bg-slate-700 file:px-3 file:py-2 file:text-slate-200 hover:file:bg-slate-600"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">Notes</label>
+                  <input
+                    type="text"
+                    value={newNotes}
+                    onChange={e => setNewNotes(e.target.value)}
+                    maxLength={1000}
+                    placeholder="Optional notes..."
+                    className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200"
+                  />
+                </div>
+                <div className="flex items-end">
+                  <label className="flex items-center gap-2 text-sm text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={newAlert}
+                      onChange={e => setNewAlert(e.target.checked)}
+                      className="rounded border-slate-600"
+                    />
+                    Alert on sight
+                  </label>
+                </div>
               </div>
-            </div>
-            <p className="text-xs text-yellow-400/70 mt-3">
-              To complete enrollment, use the Face Recognition profile on a camera to capture the face embedding.
-            </p>
-            <button
-              onClick={() => setShowForm(false)}
-              className="mt-3 px-4 py-2 bg-slate-700 text-slate-300 rounded-lg text-sm hover:bg-slate-600"
-            >
-              Close
-            </button>
+              {formError && <p className="mt-3 text-xs text-red-400">{formError}</p>}
+              <div className="mt-4 flex gap-2">
+                <button
+                  type="submit"
+                  disabled={saving || modelStatus?.available !== true}
+                  className="rounded-lg bg-horizon-500 px-4 py-2 text-sm text-white hover:bg-horizon-600 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {saving ? 'Registering…' : 'Register Face'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowForm(false)}
+                  className="rounded-lg bg-slate-700 px-4 py-2 text-sm text-slate-300 hover:bg-slate-600"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
           </CardContent>
         </Card>
       )}

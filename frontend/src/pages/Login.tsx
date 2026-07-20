@@ -18,9 +18,7 @@ export default function Login() {
     setLoading(true);
 
     try {
-      const { data } = await auth.login(email, password);
-      localStorage.setItem('token', data.access_token);
-      localStorage.setItem('refresh_token', data.refresh_token);
+      await auth.login(email, password);
       navigate('/');
     } catch {
       setError('Invalid email or password');
@@ -67,7 +65,7 @@ export default function Login() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="input-field"
-                placeholder="admin@sentinel.local"
+                placeholder="admin@sentinel.com"
                 required
               />
             </div>

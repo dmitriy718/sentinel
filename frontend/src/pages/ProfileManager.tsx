@@ -122,6 +122,8 @@ export default function ProfileManager() {
   }, [cameraId]);
 
   useEffect(() => {
+    // Initial remote data hydration belongs to this route lifecycle.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchProfiles();
   }, [fetchProfiles]);
 

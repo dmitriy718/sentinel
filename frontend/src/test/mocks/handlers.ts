@@ -76,6 +76,22 @@ export const handlers = [
     ])
   }),
 
+  http.get('/api/analytics/dashboard-summary', () => {
+    return HttpResponse.json({
+      alerts_today: 3,
+      unreviewed_alerts: 2,
+      critical_alerts_today: 1,
+    })
+  }),
+
+  http.get('/api/analytics/activity-heatmap', () => {
+    return HttpResponse.json({
+      days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
+      hours: Array.from({ length: 24 }, (_, hour) => hour),
+      counts: Array.from({ length: 7 }, () => Array(24).fill(0)),
+    })
+  }),
+
   // Parking
   http.get('/api/parking/summary', () => {
     return HttpResponse.json({ total_spots: 50, occupied: 30, available: 20, verified: 25, unverified: 5 })
@@ -241,7 +257,12 @@ export const handlers = [
   }),
 
   http.get('/api/faces/status', () => {
-    return HttpResponse.json({ available: true, model: 'insightface/buffalo_s' })
+    return HttpResponse.json({
+      available: true,
+      enabled: true,
+      model: 'insightface/buffalo_s',
+      reason: null,
+    })
   }),
 
   http.get('/api/faces/stats', () => {

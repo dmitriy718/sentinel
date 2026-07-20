@@ -3,7 +3,7 @@ import { useState, useEffect } from 'react';
 import { cn } from '@/lib/utils';
 import { StatusDot } from '@/components/ui/Badge';
 import { SentinelLogo, HorizonFooter } from '@/components/ui/Logo';
-import { cameras as camerasApi, type Camera } from '@/lib/api';
+import { auth, cameras as camerasApi, systemApi, type Camera } from '@/lib/api';
 import {
   LayoutDashboard,
   Video,
@@ -32,7 +32,7 @@ const navSections = [
     items: [
       { path: '/', label: 'Dashboard', icon: LayoutDashboard },
       { path: '/live', label: 'Live View', icon: Video },
-      { path: '/digest', label: 'Daily Digest', icon: FileText },
+      { path: '/digest', label: 'Digest', icon: FileText, capability: 'digest' },
     ],
   },
   {
@@ -41,18 +41,18 @@ const navSections = [
       { path: '/alerts', label: 'Alerts', icon: Bell },
       { path: '/incidents', label: 'Incidents', icon: FileStack },
       { path: '/search', label: 'Smart Search', icon: Search },
-      { path: '/ai-search', label: 'AI Video Search', icon: Sparkles },
-      { path: '/analytics', label: 'Analytics', icon: BarChart3 },
-      { path: '/heatmap', label: 'Heat Map', icon: Flame },
+      { path: '/ai-search', label: 'AI Video Search', icon: Sparkles, capability: 'nl_search' },
+      { path: '/analytics', label: 'Analytics', icon: BarChart3, capability: 'analytics' },
+      { path: '/heatmap', label: 'Heat Map', icon: Flame, capability: 'heatmap' },
     ],
   },
   {
     label: 'Operations',
     items: [
-      { path: '/parking', label: 'Parking', icon: ParkingCircle },
-      { path: '/alpr', label: 'License Plates', icon: Car },
-      { path: '/faces', label: 'Face Recognition', icon: UserCheck },
-      { path: '/schedules', label: 'Schedules', icon: Clock },
+      { path: '/parking', label: 'Parking', icon: ParkingCircle, capability: 'parking' },
+      { path: '/alpr', label: 'License Plates', icon: Car, capability: 'alpr' },
+      { path: '/faces', label: 'Face Recognition', icon: UserCheck, capability: 'face_recognition' },
+      { path: '/schedules', label: 'Schedules', icon: Clock, capability: 'schedules' },
       { path: '/hotkeys', label: 'Hotkey Profiles', icon: Keyboard },
       { path: '/roi', label: 'ROI Calculator', icon: Calculator },
     ],
@@ -73,18 +73,29 @@ interface SidebarProps {
 export default function Sidebar({ collapsed, onToggle }: SidebarProps) {
   const location = useLocation();
   const [cameraList, setCameraList] = useState<Camera[]>([]);
+  const [availableCapabilities, setAvailableCapabilities] = useState<Set<string>>(
+    new Set(['digest', 'analytics', 'schedules']),
+  );
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => setCameraList(data)).catch(() => {});
+    systemApi.capabilities().then(({ data }) => {
+      setAvailableCapabilities(
+        new Set(data.capabilities.filter((item) => item.ready).map((item) => item.key)),
+      );
+    }).catch(() => {});
     const interval = setInterval(() => {
       camerasApi.list().then(({ data }) => setCameraList(data)).catch(() => {});
     }, 15000);
     return () => clearInterval(interval);
   }, []);
 
-  const handleLogout = () => {
-    localStorage.removeItem('token');
-    window.location.href = '/login';
+  const handleLogout = async () => {
+    try {
+      await auth.logout();
+    } finally {
+      window.location.href = '/login';
+    }
   };
 
   const onlineCams = cameraList.filter(c => c.is_online).length;
@@ -113,7 +124,12 @@ export default function Sidebar({ collapsed, onToggle }: SidebarProps) {
               <p className="section-label px-3 mb-2">{section.label}</p>
             )}
             <div className="space-y-0.5">
-              {section.items.map((item) => {
+              {section.items.filter(
+                (item) =>
+                  !('capability' in item) ||
+                  (typeof item.capability === 'string' &&
+                    availableCapabilities.has(item.capability)),
+              ).map((item) => {
                 const isActive = location.pathname === item.path;
                 return (
                   <Link

@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bell, AlertTriangle, Eye, X } from 'lucide-react';
+import { Bell, AlertTriangle, Eye, X, ShieldCheck, Loader2 } from 'lucide-react';
 import { cn, formatTimeAgo } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { AlertItemSkeleton } from '@/components/ui/Skeleton';
-import { alerts as alertsApi, cameras as camerasApi, type Alert, type Camera } from '@/lib/api';
+import {
+  alerts as alertsApi,
+  cameras as camerasApi,
+  type Alert,
+  type Camera,
+  type EvidenceReceipt,
+} from '@/lib/api';
 
 const severityVariants: Record<string, 'critical' | 'high' | 'medium' | 'low' | 'info'> = {
   critical: 'critical',
@@ -28,6 +34,8 @@ export default function Alerts() {
   const [filter, setFilter] = useState<string>('');
   const [cameraFilter, setCameraFilter] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(true);
+  const [receipt, setReceipt] = useState<EvidenceReceipt | null>(null);
+  const [receiptLoading, setReceiptLoading] = useState(false);
 
   const fetchAlerts = useCallback(async () => {
     setLoading(true);
@@ -59,7 +67,22 @@ export default function Alerts() {
     }
   };
 
-  const getCameraName = (id: number) => cameraList.find(c => c.id === id)?.name || `Camera ${id}`;
+  const getCameraName = (id: number | null) => (
+    id === null
+      ? 'Removed camera'
+      : cameraList.find(c => c.id === id)?.name || `Camera ${id}`
+  );
+
+  const verifyEvidence = async () => {
+    if (!selectedAlert) return;
+    setReceiptLoading(true);
+    try {
+      const { data } = await alertsApi.receipt(selectedAlert.id);
+      setReceipt(data);
+    } finally {
+      setReceiptLoading(false);
+    }
+  };
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -123,6 +146,7 @@ export default function Alerts() {
               <button
                 key={alert.id}
                 onClick={() => {
+                  setReceipt(null);
                   alertsApi.get(alert.id).then(({ data }) => setSelectedAlert(data));
                 }}
                 className={cn(
@@ -239,6 +263,30 @@ export default function Alerts() {
                     <X className="w-3.5 h-3.5" /> False Positive
                   </button>
                 </div>
+                {selectedAlert.clip_path && (
+                  <div className="rounded-lg border border-slate-700/60 bg-slate-900/30 p-3">
+                    <button
+                      onClick={() => void verifyEvidence()}
+                      disabled={receiptLoading}
+                      className="text-xs text-horizon-400 flex items-center gap-1.5"
+                    >
+                      {receiptLoading
+                        ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        : <ShieldCheck className="w-3.5 h-3.5" />}
+                      Verify evidence integrity
+                    </button>
+                    {receipt && (
+                      <div className="mt-2">
+                        <p className={cn('text-xs font-medium', receipt.verified ? 'text-emerald-400' : 'text-red-400')}>
+                          {receipt.verified ? 'Verified — evidence is unchanged' : 'Integrity mismatch detected'}
+                        </p>
+                        <p className="text-[10px] text-slate-600 font-mono mt-1 break-all">
+                          SHA-256 {receipt.recorded_sha256}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           ) : (

@@ -1,9 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   Camera, Plus, Bell, Info, Mail, MessageSquare, Send, Phone,
   Cpu, HardDrive, Sliders, Shield, CheckCircle,
   Loader2, ChevronDown, ChevronUp, ExternalLink, Lock,
-  Key, BellRing, X, Check, Settings2, Trash2, Search, Usb
+  Key, BellRing, X, Check, Settings2, Trash2, Search, Usb, Download
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
@@ -14,6 +14,7 @@ import {
   cameras as camerasApi, settings, systemApi, type Camera as CameraType,
   type NotificationPrefs, type SystemConfig, type AccountInfo,
   type NotificationTypePrefs, type DetectedDevice, type SystemInfo,
+  type CameraCommissioning,
 } from '@/lib/api';
 
 type SettingsTab = 'cameras' | 'notifications' | 'preferences' | 'system' | 'password' | 'account';
@@ -163,7 +164,11 @@ function CamerasTab() {
     }
   };
 
-  useEffect(() => { fetchCameras(); }, []);
+  useEffect(() => {
+    // Initial remote data hydration belongs to this route lifecycle.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    fetchCameras();
+  }, []);
 
   const handleDeleteCamera = async (camId: number, camName: string) => {
     if (!confirm(`Delete camera "${camName}"? This will also delete all its profiles, zones, and associated data. This cannot be undone.`)) return;
@@ -486,35 +491,91 @@ function CamerasTab() {
 
       {/* Setup prompt modal */}
       {setupPromptCameraId !== null && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center" onClick={() => setSetupPromptCameraId(null)}>
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
-          <div
-            className="relative rounded-xl p-6 max-w-sm w-full mx-4 animate-slide-in-up text-center"
-            style={{ background: 'rgba(15, 22, 35, 0.95)', border: '1px solid rgba(42, 53, 72, 0.6)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <CheckCircle className="w-10 h-10 text-emerald-400 mx-auto mb-3" />
-            <h3 className="text-lg font-display font-bold text-white mb-2">Camera Added!</h3>
-            <p className="text-sm text-slate-400 mb-6">
-              Camera is live! Set up detection zones to start getting alerts.
-            </p>
-            <div className="flex gap-3 justify-center">
-              <button
-                onClick={() => setSetupPromptCameraId(null)}
-                className="btn-ghost text-sm px-4 py-2"
-              >
-                Later
-              </button>
-              <button
-                onClick={() => navigate(`/cameras/${setupPromptCameraId}/setup`)}
-                className="btn-primary text-sm px-4 py-2"
-              >
-                Set Up Now
-              </button>
-            </div>
-          </div>
-        </div>
+        <CommissioningModal
+          cameraId={setupPromptCameraId}
+          onClose={() => setSetupPromptCameraId(null)}
+          onSetup={() => navigate(`/cameras/${setupPromptCameraId}/setup`)}
+        />
       )}
+    </div>
+  );
+}
+
+function CommissioningModal({
+  cameraId,
+  onClose,
+  onSetup,
+}: {
+  cameraId: number;
+  onClose: () => void;
+  onSetup: () => void;
+}) {
+  const [result, setResult] = useState<CameraCommissioning | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      camerasApi.commissioning(cameraId)
+        .then(({ data }) => {
+          if (active) setResult(data);
+        })
+        .catch(() => {
+          if (active) setResult(null);
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [cameraId]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center" onClick={onClose}>
+      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+      <div
+        className="relative rounded-xl p-6 max-w-md w-full mx-4 animate-slide-in-up"
+        style={{ background: 'rgba(15, 22, 35, 0.95)', border: '1px solid rgba(42, 53, 72, 0.6)' }}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="text-center mb-4">
+          {result?.status === 'ready'
+            ? <CheckCircle className="w-10 h-10 text-emerald-400 mx-auto mb-3" />
+            : <Loader2 className="w-10 h-10 text-horizon-400 mx-auto mb-3 animate-spin" />}
+          <h3 className="text-lg font-display font-bold text-white">
+            {result?.status === 'ready' ? 'Camera Ready' : 'Commissioning Camera'}
+          </h3>
+          <p className="text-sm text-slate-400 mt-1">
+            Sentinel is checking the connection and first live frame.
+          </p>
+        </div>
+        <div className="space-y-2 mb-5">
+          {(result?.checks ?? []).map((check) => (
+            <div key={check.key} className="rounded-lg border border-slate-700/60 bg-slate-900/40 p-3">
+              <div className="flex items-start gap-2">
+                {check.passed
+                  ? <Check className="w-4 h-4 text-emerald-400 mt-0.5" />
+                  : <Loader2 className="w-4 h-4 text-amber-400 mt-0.5 animate-spin" />}
+                <div>
+                  <p className="text-xs text-slate-300">{check.detail}</p>
+                  {check.action && <p className="text-xs text-amber-400 mt-1">{check.action}</p>}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="flex gap-3 justify-center">
+          <button onClick={onClose} className="btn-ghost text-sm px-4 py-2">Later</button>
+          <button
+            onClick={onSetup}
+            disabled={result?.status !== 'ready'}
+            className="btn-primary text-sm px-4 py-2 disabled:opacity-50"
+          >
+            Set Up Zones
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -691,6 +752,24 @@ function NotificationsTab() {
                         />
                       </div>
                     ))}
+                    <div>
+                      <label className="section-label mb-1.5 block">Alert Budget / Hour</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        value={String(channelPrefs.hourly_budget || 60)}
+                        onChange={(event) => updateChannel(
+                          channel.key,
+                          'hourly_budget',
+                          Number(event.target.value),
+                        )}
+                        className="input-field"
+                      />
+                      <p className="text-xs text-slate-500 mt-1">
+                        Limits notification fatigue; critical alerts always bypass this budget.
+                      </p>
+                    </div>
                   </div>
 
                   {/* Test button */}
@@ -732,6 +811,13 @@ function SystemTab() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [localConfig, setLocalConfig] = useState<Partial<SystemConfig>>({});
+  const [readiness, setReadiness] = useState<Awaited<ReturnType<typeof systemApi.readiness>>['data'] | null>(null);
+  const [continuity, setContinuity] = useState<Awaited<ReturnType<typeof systemApi.continuity>>['data'] | null>(null);
+
+  const refreshReadiness = useCallback(() => {
+    systemApi.readiness().then(({ data }) => setReadiness(data)).catch(() => setReadiness(null));
+    systemApi.continuity().then(({ data }) => setContinuity(data)).catch(() => setContinuity(null));
+  }, []);
 
   useEffect(() => {
     settings.getSystem().then(({ data }) => {
@@ -742,15 +828,25 @@ function SystemTab() {
         model_name: data.model_name,
         precision: data.precision,
         input_size: data.input_size,
+        resource_mode: data.resource_mode,
+        timezone: data.timezone,
       });
       setLoading(false);
     }).catch(() => setLoading(false));
-  }, []);
+    refreshReadiness();
+  }, [refreshReadiness]);
 
   const handleSave = async () => {
+    if (!config) return;
     setSaving(true);
     try {
-      await settings.updateSystem(localConfig);
+      const update = config.can_manage_appliance
+        ? localConfig
+        : {
+            retention_days: localConfig.retention_days,
+            timezone: localConfig.timezone,
+          };
+      await settings.updateSystem(update);
       const { data } = await settings.getSystem();
       setConfig(data);
       addToast('System settings saved & applied', 'success');
@@ -803,6 +899,52 @@ function SystemTab() {
         </button>
       </div>
 
+      <Card variant="glass">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <CheckCircle className="w-4 h-4 text-horizon-500" /> Readiness Center
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <p className={cn('text-sm font-medium', readiness?.ready ? 'text-emerald-400' : 'text-amber-400')}>
+              {readiness?.ready ? 'Sentinel is ready for live operation' : 'Setup needs attention'}
+            </p>
+            <button onClick={refreshReadiness} className="btn-ghost text-xs py-1.5">Refresh</button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {(readiness?.checks ?? []).map((check) => (
+              <div key={check.key} className="rounded-lg border border-slate-700/60 bg-slate-900/30 p-3">
+                <div className="flex items-start gap-2">
+                  {check.ready
+                    ? <Check className="w-4 h-4 text-emerald-400 mt-0.5" />
+                    : <X className="w-4 h-4 text-amber-400 mt-0.5" />}
+                  <div>
+                    <p className="text-xs font-medium text-slate-300 capitalize">{check.key}: {check.detail}</p>
+                    {check.action && <p className="text-xs text-amber-400 mt-1">{check.action}</p>}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+          {continuity && (
+            <p className="text-xs text-slate-500">
+              Continuity ledger: {continuity.alert_stream.pending ?? 'unknown'} queued events,{' '}
+              {continuity.notifications_pending} notifications pending, {continuity.webhooks_pending} webhooks pending,
+              {' '}{continuity.alert_stream.dead_letter ?? 'unknown'} quarantined.
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <a href={systemApi.commissioningReportUrl} className="btn-ghost text-xs py-2 flex items-center gap-1.5">
+              <Download className="w-3.5 h-3.5" /> Commissioning Report
+            </a>
+            <a href={systemApi.supportBundleUrl} className="btn-ghost text-xs py-2 flex items-center gap-1.5">
+              <Download className="w-3.5 h-3.5" /> Sanitized Support Bundle
+            </a>
+          </div>
+        </CardContent>
+      </Card>
+
       {/* Pipeline Toggles */}
       <Card variant="glass">
         <CardHeader>
@@ -842,6 +984,11 @@ function SystemTab() {
           </CardTitle>
         </CardHeader>
         <CardContent>
+          {!config.can_manage_appliance && (
+            <p className="mb-4 rounded-lg border border-slate-700 bg-slate-800/50 p-3 text-xs text-slate-400">
+              Appliance-wide AI settings are read-only for tenant accounts.
+            </p>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="section-label mb-1.5 block">Confidence Threshold</label>
@@ -851,6 +998,7 @@ function SystemTab() {
                   min={0.1}
                   max={0.95}
                   step={0.05}
+                  disabled={!config.can_manage_appliance}
                   value={localConfig.confidence_threshold ?? 0.5}
                   onChange={(e) => setLocalConfig({ ...localConfig, confidence_threshold: Number(e.target.value) })}
                   className="flex-1 accent-horizon-500 h-1.5"
@@ -866,6 +1014,7 @@ function SystemTab() {
               <select
                 value={localConfig.model_name ?? 'yolov8s'}
                 onChange={(e) => setLocalConfig({ ...localConfig, model_name: e.target.value })}
+                disabled={!config.can_manage_appliance}
                 className="input-field"
               >
                 <option value="yolov8n">YOLOv8n (Fastest, least accurate)</option>
@@ -878,6 +1027,7 @@ function SystemTab() {
               <select
                 value={localConfig.precision ?? 'fp16'}
                 onChange={(e) => setLocalConfig({ ...localConfig, precision: e.target.value })}
+                disabled={!config.can_manage_appliance}
                 className="input-field"
               >
                 <option value="fp16">FP16 (Recommended for NVIDIA GPUs)</option>
@@ -890,12 +1040,30 @@ function SystemTab() {
               <select
                 value={localConfig.input_size ?? 640}
                 onChange={(e) => setLocalConfig({ ...localConfig, input_size: Number(e.target.value) })}
+                disabled={!config.can_manage_appliance}
                 className="input-field"
               >
                 <option value={320}>320px (Fast)</option>
                 <option value={480}>480px (Balanced)</option>
                 <option value={640}>640px (Default)</option>
               </select>
+            </div>
+            <div>
+              <label className="section-label mb-1.5 block">Edge Resource Mode</label>
+              <select
+                value={localConfig.resource_mode ?? 'balanced'}
+                onChange={(e) => setLocalConfig({
+                  ...localConfig,
+                  resource_mode: e.target.value as SystemConfig['resource_mode'],
+                })}
+                disabled={!config.can_manage_appliance}
+                className="input-field"
+              >
+                <option value="efficiency">Efficiency (coolest, lowest power)</option>
+                <option value="balanced">Balanced (recommended)</option>
+                <option value="detail">Detail (maximum frame sampling)</option>
+              </select>
+              <p className="text-xs text-slate-500 mt-1">Thermal safety can automatically reduce this mode.</p>
             </div>
           </div>
         </CardContent>
@@ -929,6 +1097,17 @@ function SystemTab() {
                 <span>{config.storage_quota_gb} GB</span>
               </div>
               <p className="text-xs text-slate-500 mt-1">Contact Horizon Services to change</p>
+            </div>
+            <div>
+              <label className="section-label mb-1.5 block">Schedule Timezone</label>
+              <input
+                type="text"
+                value={localConfig.timezone ?? 'UTC'}
+                onChange={(e) => setLocalConfig({ ...localConfig, timezone: e.target.value })}
+                placeholder="America/New_York"
+                className="input-field"
+              />
+              <p className="text-xs text-slate-500 mt-1">IANA name used by monitoring schedules</p>
             </div>
           </div>
         </CardContent>

@@ -1,12 +1,10 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { ArrowLeft, ArrowRight, Check, Loader2, Pencil } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ZoneCanvas, { type ZoneShape } from "@/components/ZoneCanvas";
 import { useStreamTicket, getStreamUrl, getPreviewStreamUrl } from "@/hooks/useStreamTicket";
-import { profiles, zones as zonesApi, type CameraProfile } from "@/lib/api";
-
-// ── Template data (matches sentinel/profiles/templates.py) ──────────────────
+import { profiles } from "@/lib/api";
 
 interface Template {
   key: string;
@@ -19,16 +17,6 @@ interface Template {
   maxZones: number;
   instructions: string;
 }
-
-const TEMPLATES: Template[] = [
-  { key: "foot_traffic", name: "Foot Traffic", description: "Count people entering and exiting through doorways.", icon: "\u{1F463}", tool: "line", zoneTypes: ["entry_line"], minZones: 1, maxZones: 4, instructions: "Tap two points across the doorway to create a counting line." },
-  { key: "restricted_area", name: "Restricted Area", description: "Get alerted when anyone enters a restricted zone.", icon: "\u{1F6AB}", tool: "rectangle", zoneTypes: ["restricted"], minZones: 1, maxZones: 3, instructions: "Draw a rectangle over the restricted area." },
-  { key: "merchandise_watch", name: "Merchandise Watch", description: "Monitor areas for loitering near high-value merchandise.", icon: "\u{1F3F7}\uFE0F", tool: "rectangle", zoneTypes: ["merchandise"], minZones: 1, maxZones: 5, instructions: "Outline the merchandise display area." },
-  { key: "parking", name: "Parking", description: "Track parking spot occupancy in real time.", icon: "\u{1F17F}\uFE0F", tool: "rectangle", zoneTypes: ["parking_spot"], minZones: 1, maxZones: 50, instructions: "Draw a rectangle over each parking spot." },
-  { key: "property_boundary", name: "Property Boundary", description: "Detect after-hours motion within your property.", icon: "\u{1F3E0}", tool: "rectangle", zoneTypes: ["property"], minZones: 1, maxZones: 2, instructions: "Outline the property boundary." },
-  { key: "anti_theft", name: "Anti-Theft", description: "Alert when someone exits without passing through checkout.", icon: "\u{1F512}", tool: "rectangle", zoneTypes: ["checkout", "exit_zone"], minZones: 2, maxZones: 4, instructions: "First outline checkout, then each exit." },
-  { key: "weapons_scan", name: "Weapons Scan", description: "Critical alert on weapon detection.", icon: "\u26A0\uFE0F", tool: "rectangle", zoneTypes: ["weapons_scan"], minZones: 1, maxZones: 3, instructions: "Draw a rectangle over the scan area." },
-];
 
 // ── Step indicator ───────────────────────────────────────────────────────────
 
@@ -97,15 +85,16 @@ export default function CameraSetup() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const cameraId = Number(id);
-  const streamTicket = useStreamTicket();
+  const streamTicket = useStreamTicket(cameraId, "stream");
+  const previewTicket = useStreamTicket(cameraId, "preview");
 
   // Step tracking
   const [step, setStep] = useState<"template" | "drawing" | "review">("template");
 
   // Template selection
   const [selectedTemplate, setSelectedTemplate] = useState<Template | null>(null);
-  const [profile, setProfile] = useState<CameraProfile | null>(null);
-  const [creatingProfile, setCreatingProfile] = useState(false);
+  const [templates, setTemplates] = useState<Template[]>([]);
+  const [templatesLoading, setTemplatesLoading] = useState(true);
 
   // Zone drawing
   const [drawnZones, setDrawnZones] = useState<ZoneShape[]>([]);
@@ -116,24 +105,33 @@ export default function CameraSetup() {
   const [activating, setActivating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    profiles.templates()
+      .then(({ data }) => {
+        setTemplates(data.map((template) => ({
+          key: template.key,
+          name: template.name,
+          description: template.description,
+          icon: template.icon,
+          tool: template.drawing_tool === "line" ? "line" : "rectangle",
+          zoneTypes: template.zone_types,
+          minZones: template.min_zones,
+          maxZones: template.max_zones,
+          instructions: template.instructions,
+        })));
+      })
+      .catch(() => setError("Available camera templates could not be loaded."))
+      .finally(() => setTemplatesLoading(false));
+  }, []);
+
   // ── Template selection handler ──
   const handleTemplateSelect = useCallback(
-    async (template: Template) => {
-      setCreatingProfile(true);
+    (template: Template) => {
       setError(null);
-      try {
-        const { data } = await profiles.create(cameraId, { template: template.key });
-        setSelectedTemplate(template);
-        setProfile(data);
-        setStep("drawing");
-      } catch (err: unknown) {
-        const e = err as { response?: { data?: { detail?: string } } };
-        setError(e.response?.data?.detail || "Failed to create profile. Please try again.");
-      } finally {
-        setCreatingProfile(false);
-      }
+      setSelectedTemplate(template);
+      setStep("drawing");
     },
-    [cameraId],
+    [],
   );
 
   // ── Zone change handler ──
@@ -156,28 +154,25 @@ export default function CameraSetup() {
 
   // ── Activate profile ──
   const handleActivate = useCallback(async () => {
-    if (!profile || !selectedTemplate) return;
+    if (!selectedTemplate) return;
     setActivating(true);
     setError(null);
     try {
-      // Create each zone via API
-      for (const zone of drawnZones) {
-        await zonesApi.create({
-          profile_id: profile.id,
+      await profiles.apply(cameraId, {
+        template: selectedTemplate.key,
+        zones: drawnZones.map((zone) => ({
           name: zoneNames[zone.id] || zone.name,
           zone_type: zone.zone_type,
           polygon: zone.points,
-        });
-      }
-      // Activate the profile
-      await profiles.activate(profile.id);
+        })),
+      });
       navigate("/live");
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } } };
       setError(e.response?.data?.detail || "Failed to activate profile. Please try again.");
       setActivating(false);
     }
-  }, [profile, selectedTemplate, drawnZones, zoneNames, navigate]);
+  }, [cameraId, selectedTemplate, drawnZones, zoneNames, navigate]);
 
   // Determine the drawing tool
   const activeTool: "rectangle" | "polygon" | "line" =
@@ -229,26 +224,33 @@ export default function CameraSetup() {
             Choose a detection template to get started. Each template configures the AI pipeline for a specific use case.
           </p>
 
+          {templatesLoading ? (
+            <div className="py-10 text-center text-sm text-slate-500">
+              <Loader2 className="w-6 h-6 animate-spin mx-auto mb-2" />
+              Loading compatible templates...
+            </div>
+          ) : templates.length === 0 ? (
+            <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-4 text-sm text-amber-300">
+              No profile templates are compatible with the installed model.
+              Open Settings → System to complete model provisioning.
+            </div>
+          ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {TEMPLATES.map((template) => (
+            {templates.map((template) => (
               <button
                 key={template.key}
                 onClick={() => handleTemplateSelect(template)}
-                disabled={creatingProfile}
                 className={cn(
                   "rounded-xl p-5 text-left transition-all duration-200 group",
                   "hover:scale-[1.01]",
-                  creatingProfile && "opacity-50 cursor-not-allowed",
                 )}
                 style={{
                   background: "rgba(15, 22, 35, 0.6)",
                   border: "1px solid rgba(42, 53, 72, 0.4)",
                 }}
                 onMouseEnter={(e) => {
-                  if (!creatingProfile) {
-                    e.currentTarget.style.borderColor = "rgba(245, 158, 11, 0.3)";
-                    e.currentTarget.style.background = "rgba(15, 22, 35, 0.8)";
-                  }
+                  e.currentTarget.style.borderColor = "rgba(245, 158, 11, 0.3)";
+                  e.currentTarget.style.background = "rgba(15, 22, 35, 0.8)";
                 }}
                 onMouseLeave={(e) => {
                   e.currentTarget.style.borderColor = "rgba(42, 53, 72, 0.4)";
@@ -277,12 +279,6 @@ export default function CameraSetup() {
               </button>
             ))}
           </div>
-
-          {creatingProfile && (
-            <div className="flex items-center justify-center gap-2 text-sm text-slate-400 py-4">
-              <Loader2 className="w-4 h-4 animate-spin" />
-              Creating profile...
-            </div>
           )}
         </div>
       )}
@@ -316,7 +312,7 @@ export default function CameraSetup() {
           >
             <ZoneCanvas
               streamUrl={getStreamUrl(cameraId, streamTicket)}
-              previewStreamUrl={getPreviewStreamUrl(cameraId, streamTicket)}
+              previewStreamUrl={getPreviewStreamUrl(cameraId, previewTicket)}
               drawingTool={activeTool}
               zoneType={activeZoneType}
               onZonesChange={handleZonesChange}
@@ -355,7 +351,6 @@ export default function CameraSetup() {
                 onClick={() => {
                   setStep("template");
                   setSelectedTemplate(null);
-                  setProfile(null);
                   setDrawnZones([]);
                   setZoneNames({});
                   setPolygonMode(false);
@@ -385,7 +380,7 @@ export default function CameraSetup() {
       )}
 
       {/* ── Step 3: Review & Activate ── */}
-      {step === "review" && selectedTemplate && profile && (
+      {step === "review" && selectedTemplate && (
         <div className="space-y-4">
           <div
             className="rounded-xl p-5"

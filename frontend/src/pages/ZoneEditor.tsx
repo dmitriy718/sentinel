@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { ArrowLeft, Save, Loader2, AlertTriangle } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -113,7 +113,8 @@ export default function ZoneEditor() {
   const navigate = useNavigate();
   const cameraId = Number(id);
   const numProfileId = Number(profileId);
-  const streamTicket = useStreamTicket();
+  const streamTicket = useStreamTicket(cameraId, "stream");
+  const previewTicket = useStreamTicket(cameraId, "preview");
 
   // State
   const [profile, setProfile] = useState<CameraProfile | null>(null);
@@ -126,7 +127,7 @@ export default function ZoneEditor() {
   const [error, setError] = useState<string | null>(null);
 
   // Track whether ZoneCanvas has loaded existing zones (to avoid re-passing)
-  const existingZonesLoaded = useRef(false);
+  const [zonesEdited, setZonesEdited] = useState(false);
 
   // ── Fetch profile and zones ──
   useEffect(() => {
@@ -155,7 +156,7 @@ export default function ZoneEditor() {
         // Convert API zones to ZoneShape format (normalized 0-1 coords)
         const shapes = zonesRes.data.map(zoneToShape);
         setCurrentZones(shapes);
-        existingZonesLoaded.current = false;
+        setZonesEdited(false);
       } catch (err: unknown) {
         if (cancelled) return;
         const e = err as { response?: { data?: { detail?: string } } };
@@ -176,7 +177,7 @@ export default function ZoneEditor() {
   // ── Zone change handler from canvas ──
   const handleZonesChange = useCallback((zones: ZoneShape[]) => {
     setCurrentZones(zones);
-    existingZonesLoaded.current = true;
+    setZonesEdited(true);
   }, []);
 
   // ── Save handler ──
@@ -186,45 +187,15 @@ export default function ZoneEditor() {
 
     try {
       const originalIds = new Set(originalZones.map((z) => String(z.id)));
-      const currentIds = new Set(currentZones.map((z) => z.id));
-
-      // 1. Delete removed zones
-      for (const zone of originalZones) {
-        if (!currentIds.has(String(zone.id))) {
-          await zonesApi.delete(zone.id);
-        }
-      }
-
-      // 2. Update existing zones that changed
-      for (const shape of currentZones) {
-        if (originalIds.has(shape.id)) {
-          const original = originalZones.find((z) => String(z.id) === shape.id);
-          if (!original) continue;
-
-          const changed =
-            original.name !== shape.name ||
-            JSON.stringify(original.polygon) !== JSON.stringify(shape.points);
-
-          if (changed) {
-            await zonesApi.update(Number(shape.id), {
-              name: shape.name,
-              polygon: shape.points,
-            });
-          }
-        }
-      }
-
-      // 3. Create new zones
-      for (const shape of currentZones) {
-        if (!originalIds.has(shape.id)) {
-          await zonesApi.create({
-            profile_id: numProfileId,
-            name: shape.name,
-            zone_type: shape.zone_type,
-            polygon: shape.points,
-          });
-        }
-      }
+      await zonesApi.replaceProfile(
+        numProfileId,
+        currentZones.map((shape) => ({
+          id: originalIds.has(shape.id) ? Number(shape.id) : undefined,
+          name: shape.name,
+          zone_type: shape.zone_type,
+          polygon: shape.points,
+        })),
+      );
 
       navigate(`/cameras/${cameraId}/profiles`);
     } catch (err: unknown) {
@@ -251,7 +222,7 @@ export default function ZoneEditor() {
     : "zone";
 
   // ── Existing zones to pass to canvas (only on first load) ──
-  const existingForCanvas = !existingZonesLoaded.current && currentZones.length > 0
+  const existingForCanvas = !zonesEdited && currentZones.length > 0
     ? currentZones
     : undefined;
 
@@ -351,7 +322,7 @@ export default function ZoneEditor() {
       >
         <ZoneCanvas
           streamUrl={getStreamUrl(cameraId, streamTicket)}
-          previewStreamUrl={getPreviewStreamUrl(cameraId, streamTicket)}
+          previewStreamUrl={getPreviewStreamUrl(cameraId, previewTicket)}
           drawingTool={drawingTool}
           existingZones={existingForCanvas}
           zoneType={activeZoneType}

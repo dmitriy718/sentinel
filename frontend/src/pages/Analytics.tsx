@@ -50,21 +50,6 @@ const SEVERITY_LABELS: Record<string, string> = {
 const heatmapHours = Array.from({ length: 24 }, (_, i) => i);
 const heatmapDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
-function generateMockHeatmap() {
-  return heatmapDays.map(day =>
-    heatmapHours.map(hour => {
-      const isWeekend = day === 'Sat' || day === 'Sun';
-      const isPeak = hour >= 9 && hour <= 17;
-      const isLunch = hour >= 11 && hour <= 13;
-      let base = Math.random() * 3;
-      if (isPeak && !isWeekend) base += 5 + Math.random() * 8;
-      if (isLunch && !isWeekend) base += 4;
-      if (isWeekend) base *= 0.4;
-      return Math.round(base);
-    })
-  );
-}
-
 function HeatmapCell({ value, max }: { value: number; max: number }) {
   const intensity = max > 0 ? value / max : 0;
   const bg = intensity === 0
@@ -196,9 +181,8 @@ function ExportButton() {
     setExporting(true);
     setDone(false);
     try {
-      const token = localStorage.getItem('token');
       const response = await fetch('/api/alerts/export?format=csv', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: 'same-origin',
       });
       if (!response.ok) throw new Error('Export failed');
       const blob = await response.blob();
@@ -257,7 +241,9 @@ export default function Analytics() {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [peopleCount, setPeopleCount] = useState({ entered_today: 0, exited_today: 0, currently_inside: 0 });
   const [loading, setLoading] = useState(true);
-  const [heatmapData] = useState(generateMockHeatmap);
+  const [heatmapData, setHeatmapData] = useState<number[][]>(
+    () => heatmapDays.map(() => heatmapHours.map(() => 0)),
+  );
 
   useEffect(() => {
     Promise.all([
@@ -265,6 +251,7 @@ export default function Analytics() {
       analytics.peopleCount().then(({ data }) => setPeopleCount(data)),
       systemApi.health().then(({ data }) => setHealth(data)).catch(() => {}),
       alertsApi.list({ limit: 50 }).then(({ data }) => setRecentAlerts(data)).catch(() => {}),
+      analytics.activityHeatmap().then(({ data }) => setHeatmapData(data.counts)),
     ]).finally(() => setLoading(false));
 
     const interval = setInterval(() => {

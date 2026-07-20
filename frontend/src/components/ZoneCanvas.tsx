@@ -212,6 +212,8 @@ export default function ZoneCanvas({
       ...z,
       points: denormalize(z.points) as [number, number][],
     }));
+    // Prop-to-editor synchronization is intentional when the canvas size changes.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setZones(pixel);
     // We intentionally only re-run when canvasSize or existingZones change
     // eslint-disable-next-line react-hooks/exhaustive-deps

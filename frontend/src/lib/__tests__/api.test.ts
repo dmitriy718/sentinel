@@ -1,14 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import api from '../api'
 
-interface TestRequestConfig {
-  headers: Record<string, string>
-}
-
-type RequestInterceptor = {
-  fulfilled?: (config: TestRequestConfig) => TestRequestConfig | Promise<TestRequestConfig>
-}
-
 type ResponseInterceptor = {
   rejected?: (error: unknown) => Promise<never>
 }
@@ -22,25 +14,11 @@ describe('API client', () => {
     expect(api.defaults.baseURL).toBe('/api')
   })
 
-  it('adds auth header when token exists', async () => {
-    localStorage.setItem('token', 'my-token')
-    const handlers = api.interceptors.request.handlers as unknown as RequestInterceptor[]
-    const config = await handlers[0]!.fulfilled!({
-      headers: {} as Record<string, string>,
-    })
-    expect(config.headers.Authorization).toBe('Bearer my-token')
+  it('uses same-origin credential cookies', () => {
+    expect(api.defaults.withCredentials).toBe(true)
   })
 
-  it('omits auth header when no token', async () => {
-    const handlers = api.interceptors.request.handlers as unknown as RequestInterceptor[]
-    const config = await handlers[0]!.fulfilled!({
-      headers: {} as Record<string, string>,
-    })
-    expect(config.headers.Authorization).toBeUndefined()
-  })
-
-  it('clears token on 401 response', async () => {
-    localStorage.setItem('token', 'stale-token')
+  it('redirects to login on an unrecoverable 401 response', async () => {
     const handlers = api.interceptors.response.handlers as unknown as ResponseInterceptor[]
     const errorHandler = handlers[0]!.rejected!
 
@@ -56,7 +34,7 @@ describe('API client', () => {
       // Expected rejection
     }
 
-    expect(localStorage.getItem('token')).toBeNull()
+    expect(window.location.href).toContain('/login')
   })
 
   it('propagates non-401 errors', async () => {
@@ -65,12 +43,5 @@ describe('API client', () => {
     const error = { response: { status: 500 } }
 
     await expect(errorHandler(error)).rejects.toEqual(error)
-    localStorage.setItem('token', 'valid')
-    try {
-      await errorHandler(error)
-    } catch {
-      // expected
-    }
-    expect(localStorage.getItem('token')).toBe('valid')
   })
 })

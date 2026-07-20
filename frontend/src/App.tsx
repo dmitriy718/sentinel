@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import ErrorBoundary from './components/ErrorBoundary';
 import { ToastProvider } from './components/Toast';
 import Layout from './components/Layout';
+import CapabilityRoute from './components/CapabilityRoute';
 
 // --- Code-split all page components ---
 const Login = lazy(() => import('./pages/Login'));
@@ -53,15 +54,15 @@ export default function App() {
                 <Route path="/live" element={<LiveView />} />
                 <Route path="/alerts" element={<Alerts />} />
                 <Route path="/search" element={<Search />} />
-                <Route path="/ai-search" element={<NLSearch />} />
-                <Route path="/parking" element={<Parking />} />
-                <Route path="/analytics" element={<Analytics />} />
-                <Route path="/heatmap" element={<Heatmap />} />
+                <Route path="/ai-search" element={<CapabilityRoute capability="nl_search"><NLSearch /></CapabilityRoute>} />
+                <Route path="/parking" element={<CapabilityRoute capability="parking"><Parking /></CapabilityRoute>} />
+                <Route path="/analytics" element={<CapabilityRoute capability="analytics"><Analytics /></CapabilityRoute>} />
+                <Route path="/heatmap" element={<CapabilityRoute capability="heatmap"><Heatmap /></CapabilityRoute>} />
                 <Route path="/digest" element={<Digest />} />
                 <Route path="/incidents" element={<Incidents />} />
                 <Route path="/schedules" element={<Schedules />} />
-                <Route path="/alpr" element={<ALPR />} />
-                <Route path="/faces" element={<FaceRecognition />} />
+                <Route path="/alpr" element={<CapabilityRoute capability="alpr"><ALPR /></CapabilityRoute>} />
+                <Route path="/faces" element={<CapabilityRoute capability="face_recognition"><FaceRecognition /></CapabilityRoute>} />
                 <Route path="/hotkeys" element={<Hotkeys />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/roi" element={<ROI />} />

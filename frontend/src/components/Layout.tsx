@@ -1,17 +1,40 @@
 import { Outlet, Navigate } from 'react-router-dom';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { cn } from '@/lib/utils';
 import Sidebar from './Sidebar';
 import MobileNav from './MobileNav';
 import HotkeyToast from './HotkeyToast';
 import { useHotkeyListener } from '@/hooks/useHotkeys';
+import { auth } from '@/lib/api';
 
 export default function Layout() {
-  const token = localStorage.getItem('token');
+  const [authenticated, setAuthenticated] = useState<boolean | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const { notifications, dismissNotification } = useHotkeyListener();
 
-  if (!token) {
+  useEffect(() => {
+    let active = true;
+    auth.me()
+      .then(() => {
+        if (active) setAuthenticated(true);
+      })
+      .catch(() => {
+        if (active) setAuthenticated(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (authenticated === null) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-950 text-slate-400">
+        Verifying session...
+      </div>
+    );
+  }
+
+  if (!authenticated) {
     return <Navigate to="/login" replace />;
   }
 

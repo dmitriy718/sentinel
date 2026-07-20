@@ -48,7 +48,7 @@ describe('Login', () => {
     expect(passwordInput).toHaveAttribute('type', 'text')
   })
 
-  it('stores token on successful login', async () => {
+  it('navigates after successful cookie login', async () => {
     const user = userEvent.setup()
     renderLogin()
     await user.type(screen.getByPlaceholderText(/admin@sentinel/i), 'test@test.com')
@@ -56,7 +56,7 @@ describe('Login', () => {
     await user.click(screen.getByRole('button', { name: /sign in/i }))
 
     await waitFor(() => {
-      expect(localStorage.getItem('token')).toBe('mock-jwt-token')
+      expect(mockNavigate).toHaveBeenCalledWith('/')
     })
   })
 
@@ -82,7 +82,7 @@ describe('Login', () => {
     // The button should show "Signing in..." briefly
     // Since MSW responds quickly, we may or may not catch this state
     await waitFor(() => {
-      expect(localStorage.getItem('token')).toBe('mock-jwt-token')
+      expect(mockNavigate).toHaveBeenCalledWith('/')
     })
   })
 })

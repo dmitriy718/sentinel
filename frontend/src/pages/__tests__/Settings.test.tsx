@@ -49,6 +49,14 @@ describe('Settings camera scan', () => {
           is_online: false,
         }, { status: 201 })
       }),
+      http.get('/api/cameras/9/commissioning', () => HttpResponse.json({
+        camera_id: 9,
+        status: 'waiting',
+        checks: [
+          { key: 'first_frame', ready: false, detail: 'Waiting for inference frame' },
+        ],
+        recommendation: 'Keep Sentinel running while the first frame arrives.',
+      })),
     )
 
     const user = userEvent.setup()
@@ -65,7 +73,7 @@ describe('Settings camera scan', () => {
         fps: 30,
       })
     })
-    expect(await screen.findByText('Camera Added!')).toBeInTheDocument()
+    expect(await screen.findByText('Commissioning Camera')).toBeInTheDocument()
   })
 })
 

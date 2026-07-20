@@ -245,7 +245,9 @@ function RecentActivityFeed({
                   </div>
                   <div className="flex items-center gap-2 mt-0.5">
                     <span className="text-[11px] text-slate-500">
-                      {cameraMap.get(alert.camera_id) || `Camera ${alert.camera_id}`}
+                      {alert.camera_id === null
+                        ? 'System'
+                        : cameraMap.get(alert.camera_id) || `Camera ${alert.camera_id}`}
                     </span>
                     <span className="text-[11px] text-slate-600">|</span>
                     <span className="text-[11px] text-slate-500">
@@ -267,15 +269,41 @@ function RecentActivityFeed({
   );
 }
 
+function DashboardCameraImage({
+  camera,
+  onError,
+  onLoad,
+}: {
+  camera: Camera;
+  onError: () => void;
+  onLoad: () => void;
+}) {
+  const ticket = useStreamTicket(camera.id);
+  return (
+    <img
+      src={getStreamUrl(camera.id, ticket)}
+      alt={`${camera.name} live feed`}
+      className="w-full h-full object-contain"
+      onError={onError}
+      onLoad={onLoad}
+    />
+  );
+}
+
+
 export default function Dashboard() {
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [alertList, setAlertList] = useState<Alert[]>([]);
   const [peopleCount, setPeopleCount] = useState({ entered_today: 0, exited_today: 0, currently_inside: 0 });
   const [parkingSummary, setParkingSummary] = useState<ParkingSummary | null>(null);
   const [health, setHealth] = useState<SystemHealth | null>(null);
+  const [alertCounts, setAlertCounts] = useState({
+    alerts_today: 0,
+    unreviewed_alerts: 0,
+    critical_alerts_today: 0,
+  });
   const [streamErrors, setStreamErrors] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(true);
-  const streamTicket = useStreamTicket();
 
   useEffect(() => {
     Promise.all([
@@ -284,12 +312,14 @@ export default function Dashboard() {
       analytics.peopleCount().then(({ data }) => setPeopleCount(data)),
       parking.summary().then(({ data }) => setParkingSummary(data)).catch(() => {}),
       systemApi.health().then(({ data }) => setHealth(data)).catch(() => {}),
+      analytics.dashboardSummary().then(({ data }) => setAlertCounts(data)),
     ]).finally(() => setLoading(false));
 
     const interval = setInterval(() => {
       analytics.peopleCount().then(({ data }) => setPeopleCount(data)).catch(() => {});
       alertsApi.list({ limit: 5 }).then(({ data }) => setAlertList(data)).catch(() => {});
       systemApi.health().then(({ data }) => setHealth(data)).catch(() => {});
+      analytics.dashboardSummary().then(({ data }) => setAlertCounts(data)).catch(() => {});
     }, 10000);
 
     return () => clearInterval(interval);
@@ -314,9 +344,9 @@ export default function Dashboard() {
     );
   }
 
-  const alertsToday = alertList.length;
-  const unreviewedAlerts = alertList.filter(a => a.status === 'new').length;
-  const hasCritical = alertList.some(a => a.severity === 'critical');
+  const alertsToday = alertCounts.alerts_today;
+  const unreviewedAlerts = alertCounts.unreviewed_alerts;
+  const hasCritical = alertCounts.critical_alerts_today > 0;
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -409,11 +439,10 @@ export default function Dashboard() {
                         <p className="text-slate-500 text-sm">Stream unavailable</p>
                       </div>
                     ) : (
-                      <img
-                        src={getStreamUrl(cam.id, streamTicket)}
-                        alt={`${cam.name} live feed`}
-                        className="w-full h-full object-contain"
+                      <DashboardCameraImage
+                        camera={cam}
                         onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
+                        onLoad={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
                       />
                     )}
                     {/* Overlay gradient */}

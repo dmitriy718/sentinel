@@ -24,7 +24,6 @@ export default function LiveView() {
   const [loading, setLoading] = useState(true);
   const [profileData, setProfileData] = useState<Record<number, CameraProfileData>>({});
   const [showZones, setShowZones] = useState(false);
-  const streamTicket = useStreamTicket();
 
   const fetchProfileData = useCallback(async (cameras: Camera[]) => {
     const results: Record<number, CameraProfileData> = {};
@@ -161,7 +160,6 @@ export default function LiveView() {
         <div className="glass-card overflow-hidden">
           <ExpandedFeed
             cam={cam}
-            streamTicket={streamTicket}
             streamErrors={streamErrors}
             setStreamErrors={setStreamErrors}
             zones={expandedZones}
@@ -242,7 +240,6 @@ export default function LiveView() {
               >
                 <CameraTileFeed
                   cam={cam}
-                  streamTicket={streamTicket}
                   streamErrors={streamErrors}
                   setStreamErrors={setStreamErrors}
                   zones={camZones}
@@ -294,10 +291,9 @@ function UnconfiguredBanner({ cameraId }: { cameraId: number }) {
 // ── Camera tile feed with zone overlay + profile badge ──────────────────────
 
 function CameraTileFeed({
-  cam, streamTicket, streamErrors, setStreamErrors, zones, activeProfile, showZones, onExpand,
+  cam, streamErrors, setStreamErrors, zones, activeProfile, showZones, onExpand,
 }: {
   cam: Camera;
-  streamTicket: string | null;
   streamErrors: Record<number, boolean>;
   setStreamErrors: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
   zones: Zone[];
@@ -305,6 +301,7 @@ function CameraTileFeed({
   showZones: boolean;
   onExpand: () => void;
 }) {
+  const streamTicket = useStreamTicket(cam.id);
   const containerRef = useRef<HTMLDivElement>(null);
   const [dims, setDims] = useState({ w: 0, h: 0 });
 
@@ -325,6 +322,12 @@ function CameraTileFeed({
           <Video className="w-8 h-8 text-slate-600 mx-auto mb-2" />
           <p className="text-slate-500 text-sm">Stream unavailable</p>
           <p className="text-slate-600 text-xs mt-1">Pipeline may not be running</p>
+          <button
+            className="btn-ghost text-xs mt-2"
+            onClick={() => setStreamErrors((prev) => ({ ...prev, [cam.id]: false }))}
+          >
+            Retry
+          </button>
         </div>
       ) : (
         <img
@@ -332,6 +335,7 @@ function CameraTileFeed({
           alt={`${cam.name} live feed`}
           className="w-full h-full object-contain"
           onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
+          onLoad={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
         />
       )}
       {/* Zone overlay (off by default) */}
@@ -359,15 +363,15 @@ function CameraTileFeed({
 // ── Expanded feed with zone overlay ─────────────────────────────────────────
 
 function ExpandedFeed({
-  cam, streamTicket, streamErrors, setStreamErrors, zones, showZones,
+  cam, streamErrors, setStreamErrors, zones, showZones,
 }: {
   cam: Camera;
-  streamTicket: string | null;
   streamErrors: Record<number, boolean>;
   setStreamErrors: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
   zones: Zone[];
   showZones: boolean;
 }) {
+  const streamTicket = useStreamTicket(cam.id);
   const containerRef = useRef<HTMLDivElement>(null);
   const [dims, setDims] = useState({ w: 0, h: 0 });
 
@@ -388,6 +392,12 @@ function ExpandedFeed({
           <Video className="w-12 h-12 text-slate-600 mx-auto mb-3" />
           <p className="text-slate-400">Stream unavailable</p>
           <p className="text-slate-500 text-sm mt-1">Pipeline may not be running</p>
+          <button
+            className="btn-ghost text-xs mt-3"
+            onClick={() => setStreamErrors((prev) => ({ ...prev, [cam.id]: false }))}
+          >
+            Retry
+          </button>
         </div>
       ) : (
         <img
@@ -395,6 +405,7 @@ function ExpandedFeed({
           alt={`${cam.name} live feed`}
           className="w-full h-full object-contain"
           onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
+          onLoad={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
         />
       )}
       {showZones && zones.length > 0 && dims.w > 0 && dims.h > 0 && (
