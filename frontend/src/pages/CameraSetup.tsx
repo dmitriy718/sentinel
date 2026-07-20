@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { ArrowLeft, ArrowRight, Check, Loader2, Pencil } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Loader2, Lock, Pencil } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ZoneCanvas, { type ZoneShape } from "@/components/ZoneCanvas";
 import { useStreamTicket, getStreamUrl, getPreviewStreamUrl } from "@/hooks/useStreamTicket";
@@ -16,6 +16,10 @@ interface Template {
   minZones: number;
   maxZones: number;
   instructions: string;
+  status: "ready" | "upgrade_available" | "hardware_limited" | "module_required";
+  enabled: boolean;
+  statusDetail: string;
+  requirement: string | null;
 }
 
 // ── Step indicator ───────────────────────────────────────────────────────────
@@ -118,6 +122,10 @@ export default function CameraSetup() {
           minZones: template.min_zones,
           maxZones: template.max_zones,
           instructions: template.instructions,
+          status: template.status,
+          enabled: template.enabled,
+          statusDetail: template.status_detail,
+          requirement: template.requirement,
         })));
       })
       .catch(() => setError("Available camera templates could not be loaded."))
@@ -221,18 +229,20 @@ export default function CameraSetup() {
       {step === "template" && (
         <div className="space-y-4">
           <p className="text-sm text-slate-400">
-            Choose a detection template to get started. Each template configures the AI pipeline for a specific use case.
+            Choose a detection template to get started. Every Sentinel profile is shown;
+            profiles that need stronger hardware or an additional verified module remain
+            visible with their exact requirement.
           </p>
 
           {templatesLoading ? (
             <div className="py-10 text-center text-sm text-slate-500">
               <Loader2 className="w-6 h-6 animate-spin mx-auto mb-2" />
-              Loading compatible templates...
+              Loading Sentinel templates...
             </div>
           ) : templates.length === 0 ? (
             <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-4 text-sm text-amber-300">
-              No profile templates are compatible with the installed model.
-              Open Settings → System to complete model provisioning.
+              Camera profile information could not be loaded.
+              Open Settings → System to check model provisioning.
             </div>
           ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -240,15 +250,19 @@ export default function CameraSetup() {
               <button
                 key={template.key}
                 onClick={() => handleTemplateSelect(template)}
+                disabled={!template.enabled}
                 className={cn(
                   "rounded-xl p-5 text-left transition-all duration-200 group",
-                  "hover:scale-[1.01]",
+                  template.enabled
+                    ? "hover:scale-[1.01]"
+                    : "opacity-55 grayscale cursor-not-allowed",
                 )}
                 style={{
                   background: "rgba(15, 22, 35, 0.6)",
                   border: "1px solid rgba(42, 53, 72, 0.4)",
                 }}
                 onMouseEnter={(e) => {
+                  if (!template.enabled) return;
                   e.currentTarget.style.borderColor = "rgba(245, 158, 11, 0.3)";
                   e.currentTarget.style.background = "rgba(15, 22, 35, 0.8)";
                 }}
@@ -260,10 +274,40 @@ export default function CameraSetup() {
                 <div className="flex items-start gap-4">
                   <span className="text-3xl flex-shrink-0 mt-0.5">{template.icon}</span>
                   <div className="min-w-0">
-                    <h3 className="text-base font-semibold text-slate-200 group-hover:text-horizon-400 transition-colors">
-                      {template.name}
-                    </h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className={cn(
+                        "text-base font-semibold text-slate-200 transition-colors",
+                        template.enabled
+                          ? "group-hover:text-horizon-400"
+                          : "line-through decoration-slate-600",
+                      )}>
+                        {template.name}
+                      </h3>
+                      <span className={cn(
+                        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide",
+                        template.enabled
+                          ? "bg-emerald-500/10 text-emerald-400"
+                          : template.status === "hardware_limited"
+                            ? "bg-slate-700/60 text-slate-400"
+                            : "bg-amber-500/10 text-amber-400",
+                      )}>
+                        {!template.enabled && <Lock className="w-2.5 h-2.5" />}
+                        {template.enabled
+                          ? "Ready"
+                          : template.status === "hardware_limited"
+                            ? "Hardware limited"
+                            : template.status === "upgrade_available"
+                              ? "Model required"
+                              : "Module required"}
+                      </span>
+                    </div>
                     <p className="text-sm text-slate-400 mt-1">{template.description}</p>
+                    {!template.enabled && (
+                      <p className="mt-2 text-xs text-slate-500">
+                        {template.statusDetail}
+                        {template.requirement ? ` · ${template.requirement}` : ""}
+                      </p>
+                    )}
                     <div className="flex items-center gap-3 mt-3 text-xs text-slate-500">
                       <span className="px-2 py-0.5 rounded-md" style={{ background: "rgba(42, 53, 72, 0.5)" }}>
                         {template.tool === "line" ? "Line tool" : "Rectangle tool"}

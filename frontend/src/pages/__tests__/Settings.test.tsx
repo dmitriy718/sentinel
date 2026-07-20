@@ -108,3 +108,17 @@ describe('Settings About panel', () => {
     expect(screen.queryByText('NVIDIA Jetson Orin Nano 8GB')).not.toBeInTheDocument()
   })
 })
+
+describe('Settings hardware-aware model recommendation', () => {
+  it('recommends a stronger detector for the RTX 5090', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    await user.click(screen.getByRole('button', { name: 'System' }))
+
+    expect(await screen.findByText('Hardware-Aware AI')).toBeInTheDocument()
+    expect(screen.getByText(/YOLO11 Extra Large/)).toBeInTheDocument()
+    expect(screen.getByText(/23\.9 GB VRAM/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /install & apply/i })).toBeEnabled()
+  })
+})

@@ -133,6 +133,9 @@ export interface SystemInfo {
   gpu: string | null;
   memory_gb: number;
   operating_system: string;
+  architecture?: string;
+  gpu_memory_mb?: number | null;
+  device_model?: string | null;
 }
 
 export interface ParkingSummary {
@@ -273,6 +276,14 @@ export const systemApi = {
   health: () => api.get<SystemHealth>('/system/health'),
   info: () => api.get<SystemInfo>('/system/info'),
   capabilities: () => api.get<CapabilityManifest>('/system/capabilities'),
+  modelRecommendation: () => api.get<ModelRecommendationResponse>('/system/model-recommendation'),
+  applyModelRecommendation: () =>
+    api.post<{
+      status: string;
+      model: string;
+      restart_requested: boolean;
+      recommendation: ModelRecommendation;
+    }>('/system/model-recommendation/apply'),
   readiness: () => api.get<{
     ready: boolean;
     architecture: string;
@@ -305,6 +316,59 @@ export interface CapabilityManifest {
   model_ready: boolean;
   capabilities: ProductCapability[];
   profile_templates: string[];
+  profile_template_statuses?: Record<string, ProfileTemplateAvailability>;
+}
+
+export type ProfileTemplateStatus =
+  | 'ready'
+  | 'upgrade_available'
+  | 'hardware_limited'
+  | 'module_required';
+
+export interface ProfileTemplateAvailability {
+  status: ProfileTemplateStatus;
+  enabled: boolean;
+  required_capability: string | null;
+  requirement: string | null;
+  minimum_accelerator_memory_mb: number | null;
+  detail: string;
+}
+
+export interface DetectorOption {
+  name: string;
+  label: string;
+  rank: number;
+  parameters_millions: number;
+  artifact_size_bytes: number;
+  installed: boolean;
+}
+
+export interface ModelRecommendation extends DetectorOption {
+  precision: string;
+  input_size: number;
+  resource_mode: SystemConfig['resource_mode'];
+  camera_count: number;
+  rationale: string[];
+  active: boolean;
+}
+
+export interface ModelRecommendationResponse {
+  hardware: {
+    architecture: string;
+    system_memory_gb: number;
+    gpu_name: string | null;
+    gpu_memory_mb: number | null;
+    device_model: string | null;
+  };
+  current: {
+    model: string;
+    precision: string;
+    input_size: number;
+    resource_mode: string;
+    provisioned: boolean;
+  };
+  recommendation: ModelRecommendation;
+  available_detectors: DetectorOption[];
 }
 
 export const stream = {
@@ -383,6 +447,12 @@ export interface ProfileTemplate {
   min_zones: number;
   max_zones: number;
   instructions: string;
+  status: ProfileTemplateStatus;
+  enabled: boolean;
+  required_capability: string | null;
+  requirement: string | null;
+  minimum_accelerator_memory_mb: number | null;
+  status_detail: string;
 }
 
 export interface Zone {

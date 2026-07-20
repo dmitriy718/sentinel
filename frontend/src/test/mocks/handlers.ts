@@ -110,6 +110,91 @@ export const handlers = [
     })
   }),
 
+  http.get('/api/system/readiness', () => {
+    return HttpResponse.json({
+      ready: true,
+      architecture: 'amd64',
+      resource_mode: 'balanced',
+      checks: [
+        { key: 'model', ready: true, detail: 'yolov8s (fp16)', action: null },
+      ],
+    })
+  }),
+
+  http.get('/api/system/continuity', () => {
+    return HttpResponse.json({
+      alert_stream: { pending: 0, dead_letter: 0, reachable: true },
+      notifications_pending: 0,
+      webhooks_pending: 0,
+      webhooks_failed: 0,
+      data_loss_detected: false,
+    })
+  }),
+
+  http.get('/api/system/model-recommendation', () => {
+    return HttpResponse.json({
+      hardware: {
+        architecture: 'amd64',
+        system_memory_gb: 32,
+        gpu_name: 'NVIDIA GeForce RTX 5090 Laptop GPU',
+        gpu_memory_mb: 24463,
+        device_model: null,
+      },
+      current: {
+        model: 'yolov8s',
+        precision: 'fp16',
+        input_size: 640,
+        resource_mode: 'balanced',
+        provisioned: true,
+      },
+      recommendation: {
+        name: 'yolo11x',
+        label: 'YOLO11 Extra Large',
+        rank: 5,
+        parameters_millions: 56.9,
+        artifact_size_bytes: 114636239,
+        installed: false,
+        precision: 'fp16',
+        input_size: 640,
+        resource_mode: 'detail',
+        camera_count: 1,
+        rationale: [
+          'High-end NVIDIA GPU with 23 GB VRAM',
+          'Recommendation budgeted for 1 active camera(s)',
+        ],
+        active: false,
+      },
+      available_detectors: [],
+    })
+  }),
+
+  http.post('/api/system/model-recommendation/apply', () => {
+    return HttpResponse.json({
+      status: 'applied',
+      model: 'yolo11x',
+      restart_requested: true,
+      recommendation: {},
+    })
+  }),
+
+  http.get('/api/settings/system', () => {
+    return HttpResponse.json({
+      confidence_threshold: 0.5,
+      retention_days: 30,
+      clip_saving: true,
+      detect_all: true,
+      model_name: 'yolov8s',
+      precision: 'fp16',
+      input_size: 640,
+      resource_mode: 'balanced',
+      subscription_tier: 'basic',
+      storage_quota_gb: 100,
+      tenant_name: 'Sentinel Demo',
+      can_manage_appliance: true,
+      timezone: 'America/New_York',
+    })
+  }),
+
   // Stream
   http.post('/api/stream/ticket', () => {
     return HttpResponse.json({ ticket: 'mock-ticket', expires_in: 300 })
@@ -143,6 +228,45 @@ export const handlers = [
   http.get('/api/cameras/:id/profiles', () => {
     return HttpResponse.json([
       { id: 1, camera_id: 1, name: 'Daytime', template: 'general', is_active: true, config: null, zone_count: 2, created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+    ])
+  }),
+
+  http.get('/api/profile-templates', () => {
+    const template = {
+      color: '#22c55e',
+      drawing_tool: 'rectangle_polygon',
+      zone_types: ['restricted'],
+      min_zones: 1,
+      max_zones: 3,
+      instructions: 'Draw a zone.',
+      required_capability: null,
+      requirement: null,
+      minimum_accelerator_memory_mb: null,
+    }
+    return HttpResponse.json([
+      {
+        ...template,
+        key: 'restricted_area',
+        name: 'Restricted Area',
+        description: 'Alert when a person enters.',
+        icon: '🚫',
+        status: 'ready',
+        enabled: true,
+        status_detail: 'Ready with the active verified model',
+      },
+      {
+        ...template,
+        key: 'weapons_scan',
+        name: 'Weapons Scan',
+        description: 'Detect weapons with a compatible model.',
+        icon: '⚠️',
+        status: 'module_required',
+        enabled: false,
+        required_capability: 'weapon_detection',
+        requirement: 'Approved weapon-detection model',
+        minimum_accelerator_memory_mb: 6144,
+        status_detail: 'Provision an approved specialist weapon model',
+      },
     ])
   }),
 

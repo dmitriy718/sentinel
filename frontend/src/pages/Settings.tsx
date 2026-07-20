@@ -3,7 +3,7 @@ import {
   Camera, Plus, Bell, Info, Mail, MessageSquare, Send, Phone,
   Cpu, HardDrive, Sliders, Shield, CheckCircle,
   Loader2, ChevronDown, ChevronUp, ExternalLink, Lock,
-  Key, BellRing, X, Check, Settings2, Trash2, Search, Usb, Download
+  Key, BellRing, X, Check, Settings2, Trash2, Search, Usb, Download, Sparkles
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
@@ -14,7 +14,7 @@ import {
   cameras as camerasApi, settings, systemApi, type Camera as CameraType,
   type NotificationPrefs, type SystemConfig, type AccountInfo,
   type NotificationTypePrefs, type DetectedDevice, type SystemInfo,
-  type CameraCommissioning,
+  type CameraCommissioning, type ModelRecommendationResponse,
 } from '@/lib/api';
 
 type SettingsTab = 'cameras' | 'notifications' | 'preferences' | 'system' | 'password' | 'account';
@@ -813,10 +813,15 @@ function SystemTab() {
   const [localConfig, setLocalConfig] = useState<Partial<SystemConfig>>({});
   const [readiness, setReadiness] = useState<Awaited<ReturnType<typeof systemApi.readiness>>['data'] | null>(null);
   const [continuity, setContinuity] = useState<Awaited<ReturnType<typeof systemApi.continuity>>['data'] | null>(null);
+  const [modelRecommendation, setModelRecommendation] = useState<ModelRecommendationResponse | null>(null);
+  const [applyingRecommendation, setApplyingRecommendation] = useState(false);
 
   const refreshReadiness = useCallback(() => {
     systemApi.readiness().then(({ data }) => setReadiness(data)).catch(() => setReadiness(null));
     systemApi.continuity().then(({ data }) => setContinuity(data)).catch(() => setContinuity(null));
+    systemApi.modelRecommendation()
+      .then(({ data }) => setModelRecommendation(data))
+      .catch(() => setModelRecommendation(null));
   }, []);
 
   useEffect(() => {
@@ -855,6 +860,39 @@ function SystemTab() {
       addToast(e.response?.data?.detail || e.message || 'Failed to save system settings', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleApplyRecommendation = async () => {
+    setApplyingRecommendation(true);
+    try {
+      const { data } = await systemApi.applyModelRecommendation();
+      const [{ data: nextConfig }, { data: nextRecommendation }] = await Promise.all([
+        settings.getSystem(),
+        systemApi.modelRecommendation(),
+      ]);
+      setConfig(nextConfig);
+      setLocalConfig((current) => ({
+        ...current,
+        model_name: nextConfig.model_name,
+        precision: nextConfig.precision,
+        input_size: nextConfig.input_size,
+        resource_mode: nextConfig.resource_mode,
+      }));
+      setModelRecommendation(nextRecommendation);
+      refreshReadiness();
+      addToast(
+        `${data.model} installed and applied${data.restart_requested ? '; inference is restarting' : ''}`,
+        'success',
+      );
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(
+        e.response?.data?.detail || e.message || 'Recommended model could not be installed',
+        'error',
+      );
+    } finally {
+      setApplyingRecommendation(false);
     }
   };
 
@@ -945,6 +983,78 @@ function SystemTab() {
         </CardContent>
       </Card>
 
+      {config.can_manage_appliance && modelRecommendation && (
+        <Card variant="glass">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-horizon-500" /> Hardware-Aware AI
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-lg border border-slate-700/60 bg-slate-900/30 p-3">
+                <p className="section-label">Current detector</p>
+                <p className="mt-1 text-sm font-medium text-slate-200">
+                  {modelRecommendation.current.model}
+                  {' · '}{modelRecommendation.current.precision.toUpperCase()}
+                  {' · '}{modelRecommendation.current.input_size}px
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {modelRecommendation.current.provisioned ? 'Verified and provisioned' : 'Provisioning incomplete'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-horizon-500/20 bg-horizon-500/5 p-3">
+                <p className="section-label text-horizon-400">Recommended for this machine</p>
+                <p className="mt-1 text-sm font-medium text-white">
+                  {modelRecommendation.recommendation.label}
+                  {' · '}{modelRecommendation.recommendation.precision.toUpperCase()}
+                  {' · '}{modelRecommendation.recommendation.input_size}px
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  {(modelRecommendation.recommendation.artifact_size_bytes / 1024 / 1024).toFixed(1)} MiB verified model
+                  {' · '}{modelRecommendation.recommendation.resource_mode} mode
+                </p>
+              </div>
+            </div>
+            <div className="text-xs text-slate-400 space-y-1">
+              <p>
+                {modelRecommendation.hardware.gpu_name || modelRecommendation.hardware.device_model || 'CPU inference'}
+                {modelRecommendation.hardware.gpu_memory_mb
+                  ? ` · ${(modelRecommendation.hardware.gpu_memory_mb / 1024).toFixed(1)} GB VRAM`
+                  : ''}
+                {' · '}{modelRecommendation.hardware.system_memory_gb} GB system RAM
+              </p>
+              {modelRecommendation.recommendation.rationale.map((reason) => (
+                <p key={reason} className="text-slate-500">• {reason}</p>
+              ))}
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-700/60 bg-slate-900/20 p-3">
+              <p className="text-xs text-slate-400">
+                Sentinel downloads only the pinned official artifact, verifies its exact size and SHA-256,
+                then requests a clean inference restart. Specialist modules remain separately gated.
+              </p>
+              <button
+                onClick={handleApplyRecommendation}
+                disabled={applyingRecommendation || modelRecommendation.recommendation.active}
+                className={cn(
+                  'btn-primary text-xs py-2 flex items-center gap-1.5 flex-shrink-0',
+                  modelRecommendation.recommendation.active && 'opacity-60 cursor-not-allowed',
+                )}
+              >
+                {applyingRecommendation
+                  ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  : <Sparkles className="w-3.5 h-3.5" />}
+                {modelRecommendation.recommendation.active
+                  ? 'Best model active'
+                  : modelRecommendation.recommendation.installed
+                    ? 'Apply recommendation'
+                    : 'Install & apply'}
+              </button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {/* Pipeline Toggles */}
       <Card variant="glass">
         <CardHeader>
@@ -1017,6 +1127,11 @@ function SystemTab() {
                 disabled={!config.can_manage_appliance}
                 className="input-field"
               >
+                <option value="yolo11n">YOLO11n (Edge / CPU)</option>
+                <option value="yolo11s">YOLO11s (Lightweight)</option>
+                <option value="yolo11m">YOLO11m (Performance)</option>
+                <option value="yolo11l">YOLO11l (High accuracy)</option>
+                <option value="yolo11x">YOLO11x (Maximum detector accuracy)</option>
                 <option value="yolov8n">YOLOv8n (Fastest, least accurate)</option>
                 <option value="yolov8s">YOLOv8s (Balanced)</option>
                 <option value="yolov8m">YOLOv8m (More accurate, slower)</option>
