@@ -1,3 +1,8 @@
+import { monitorKnowledgeArticles } from './knowledgeMonitor';
+import { configureKnowledgeArticles } from './knowledgeConfigure';
+import { administrationKnowledgeArticles } from './knowledgeAdministration';
+import { aiSupportKnowledgeArticles } from './knowledgeAiSupport';
+
 export type KnowledgeTone = 'info' | 'success' | 'warning' | 'security';
 
 export type KnowledgeBlock =
@@ -301,6 +306,10 @@ export const knowledgeArticles: KnowledgeArticle[] = [
     ],
     related: ['account-and-security', 'settings-map', 'status-language'],
   },
+  ...monitorKnowledgeArticles,
+  ...configureKnowledgeArticles,
+  ...administrationKnowledgeArticles,
+  ...aiSupportKnowledgeArticles,
 ];
 
 export function articleSearchText(article: KnowledgeArticle): string {
