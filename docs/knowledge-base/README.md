@@ -39,6 +39,12 @@ These aids remain crisp at any display scale, work with text selection and
 screen magnification, and add only about 37 KiB compressed to the lazily loaded
 Knowledge Base route.
 
+Every editable Settings subsection also protects unsaved work. When a manual
+camera form, channel, alert preference, System value, or password form differs
+from its saved state, Sentinel keeps that subsection open and guards other
+Settings tabs, dashboard links, and browser unload. Save successfully or choose
+the explicit discard action before continuing.
+
 ## Printable companion guides
 
 The Markdown files in this directory remain useful for controlled print or

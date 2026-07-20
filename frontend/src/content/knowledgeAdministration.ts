@@ -35,7 +35,24 @@ export const administrationKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'Save actions are explicit. Notification channels and notification types have separate save buttons. System tenant settings and appliance inference settings are applied through separate protected API operations even though the dashboard presents one coordinated action. Model and precision changes require a verified compatible artifact and a clean inference restart.',
+              'Save actions are explicit. Notification channels and notification types have separate save buttons. System tenant settings and appliance inference settings are applied through separate protected API operations even though the dashboard presents one coordinated action. Model and precision changes require a verified compatible artifact and a clean inference restart. Sentinel compares each editable subsection with its last saved baseline and locks section navigation whenever they differ.',
+          },
+          {
+            type: 'flow',
+            title: 'Protected settings change',
+            items: [
+              { title: 'Edit', description: 'Sentinel detects a real difference from the saved subsection—not merely that a field received focus.' },
+              { title: 'Protected', description: 'The banner appears; other Settings tabs, dashboard links, and browser unload are guarded.' },
+              { title: 'Resolve', description: 'Save successfully, or deliberately discard and reload the authoritative values.' },
+              { title: 'Continue', description: 'The lock clears and normal section navigation resumes.' },
+            ],
+          },
+          {
+            type: 'callout',
+            tone: 'warning',
+            title: 'A failed save does not clear the guard',
+            text:
+              'Read the error, correct the value or connection, and save again. If the change is no longer wanted, use Discard changes. Sentinel does not treat a failed API request as saved and does not silently abandon the edited form.',
           },
           {
             type: 'steps',
@@ -438,10 +455,34 @@ export const administrationKnowledgeArticles: KnowledgeArticle[] = [
           },
           {
             type: 'callout',
-            tone: 'warning',
-            title: 'The local demo password is temporary',
+            tone: 'security',
+            title: 'Assigned passwords unlock only account activation',
             text:
-              'The requested admin demonstration credential is confined to ignored local runtime data. Replace it before exposing Sentinel beyond this laptop or presenting it in an environment other people can reach.',
+              'Bootstrap and administrator-created accounts are marked for mandatory replacement. On first login, Sentinel opens a dedicated security screen and keeps the dashboard plus operational APIs locked. Enter the assigned value once, create a compliant private password, then sign in again. Typing a dashboard URL cannot bypass this server-enforced state.',
+          },
+        ],
+      },
+      {
+        id: 'first-login',
+        title: 'First-login activation from start to finish',
+        blocks: [
+          {
+            type: 'flow',
+            title: 'Assigned credential lifecycle',
+            items: [
+              { title: 'Assigned', description: 'An installer or administrator provides an initial password through an approved channel.' },
+              { title: 'Restricted login', description: 'Authentication succeeds, but the session can reach only self identity, policy validation, password replacement, and logout.' },
+              { title: 'Private replacement', description: 'The server verifies the current value, complete password policy, exact confirmation in the browser, and non-reuse.' },
+              { title: 'Session revocation', description: 'Sentinel clears the marker, advances token state, revokes refresh sessions, removes cookies, and returns to login.' },
+              { title: 'Normal access', description: 'The user signs in with the new password and receives role-appropriate dashboard/API access.' },
+            ],
+          },
+          {
+            type: 'callout',
+            tone: 'security',
+            title: 'Why a new sign-in is required',
+            text:
+              'Password replacement invalidates the activation session and every other refresh session for that account. This ensures that a browser, copied token, or device that possessed the assigned credential does not remain authorized after the user takes ownership.',
           },
         ],
       },

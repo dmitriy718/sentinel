@@ -34,6 +34,11 @@ No unreleased changes.
 - Regression tests for content coverage, unique deep links, search, direct
   article URLs, desktop/mobile navigation, Smart Search filters, and
   mixed-scope settings saves.
+- Mandatory first-login password replacement for bootstrap and
+  administrator-created accounts that were issued an assigned password.
+- A database-backed Settings change guard that keeps the active subsection,
+  desktop/mobile dashboard links, and browser unload protected until the user
+  saves or explicitly discards the edited values.
 
 ### Changed
 
@@ -43,6 +48,13 @@ No unreleased changes.
   screen-reader, and test automation access.
 - Existing Markdown customer guides identify the in-product library as the
   canonical versioned source and use current Settings names and model guidance.
+- Login and session discovery now return an explicit
+  `password_change_required` state. Assigned-password sessions are routed to a
+  dedicated full-screen security step rather than the operational dashboard.
+- The browser password checklist now matches the complete shared server policy:
+  12 characters, uppercase, lowercase, number, supported symbol, no
+  whitespace, a 72-byte maximum, exact confirmation, and a value different
+  from the current password.
 
 ### Fixed
 
@@ -54,6 +66,9 @@ No unreleased changes.
   only changed fields, and reports inference restart requirements honestly.
 - Stale customer documentation that incorrectly described unconditional vendor
   audit emails, old Settings tab names, and manual YOLOv8 selection.
+- Settings controls no longer allow silent loss of an edited manual camera,
+  channel destination, alert preference, system value, or password form when
+  the user switches sections.
 
 ### Security
 
@@ -63,6 +78,15 @@ No unreleased changes.
   explicit even when the related feature is unavailable.
 - Support guidance directs users to sanitized bundles and prohibits sharing
   credentials, unapproved footage, biometrics, plates, or database files.
+- Schema migration `010` records whether a user must replace an assigned
+  password. Existing system platform administrators rotate once on upgrade;
+  new bootstrap and administrator-created users start in the required state.
+- The API—not only the React route—blocks assigned-password sessions from
+  operational endpoints. Identity, logout, policy validation, and password
+  replacement remain available so the account can be activated safely.
+- Successful password replacement rejects reuse, clears the required state,
+  advances token revocation state, revokes every refresh session, removes
+  authentication cookies, and requires a fresh sign-in.
 
 ---
 

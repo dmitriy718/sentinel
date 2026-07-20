@@ -1,4 +1,4 @@
-# Sentinel 2.2 Technical Reference
+# Sentinel 2.3 Technical Reference
 
 ## Runtime architecture
 
@@ -77,7 +77,17 @@ tenant identity, and ownership of requested records/media.
 
 The explicit bootstrap command reads passwords from a TTY or standard input;
 it never accepts a password argument. Re-running it does not reset an existing
-account.
+account. Bootstrap and administrator-created accounts carry a database-backed
+`password_change_required` state. Until the assigned password is replaced,
+the ordinary authenticated-user dependency rejects operational API access;
+only self identity, logout, policy validation, and password replacement use
+the limited authenticated dependency. Migration `010` adds this state and
+requires one rotation from existing system platform administrators.
+
+Password replacement validates the shared 12-character/72-byte policy, rejects
+reuse, clears the marker, increments token revocation state, revokes every
+refresh session, clears cookies, and requires a new login. The dashboard's
+route guard is an additional usability layer, not the security boundary.
 
 ## Camera sources
 

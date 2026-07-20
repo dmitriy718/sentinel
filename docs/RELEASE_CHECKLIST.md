@@ -1,16 +1,18 @@
-# Sentinel 2.2.0 Release Checklist
+# Sentinel 2.3.0 Release Checklist
 
 Validation date: 2026-07-20
 
 Detailed commands, measurements, and the one external target gate are recorded
-in `docs/releases/2.2.0-validation.md`.
+in `docs/releases/2.3.0-validation.md`.
 
 ## Code and data
 
-- [x] Version follows Semantic Versioning and is synchronized at 2.2.0.
+- [x] Version follows Semantic Versioning and is synchronized at 2.3.0.
 - [x] Database migrations are idempotent and tested from the prior schema.
 - [x] Tenant, role, media, session, and platform-admin boundaries have
       regression tests.
+- [x] Assigned-password sessions are API-gated until password replacement;
+      replacement revokes sessions and rejects password reuse.
 - [x] Error paths are sanitized and do not return secrets, local paths, or
       credentials.
 - [x] Buffers, queues, retries, subprocesses, network reads, and exports are
@@ -60,6 +62,11 @@ in `docs/releases/2.2.0-validation.md`.
       known target limitation.
 - [x] All eleven camera templates remain discoverable; unavailable templates
       have accurate hardware/module reasons and fail closed on mutation.
+- [x] The in-product Knowledge Base covers every route, Settings subsection,
+      model/precision decision, and primary recovery workflow.
+- [x] Every editable Settings subsection blocks section changes and browser
+      unload while its values differ from the saved baseline; save and explicit
+      discard paths have regression coverage.
 - [x] Quick start, technical reference, troubleshooting, ARM64 guide, platform
       matrix, and recovery instructions match observable behavior.
 - [x] Marketing statements are traceable to implemented behavior and avoid
