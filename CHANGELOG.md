@@ -12,6 +12,60 @@ No unreleased changes.
 
 ---
 
+## [2.3.0] — 2026-07-20
+
+### Added
+
+- A searchable, authenticated in-product Knowledge Base directly below
+  Settings in the System navigation, with mobile access and deep-linkable
+  articles.
+- Thirty-five premium guides across Start Here, Monitor, Configure,
+  Intelligence, Administration, AI & Hardware, and Troubleshooting.
+- Complete documentation of every dashboard route, Settings tab, nested camera
+  commissioning/profile/zone workflow, all eleven profile templates, and every
+  availability state.
+- Responsive visual aids for operating flows, decision trees, comparisons,
+  status legends, control maps, tables, and numbered commissioning paths
+  without adding heavy bitmap assets or runtime dependencies.
+- Detailed FP32, FP16, FP8, and INT8 guidance that distinguishes floating-point
+  and integer quantization and clearly labels FP8 as unsupported in Sentinel
+  2.3 even when the accelerator has FP8 hardware.
+- Printable model/precision guidance and a complete route-to-article index.
+- Regression tests for content coverage, unique deep links, search, direct
+  article URLs, desktop/mobile navigation, Smart Search filters, and
+  mixed-scope settings saves.
+
+### Changed
+
+- Minor version advanced because the Knowledge Base is a backward-compatible
+  customer-facing product capability.
+- System tuning controls now have explicit label associations for keyboard,
+  screen-reader, and test automation access.
+- Existing Markdown customer guides identify the in-product library as the
+  canonical versioned source and use current Settings names and model guidance.
+
+### Fixed
+
+- Smart Search date controls now call the dedicated search endpoint and send
+  object, camera, inclusive local-day timestamp, and minimum-confidence
+  filters instead of displaying nonfunctional date inputs.
+- Settings > System now separates tenant retention/timezone updates from
+  platform-admin inference updates as required by the backend contract, sends
+  only changed fields, and reports inference restart requirements honestly.
+- Stale customer documentation that incorrectly described unconditional vendor
+  audit emails, old Settings tab names, and manual YOLOv8 selection.
+
+### Security
+
+- Knowledge Base content is packaged locally and performs no external content,
+  analytics, search, or image request.
+- Specialist model, license, policy, biometric, and privacy boundaries remain
+  explicit even when the related feature is unavailable.
+- Support guidance directs users to sanitized bundles and prohibits sharing
+  credentials, unapproved footage, biometrics, plates, or database files.
+
+---
+
 ## [2.2.0] — 2026-07-20
 
 ### Added

@@ -21,7 +21,10 @@ Traditional camera systems require separate monitors or clunky software. Live Vi
 
 ## Tradeoffs
 - MJPEG streaming uses more bandwidth than modern H.264/H.265. This is necessary because the AI inference pipeline processes raw frames.
-- More cameras = more CPU/GPU load. If you notice lag, consider reducing resolution in Settings > System.
+- More cameras increase decode, CPU/GPU, memory, and storage pressure. Review
+  the hardware-aware model and Edge Resource Mode in Settings > System; camera
+  source resolution is configured at the camera/source rather than by the AI
+  input-size control.
 
 ## Troubleshooting
 

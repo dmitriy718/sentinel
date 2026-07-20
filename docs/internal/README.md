@@ -1,6 +1,6 @@
 # Horizon Services Sentinel Support Manual
 
-Applies to Sentinel 2.2.0 on Windows, generic Linux AMD64/ARM64, and JetPack
+Applies to Sentinel 2.3.0 on Windows, generic Linux AMD64/ARM64, and JetPack
 6.1 Jetson deployments.
 
 ## Canonical references

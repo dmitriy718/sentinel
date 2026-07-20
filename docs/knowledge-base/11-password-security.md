@@ -6,7 +6,7 @@ manager is recommended.
 
 ## Change a password
 
-Open **Settings > Account**, enter the current password and a compliant new
+Open **Settings > Security**, enter the current password and a compliant new
 password, then submit. A successful change revokes existing sessions; sign in
 again with the new password.
 

@@ -5,7 +5,7 @@ workstations and ARM64 NVIDIA Jetson edge devices. It provides authenticated
 camera management, live preview, shared-model inference, event clips, alerts,
 analytics, operational health, and optional notification integrations.
 
-Current release: **2.2.0**
+Current release: **2.3.0**
 
 ## Supported deployment profiles
 
@@ -110,6 +110,7 @@ docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d
 ```
 
 See [Quick Start](docs/QUICK_START_GUIDE.md),
+[Knowledge Base](docs/knowledge-base/README.md),
 [ARM64 and Jetson deployment](docs/ARM64_JETSON_DEPLOYMENT.md),
 [Edge Operations](docs/EDGE_OPERATIONS.md),
 [Evidence Integrity](docs/EVIDENCE_INTEGRITY.md),
@@ -117,6 +118,10 @@ See [Quick Start](docs/QUICK_START_GUIDE.md),
 [Technical Reference](docs/TECHNICAL_REFERENCE.md),
 [Security](docs/SECURITY.md), and
 [Troubleshooting](docs/TROUBLESHOOTING_RUNBOOK.md).
+
+Signed-in users can open the complete searchable guide at
+`/knowledge-base`; its literal **Knowledge Base** link appears directly below
+**Settings** in the dashboard's System navigation.
 
 ## License
 

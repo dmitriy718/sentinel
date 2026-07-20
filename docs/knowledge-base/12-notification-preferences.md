@@ -31,15 +31,17 @@ Users can choose to receive notifications for the following categories:
 | **Security alerts (Medium)** | Person or vehicle detected in monitored zone, unusual activity |
 | **System events** | Pipeline restart, safe mode activation, disk space warnings, service errors |
 | **Camera status** | Camera goes offline, camera comes back online |
-| **Account changes** | Settings modifications trigger audit trail emails to both the customer contact and support@horizonsvc.com |
+| **Account changes** | Password changes, settings changes, and login from a new IP can be selected independently. |
 
-### Audit trail notifications
-Any change to dashboard settings automatically generates an SMTP email to the customer's registered contact address and to Horizon Services (support@horizonsvc.com). These cannot be disabled — they are part of the security audit trail.
+### Audit trail
+Settings changes always create a local audit record. Outbound notification of
+account/settings activity follows the user's enabled event preference and
+configured channel; Sentinel does not silently email a vendor address.
 
 ## How to configure
 
 ### Per-channel setup
-Each notification channel (Email, Telegram, SMS, WhatsApp) is configured independently in Settings > Notifications:
+Each notification channel (Email, Telegram, SMS, WhatsApp) is configured independently in Settings > Channels:
 
 1. Expand the channel card by clicking on it.
 2. Toggle **Enable** on or off.
@@ -56,7 +58,7 @@ To reduce noise without disabling a channel entirely:
 ## Tradeoffs
 - Disabling notifications for medium-severity events means you will only learn about them by checking the dashboard. If you are not checking regularly, consider keeping at least one channel active for medium alerts.
 - SMS costs money per message. If cost is a concern, reserve SMS for critical-only alerts and use Telegram (free) for everything else.
-- Audit trail emails cannot be turned off. If you find them excessive, set up an email filter to route them to a dedicated folder.
+- Local audit records are independent of outbound notification preferences.
 - The 30-second delay on medium-severity notifications means you will not be alerted instantly. This is by design to prevent alert storms during busy periods.
 
 ## Troubleshooting
@@ -66,6 +68,6 @@ To reduce noise without disabling a channel entirely:
 | Getting too many notifications | Raise the confidence threshold in Settings > System to reduce alert volume. Also check that "Detect All Objects" is not enabled unless you need it. |
 | Not getting critical alert notifications | Verify the channel is enabled (green "Active" badge) and credentials are correct. Click "Send Test" to confirm delivery. Check spam/junk folders for email. |
 | SMS notifications stopped but Telegram still works | Check your Twilio account balance. SMS requires a funded Twilio account. Also check the rate limit — you may be hitting the 1-per-5-minutes cap. |
-| I keep getting emails about settings changes I made myself | These are audit trail notifications and cannot be disabled. They ensure a record of all configuration changes for security purposes. |
+| I keep getting messages about settings changes I made myself | Review the **Settings Changed** preference and the enabled channels. The local audit record remains even when outbound notification is disabled. |
 | Medium-severity alerts arrive late | This is expected. Medium alerts are delayed by 30 seconds to allow for deduplication. If you need them instantly, contact Horizon Services about adjusting the dispatch delay. |
 | Notifications work for one channel but not another | Each channel is independent. Check that the non-working channel is enabled, has valid credentials, and passes the "Send Test" check. |

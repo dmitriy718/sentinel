@@ -20,6 +20,19 @@
 4. Restart the system: this often resolves intermittent issues
 5. If the camera is RTSP, verify it is reachable from the Sentinel host
 
+Use the camera's **Commissioning** card to localize the failure: Broker,
+Capture Heartbeat, and First Live Frame test different parts of the path.
+
+## Laptop Camera Is Missing or Windows Selects a Phone
+
+1. Close Camera, Teams, Zoom, OBS, video-call tabs, and other camera consumers.
+2. Enable Windows Camera access, app access, and desktop-app access.
+3. Disable the linked-phone/connected-camera feature under Windows mobile
+   device and camera settings.
+4. Remember that Windows Hello may use a separate infrared sensor that ordinary
+   desktop applications cannot use as a color webcam.
+5. Restart Windows after a driver/privacy change, then run Sentinel Scan again.
+
 ## Not Receiving Notifications
 1. Go to Settings > Notifications and check that your channel shows "Active" (green badge)
 2. Click "Send Test" to verify the channel works
@@ -32,13 +45,16 @@
 1. Go to Settings > System and increase the confidence threshold (e.g., from 50% to 70%)
 2. When you get a false alarm, open the alert and click "False Positive" — this helps the system learn
 3. Shadows, reflections, and TV screens can trigger false alarms. Adjust camera angles if possible.
-4. Consider switching to a more accurate model (YOLOv8s or YOLOv8m) in Settings > System
+4. Review the hardware-aware recommendation in Settings > System rather than
+   selecting a model by name alone.
 
 ## System is Slow / High CPU
 1. Check Analytics > System Health for CPU/memory/GPU usage
 2. Reduce the number of active cameras if possible
 3. Lower camera resolution or FPS in camera settings
-4. Switch to a faster model (YOLOv8n) or lower input resolution (320px)
+4. Return to the hardware-aware recommendation, Balanced/Efficiency mode, or a
+   smaller verified YOLO11 tier; lower AI input size only after measuring the
+   small-object impact.
 5. If disk usage is above 80%, reduce clip retention days in Settings > System
 
 ## Dashboard Looks Wrong / Layout Broken

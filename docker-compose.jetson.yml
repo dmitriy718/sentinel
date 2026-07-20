@@ -4,7 +4,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.jetson
-    image: sentinel-inference-jetson:2.2.0-jp61
+    image: sentinel-inference-jetson:2.3.0-jp61
     runtime: nvidia
     environment:
       CUDA_VISIBLE_DEVICES: "0"

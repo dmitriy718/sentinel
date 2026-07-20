@@ -134,11 +134,11 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
         blocks: [
           {
             type: 'table',
-            columns: ['Format', 'Representation', 'Operational character', 'Sentinel 2.2 support'],
+            columns: ['Format', 'Representation', 'Operational character', 'Sentinel 2.3 support'],
             rows: [
               ['FP32', '32-bit floating point', 'Broad compatibility and numeric headroom; highest memory traffic of these choices', 'Supported; CPU recommendation and fallback posture'],
               ['FP16', '16-bit floating point with sign, exponent, and fraction', 'Roughly half FP32 storage for represented values; strong NVIDIA GPU default when supported', 'Supported; recommended for compatible NVIDIA GPUs'],
-              ['FP8', '8-bit floating point, commonly E4M3 for TensorRT data paths', 'Half FP16 storage for represented values, less fraction/range, hardware- and graph-dependent gains', 'Not selectable or runtime-validated in Sentinel 2.2'],
+              ['FP8', '8-bit floating point, commonly E4M3 for TensorRT data paths', 'Half FP16 storage for represented values, less fraction/range, hardware- and graph-dependent gains', 'Not selectable or runtime-validated in Sentinel 2.3'],
               ['INT8', '8-bit signed integer plus quantization scales', 'Efficient low-precision inference when calibrated and supported; different numeric behavior from FP8', 'Supported only through a compatible calibrated TensorRT engine'],
             ],
           },
@@ -168,7 +168,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'An RTX 5090 has hardware support for FP8 in current NVIDIA TensorRT-RTX support matrices. That fact does not make Sentinel’s present YOLO PyTorch path an FP8 pipeline. Sentinel 2.2 deliberately offers FP32, FP16, and calibrated INT8 only. FP8 should be added only after an export path, operator coverage, artifact naming/provenance, representative accuracy tests, and AMD64/ARM64/Jetson compatibility rules are implemented.',
+              'An RTX 5090 has hardware support for FP8 in current NVIDIA TensorRT-RTX support matrices. That fact does not make Sentinel’s present YOLO PyTorch path an FP8 pipeline. Sentinel 2.3 deliberately offers FP32, FP16, and calibrated INT8 only. FP8 should be added only after an export path, operator coverage, artifact naming/provenance, representative accuracy tests, and AMD64/ARM64/Jetson compatibility rules are implemented.',
           },
           {
             type: 'callout',
@@ -534,7 +534,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
             type: 'bullets',
             items: [
               'INT8 requires a compatible target-specific calibrated TensorRT engine.',
-              'FP8 is not a supported Sentinel 2.2 selection even on hardware that advertises FP8.',
+              'FP8 is not a supported Sentinel 2.3 selection even on hardware that advertises FP8.',
               'A portable .pt artifact does not become a calibrated INT8 or FP8 engine by renaming it.',
               'Return to the hardware-recommended FP16 or CPU FP32 path when a low-precision engine is not fully validated.',
             ],

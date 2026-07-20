@@ -223,7 +223,7 @@ function ArticleView({
           <Clock3 className="h-3.5 w-3.5" />
           {article.readTime} minute read
           <span className="text-slate-700">•</span>
-          Reviewed for Sentinel 2.2
+          Reviewed for Sentinel 2.3
         </div>
       </div>
 

@@ -9,7 +9,7 @@ Without notifications, you'd have to watch the dashboard 24/7. Notifications pus
 ## How to configure each channel
 
 ### Email (SMTP)
-1. Go to Settings > Notifications > Email
+1. Go to Settings > Channels and expand Email
 2. Toggle "Enable" on
 3. Enter your SMTP details:
    - **Recipient Email**: Where alerts go (e.g., your email)
@@ -26,14 +26,14 @@ Without notifications, you'd have to watch the dashboard 24/7. Notifications pus
 1. Create a bot: Message @BotFather on Telegram, send `/newbot`, follow prompts
 2. Copy the bot token
 3. Get your chat ID: Message @userinfobot on Telegram
-4. Enter both in Settings > Notifications > Telegram
+4. Enter both in Settings > Channels > Telegram
 5. Toggle "Enable" on, test, and save
 
 ### SMS (Twilio)
 1. Create a Twilio account at twilio.com
 2. Get your Account SID and Auth Token from the Twilio Console
 3. Buy a phone number on Twilio
-4. Enter all details in Settings > Notifications > SMS
+4. Enter all details in Settings > Channels > SMS
 5. Toggle "Enable" on, test, and save
 
 ### WhatsApp (Twilio)
