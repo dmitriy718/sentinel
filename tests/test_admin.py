@@ -24,9 +24,10 @@ async def admin_client():
         await session.flush()
         admin = User(
             tenant_id=tenant.id,
-            email="admin@sentinel.local",
+            email="admin@sentinel.com",
             password_hash=hash_password("admin123"),
             role="admin",
+            is_platform_admin=True,
         )
         session.add(admin)
         await session.commit()
@@ -39,7 +40,7 @@ async def admin_client():
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         login = await client.post("/api/auth/login", json={
-            "email": "admin@sentinel.local", "password": "admin123",
+            "email": "admin@sentinel.com", "password": "admin123",
         })
         token = login.json()["access_token"]
         client.headers["Authorization"] = f"Bearer {token}"
@@ -106,7 +107,7 @@ async def test_list_tenants(admin_client):
 
 async def test_create_user(admin_client):
     resp = await admin_client.post("/api/admin/users", json={
-        "tenant_id": 1, "email": "new@test.com", "password": "pass123", "role": "owner",
+        "tenant_id": 1, "email": "new@test.com", "password": "ValidPass123!", "role": "owner",
     })
     assert resp.status_code == 201
     assert resp.json()["email"] == "new@test.com"
@@ -130,13 +131,52 @@ async def test_viewer_cannot_create_tenant(viewer_client):
     assert resp.status_code == 403
 
 
+async def test_tenant_admin_is_not_platform_admin():
+    """The tenant role does not grant installation-wide fleet access."""
+    from sentinel.main import app
+    from sentinel.api.deps import get_db_session
+
+    engine = get_engine("sqlite+aiosqlite:///")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async for session in get_session(engine):
+        tenant = Tenant(name="Customer", slug="customer")
+        session.add(tenant)
+        await session.flush()
+        session.add(User(
+            tenant_id=tenant.id,
+            email="admin@customer.com",
+            password_hash=hash_password("admin123"),
+            role="admin",
+            is_platform_admin=False,
+        ))
+        await session.commit()
+
+    async def override():
+        async for db_session in get_session(engine):
+            yield db_session
+
+    app.dependency_overrides[get_db_session] = override
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={
+            "email": "admin@customer.com", "password": "admin123",
+        })
+        response = await client.get(
+            "/api/admin/tenants",
+            headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+        )
+    app.dependency_overrides.clear()
+    await engine.dispose()
+    assert response.status_code == 403
+
+
 # --- Audit Log ---
 
 async def test_audit_log_created_on_user_create(admin_client):
     """Creating a user should produce an audit log entry."""
     # Create a user first (generates audit entry)
     resp = await admin_client.post("/api/admin/users", json={
-        "tenant_id": 1, "email": "audited@test.com", "password": "pass123", "role": "owner",
+        "tenant_id": 1, "email": "audited@test.com", "password": "ValidPass123!", "role": "owner",
     })
     assert resp.status_code == 201
 
@@ -172,11 +212,11 @@ async def test_audit_log_viewer_forbidden(viewer_client):
     assert resp.status_code == 403
 
 
-async def test_audit_log_on_user_delete(admin_client):
-    """Deleting a user should produce an audit log entry."""
-    # Create then delete a user
+async def test_audit_log_on_user_deactivate(admin_client):
+    """Removing a user should retain and audit the deactivated identity."""
+    # Create then deactivate a user.
     create_resp = await admin_client.post("/api/admin/users", json={
-        "tenant_id": 1, "email": "todelete@test.com", "password": "pass123", "role": "viewer",
+        "tenant_id": 1, "email": "todelete@test.com", "password": "ValidPass123!", "role": "viewer",
     })
     assert create_resp.status_code == 201
     user_id = create_resp.json()["id"]
@@ -184,7 +224,9 @@ async def test_audit_log_on_user_delete(admin_client):
     delete_resp = await admin_client.delete(f"/api/admin/users/{user_id}")
     assert delete_resp.status_code == 204
 
-    resp = await admin_client.get("/api/admin/audit", params={"action": "user.delete"})
+    resp = await admin_client.get(
+        "/api/admin/audit", params={"action": "user.deactivate"}
+    )
     assert resp.status_code == 200
     logs = resp.json()
     assert len(logs) >= 1

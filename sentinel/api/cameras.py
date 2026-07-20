@@ -3,20 +3,35 @@
 from __future__ import annotations
 
 import re
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 
-import redis as redis_lib
+import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+)
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.config import load_config
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.license import validate_license
 from sentinel.utils.audit import log_audit
+from sentinel.utils.camera_source import (
+    camera_source_fingerprint,
+    protect_camera_uri,
+    reveal_camera_uri,
+)
+from sentinel.utils.network import UnsafeURL, redact_url_credentials, validate_rtsp_url
 
 router = APIRouter(prefix="/api/cameras", tags=["cameras"])
 
@@ -25,13 +40,8 @@ logger = __import__("logging").getLogger(__name__)
 # Camera name: alphanumeric, spaces, hyphens, underscores, periods only
 _CAMERA_NAME_RE = re.compile(r"^[a-zA-Z0-9 _\-\.]+$")
 
-# RTSP URI: strict format validation
-_RTSP_URI_RE = re.compile(
-    r"^rtsp://[a-zA-Z0-9._\-]+(:\d{1,5})?(/[a-zA-Z0-9._\-/%&?=]*)?$"
-)
-
 # USB device: Linux /dev/video path or a non-negative Windows camera index
-_USB_PATH_RE = re.compile(r"^(/dev/video\d+|\d+)$")
+_USB_PATH_RE = re.compile(r"^(/dev/video\d+|\d+(?:@(dshow|msmf))?)$")
 
 # CSI device path: device index (integer string) or /dev/video path
 _CSI_PATH_RE = re.compile(r"^(\d+|/dev/video\d+)$")
@@ -82,18 +92,10 @@ class CameraCreate(BaseModel):
                 )
 
         if self.source_type == "rtsp":
-            if not _RTSP_URI_RE.match(uri):
-                raise ValueError(
-                    "RTSP source_uri must be a valid rtsp:// URL "
-                    "(e.g. rtsp://192.168.1.100:554/stream)"
-                )
-            # Block internal network abuse via RTSP to localhost/metadata endpoints
-            lower_uri = uri.lower()
-            for blocked in ("localhost", "127.0.0.1", "0.0.0.0", "[::1]", "169.254."):
-                if blocked in lower_uri:
-                    raise ValueError(
-                        "RTSP source_uri must not point to localhost or link-local addresses"
-                    )
+            try:
+                validate_rtsp_url(uri)
+            except UnsafeURL as exc:
+                raise ValueError(str(exc)) from exc
 
         # Validate resolution format
         if not _RESOLUTION_RE.match(self.resolution):
@@ -114,6 +116,15 @@ class CameraResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+    @field_validator("source_uri", mode="before")
+    @classmethod
+    def decrypt_source_uri(cls, value: str) -> str:
+        return reveal_camera_uri(value)
+
+    @field_serializer("source_uri")
+    def redact_source_uri(self, value: str) -> str:
+        return redact_url_credentials(value)
+
 
 class DetectedDevice(BaseModel):
     path: str
@@ -122,6 +133,19 @@ class DetectedDevice(BaseModel):
     resolution: str = "1920x1080"
     fps: int = 30
     in_use: bool = False
+
+
+class CommissioningCheck(BaseModel):
+    key: str
+    passed: bool
+    detail: str
+    action: str | None = None
+
+
+class CameraCommissioning(BaseModel):
+    camera_id: int
+    status: str
+    checks: list[CommissioningCheck]
 
 
 def _capture_details(cap: Any, frame: Any) -> tuple[str, int]:
@@ -138,27 +162,42 @@ def _detect_windows_devices(configured_uris: set[str]) -> list[DetectedDevice]:
     """Probe DirectShow camera indices and return devices that produce frames."""
     import cv2
 
-    devices: list[DetectedDevice] = []
-    for index in range(10):
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-        try:
-            if not cap.isOpened():
-                continue
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
+    def probe(index: int) -> DetectedDevice | None:
+        backends = (
+            (cv2.CAP_DSHOW, "DirectShow"),
+            (cv2.CAP_MSMF, "Media Foundation"),
+        )
+        for backend, backend_name in backends:
+            cap = cv2.VideoCapture(index, backend)
+            try:
+                if not cap.isOpened():
+                    continue
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                backend_key = "dshow" if backend == cv2.CAP_DSHOW else "msmf"
+                path = f"{index}@{backend_key}"
+                resolution, fps = _capture_details(cap, frame)
+                return DetectedDevice(
+                    path=path,
+                    name=f"Camera {index + 1} ({backend_name})",
+                    resolution=resolution,
+                    fps=fps,
+                    in_use=(
+                        path in configured_uris or str(index) in configured_uris
+                    ),
+                )
+            finally:
+                cap.release()
+        return None
 
-            path = str(index)
-            resolution, fps = _capture_details(cap, frame)
-            devices.append(DetectedDevice(
-                path=path,
-                name=f"Camera {index + 1}",
-                resolution=resolution,
-                fps=fps,
-                in_use=path in configured_uris,
-            ))
-        finally:
-            cap.release()
+    devices: list[DetectedDevice] = []
+    # A small bounded pool keeps scan latency reasonable without creating a
+    # thread per possible device on memory-constrained edge hardware.
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="camera-scan") as executor:
+        for result in executor.map(probe, range(10)):
+            if result is not None:
+                devices.append(result)
     return devices
 
 
@@ -166,6 +205,73 @@ def _is_windows() -> bool:
     import os
 
     return os.name == "nt"
+
+
+def _detect_linux_devices(configured_uris: set[str]) -> list[DetectedDevice]:
+    """Probe V4L2 nodes outside the API event loop."""
+    import glob
+    import subprocess
+
+    devices: list[DetectedDevice] = []
+    for path in sorted(glob.glob("/dev/video*")):
+        name = path
+        is_capture_device = False
+        resolution = "1920x1080"
+        fps = 30
+        try:
+            out = subprocess.run(
+                ["v4l2-ctl", "--device", path, "--info"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            in_device_caps = False
+            for line in out.stdout.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("Device Caps"):
+                    in_device_caps = True
+                elif in_device_caps and stripped.startswith("Video Capture"):
+                    is_capture_device = True
+                    break
+                elif in_device_caps and not line.startswith(("\t", " ")):
+                    break
+                if "Card type" in line:
+                    name = line.split(":", 1)[1].strip()
+
+            details = subprocess.run(
+                ["v4l2-ctl", "--device", path, "--get-fmt-video", "--get-parm"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            size_match = re.search(
+                r"Width/Height\s*:\s*(\d+)\s*/\s*(\d+)", details.stdout
+            )
+            fps_match = re.search(
+                r"Frames per second\s*:\s*([\d.]+)", details.stdout
+            )
+            if size_match:
+                resolution = f"{size_match.group(1)}x{size_match.group(2)}"
+            if fps_match:
+                parsed_fps = round(float(fps_match.group(1)))
+                if 1 <= parsed_fps <= 120:
+                    fps = parsed_fps
+        except (FileNotFoundError, subprocess.SubprocessError, ValueError):
+            # OpenCV probing remains available when v4l-utils is not installed.
+            is_capture_device = True
+        if is_capture_device:
+            devices.append(
+                DetectedDevice(
+                    path=path,
+                    name=name,
+                    resolution=resolution,
+                    fps=fps,
+                    in_use=path in configured_uris,
+                )
+            )
+    return devices
 
 
 @router.get("/detect", response_model=list[DetectedDevice])
@@ -178,11 +284,6 @@ async def detect_devices(
     Windows cameras are probed by DirectShow index. Linux devices are
     filtered to V4L2 VIDEO_CAPTURE nodes.
     """
-    import glob
-    import subprocess
-
-    devices: list[DetectedDevice] = []
-
     # Find which devices are already configured
     result = await session.execute(
         select(Camera.source_uri).where(
@@ -190,79 +291,16 @@ async def detect_devices(
             Camera.deleted_at.is_(None),
         )
     )
-    configured_uris = {row[0] for row in result.all()}
+    configured_uris = set()
+    for row in result.all():
+        try:
+            configured_uris.add(reveal_camera_uri(row[0]))
+        except Exception:
+            logger.error("A configured camera URI could not be decrypted")
 
     if _is_windows():
-        return _detect_windows_devices(configured_uris)
-
-    video_paths = sorted(glob.glob("/dev/video*"))
-    for path in video_paths:
-        name = path
-        is_capture_device = False
-        resolution = "1920x1080"
-        fps = 30
-
-        try:
-            out = subprocess.run(
-                ["v4l2-ctl", "--device", path, "--info"],
-                capture_output=True, text=True, timeout=3,
-            )
-
-            # UVC cameras register 2+ /dev/video* nodes per physical device.
-            # The "Capabilities" line lists device-wide caps (includes all nodes),
-            # while "Device Caps" lists THIS node's specific caps.
-            # Only nodes with "Video Capture" in Device Caps can produce frames;
-            # the others are metadata-only nodes and must be filtered out.
-            in_device_caps = False
-            for line in out.stdout.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("Device Caps"):
-                    in_device_caps = True
-                elif in_device_caps and stripped.startswith("Video Capture"):
-                    is_capture_device = True
-                    break
-                elif in_device_caps and not stripped.startswith("\t") and ":" in stripped:
-                    # Left the Device Caps section
-                    break
-
-                if "Card type" in line:
-                    name = line.split(":", 1)[1].strip()
-
-            details = subprocess.run(
-                ["v4l2-ctl", "--device", path, "--get-fmt-video", "--get-parm"],
-                capture_output=True, text=True, timeout=3,
-            )
-            size_match = re.search(
-                r"Width/Height\s*:\s*(\d+)\s*/\s*(\d+)",
-                details.stdout,
-            )
-            fps_match = re.search(
-                r"Frames per second\s*:\s*([\d.]+)",
-                details.stdout,
-            )
-            if size_match:
-                resolution = f"{size_match.group(1)}x{size_match.group(2)}"
-            if fps_match:
-                parsed_fps = round(float(fps_match.group(1)))
-                if 1 <= parsed_fps <= 120:
-                    fps = parsed_fps
-
-        except Exception:
-            # If v4l2-ctl fails, include the device anyway as a fallback
-            is_capture_device = True
-
-        if not is_capture_device:
-            continue
-
-        devices.append(DetectedDevice(
-            path=path,
-            name=name,
-            resolution=resolution,
-            fps=fps,
-            in_use=path in configured_uris,
-        ))
-
-    return devices
+        return await asyncio.to_thread(_detect_windows_devices, configured_uris)
+    return await asyncio.to_thread(_detect_linux_devices, configured_uris)
 
 
 @router.post("", response_model=CameraResponse, status_code=status.HTTP_201_CREATED)
@@ -272,11 +310,39 @@ async def create_camera(
     session: AsyncSession = Depends(get_db_session),
 ):
     require_write_access(user)
+    license_info = validate_license()
+    if not license_info.valid:
+        raise HTTPException(status_code=403, detail=license_info.message)
+    camera_count_result = await session.execute(
+        select(func.count())
+        .select_from(Camera)
+        .where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    if (camera_count_result.scalar() or 0) >= license_info.max_cameras:
+        raise HTTPException(
+            status_code=403,
+            detail="The licensed camera limit has been reached",
+        )
+    fingerprint = camera_source_fingerprint(body.source_uri, body.source_type)
+    duplicate_result = await session.execute(
+        select(Camera).where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.source_type == body.source_type,
+            Camera.source_fingerprint == fingerprint,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    if duplicate_result.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=409, detail="Camera is already configured")
     camera = Camera(
         tenant_id=user.tenant_id,
         name=body.name,
         source_type=body.source_type,
-        source_uri=body.source_uri,
+        source_uri=protect_camera_uri(body.source_uri, body.source_type),
+        source_fingerprint=fingerprint,
         resolution=body.resolution,
         fps=body.fps,
     )
@@ -294,9 +360,9 @@ async def create_camera(
     # Register camera-to-tenant mapping in Redis for stream auth
     try:
         config = load_config()
-        r = redis_lib.Redis.from_url(config.redis.url)
-        r.set(f"sentinel:camera_tenant:{camera.id}", str(user.tenant_id))
-        r.close()
+        r = redis_async.from_url(config.redis.url)
+        await r.set(f"sentinel:camera_tenant:{camera.id}", str(user.tenant_id))
+        await r.aclose()
     except Exception:
         logger.warning("Failed to set camera_tenant Redis key for camera %d", camera.id)
 
@@ -318,10 +384,12 @@ async def list_cameras(
     # Check Redis heartbeats to determine online status
     try:
         config = load_config()
-        r = redis_lib.Redis.from_url(config.redis.url)
+        r = redis_async.from_url(config.redis.url)
         for cam in cameras:
-            cam.is_online = bool(r.exists(f"sentinel:heartbeat:{cam.id}"))
-        r.close()
+            cam.is_online = bool(
+                await r.exists(f"sentinel:heartbeat:{cam.id}")
+            )
+        await r.aclose()
     except Exception:
         pass  # Redis unavailable — keep DB values
 
@@ -376,6 +444,88 @@ async def get_camera(
     return camera
 
 
+@router.get("/{camera_id}/commissioning", response_model=CameraCommissioning)
+async def commission_camera(
+    camera_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Explain whether a configured camera is ready without grabbing its feed."""
+    result = await session.execute(
+        select(Camera).where(
+            Camera.id == camera_id,
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    camera = result.scalar_one_or_none()
+    if camera is None:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    config = load_config()
+    client = redis_async.from_url(
+        config.redis.url,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
+    redis_ok = False
+    heartbeat = False
+    frame = False
+    try:
+        redis_ok = bool(await client.ping())
+        heartbeat, frame = [
+            bool(value)
+            for value in await client.mget(
+                f"sentinel:heartbeat:{camera_id}",
+                f"sentinel:frame:{camera_id}",
+            )
+        ]
+    except Exception:
+        pass
+    finally:
+        await client.aclose()
+    checks = [
+        CommissioningCheck(
+            key="source",
+            passed=True,
+            detail=(
+                f"{camera.source_type.upper()} source "
+                f"{redact_url_credentials(reveal_camera_uri(camera.source_uri))}"
+            ),
+        ),
+        CommissioningCheck(
+            key="broker",
+            passed=redis_ok,
+            detail="Runtime broker connected" if redis_ok else "Runtime broker unavailable",
+            action=None if redis_ok else "Start Redis, then retry",
+        ),
+        CommissioningCheck(
+            key="capture",
+            passed=heartbeat,
+            detail="Inference is receiving the camera" if heartbeat else "No recent capture heartbeat",
+            action=(
+                None
+                if heartbeat
+                else "Start inference and close other apps using the camera"
+            ),
+        ),
+        CommissioningCheck(
+            key="live_view",
+            passed=frame,
+            detail="A recent live frame is available" if frame else "No live frame published yet",
+            action=None if frame else "Wait a few seconds, then check again",
+        ),
+    ]
+    passed = sum(check.passed for check in checks)
+    status_value = "ready" if passed == len(checks) else (
+        "waiting" if passed >= 2 else "attention"
+    )
+    return CameraCommissioning(
+        camera_id=camera_id,
+        status=status_value,
+        checks=checks,
+    )
+
+
 @router.delete("/{camera_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_camera(
     camera_id: int,
@@ -407,13 +557,13 @@ async def delete_camera(
     # Clean up Redis keys for deleted camera
     try:
         config = load_config()
-        r = redis_lib.Redis.from_url(config.redis.url)
-        r.delete(
+        r = redis_async.from_url(config.redis.url)
+        await r.delete(
             f"sentinel:camera_tenant:{camera_id}",
             f"sentinel:frame:{camera_id}",
             f"sentinel:heartbeat:{camera_id}",
             f"sentinel:preview:{camera_id}",
         )
-        r.close()
+        await r.aclose()
     except Exception:
         logger.warning("Failed to clean up Redis keys for camera %d", camera_id)

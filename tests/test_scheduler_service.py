@@ -1,6 +1,9 @@
 """Tests for scheduler service _time_in_range() logic."""
 
-from sentinel.services.scheduler import _time_in_range
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from sentinel.services.scheduler import _schedule_is_active, _time_in_range
 
 
 # --- Normal range (start < end) ---
@@ -37,3 +40,9 @@ def test_overnight_range_outside():
 
 def test_overnight_range_boundary_end():
     assert _time_in_range("22:00", "06:00", "06:00") is False
+
+
+def test_overnight_schedule_uses_previous_start_day_after_midnight():
+    local_now = datetime(2026, 7, 21, 2, 0, tzinfo=ZoneInfo("America/New_York"))
+    assert _schedule_is_active("0", "22:00", "06:00", local_now) is True
+    assert _schedule_is_active("1", "22:00", "06:00", local_now) is False

@@ -12,7 +12,9 @@ from sentinel.services.face_recognition import (
     embedding_to_bytes,
     is_available,
     match_face,
+    model_status,
 )
+from sentinel.config import SentinelConfig
 
 
 # --- embedding pack/unpack ---
@@ -25,7 +27,7 @@ def test_embedding_roundtrip():
 
 
 def test_embedding_dtype():
-    emb = np.ones(10, dtype=np.float32)
+    emb = np.ones(512, dtype=np.float32)
     packed = embedding_to_bytes(emb)
     restored = bytes_to_embedding(packed)
     assert restored.dtype == np.float32
@@ -103,19 +105,31 @@ def test_match_empty_db():
 
 # --- is_available ---
 
-def test_is_available_success():
+def test_is_available_success(tmp_path):
+    model_dir = tmp_path / "insightface" / "models" / "buffalo_s"
+    model_dir.mkdir(parents=True)
+    (model_dir / "recognition.onnx").write_bytes(b"model")
+    config = SentinelConfig(
+        storage={"models_dir": str(tmp_path)},
+        inference={"face_recognition_enabled": True},
+    )
     with patch.dict("sys.modules", {"insightface": object()}):
-        assert is_available() is True
+        assert is_available(config) is True
 
 
-def test_is_available_failure():
-    # Ensure insightface is not importable
-    with patch.dict("sys.modules", {"insightface": None}):
-        # The import will raise ImportError when module value is None
-        # but the function tries `import insightface` which may be cached
-        # so we patch the builtins import instead
-        pass
+def test_is_available_disabled(tmp_path):
+    config = SentinelConfig(storage={"models_dir": str(tmp_path)})
+    status = model_status(config)
+    assert status["enabled"] is False
+    assert status["available"] is False
 
-    # Simpler approach: mock the import to raise
-    with patch("builtins.__import__", side_effect=ImportError):
-        assert is_available() is False
+
+def test_is_available_model_missing(tmp_path):
+    config = SentinelConfig(
+        storage={"models_dir": str(tmp_path)},
+        inference={"face_recognition_enabled": True},
+    )
+    status = model_status(config)
+    assert status["enabled"] is True
+    assert status["available"] is False
+    assert "not found" in status["reason"]

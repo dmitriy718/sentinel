@@ -215,8 +215,7 @@ async def test_max_10_profiles_enforced(authed_client):
     camera_id = cams.json()[0]["id"]
 
     templates = [
-        "foot_traffic", "restricted_area", "merchandise_watch",
-        "parking", "property_boundary", "anti_theft", "weapons_scan",
+        "foot_traffic", "restricted_area", "property_boundary",
     ]
 
     for i in range(10):

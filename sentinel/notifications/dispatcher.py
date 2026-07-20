@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from html import escape
 from datetime import datetime, timezone
 
 
@@ -133,14 +134,19 @@ class NotificationDispatcher:
             "info": "#6b7280",
         }
         color = severity_colors.get(severity, "#6b7280")
+        safe_alert_type = escape(alert_type.replace("_", " ").title())
+        safe_severity = escape(severity.upper())
+        safe_camera_name = escape(camera_name)
+        safe_clip_url = escape(clip_url or "", quote=True)
+        safe_thumbnail_cid = escape(thumbnail_cid or "", quote=True)
 
         thumbnail_html = ""
         if thumbnail_cid:
-            thumbnail_html = f'<img src="cid:{thumbnail_cid}" alt="Alert thumbnail" style="max-width:100%;border-radius:8px;margin-top:16px;">'
+            thumbnail_html = f'<img src="cid:{safe_thumbnail_cid}" alt="Alert thumbnail" style="max-width:100%;border-radius:8px;margin-top:16px;">'
 
         clip_html = ""
         if clip_url:
-            clip_html = f'<a href="{clip_url}" style="display:inline-block;padding:10px 24px;background:{color};color:white;text-decoration:none;border-radius:6px;margin-top:16px;font-weight:bold;">View Clip</a>'
+            clip_html = f'<a href="{safe_clip_url}" style="display:inline-block;padding:10px 24px;background:{color};color:white;text-decoration:none;border-radius:6px;margin-top:16px;font-weight:bold;">View Clip</a>'
 
         return f"""<!DOCTYPE html>
 <html>
@@ -151,9 +157,9 @@ class NotificationDispatcher:
 </div>
 <div style="padding:24px;">
 <table style="width:100%;border-collapse:collapse;font-size:14px;">
-<tr><td style="padding:8px 0;color:#6b7280;width:100px;">Type</td><td style="padding:8px 0;font-weight:600;">{alert_type.replace('_', ' ').title()}</td></tr>
-<tr><td style="padding:8px 0;color:#6b7280;">Severity</td><td style="padding:8px 0;"><span style="background:{color};color:white;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;">{severity.upper()}</span></td></tr>
-<tr><td style="padding:8px 0;color:#6b7280;">Camera</td><td style="padding:8px 0;font-weight:600;">{camera_name}</td></tr>
+<tr><td style="padding:8px 0;color:#6b7280;width:100px;">Type</td><td style="padding:8px 0;font-weight:600;">{safe_alert_type}</td></tr>
+<tr><td style="padding:8px 0;color:#6b7280;">Severity</td><td style="padding:8px 0;"><span style="background:{color};color:white;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;">{safe_severity}</span></td></tr>
+<tr><td style="padding:8px 0;color:#6b7280;">Camera</td><td style="padding:8px 0;font-weight:600;">{safe_camera_name}</td></tr>
 <tr><td style="padding:8px 0;color:#6b7280;">Confidence</td><td style="padding:8px 0;">{confidence:.0%}</td></tr>
 <tr><td style="padding:8px 0;color:#6b7280;">Time</td><td style="padding:8px 0;">{timestamp.strftime('%Y-%m-%d %H:%M:%S UTC')}</td></tr>
 </table>

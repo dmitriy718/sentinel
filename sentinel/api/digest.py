@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/digest", tags=["digest"])
 
 @router.get("")
 async def get_digest(
-    hours: int = Query(24, le=168, description="Hours to look back (max 7 days)"),
+    hours: int = Query(24, ge=1, le=168, description="Hours to look back (max 7 days)"),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
@@ -26,7 +26,7 @@ async def get_digest(
 
 @router.get("/preview/text")
 async def preview_digest_text(
-    hours: int = Query(24, le=168),
+    hours: int = Query(24, ge=1, le=168),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, str]:
@@ -37,7 +37,7 @@ async def preview_digest_text(
 
 @router.get("/preview/html")
 async def preview_digest_html(
-    hours: int = Query(24, le=168),
+    hours: int = Query(24, ge=1, le=168),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, str]:

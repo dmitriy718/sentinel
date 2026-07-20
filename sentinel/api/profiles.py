@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import logging
 
+import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.config import load_config
+from sentinel.capabilities import profile_is_supported
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
-from sentinel.profiles.templates import PROFILE_TEMPLATES
+from sentinel.profiles.templates import PROFILE_PRESENTATION, PROFILE_TEMPLATES
+from sentinel.utils.json_data import validate_json_data
 
 logger = logging.getLogger("sentinel.api.profiles")
 
@@ -25,16 +28,71 @@ router = APIRouter(tags=["profiles"])
 MAX_PROFILES_PER_CAMERA = 10
 
 
+async def _publish_zone_reload(camera_id: int) -> None:
+    client = redis_async.from_url(load_config().redis.url)
+    try:
+        await client.publish(f"sentinel:zone-reload:{camera_id}", "reload")
+    except Exception:
+        logger.warning("Failed to publish zone-reload for camera %s", camera_id)
+    finally:
+        await client.aclose()
+
+
 # --- Schemas ---
 
 class ProfileCreate(BaseModel):
-    template: str
-    name: str | None = None
+    template: str = Field(min_length=1, max_length=50)
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        if self.name is not None:
+            self.name = self.name.strip()
+            if not self.name:
+                raise ValueError("name must not be blank")
+        return self
 
 
 class ProfileUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=100)
     config: dict | None = None
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        if self.name is not None:
+            self.name = self.name.strip()
+            if not self.name:
+                raise ValueError("name must not be blank")
+        if self.config is not None:
+            validate_json_data(self.config)
+        return self
+
+
+class ProfileZoneReplacement(BaseModel):
+    id: int | None = Field(default=None, gt=0)
+    name: str = Field(min_length=1, max_length=128)
+    zone_type: str = Field(min_length=1, max_length=50)
+    polygon: list[list[float]]
+    config: dict | None = None
+    is_enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        from sentinel.api.zones import _ZONE_NAME_RE, _validate_polygon
+
+        self.name = self.name.strip()
+        if not self.name or not _ZONE_NAME_RE.fullmatch(self.name):
+            raise ValueError("Invalid zone name")
+        _validate_polygon(self.polygon, self.zone_type)
+        if self.config is not None:
+            validate_json_data(self.config)
+        return self
+
+
+class ProfileApply(BaseModel):
+    template: str = Field(min_length=1, max_length=50)
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    zones: list[ProfileZoneReplacement] = Field(max_length=100)
 
 
 class ProfileResponse(BaseModel):
@@ -49,6 +107,52 @@ class ProfileResponse(BaseModel):
     updated_at: str
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ProfileTemplateResponse(BaseModel):
+    key: str
+    name: str
+    description: str
+    icon: str
+    color: str
+    drawing_tool: str
+    zone_types: list[str]
+    min_zones: int
+    max_zones: int
+    instructions: str
+
+
+@router.get(
+    "/api/profile-templates",
+    response_model=list[ProfileTemplateResponse],
+)
+async def list_profile_templates(
+    user: User = Depends(get_current_user),
+):
+    """Return the one capability-filtered template contract used by setup UIs."""
+    config = load_config()
+    responses: list[ProfileTemplateResponse] = []
+    for key, template in PROFILE_TEMPLATES.items():
+        if not profile_is_supported(config, key):
+            continue
+        presentation = PROFILE_PRESENTATION.get(
+            key, {"icon": "◫", "color": "#94a3b8"}
+        )
+        responses.append(
+            ProfileTemplateResponse(
+                key=key,
+                name=template.display_name,
+                description=template.description,
+                icon=presentation["icon"],
+                color=presentation["color"],
+                drawing_tool=template.drawing_tool,
+                zone_types=list(template.zone_types),
+                min_zones=template.min_zones,
+                max_zones=template.max_zones,
+                instructions=template.drawing_instructions,
+            )
+        )
+    return responses
 
 
 # --- Helpers ---
@@ -109,6 +213,88 @@ async def _profile_to_response(profile: CameraProfile, session: AsyncSession) ->
 # --- Endpoints ---
 
 @router.post(
+    "/api/cameras/{camera_id}/profiles/apply",
+    response_model=ProfileResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def apply_profile(
+    camera_id: int,
+    body: ProfileApply,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Create, configure, and activate one profile in a single transaction."""
+    require_write_access(user)
+    await _get_tenant_camera(camera_id, user.tenant_id, session)
+    template = PROFILE_TEMPLATES.get(body.template)
+    if template is None or not profile_is_supported(load_config(), body.template):
+        raise HTTPException(status_code=400, detail="Invalid template")
+    if not template.min_zones <= len(body.zones) <= template.max_zones:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This profile requires {template.min_zones} to "
+                f"{template.max_zones} zones"
+            ),
+        )
+    if any(item.zone_type not in template.zone_types for item in body.zones):
+        raise HTTPException(status_code=422, detail="Unsupported zone type")
+
+    count_result = await session.execute(
+        select(func.count())
+        .select_from(CameraProfile)
+        .where(CameraProfile.camera_id == camera_id)
+    )
+    if (count_result.scalar() or 0) >= MAX_PROFILES_PER_CAMERA:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Maximum of {MAX_PROFILES_PER_CAMERA} profiles per camera reached",
+        )
+
+    active_result = await session.execute(
+        select(CameraProfile).where(
+            CameraProfile.camera_id == camera_id,
+            CameraProfile.is_active.is_(True),
+        )
+    )
+    for active in active_result.scalars():
+        active.is_active = False
+    await session.flush()
+
+    profile = CameraProfile(
+        camera_id=camera_id,
+        name=(body.name or template.display_name).strip(),
+        template=body.template,
+        config=template.default_config or None,
+        is_active=True,
+    )
+    session.add(profile)
+    await session.flush()
+    session.add_all(
+        Zone(
+            camera_id=camera_id,
+            profile_id=profile.id,
+            name=item.name,
+            zone_type=item.zone_type,
+            polygon=item.polygon,
+            config=item.config,
+            is_enabled=item.is_enabled,
+        )
+        for item in body.zones
+    )
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Another profile change is in progress, please retry",
+        )
+    await session.refresh(profile)
+    await _publish_zone_reload(camera_id)
+    return await _profile_to_response(profile, session)
+
+@router.post(
     "/api/cameras/{camera_id}/profiles",
     response_model=ProfileResponse,
     status_code=status.HTTP_201_CREATED,
@@ -124,7 +310,7 @@ async def create_profile(
 
     # Validate template
     template = PROFILE_TEMPLATES.get(body.template)
-    if template is None:
+    if template is None or not profile_is_supported(load_config(), body.template):
         raise HTTPException(status_code=400, detail="Invalid template")
 
     # Enforce max profiles per camera
@@ -204,6 +390,11 @@ async def activate_profile(
 ):
     require_write_access(user)
     profile = await _get_profile_for_tenant(profile_id, user.tenant_id, session)
+    if not profile_is_supported(load_config(), profile.template):
+        raise HTTPException(
+            status_code=409,
+            detail="This profile requires a model capability that is not installed",
+        )
 
     # Deactivate currently active profile(s) for this camera.
     # Flush deactivation BEFORE activating the new profile to avoid
@@ -232,20 +423,95 @@ async def activate_profile(
 
     await session.refresh(profile)
 
-    # Publish zone-reload signal (best-effort)
-    try:
-        import redis as redis_lib
-
-        config = load_config()
-        r = redis_lib.from_url(config.redis.url)
-        r.publish(f"sentinel:zone-reload:{profile.camera_id}", "reload")
-        r.close()
-    except Exception:
-        logger.warning(
-            "Failed to publish zone-reload for camera %s", profile.camera_id
-        )
+    await _publish_zone_reload(profile.camera_id)
 
     return await _profile_to_response(profile, session)
+
+
+@router.put(
+    "/api/profiles/{profile_id}/zones",
+    response_model=list[dict],
+)
+async def replace_profile_zones(
+    profile_id: int,
+    body: list[ProfileZoneReplacement],
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Atomically replace a profile's complete zone set.
+
+    Zone editors use one transaction so a network failure cannot leave half of
+    the prior layout deleted and half of the new layout saved.
+    """
+    require_write_access(user)
+    profile = await _get_profile_for_tenant(profile_id, user.tenant_id, session)
+    if not profile_is_supported(load_config(), profile.template):
+        raise HTTPException(
+            status_code=409,
+            detail="This profile requires a model capability that is not installed",
+        )
+    template = PROFILE_TEMPLATES.get(profile.template)
+    if template is None:
+        raise HTTPException(status_code=409, detail="Profile template is unavailable")
+    if not template.min_zones <= len(body) <= template.max_zones:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This profile requires {template.min_zones} to "
+                f"{template.max_zones} zones"
+            ),
+        )
+    invalid_types = sorted(
+        {item.zone_type for item in body} - set(template.zone_types)
+    )
+    if invalid_types:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported zone type: {', '.join(invalid_types)}",
+        )
+    supplied_ids = [item.id for item in body if item.id is not None]
+    if len(supplied_ids) != len(set(supplied_ids)):
+        raise HTTPException(status_code=422, detail="Duplicate zone IDs")
+    if supplied_ids:
+        existing_result = await session.execute(
+            select(Zone.id).where(
+                Zone.profile_id == profile.id,
+                Zone.id.in_(supplied_ids),
+            )
+        )
+        if {row[0] for row in existing_result} != set(supplied_ids):
+            raise HTTPException(status_code=404, detail="Zone not found")
+
+    await session.execute(delete(Zone).where(Zone.profile_id == profile.id))
+    replacements = [
+        Zone(
+            camera_id=profile.camera_id,
+            profile_id=profile.id,
+            name=item.name,
+            zone_type=item.zone_type,
+            polygon=item.polygon,
+            config=item.config,
+            is_enabled=item.is_enabled,
+        )
+        for item in body
+    ]
+    session.add_all(replacements)
+    await session.commit()
+    for zone in replacements:
+        await session.refresh(zone)
+    return [
+        {
+            "id": zone.id,
+            "camera_id": zone.camera_id,
+            "profile_id": zone.profile_id,
+            "name": zone.name,
+            "zone_type": zone.zone_type,
+            "polygon": zone.polygon,
+            "config": zone.config,
+            "is_enabled": zone.is_enabled,
+        }
+        for zone in replacements
+    ]
 
 
 @router.delete(

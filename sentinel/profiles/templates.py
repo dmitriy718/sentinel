@@ -60,12 +60,12 @@ PROFILE_TEMPLATES: dict[str, ProfileTemplate] = {
     ),
     "property_boundary": ProfileTemplate(
         display_name="Property Boundary",
-        description="Detect after-hours motion within your property perimeter.",
+        description="Detect people or vehicles within your property perimeter.",
         drawing_tool="rectangle_polygon",
         zone_types=["property"],
         min_zones=1,
         max_zones=2,
-        default_config={"severity": "high", "active_hours": "outside_business"},
+        default_config={"severity": "high"},
         drawing_instructions="Outline the property boundary you want to monitor after hours.",
     ),
     "anti_theft": ProfileTemplate(
@@ -80,14 +80,13 @@ PROFILE_TEMPLATES: dict[str, ProfileTemplate] = {
     ),
     "weapons_scan": ProfileTemplate(
         display_name="Weapons Scan",
-        description="Critical alert on weapon detection. Notifies owner and Horizon support.",
+        description="Critical alert on weapon detection with a compatible model.",
         drawing_tool="rectangle_polygon",
         zone_types=["weapons_scan"],
         min_zones=1,
         max_zones=3,
         default_config={
             "severity": "critical",
-            "extra_recipients": [{"channel": "email", "address": "support@horizonsvc.com"}],
             "immediate_dispatch": True,
         },
         drawing_instructions="Draw a rectangle over the area to scan for weapons.",
@@ -115,7 +114,6 @@ PROFILE_TEMPLATES: dict[str, ProfileTemplate] = {
         max_zones=4,
         default_config={
             "severity": "critical",
-            "extra_recipients": [{"channel": "email", "address": "support@horizonsvc.com"}],
             "immediate_dispatch": True,
         },
         drawing_instructions="Draw a rectangle over the area to monitor for smoke or fire.",
@@ -145,4 +143,20 @@ PROFILE_TEMPLATES: dict[str, ProfileTemplate] = {
         },
         drawing_instructions="Draw a rectangle over the area where faces should be scanned (e.g., entrance, counter).",
     ),
+}
+
+# Presentation metadata belongs beside the authoritative template contract so
+# dashboard clients never need a second, drifting copy of setup behavior.
+PROFILE_PRESENTATION: dict[str, dict[str, str]] = {
+    "foot_traffic": {"icon": "👣", "color": "#22c55e"},
+    "restricted_area": {"icon": "🚫", "color": "#ef4444"},
+    "merchandise_watch": {"icon": "🛍️", "color": "#f59e0b"},
+    "parking": {"icon": "🅿️", "color": "#3b82f6"},
+    "property_boundary": {"icon": "🏠", "color": "#06b6d4"},
+    "anti_theft": {"icon": "🛡️", "color": "#8b5cf6"},
+    "weapons_scan": {"icon": "⚠️", "color": "#dc2626"},
+    "queue_monitor": {"icon": "👥", "color": "#14b8a6"},
+    "smoke_fire": {"icon": "🔥", "color": "#f97316"},
+    "license_plate": {"icon": "🚗", "color": "#6366f1"},
+    "face_recognition": {"icon": "🙂", "color": "#a855f7"},
 }

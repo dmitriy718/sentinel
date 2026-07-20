@@ -23,31 +23,22 @@ async def log_audit(
     details: dict[str, Any] | None = None,
     ip_address: str | None = None,
 ) -> None:
-    """Insert an audit log entry.
+    """Insert an audit row in the caller's transaction.
 
-    This function commits its own nested transaction so audit logging
-    never interferes with the caller's transaction lifecycle.
-    Failures are logged but never raised — audit logging must not
-    break the operation being audited.
+    Security-sensitive state and its audit record succeed or fail together.
+    Callers retain responsibility for committing or rolling back.
     """
-    try:
-        entry = AuditLog(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            action=action,
-            resource_type=resource_type,
-            resource_id=str(resource_id) if resource_id is not None else None,
-            details=details,
-            ip_address=ip_address,
-            timestamp=datetime.now(timezone.utc),
-        )
-        session.add(entry)
-        await session.flush()
-    except Exception:
-        logger.warning(
-            "Failed to write audit log: action=%s resource=%s/%s",
-            action,
-            resource_type,
-            resource_id,
-            exc_info=True,
-        )
+    entry = AuditLog(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        action=action[:100],
+        resource_type=resource_type[:50],
+        resource_id=(
+            str(resource_id)[:100] if resource_id is not None else None
+        ),
+        details=details,
+        ip_address=ip_address[:45] if ip_address else None,
+        timestamp=datetime.now(timezone.utc),
+    )
+    session.add(entry)
+    await session.flush()

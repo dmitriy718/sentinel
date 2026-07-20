@@ -31,5 +31,4 @@ def test_foot_traffic_uses_line_tool():
 def test_weapons_scan_has_extra_recipients():
     tmpl = PROFILE_TEMPLATES["weapons_scan"]
     assert tmpl.default_config["severity"] == "critical"
-    assert len(tmpl.default_config["extra_recipients"]) > 0
-    assert tmpl.default_config["extra_recipients"][0]["address"] == "support@horizonsvc.com"
+    assert "extra_recipients" not in tmpl.default_config

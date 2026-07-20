@@ -110,6 +110,31 @@ async def test_invalid_days(authed_client_full):
 
 
 @pytest.mark.asyncio
+async def test_duplicate_days_rejected(authed_client_full):
+    client, _, camera, profile, _ = authed_client_full
+    resp = await client.post("/api/schedules", json={
+        "profile_id": profile.id,
+        "camera_id": camera.id,
+        "start_time": "08:00",
+        "end_time": "18:00",
+        "days_of_week": "0,0,1",
+    })
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_zero_length_schedule_rejected(authed_client_full):
+    client, _, camera, profile, _ = authed_client_full
+    resp = await client.post("/api/schedules", json={
+        "profile_id": profile.id,
+        "camera_id": camera.id,
+        "start_time": "08:00",
+        "end_time": "08:00",
+    })
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_nonexistent_camera(authed_client_full):
     client, tenant, camera, profile, _ = authed_client_full
     resp = await client.post("/api/schedules", json={

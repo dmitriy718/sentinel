@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -34,8 +36,17 @@ class ProcessMonitor:
         self._restart_counts: dict[str, list[float]] = {}
         self.safe_mode = False
 
-    def is_service_active(self, service: str) -> bool:
+    @staticmethod
+    def _systemd_available() -> bool:
+        return (
+            Path("/run/systemd/system").is_dir()
+            and shutil.which("systemctl") is not None
+        )
+
+    def is_service_active(self, service: str) -> bool | None:
         """Check if a systemd service is active."""
+        if not self._systemd_available():
+            return None
         try:
             result = subprocess.run(
                 ["systemctl", "is-active", service],
@@ -49,9 +60,12 @@ class ProcessMonitor:
 
     def restart_service(self, service: str) -> bool:
         """Restart a systemd service."""
+        if not self._systemd_available():
+            logger.info("systemd unavailable; service %s is externally managed", service)
+            return False
         try:
             result = subprocess.run(
-                ["sudo", "systemctl", "restart", service],
+                ["systemctl", "restart", service],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -92,7 +106,10 @@ class ProcessMonitor:
             "restarted" — service was down, restart attempted.
             "safe_mode" — too many restarts, entering safe mode.
         """
-        if self.is_service_active(service):
+        active = self.is_service_active(service)
+        if active is None:
+            return "unmanaged"
+        if active:
             return "ok"
 
         restart_count = self._get_restart_count(service)

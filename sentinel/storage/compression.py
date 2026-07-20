@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -26,8 +28,10 @@ def compress_clip(
     Returns:
         (output_path, original_size, compressed_size) or None on failure.
     """
-    src = Path(input_path)
-    if not src.exists():
+    if not 18 <= crf <= 40:
+        raise ValueError("crf must be between 18 and 40")
+    src = Path(input_path).resolve()
+    if not src.is_file():
         logger.warning(f"Clip not found: {input_path}")
         return None
 
@@ -36,19 +40,28 @@ def compress_clip(
     if output_path is None:
         dst = src.with_suffix(".h265.mp4")
     else:
-        dst = Path(output_path)
+        dst = Path(output_path).resolve()
+    if dst == src:
+        raise ValueError("output_path must differ from input_path")
+    executable = shutil.which("ffmpeg")
+    if executable is None:
+        logger.error("FFmpeg is unavailable; clip left unchanged")
+        return None
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dst.with_name(f".{dst.name}.{os.getpid()}.part.mp4")
+    temporary.unlink(missing_ok=True)
 
     try:
         result = subprocess.run(
             [
-                "ffmpeg", "-y",
+                executable, "-y",
                 "-i", str(src),
                 "-c:v", "libx265",
                 "-crf", str(crf),
                 "-preset", "medium",
                 "-tag:v", "hvc1",
                 "-an",  # no audio
-                str(dst),
+                str(temporary),
             ],
             capture_output=True,
             text=True,
@@ -59,7 +72,14 @@ def compress_clip(
             logger.error(f"FFmpeg failed: {result.stderr[:500]}")
             return None
 
-        compressed_size = dst.stat().st_size
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            logger.error("FFmpeg did not produce a valid output")
+            return None
+        compressed_size = temporary.stat().st_size
+        if compressed_size >= original_size:
+            logger.info("Compression did not reduce %s; original retained", src.name)
+            return str(src), original_size, original_size
+        os.replace(temporary, dst)
         ratio = compressed_size / original_size if original_size > 0 else 1.0
 
         logger.info(
@@ -69,19 +89,20 @@ def compress_clip(
 
         # Replace original with compressed version
         if delete_original and dst != src:
-            dst.rename(src)
+            os.replace(dst, src)
             return str(src), original_size, compressed_size
 
         return str(dst), original_size, compressed_size
 
     except subprocess.TimeoutExpired:
         logger.error(f"FFmpeg timeout compressing {input_path}")
-        if dst.exists():
-            dst.unlink()
+        temporary.unlink(missing_ok=True)
         return None
-    except FileNotFoundError:
-        logger.error("FFmpeg not found — install with: sudo apt install ffmpeg")
+    except (OSError, subprocess.SubprocessError):
+        logger.exception("Clip compression failed for %s", src.name)
         return None
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def compress_all_clips(

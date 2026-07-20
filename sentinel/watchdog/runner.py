@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from pathlib import Path
 
 import redis
 
@@ -18,23 +19,38 @@ from sentinel.watchdog.health import (
     check_thermal_throttle,
     get_system_health,
 )
-from sentinel.watchdog.monitor import ProcessMonitor
-from sentinel.watchdog.recovery import cleanup_old_clips, create_backup, emergency_cleanup
+from sentinel.watchdog.recovery import create_backup
 
 logger = logging.getLogger("sentinel.watchdog")
 
 CHECK_INTERVAL_S = 10
 BACKUP_HOUR = 3  # 3 AM UTC
-CLEANUP_HOUR = 4  # 4 AM UTC
+MEMORY_REARM_PERCENT = 85.0
+
+
+class MemoryRestartGate:
+    """Emit one restart request per sustained memory-pressure episode."""
+
+    def __init__(self, rearm_percent: float = MEMORY_REARM_PERCENT) -> None:
+        self.rearm_percent = rearm_percent
+        self.armed = True
+
+    def should_request(self, memory_percent: float) -> bool:
+        if memory_percent <= self.rearm_percent:
+            self.armed = True
+            return False
+        if check_memory_pressure(memory_percent) and self.armed:
+            self.armed = False
+            return True
+        return False
 
 
 def run_watchdog() -> None:
     """Main watchdog loop. Runs forever, checking system health."""
     config = load_config()
-    monitor = ProcessMonitor()
     redis_client = redis.Redis.from_url(config.redis.url)
     last_backup_date = ""
-    last_cleanup_date = ""
+    memory_restart_gate = MemoryRestartGate()
 
     logger.info("Watchdog started")
 
@@ -53,7 +69,7 @@ def run_watchdog() -> None:
                 "gpu_temp_c": health.gpu_temp_c,
                 "cpu_temp_c": health.cpu_temp_c,
                 "uptime_seconds": round(health.uptime_seconds),
-                "safe_mode": monitor.safe_mode,
+                "safe_mode": False,
             }
             redis_client.set("sentinel:health", json.dumps(health_data), ex=30)
 
@@ -64,58 +80,59 @@ def run_watchdog() -> None:
                 redis_client.publish("sentinel:control", json.dumps({
                     "action": "throttle", "level": "pause"
                 }))
+                redis_client.set(
+                    "sentinel:control:throttle", "pause", ex=30
+                )
             elif throttle:
                 logger.warning(f"GPU temp {health.gpu_temp_c}°C — throttle: {throttle}")
                 redis_client.publish("sentinel:control", json.dumps({
                     "action": "throttle", "level": throttle
                 }))
+                redis_client.set(
+                    "sentinel:control:throttle", throttle, ex=30
+                )
+            else:
+                redis_client.delete("sentinel:control:throttle")
 
             # 3. Disk management
             disk_status = check_disk_space(health.disk_percent)
             if disk_status == "critical":
-                logger.critical(f"Disk {health.disk_percent:.0f}% full — emergency cleanup")
-                emergency_cleanup(config.storage.clips_dir)
+                logger.critical(
+                    "Disk %.0f%% full — pausing new clip writes; "
+                    "retention cleanup will preserve tenant boundaries",
+                    health.disk_percent,
+                )
+                redis_client.set(
+                    "sentinel:control:disable_clip_writes",
+                    "1",
+                    ex=60,
+                )
             elif disk_status == "cleanup":
-                logger.warning(f"Disk {health.disk_percent:.0f}% full — running cleanup")
-                cleanup_old_clips(config.storage.clips_dir, config.storage.retention_days)
+                logger.warning(
+                    "Disk %.0f%% full — tenant retention cleanup is due",
+                    health.disk_percent,
+                )
             elif disk_status == "warn":
                 logger.warning(f"Disk usage at {health.disk_percent:.0f}%")
 
             # 4. Memory management
-            mem_status = check_memory_pressure(health.memory_percent)
-            if mem_status == "restart_inference":
-                logger.warning(f"Memory at {health.memory_percent:.0f}% — restarting inference")
-                monitor.restart_service("sentinel-inference")
+            if memory_restart_gate.should_request(health.memory_percent):
+                logger.warning(
+                    "Memory at %.0f%% — requesting a clean inference restart",
+                    health.memory_percent,
+                )
+                redis_client.set(
+                    "sentinel:control:restart_inference", "1", ex=30
+                )
 
-            # 5. Check services (only if not in safe mode)
-            if not monitor.safe_mode:
-                service_status = monitor.check_all_services()
-                if any(s == "safe_mode" for s in service_status.values()):
-                    # Send critical alert
-                    redis_client.publish("sentinel:alerts", json.dumps({
-                        "tenant_id": 1,
-                        "camera_id": 0,
-                        "alert_type": "system",
-                        "severity": "critical",
-                        "confidence": 1.0,
-                        "class_name": "system_failure",
-                        "bbox": None,
-                        "clip_path": None,
-                        "thumbnail_path": None,
-                    }))
-
-            # 6. Nightly backup (once per day)
+            # 5. Nightly backup (once per day)
             from datetime import datetime, timezone
             now = datetime.now(timezone.utc)
             today = now.strftime("%Y-%m-%d")
 
             if now.hour == BACKUP_HOUR and today != last_backup_date:
-                create_backup(config.storage.clips_dir.rsplit("/", 1)[0])
+                create_backup(str(Path(config.storage.clips_dir).resolve().parent))
                 last_backup_date = today
-
-            if now.hour == CLEANUP_HOUR and today != last_cleanup_date:
-                cleanup_old_clips(config.storage.clips_dir, config.storage.retention_days)
-                last_cleanup_date = today
 
         except Exception as e:
             logger.error(f"Watchdog error: {e}", exc_info=True)

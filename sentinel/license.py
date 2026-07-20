@@ -18,8 +18,11 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import platform
+import re
 import uuid
+from binascii import Error as Base64Error
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,9 +35,14 @@ from cryptography.hazmat.primitives import serialization
 
 logger = logging.getLogger("sentinel.license")
 
-LICENSE_PATH = Path("/opt/sentinel/config/license.key")
-KEYS_DIR = Path("/opt/sentinel/config/keys")
+LICENSE_PATH = Path(
+    os.getenv("SENTINEL_LICENSE_PATH", "/opt/sentinel/config/license.key")
+)
+KEYS_DIR = Path(
+    os.getenv("SENTINEL_LICENSE_KEYS_DIR", "/opt/sentinel/config/keys")
+)
 GRACE_PERIOD_DAYS = 7
+_FEATURE_RE = re.compile(r"^[a-z][a-z0-9_]{0,49}$")
 
 
 def _load_public_key() -> Ed25519PublicKey | None:
@@ -129,7 +137,7 @@ def generate_license(
     expiry_date: str,
     max_cameras: int = 4,
     features: list[str] | None = None,
-    private_key: Ed25519PrivateKey | None = None,
+    private_key: Ed25519PrivateKey | None = None,  # gitleaks:allow
 ) -> str:
     """Generate a signed license key.
 
@@ -182,7 +190,18 @@ def validate_license(license_path: Path | None = None) -> LicenseInfo:
     if license_path is None:
         license_path = LICENSE_PATH
 
-    if not license_path.exists():
+    try:
+        from sentinel.config import load_config
+
+        development_mode = load_config().environment == "development"
+    except Exception:
+        # Invalid configuration must never accidentally disable production
+        # license enforcement.
+        development_mode = (
+            os.getenv("SENTINEL_ENVIRONMENT", "production").lower()
+            == "development"
+        )
+    if not license_path.exists() and development_mode:
         return LicenseInfo(
             valid=True, customer_name="Development", device_id=get_device_id(),
             expiry_date="none", max_cameras=99, features=["all"],
@@ -190,9 +209,11 @@ def validate_license(license_path: Path | None = None) -> LicenseInfo:
             notifications_enabled=True,
             message="No license file — running in development mode",
         )
+    if not license_path.exists():
+        return _invalid_license("License is not installed")
 
     public_key = _load_public_key()
-    if public_key is None:
+    if public_key is None and development_mode:
         return LicenseInfo(
             valid=True, customer_name="Development", device_id=get_device_id(),
             expiry_date="none", max_cameras=99, features=["all"],
@@ -200,38 +221,77 @@ def validate_license(license_path: Path | None = None) -> LicenseInfo:
             notifications_enabled=True,
             message="No public key installed — running in development mode",
         )
+    if public_key is None:
+        return _invalid_license("License verification key is not installed")
 
     try:
-        raw = license_path.read_text().strip()
-        license_data = json.loads(base64.b64decode(raw))
+        raw = license_path.read_text(encoding="utf-8").strip()
+        if len(raw) > 64_000:
+            return _invalid_license("License file is invalid")
+        license_data = json.loads(base64.b64decode(raw, validate=True))
+        if (
+            not isinstance(license_data, dict)
+            or set(license_data) != {"payload", "signature"}
+            or not isinstance(license_data["payload"], dict)
+            or not isinstance(license_data["signature"], str)
+        ):
+            return _invalid_license("License file is invalid")
         payload = license_data["payload"]
-        signature = base64.b64decode(license_data["signature"])
+        signature = base64.b64decode(license_data["signature"], validate=True)
+        if len(signature) != 64:
+            return _invalid_license("License signature is invalid")
 
-        # Verify Ed25519 signature
+        # Authenticate the complete payload before reporting semantic errors.
+        # This avoids treating attacker-controlled fields as trusted input.
         payload_json = json.dumps(payload, sort_keys=True)
         try:
             public_key.verify(signature, payload_json.encode())
         except Exception:
-            return LicenseInfo(
-                valid=False, customer_name="Unknown", device_id=get_device_id(),
-                expiry_date="", max_cameras=0, features=[], days_until_expiry=0,
-                expired=True, in_grace_period=False, notifications_enabled=False,
-                message="Invalid license signature",
+            return _invalid_license("License signature is invalid")
+
+        required_fields = {
+            "customer_name",
+            "device_id",
+            "expiry_date",
+            "max_cameras",
+            "features",
+            "issued_at",
+        }
+        if set(payload) != required_fields:
+            return _invalid_license("License payload is invalid")
+        customer_name = payload["customer_name"]
+        licensed_device = payload["device_id"]
+        expiry_date = payload["expiry_date"]
+        max_cameras = payload["max_cameras"]
+        features = payload["features"]
+        if (
+            not isinstance(customer_name, str)
+            or not 1 <= len(customer_name.strip()) <= 200
+            or not isinstance(licensed_device, str)
+            or not re.fullmatch(r"[A-F0-9]{16}", licensed_device)
+            or not isinstance(expiry_date, str)
+            or not isinstance(max_cameras, int)
+            or isinstance(max_cameras, bool)
+            or not 1 <= max_cameras <= 256
+            or not isinstance(features, list)
+            or not 1 <= len(features) <= 64
+            or not all(
+                isinstance(feature, str) and _FEATURE_RE.fullmatch(feature)
+                for feature in features
             )
+            or len(set(features)) != len(features)
+            or not isinstance(payload["issued_at"], str)
+        ):
+            return _invalid_license("License payload is invalid")
 
         # Verify device ID
         current_device = get_device_id()
-        if payload["device_id"] != current_device:
-            return LicenseInfo(
-                valid=False, customer_name=payload["customer_name"],
-                device_id=current_device, expiry_date=payload["expiry_date"],
-                max_cameras=0, features=[], days_until_expiry=0,
-                expired=True, in_grace_period=False, notifications_enabled=False,
-                message=f"License is for device {payload['device_id']}, this device is {current_device}",
-            )
+        if licensed_device != current_device:
+            return _invalid_license("License does not match this device")
 
         # Check expiry
-        expiry = datetime.strptime(payload["expiry_date"], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        expiry = datetime.strptime(expiry_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        datetime.fromisoformat(payload["issued_at"].replace("Z", "+00:00"))
         now = datetime.now(timezone.utc)
         days_until = (expiry - now).days
 
@@ -249,19 +309,34 @@ def validate_license(license_path: Path | None = None) -> LicenseInfo:
             message = "License valid"
 
         return LicenseInfo(
-            valid=True, customer_name=payload["customer_name"],
-            device_id=current_device, expiry_date=payload["expiry_date"],
-            max_cameras=payload["max_cameras"], features=payload["features"],
+            valid=True, customer_name=customer_name.strip(),
+            device_id=current_device, expiry_date=expiry_date,
+            max_cameras=max_cameras, features=features,
             days_until_expiry=days_until, expired=expired,
             in_grace_period=in_grace, notifications_enabled=notifications_ok,
             message=message,
         )
 
-    except Exception as e:
-        logger.error(f"License validation error: {e}")
-        return LicenseInfo(
-            valid=False, customer_name="Unknown", device_id=get_device_id(),
-            expiry_date="", max_cameras=0, features=[], days_until_expiry=0,
-            expired=True, in_grace_period=False, notifications_enabled=False,
-            message=f"License read error: {e}",
-        )
+    except (OSError, Base64Error, UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError):
+        logger.warning("License file could not be parsed")
+        return _invalid_license("License could not be validated")
+
+
+def _invalid_license(message: str) -> LicenseInfo:
+    return LicenseInfo(
+        valid=False,
+        customer_name="Unknown",
+        device_id=get_device_id(),
+        expiry_date="",
+        max_cameras=0,
+        features=[],
+        days_until_expiry=0,
+        expired=True,
+        in_grace_period=False,
+        notifications_enabled=False,
+        message=message,
+    )
+
+
+def feature_enabled(info: LicenseInfo, feature: str) -> bool:
+    return info.valid and ("all" in info.features or feature in info.features)

@@ -21,6 +21,7 @@ class Tenant(Base):
     storage_backend: Mapped[str] = mapped_column(String(20), default="local")
     s3_config_encrypted: Mapped[str | None] = mapped_column(String, nullable=True)
     retention_days: Mapped[int] = mapped_column(Integer, default=30)
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
     branding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc)

@@ -74,6 +74,42 @@ async def test_list_cameras(authed_client):
 
 
 @pytest.mark.asyncio
+async def test_camera_commissioning_uses_runtime_status(
+    authed_client,
+    monkeypatch,
+):
+    create = await authed_client.post("/api/cameras", json={
+        "name": "Laptop Camera",
+        "source_type": "usb",
+        "source_uri": "0@dshow",
+    })
+    camera_id = create.json()["id"]
+
+    class ReadyRedis:
+        async def ping(self):
+            return True
+
+        async def mget(self, *_keys):
+            return [b"heartbeat", b"jpeg"]
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(
+        cameras_module.redis_async,
+        "from_url",
+        lambda *_args, **_kwargs: ReadyRedis(),
+    )
+    response = await authed_client.get(
+        f"/api/cameras/{camera_id}/commissioning"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ready"
+    assert all(check["passed"] for check in response.json()["checks"])
+
+
+@pytest.mark.asyncio
 async def test_create_windows_camera_index(authed_client):
     resp = await authed_client.post("/api/cameras", json={
         "name": "Laptop Camera",

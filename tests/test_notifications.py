@@ -3,30 +3,10 @@ retry logic, delivery tracking, and the test-all-channels endpoint."""
 
 from __future__ import annotations
 
-import sys
 from datetime import datetime, timezone
-from types import ModuleType
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-
-# Celery is not installed in the test environment; provide a minimal stub
-# so that sentinel.notifications.tasks can be imported without error.
-if "celery" not in sys.modules:
-    _celery_stub = ModuleType("celery")
-
-    class _FakeCelery:
-        def __init__(self, *a, **kw):
-            self.conf = MagicMock()
-
-        def task(self, *a, **kw):
-            def decorator(fn):
-                fn.delay = MagicMock()
-                return fn
-            return decorator
-
-    _celery_stub.Celery = _FakeCelery  # type: ignore[attr-defined]
-    sys.modules["celery"] = _celery_stub
 
 from sentinel.notifications.dispatcher import NotificationDispatcher
 
@@ -254,7 +234,13 @@ class TestSlackChannel:
     async def test_send_slack_alert_success(self):
         from sentinel.notifications.slack import send_slack_alert
 
-        with patch("sentinel.notifications.slack.httpx.AsyncClient") as mock_client_cls:
+        with (
+            patch(
+                "sentinel.notifications.slack.validate_slack_webhook_destination",
+                new_callable=AsyncMock,
+            ),
+            patch("sentinel.notifications.slack.httpx.AsyncClient") as mock_client_cls,
+        ):
             mock_response = AsyncMock()
             mock_response.status_code = 200
             mock_response.text = "ok"
@@ -277,7 +263,13 @@ class TestSlackChannel:
     async def test_send_slack_alert_failure(self):
         from sentinel.notifications.slack import send_slack_alert
 
-        with patch("sentinel.notifications.slack.httpx.AsyncClient") as mock_client_cls:
+        with (
+            patch(
+                "sentinel.notifications.slack.validate_slack_webhook_destination",
+                new_callable=AsyncMock,
+            ),
+            patch("sentinel.notifications.slack.httpx.AsyncClient") as mock_client_cls,
+        ):
             mock_response = AsyncMock()
             mock_response.status_code = 403
             mock_response.text = "invalid_token"
@@ -298,7 +290,13 @@ class TestSlackChannel:
     async def test_send_slack_alert_exception(self):
         from sentinel.notifications.slack import send_slack_alert
 
-        with patch("sentinel.notifications.slack.httpx.AsyncClient") as mock_client_cls:
+        with (
+            patch(
+                "sentinel.notifications.slack.validate_slack_webhook_destination",
+                new_callable=AsyncMock,
+            ),
+            patch("sentinel.notifications.slack.httpx.AsyncClient") as mock_client_cls,
+        ):
             mock_client_cls.side_effect = Exception("Connection refused")
 
             result = await send_slack_alert(
@@ -371,7 +369,7 @@ class TestRetryAndTracking:
             )
             assert result["delivery_status"] == "failed"
             assert result["retry_count"] == 2
-            assert "Permanent failure" in result["last_error"]
+            assert result["last_error"] == "provider_error:RuntimeError"
             # 1 initial + 2 retries = 3 total attempts
             assert mock_dispatch.call_count == 3
 

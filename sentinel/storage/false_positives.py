@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,12 +29,13 @@ YOLO_CLASSES = {
 
 def save_false_positive(
     alert_id: int,
-    camera_id: int,
+    camera_id: int | None,
     thumbnail_path: str | None,
     bbox: dict | None,
     class_name: str | None,
     confidence: float,
     data_dir: str = "/mnt/sentinel-data",
+    tenant_id: int | None = None,
 ) -> str | None:
     """Save false positive data for retraining.
 
@@ -50,6 +52,10 @@ def save_false_positive(
         Path to the saved false positive record, or None on failure.
     """
     fp_dir = Path(data_dir) / "false_positives"
+    if tenant_id is not None:
+        if tenant_id < 1:
+            raise ValueError("tenant_id must be positive")
+        fp_dir /= str(tenant_id)
     fp_dir.mkdir(parents=True, exist_ok=True)
 
     record_dir = fp_dir / str(alert_id)
@@ -72,7 +78,10 @@ def save_false_positive(
         "bbox": bbox,
         "marked_at": datetime.now(timezone.utc).isoformat(),
     }
-    (record_dir / "metadata.json").write_text(json.dumps(metadata, indent=2))
+    metadata_path = record_dir / "metadata.json"
+    temporary = metadata_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    os.replace(temporary, metadata_path)
 
     logger.info(f"Saved false positive data for alert {alert_id}")
     return str(record_dir)

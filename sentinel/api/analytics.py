@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.config import load_config
 from sentinel.models.alert import Alert
+from sentinel.models.camera import Camera
 from sentinel.models.user import User
 
 logger = logging.getLogger("sentinel.api.analytics")
@@ -41,10 +42,23 @@ class AlertSummaryResponse(BaseModel):
     last_seen: datetime | None
 
 
+class DashboardSummaryResponse(BaseModel):
+    alerts_today: int
+    unreviewed_alerts: int
+    critical_alerts_today: int
+
+
+class ActivityHeatmapResponse(BaseModel):
+    days: list[str]
+    hours: list[int]
+    counts: list[list[int]]
+
+
 @router.get("/people-count", response_model=PeopleCountResponse)
 async def get_people_count(
     camera_id: Optional[int] = Query(None),
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
 ):
     """Get current people count from Redis.
 
@@ -64,28 +78,42 @@ async def get_people_count(
         config = load_config()
         r = redis_lib.Redis.from_url(config.redis.url)
 
+        camera_result = await session.execute(
+            select(Camera.id).where(
+                Camera.tenant_id == user.tenant_id,
+                Camera.deleted_at.is_(None),
+            )
+        )
+        camera_ids = {row[0] for row in camera_result}
+
         if camera_id is not None:
-            # Single camera — direct lookup
-            raw = r.get(f"sentinel:people_count:{camera_id}")
+            if camera_id not in camera_ids:
+                return PeopleCountResponse(
+                    entered_today=0,
+                    exited_today=0,
+                    currently_inside=0,
+                    camera_id=camera_id,
+                )
+            raw = r.get(
+                f"sentinel:tenant:{user.tenant_id}:people_count:{camera_id}"
+            )
             if raw:
                 data = json.loads(raw)
                 entered = data.get("entered_today", 0)
                 exited = data.get("exited_today", 0)
                 inside = data.get("currently_inside", 0)
         else:
-            # No camera specified — scan all people_count keys and aggregate
-            cursor = 0
-            while True:
-                cursor, keys = r.scan(cursor, match="sentinel:people_count:*", count=100)
-                for key in keys:
-                    raw = r.get(key)
-                    if raw:
-                        data = json.loads(raw)
-                        entered += data.get("entered_today", 0)
-                        exited += data.get("exited_today", 0)
-                        inside += data.get("currently_inside", 0)
-                if cursor == 0:
-                    break
+            for owned_camera_id in camera_ids:
+                raw = r.get(
+                    f"sentinel:tenant:{user.tenant_id}:"
+                    f"people_count:{owned_camera_id}"
+                )
+                if raw:
+                    data = json.loads(raw)
+                    entered += data.get("entered_today", 0)
+                    exited += data.get("exited_today", 0)
+                    inside += data.get("currently_inside", 0)
+        r.close()
     except Exception:
         logger.debug("Redis unavailable for people count, returning zeros", exc_info=True)
 
@@ -99,7 +127,7 @@ async def get_people_count(
 
 @router.get("/alert-summary", response_model=list[AlertSummaryResponse])
 async def get_alert_summary(
-    days: int = Query(7, le=90),
+    days: int = Query(7, ge=1, le=90),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -122,3 +150,57 @@ async def get_alert_summary(
         AlertSummaryResponse(alert_type=row[0], count=row[1], last_seen=row[2])
         for row in result.all()
     ]
+
+
+@router.get("/dashboard-summary", response_model=DashboardSummaryResponse)
+async def get_dashboard_summary(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Return truthful tenant-wide alert counters for dashboard cards."""
+    today = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    result = await session.execute(
+        select(
+            func.count(Alert.id),
+            func.count(Alert.id).filter(Alert.status == "new"),
+            func.count(Alert.id).filter(Alert.severity == "critical"),
+        ).where(Alert.tenant_id == user.tenant_id, Alert.created_at >= today)
+    )
+    alerts_today, unreviewed, critical = result.one()
+    return DashboardSummaryResponse(
+        alerts_today=alerts_today or 0,
+        unreviewed_alerts=unreviewed or 0,
+        critical_alerts_today=critical or 0,
+    )
+
+
+@router.get("/activity-heatmap", response_model=ActivityHeatmapResponse)
+async def get_activity_heatmap(
+    days: int = Query(56, ge=7, le=365),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Aggregate real alert activity by weekday and hour."""
+    from datetime import timedelta
+
+    from sqlalchemy import extract
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    weekday = extract("dow", Alert.created_at)
+    hour = extract("hour", Alert.created_at)
+    result = await session.execute(
+        select(weekday, hour, func.count(Alert.id))
+        .where(Alert.tenant_id == user.tenant_id, Alert.created_at >= cutoff)
+        .group_by(weekday, hour)
+    )
+    counts = [[0 for _ in range(24)] for _ in range(7)]
+    for sunday_based_day, hour_value, count in result:
+        monday_based_day = (int(sunday_based_day) + 6) % 7
+        counts[monday_based_day][int(hour_value)] = int(count)
+    return ActivityHeatmapResponse(
+        days=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+        hours=list(range(24)),
+        counts=counts,
+    )

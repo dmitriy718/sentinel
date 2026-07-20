@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import uuid
+import re
 
 from fastapi import Request
 from fastapi.responses import Response
@@ -20,8 +21,8 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next) -> Response:
         # Honor client-provided request ID if present, otherwise generate one
-        request_id = request.headers.get("X-Request-ID")
-        if not request_id:
+        request_id = request.headers.get("X-Request-ID", "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", request_id):
             request_id = str(uuid.uuid4())
 
         # Store in request state so handlers and loggers can access it

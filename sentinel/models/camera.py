@@ -20,7 +20,10 @@ class Camera(Base):
     tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("tenants.id"), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     source_type: Mapped[str] = mapped_column(String(20), nullable=False)
-    source_uri: Mapped[str] = mapped_column(String(500), nullable=False)
+    source_uri: Mapped[str] = mapped_column(String(1000), nullable=False)
+    source_fingerprint: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
     resolution: Mapped[str] = mapped_column(String(20), default="1920x1080")
     fps: Mapped[int] = mapped_column(Integer, default=30)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)

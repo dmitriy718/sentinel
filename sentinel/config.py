@@ -7,11 +7,12 @@ e.g., SENTINEL_SERVER_PORT=8000 overrides server.port in YAML.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -47,17 +48,23 @@ class CameraDefaults(BaseModel):
 
 class InferenceConfig(BaseModel):
     model_name: str = "yolov8s"
-    precision: str = "fp16"
-    confidence_threshold: float = 0.5
-    input_size: int = 640
-    batch_size: int = 1
+    precision: Literal["fp32", "fp16", "int8"] = "fp16"
+    confidence_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    input_size: int = Field(default=640, ge=160, le=1280, multiple_of=32)
+    batch_size: int = Field(default=1, ge=1, le=8)
+    capture_workers: int = Field(default=4, ge=1, le=16)
+    resource_mode: Literal["efficiency", "balanced", "detail"] = "balanced"
+    face_recognition_enabled: bool = False
+    face_model: Literal["buffalo_s"] = "buffalo_s"
+    face_detection_size: int = Field(default=320, ge=160, le=640, multiple_of=32)
 
 
 class SecurityConfig(BaseModel):
-    jwt_algorithm: str = "HS256"  # symmetric, key derived from device machine-id
+    jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     bcrypt_rounds: int = 12
+    secret_dir: str | None = None
 
 
 class RemoteConfig(BaseModel):
@@ -80,9 +87,22 @@ class SentinelConfig(BaseSettings):
     inference: InferenceConfig = Field(default_factory=InferenceConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     remote: RemoteConfig = Field(default_factory=RemoteConfig)
+    environment: Literal["development", "production"] = "development"
     debug: bool = False
 
-    model_config = {"env_prefix": "SENTINEL_", "env_nested_delimiter": "_"}
+    model_config = {
+        "env_prefix": "SENTINEL_",
+        "env_nested_delimiter": "__",
+        "extra": "ignore",
+    }
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_legacy_environment(cls, values: Any) -> Any:
+        """Apply unambiguous legacy variables for direct construction too."""
+        data = dict(values or {})
+        _apply_legacy_env(data)
+        return data
 
     @classmethod
     def settings_customise_sources(
@@ -102,17 +122,44 @@ class SentinelConfig(BaseSettings):
         )
 
 
+def _apply_legacy_env(data: dict[str, Any]) -> None:
+    """Map documented single-underscore environment variables safely."""
+    for section_name, section_type in (
+        ("database", DatabaseConfig),
+        ("server", ServerConfig),
+        ("redis", RedisConfig),
+        ("storage", StorageConfig),
+        ("camera_defaults", CameraDefaults),
+        ("inference", InferenceConfig),
+        ("security", SecurityConfig),
+        ("remote", RemoteConfig),
+    ):
+        for field_name in section_type.model_fields:
+            env_name = f"SENTINEL_{section_name}_{field_name}".upper()
+            if env_name in os.environ:
+                section = dict(data.get(section_name) or {})
+                section[field_name] = os.environ[env_name]
+                data[section_name] = section
+
+
 def load_config(config_path: Path | None = None) -> SentinelConfig:
     """Load configuration from YAML file with env var overrides.
 
     Precedence: env vars > YAML values > defaults.
     """
     if config_path is None:
-        config_path = Path("/opt/sentinel/config/sentinel.yaml")
+        config_path = Path(
+            os.getenv("SENTINEL_CONFIG_PATH", "/opt/sentinel/config/sentinel.yaml")
+        )
 
     yaml_data: dict[str, Any] = {}
     if config_path.exists():
         with open(config_path) as f:
             yaml_data = yaml.safe_load(f) or {}
+
+    # Support the documented legacy single-underscore names without the
+    # ambiguity that caused fields such as camera_defaults.resolution_width
+    # to be split incorrectly. New deployments should use ``__``.
+    _apply_legacy_env(yaml_data)
 
     return SentinelConfig(**yaml_data)

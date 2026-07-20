@@ -3,33 +3,50 @@
 from __future__ import annotations
 
 import json
+import asyncio
+import io
 import logging
 import os
 import platform as platform_lib
 import re
+import shutil
 import subprocess
 import time
+import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 import psutil
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
-import redis as redis_lib
+import redis.asyncio as redis_async
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.config import load_config
-from sentinel.models.alert import Alert
+from sentinel.capabilities import capability_manifest
+from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident
 from sentinel.models.user import User
+from sentinel.models.webhook import Webhook
+from sentinel.models.webhook_delivery import WebhookDelivery
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/system", tags=["system"])
+
+
+@router.get("/capabilities")
+async def get_capabilities(
+    user: User = Depends(get_current_user),
+):
+    """Return only features backed by the installed runtime/model contract."""
+    return capability_manifest(load_config())
 
 
 # ---------------------------------------------------------------------------
@@ -78,10 +95,13 @@ def _get_cpu_name() -> str:
 
 
 def _get_gpu_name() -> str | None:
+    executable = shutil.which("nvidia-smi")
+    if executable is None:
+        return None
     try:
         result = subprocess.run(
             [
-                "nvidia-smi",
+                executable,
                 "--query-gpu=name",
                 "--format=csv,noheader",
             ],
@@ -188,14 +208,22 @@ async def get_system_health(
     Reads the latest health snapshot published by the watchdog to Redis.
     """
     config = load_config()
-    r = redis_lib.Redis.from_url(config.redis.url)
-
-    health_data = r.get("sentinel:health")
+    r = redis_async.from_url(
+        config.redis.url, socket_connect_timeout=2, socket_timeout=2
+    )
+    try:
+        health_data = await r.get("sentinel:health")
+    finally:
+        await r.aclose()
     if health_data is None:
         raise HTTPException(status_code=503, detail="Health data not available (watchdog may not be running)")
 
-    data = json.loads(health_data)
-    return SystemHealthResponse(**data)
+    try:
+        data = json.loads(health_data)
+        return SystemHealthResponse(**data)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        logger.warning("Watchdog published an invalid health snapshot")
+        raise HTTPException(status_code=503, detail="Health data is invalid")
 
 
 # ---------------------------------------------------------------------------
@@ -208,14 +236,11 @@ class ServiceStatusResponse(BaseModel):
     uptime_seconds: int
     redis: str  # "connected" or "disconnected"
     database: str  # "connected" or "disconnected"
-    cameras_total: int
-    cameras_online: int
 
 
 @router.get("/status", response_model=ServiceStatusResponse)
 async def get_service_status(
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
 ):
     """Service-level status for monitoring and load balancers (no auth).
 
@@ -229,36 +254,28 @@ async def get_service_status(
     started_at = getattr(request.app.state, "started_at", None)
     uptime_seconds = int(time.monotonic() - started_at) if started_at is not None else 0
 
-    # Redis connectivity
     redis_status = "connected"
+    r = redis_async.from_url(
+        config.redis.url, socket_connect_timeout=2, socket_timeout=2
+    )
     try:
-        r = redis_lib.Redis.from_url(config.redis.url, socket_connect_timeout=2)
-        r.ping()
+        await asyncio.wait_for(r.ping(), timeout=2)
     except Exception:
         redis_status = "disconnected"
+    finally:
+        await r.aclose()
 
-    # Database connectivity — we already have a session; run a trivial query
     db_status = "connected"
+    engine = getattr(request.app.state, "engine", None)
     try:
-        await session.execute(select(func.count()).select_from(Camera))
+        if engine is None:
+            raise RuntimeError("Database engine has not started")
+        async with engine.connect() as connection:
+            await asyncio.wait_for(
+                connection.execute(text("SELECT 1")), timeout=2
+            )
     except Exception:
         db_status = "disconnected"
-
-    # Camera counts
-    cameras_total = 0
-    cameras_online = 0
-    try:
-        total_result = await session.execute(
-            select(func.count()).select_from(Camera)
-        )
-        cameras_total = total_result.scalar_one()
-
-        online_result = await session.execute(
-            select(func.count()).select_from(Camera).where(Camera.is_online.is_(True))
-        )
-        cameras_online = online_result.scalar_one()
-    except Exception:
-        logger.warning("Failed to query camera counts for status endpoint")
 
     overall_status = "ok" if redis_status == "connected" and db_status == "connected" else "degraded"
 
@@ -268,8 +285,6 @@ async def get_service_status(
         uptime_seconds=uptime_seconds,
         redis=redis_status,
         database=db_status,
-        cameras_total=cameras_total,
-        cameras_online=cameras_online,
     )
 
 
@@ -355,23 +370,25 @@ async def get_system_stats(
     # --- Storage usage ---
     config = load_config()
 
-    # Database file size (extract file path from SQLite URL)
-    db_size = 0
-    db_url = config.database.url
-    if "sqlite" in db_url:
-        # Format: sqlite+aiosqlite:////path/to/db
-        db_path = db_url.split("///")[-1]
-        if db_path and os.path.isfile(db_path):
-            db_size = os.path.getsize(db_path)
+    def calculate_database_size() -> int:
+        database_size = 0
+        database_url = config.database.url
+        if "sqlite" in database_url:
+            database_path = database_url.split("///")[-1]
+            if database_path and os.path.isfile(database_path):
+                database_size = os.path.getsize(database_path)
+        return database_size
 
-    # Clips directory size
-    clips_size = 0
-    clips_dir = Path(config.storage.clips_dir)
-    if clips_dir.is_dir():
-        try:
-            clips_size = sum(f.stat().st_size for f in clips_dir.rglob("*") if f.is_file())
-        except OSError:
-            logger.warning("Failed to calculate clips directory size")
+    db_size = await asyncio.to_thread(calculate_database_size)
+    clips_size_result = await session.execute(
+        select(func.coalesce(func.sum(AlertClip.size_bytes), 0))
+        .join(Alert, Alert.id == AlertClip.alert_id)
+        .where(
+            Alert.tenant_id == tenant_id,
+            AlertClip.recording_status == "ready",
+        )
+    )
+    clips_size = int(clips_size_result.scalar_one())
 
     # --- Camera counts ---
     cameras_total_result = await session.execute(
@@ -420,20 +437,375 @@ class StorageEstimateResponse(BaseModel):
     daily_estimate_mb: float
     days_remaining: int
     alerts_per_day_assumed: int
+    estimate_basis: str
+    sample_days: int
 
 
 @router.get("/storage", response_model=StorageEstimateResponse)
 async def get_storage_estimate(
-    alerts_per_day: int = 10,
+    alerts_per_day: int = Query(10, ge=1, le=100_000),
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
 ):
-    """Estimate storage capacity and days remaining."""
-    from sentinel.storage.compression import estimate_storage_days
-
+    """Estimate tenant runway from measured clip production when available."""
     config = load_config()
-    return estimate_storage_days(
-        clips_dir=config.storage.clips_dir,
-        alerts_per_day=alerts_per_day,
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=30)
+    usage_result = await session.execute(
+        select(
+            func.coalesce(func.sum(AlertClip.size_bytes), 0),
+            func.min(AlertClip.created_at),
+            func.count(AlertClip.id),
+        )
+        .join(Alert, Alert.id == AlertClip.alert_id)
+        .where(
+            Alert.tenant_id == user.tenant_id,
+            AlertClip.recording_status == "ready",
+            AlertClip.created_at >= cutoff,
+        )
+    )
+    recent_bytes, oldest, clip_count = usage_result.one()
+    total_result = await session.execute(
+        select(func.coalesce(func.sum(AlertClip.size_bytes), 0))
+        .join(Alert, Alert.id == AlertClip.alert_id)
+        .where(
+            Alert.tenant_id == user.tenant_id,
+            AlertClip.recording_status == "ready",
+        )
+    )
+    tenant_bytes = int(total_result.scalar_one())
+    if oldest is not None:
+        if oldest.tzinfo is None:
+            oldest = oldest.replace(tzinfo=timezone.utc)
+        sample_days = max(1, min(30, (now - oldest).days + 1))
+    else:
+        sample_days = 0
+    if clip_count and sample_days:
+        daily_bytes = int(recent_bytes) / sample_days
+        basis = "measured_30_day_window"
+        effective_alerts = max(1, round(clip_count / sample_days))
+    else:
+        daily_bytes = alerts_per_day * 2 * 1024 * 1024
+        basis = "configured_assumption"
+        effective_alerts = alerts_per_day
+
+    clips_root = Path(config.storage.clips_dir)
+    await asyncio.to_thread(clips_root.mkdir, parents=True, exist_ok=True)
+    disk = await asyncio.to_thread(psutil.disk_usage, str(clips_root))
+    # Tenant quota is already returned in settings; obtain it without exposing
+    # other tenant data through this operational endpoint.
+    from sentinel.models.tenant import Tenant
+
+    quota_result = await session.execute(
+        select(Tenant.storage_quota_gb).where(Tenant.id == user.tenant_id)
+    )
+    quota_gb = quota_result.scalar_one_or_none() or 100
+    quota_free = max(0, quota_gb * 1024 ** 3 - tenant_bytes)
+    usable_free = min(disk.free, quota_free)
+    days_remaining = (
+        int(usable_free / daily_bytes) if daily_bytes > 0 else 999_999
+    )
+    return StorageEstimateResponse(
+        disk_total_gb=round(disk.total / 1024 ** 3, 1),
+        disk_used_gb=round(disk.used / 1024 ** 3, 1),
+        disk_free_gb=round(disk.free / 1024 ** 3, 1),
+        clips_used_gb=round(tenant_bytes / 1024 ** 3, 3),
+        daily_estimate_mb=round(daily_bytes / 1024 ** 2, 1),
+        days_remaining=max(0, days_remaining),
+        alerts_per_day_assumed=effective_alerts,
+        estimate_basis=basis,
+        sample_days=sample_days,
+    )
+
+
+async def _continuity_snapshot(
+    tenant_id: int,
+    session: AsyncSession,
+) -> dict:
+    """Return queue health without exposing event payloads or destinations."""
+    due_notifications = (
+        await session.execute(
+            select(func.count(AlertNotification.id))
+            .join(Alert, Alert.id == AlertNotification.alert_id)
+            .where(
+                Alert.tenant_id == tenant_id,
+                AlertNotification.delivery_status == "pending",
+            )
+        )
+    ).scalar_one()
+    due_webhooks = (
+        await session.execute(
+            select(func.count(WebhookDelivery.id)).where(
+                WebhookDelivery.tenant_id == tenant_id,
+                WebhookDelivery.delivery_status == "pending",
+            )
+        )
+    ).scalar_one()
+    failed_webhooks = (
+        await session.execute(
+            select(func.count(WebhookDelivery.id)).where(
+                WebhookDelivery.tenant_id == tenant_id,
+                WebhookDelivery.delivery_status == "failed",
+            )
+        )
+    ).scalar_one()
+    stream = {"pending": None, "dead_letter": None, "reachable": False}
+    config = load_config()
+    client = redis_async.from_url(
+        config.redis.url,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+        decode_responses=True,
+    )
+    try:
+        pending = await client.xpending("sentinel:alerts", "sentinel-alert-workers")
+        stream = {
+            "pending": int(pending.get("pending", 0)),
+            "dead_letter": int(
+                await client.xlen("sentinel:alerts:dead-letter")
+            ),
+            "reachable": True,
+        }
+    except Exception:
+        pass
+    finally:
+        await client.aclose()
+    return {
+        "alert_stream": stream,
+        "notifications_pending": int(due_notifications),
+        "webhooks_pending": int(due_webhooks),
+        "webhooks_failed": int(failed_webhooks),
+        "data_loss_detected": bool(stream["dead_letter"]),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@router.get("/continuity")
+async def get_continuity(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Compact continuity ledger for offline/retry visibility."""
+    return await _continuity_snapshot(user.tenant_id, session)
+
+
+@router.get("/readiness")
+async def get_readiness_center(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Actionable edge-appliance readiness, scoped to the current tenant."""
+    config = load_config()
+    camera_result = await session.execute(
+        select(Camera).where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    cameras = camera_result.scalars().all()
+    client = redis_async.from_url(
+        config.redis.url,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
+    redis_ok = False
+    online = 0
+    try:
+        redis_ok = bool(await client.ping())
+        if cameras:
+            values = await client.mget(
+                [f"sentinel:heartbeat:{camera.id}" for camera in cameras]
+            )
+            online = sum(value is not None for value in values)
+    except Exception:
+        pass
+    finally:
+        await client.aclose()
+
+    manifest = capability_manifest(config)
+    root = Path(config.storage.clips_dir).resolve()
+    probe_path = root
+    while not probe_path.exists() and probe_path != probe_path.parent:
+        probe_path = probe_path.parent
+    disk = await asyncio.to_thread(psutil.disk_usage, str(probe_path))
+    checks = [
+        {
+            "key": "database",
+            "ready": True,
+            "detail": "Database query completed",
+            "action": None,
+        },
+        {
+            "key": "redis",
+            "ready": redis_ok,
+            "detail": "Connected" if redis_ok else "Unavailable",
+            "action": None if redis_ok else "Start or reconnect Redis",
+        },
+        {
+            "key": "model",
+            "ready": manifest["model_ready"],
+            "detail": (
+                f"{manifest['model']} ({manifest['precision']})"
+                if manifest["model_ready"]
+                else "Verified model artifact is missing"
+            ),
+            "action": (
+                None
+                if manifest["model_ready"]
+                else "Run scripts/download_models.py"
+            ),
+        },
+        {
+            "key": "cameras",
+            "ready": bool(cameras) and online == len(cameras),
+            "detail": f"{online} of {len(cameras)} online",
+            "action": (
+                None
+                if cameras and online == len(cameras)
+                else "Open Cameras and run commissioning"
+            ),
+        },
+        {
+            "key": "storage",
+            "ready": disk.percent < 90,
+            "detail": f"{100 - disk.percent:.1f}% free",
+            "action": (
+                None
+                if disk.percent < 90
+                else "Export or remove old evidence"
+            ),
+        },
+    ]
+    return {
+        "ready": all(check["ready"] for check in checks),
+        "architecture": platform_lib.machine().lower(),
+        "resource_mode": config.inference.resource_mode,
+        "checks": checks,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@router.get("/outbound-map")
+async def get_outbound_map(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Show what may leave the appliance without revealing credentials."""
+    result = await session.execute(
+        select(Webhook).where(Webhook.tenant_id == user.tenant_id)
+    )
+    webhooks = [
+        {
+            "kind": "webhook",
+            "destination_host": urlsplit(webhook.url).hostname,
+            "enabled": webhook.active,
+            "events": webhook.events or [],
+        }
+        for webhook in result.scalars()
+    ]
+    preferences = user.notification_prefs or {}
+    channels = [
+        {
+            "kind": "notification",
+            "channel": name,
+            "enabled": isinstance(value, dict) and bool(value.get("enabled")),
+        }
+        for name, value in preferences.items()
+        if name in {"email", "telegram", "sms", "whatsapp", "slack"}
+    ]
+    remote = load_config().remote
+    remote_host = (
+        urlsplit(remote.admin_url).hostname if remote.admin_url else None
+    )
+    return {
+        "local_processing": True,
+        "destinations": webhooks
+        + channels
+        + (
+            [{
+                "kind": "remote_management",
+                "destination_host": remote_host,
+                "enabled": True,
+            }]
+            if remote_host
+            else []
+        ),
+    }
+
+
+@router.get("/commissioning-report")
+async def get_commissioning_report(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Download a concise, customer-safe handoff report."""
+    readiness = await get_readiness_center(user, session)
+    continuity = await _continuity_snapshot(user.tenant_id, session)
+    payload = {
+        "product": "Sentinel by Horizon",
+        "version": __import__("sentinel.version", fromlist=["__version__"]).__version__,
+        "hardware": collect_hardware_info(),
+        "readiness": readiness,
+        "continuity": continuity,
+    }
+    return JSONResponse(
+        content=payload,
+        headers={
+            "Content-Disposition": (
+                'attachment; filename="sentinel-commissioning-report.json"'
+            )
+        },
+    )
+
+
+@router.get("/support-bundle")
+async def get_support_bundle(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Return a small sanitized diagnostic bundle with no secrets or footage."""
+    readiness = await get_readiness_center(user, session)
+    continuity = await _continuity_snapshot(user.tenant_id, session)
+    outbound = await get_outbound_map(user, session)
+    config = load_config()
+    safe_config = {
+        "environment": config.environment,
+        "architecture": platform_lib.machine().lower(),
+        "inference": {
+            "model": config.inference.model_name,
+            "precision": config.inference.precision,
+            "input_size": config.inference.input_size,
+            "resource_mode": config.inference.resource_mode,
+        },
+        "storage": {"retention_days": config.storage.retention_days},
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(
+        buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
+    ) as archive:
+        for name, value in {
+            "readiness.json": readiness,
+            "continuity.json": continuity,
+            "outbound-map.json": outbound,
+            "safe-config.json": safe_config,
+            "hardware.json": collect_hardware_info(),
+        }.items():
+            archive.writestr(
+                name,
+                json.dumps(value, indent=2, default=str) + "\n",
+            )
+    buffer.seek(0)
+    from fastapi.responses import StreamingResponse
+
+    return StreamingResponse(
+        buffer,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                'attachment; filename="sentinel-support-bundle.zip"'
+            ),
+            "Cache-Control": "private, no-store",
+        },
     )
 
 

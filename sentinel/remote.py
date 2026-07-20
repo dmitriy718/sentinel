@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import threading
-import time
+import asyncio
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 import httpx
@@ -17,6 +18,8 @@ import redis as redis_lib
 
 from sentinel.config import load_config
 from sentinel.license import get_device_id, validate_license
+from sentinel.utils.network import validate_public_webhook_destination
+from sentinel.version import __version__
 
 logger = logging.getLogger("sentinel.remote")
 
@@ -43,6 +46,7 @@ class HeartbeatClient:
         self.interval_s = interval_s
         self._running = False
         self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
 
     @property
     def enabled(self) -> bool:
@@ -54,13 +58,22 @@ class HeartbeatClient:
             logger.info("Heartbeat disabled — no admin_url configured")
             return
 
+        try:
+            if urlsplit(self.admin_url or "").scheme.lower() != "https":
+                raise ValueError("HTTPS is required")
+            asyncio.run(validate_public_webhook_destination(self.admin_url or ""))
+        except Exception:
+            logger.error("Heartbeat URL is not a safe public destination")
+            return
         self._running = True
+        self._stop_event.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         logger.info(f"Heartbeat started — reporting to {self.admin_url} every {self.interval_s}s")
 
     def stop(self) -> None:
         self._running = False
+        self._stop_event.set()
         if self._thread:
             self._thread.join(timeout=5)
 
@@ -70,30 +83,27 @@ class HeartbeatClient:
         device_id = get_device_id()
         license_info = validate_license()
 
-        # Get health from Redis (published by watchdog)
         health = {}
+        alert_count = 0
+        r = None
         try:
             r = redis_lib.Redis.from_url(config.redis.url)
             health_raw = r.get("sentinel:health")
             if health_raw:
                 health = json.loads(health_raw)
-        except Exception:
-            pass
-
-        # Get alert count from Redis
-        alert_count = 0
-        try:
-            r = redis_lib.Redis.from_url(config.redis.url)
             count_raw = r.get("sentinel:alert_count")
             if count_raw:
                 alert_count = int(count_raw)
         except Exception:
-            pass
+            logger.debug("Heartbeat could not read local health state")
+        finally:
+            if r is not None:
+                r.close()
 
         return {
             "device_id": device_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "version": "0.1.0",
+            "version": __version__,
             "online": True,
             "customer_name": license_info.customer_name,
             "license_valid": license_info.valid,
@@ -117,18 +127,18 @@ class HeartbeatClient:
             if self.api_key:
                 headers["X-API-Key"] = self.api_key
 
-            response = httpx.post(
-                f"{self.admin_url}/api/heartbeat",
-                json=payload,
-                headers=headers,
+            target = f"{self.admin_url.rstrip('/')}/api/heartbeat"
+            if urlsplit(target).scheme.lower() != "https":
+                raise ValueError("HTTPS is required")
+            asyncio.run(validate_public_webhook_destination(target))
+            with httpx.Client(
                 timeout=10,
-            )
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                response = client.post(target, json=payload, headers=headers)
 
             if response.status_code == 200:
-                # Check for config push from admin
-                data = response.json()
-                if data.get("config_update"):
-                    self._apply_config_update(data["config_update"])
                 return True
             else:
                 logger.warning(f"Heartbeat failed: HTTP {response.status_code}")
@@ -138,17 +148,8 @@ class HeartbeatClient:
             logger.debug(f"Heartbeat send failed (admin may be offline): {e}")
             return False
 
-    def _apply_config_update(self, update: dict) -> None:
-        """Apply a configuration update pushed by the admin server."""
-        logger.info(f"Received config update from admin: {list(update.keys())}")
-        # Write to a pending-updates file for the watchdog to pick up
-        from pathlib import Path
-        updates_path = Path("/mnt/sentinel-data/pending_config_update.json")
-        updates_path.write_text(json.dumps(update, indent=2))
-        logger.info(f"Config update saved to {updates_path}")
-
     def _loop(self) -> None:
         """Main heartbeat loop."""
         while self._running:
             self._send_heartbeat()
-            time.sleep(self.interval_s)
+            self._stop_event.wait(self.interval_s)

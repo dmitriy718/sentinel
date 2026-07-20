@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 logger = logging.getLogger("sentinel.notifications.whatsapp")
@@ -19,7 +20,6 @@ async def send_whatsapp_alert(
     try:
         from twilio.rest import Client
 
-        client = Client(account_sid, auth_token)
         kwargs = {
             "body": body,
             "from_": f"whatsapp:{from_number}",
@@ -28,9 +28,13 @@ async def send_whatsapp_alert(
         if media_url:
             kwargs["media_url"] = [media_url]
 
-        message = client.messages.create(**kwargs)
-        logger.info(f"WhatsApp sent to {to_number}, SID: {message.sid}")
+        def send():
+            client = Client(account_sid, auth_token)
+            return client.messages.create(**kwargs)
+
+        message = await asyncio.to_thread(send)
+        logger.info("WhatsApp sent (SID=%s)", message.sid)
         return True
-    except Exception as e:
-        logger.error(f"WhatsApp send failed: {e}")
+    except Exception as exc:
+        logger.error("WhatsApp send failed: %s", exc)
         return False

@@ -9,11 +9,22 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_ready_capability,
+    require_write_access,
+)
 from sentinel.models.plate_read import PlateRead, VehicleOfInterest
 from sentinel.models.user import User
 
-router = APIRouter(prefix="/api/alpr", tags=["alpr"])
+alpr_capability = require_ready_capability("alpr")
+
+router = APIRouter(
+    prefix="/api/alpr",
+    tags=["alpr"],
+    dependencies=[Depends(alpr_capability)],
+)
 
 
 # --- Schemas ---
@@ -61,9 +72,9 @@ class PlateStatsResponse(BaseModel):
 async def list_plate_reads(
     camera_id: int | None = Query(None),
     plate: str | None = Query(None, description="Search by plate text (partial match)"),
-    hours: int = Query(24, le=168),
-    limit: int = Query(100, le=500),
-    offset: int = Query(0),
+    hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):

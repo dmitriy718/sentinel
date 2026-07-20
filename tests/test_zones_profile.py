@@ -94,6 +94,24 @@ async def test_create_zone_auto_populates_camera_id(client):
 
 
 @pytest.mark.asyncio
+async def test_create_zone_rejects_profile_camera_mismatch(client):
+    camera = await client.post("/api/cameras", json={
+        "name": "Cam2",
+        "source_type": "rtsp",
+        "source_uri": "rtsp://10.0.0.2/stream",
+    })
+    assert camera.status_code == 201
+    resp = await client.post("/api/zones", json={
+        "profile_id": 1,
+        "camera_id": camera.json()["id"],
+        "name": "Wrong Camera",
+        "zone_type": "entry_line",
+        "polygon": [[0.2, 0.5], [0.8, 0.5]],
+    })
+    assert resp.status_code == 409
+
+
+@pytest.mark.asyncio
 async def test_list_zones_filter_by_profile(client):
     await client.post("/api/zones", json={
         "profile_id": 1, "camera_id": 1,

@@ -6,7 +6,7 @@ import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
@@ -15,6 +15,10 @@ from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
+from sentinel.capabilities import profile_is_supported
+from sentinel.config import load_config
+from sentinel.profiles.templates import PROFILE_TEMPLATES
+from sentinel.utils.json_data import validate_json_data
 
 router = APIRouter(prefix="/api/zones", tags=["zones"])
 
@@ -115,6 +119,8 @@ class ZoneCreate(BaseModel):
             raise ValueError(f"zone_type must be one of: {', '.join(sorted(VALID_ZONE_TYPES))}")
 
         _validate_polygon(self.polygon, self.zone_type)
+        if self.config is not None:
+            validate_json_data(self.config)
         return self
 
 
@@ -164,6 +170,8 @@ class ZoneUpdate(BaseModel):
             for i in range(1, len(self.polygon)):
                 if self.polygon[i] == self.polygon[i - 1]:
                     raise ValueError(f"polygon has duplicate consecutive points at index {i}")
+        if self.config is not None:
+            validate_json_data(self.config)
         return self
 
 
@@ -175,24 +183,47 @@ async def create_zone(
 ):
     require_write_access(user)
 
-    # Resolve camera_id from profile if not provided
-    if body.camera_id is None:
-        profile_result = await session.execute(
-            select(CameraProfile).where(CameraProfile.id == body.profile_id)
+    profile_result = await session.execute(
+        select(CameraProfile, Camera)
+        .join(Camera, Camera.id == CameraProfile.camera_id)
+        .where(
+            CameraProfile.id == body.profile_id,
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
         )
-        profile = profile_result.scalar_one_or_none()
-        if profile is None:
-            raise HTTPException(status_code=404, detail="Profile not found")
-        camera_id = profile.camera_id
-    else:
-        camera_id = body.camera_id
-
-    # Verify camera belongs to user's tenant
-    result = await session.execute(
-        select(Camera).where(Camera.id == camera_id, Camera.tenant_id == user.tenant_id)
     )
-    if result.scalar_one_or_none() is None:
-        raise HTTPException(status_code=404, detail="Camera not found")
+    profile_row = profile_result.one_or_none()
+    if profile_row is None:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    profile, camera = profile_row
+    if body.camera_id is not None and body.camera_id != profile.camera_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Profile does not belong to the requested camera",
+        )
+    camera_id = camera.id
+    template = PROFILE_TEMPLATES.get(profile.template)
+    if (
+        template is None
+        or not profile_is_supported(load_config(), profile.template)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Profile template is not available on this installation",
+        )
+    if body.zone_type not in template.zone_types:
+        raise HTTPException(
+            status_code=422,
+            detail="Zone type is not allowed by this profile template",
+        )
+    count_result = await session.execute(
+        select(func.count(Zone.id)).where(Zone.profile_id == profile.id)
+    )
+    if (count_result.scalar() or 0) >= template.max_zones:
+        raise HTTPException(
+            status_code=409,
+            detail=f"This profile supports at most {template.max_zones} zones",
+        )
 
     zone = Zone(
         camera_id=camera_id,
@@ -239,6 +270,7 @@ async def update_zone(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
+    require_write_access(user)
     # Verify zone belongs to user's tenant
     cam_result = await session.execute(
         select(Camera.id).where(Camera.tenant_id == user.tenant_id)
@@ -255,6 +287,10 @@ async def update_zone(
     if body.name is not None:
         zone.name = body.name
     if body.polygon is not None:
+        try:
+            _validate_polygon(body.polygon, zone.zone_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         zone.polygon = body.polygon
     if body.config is not None:
         zone.config = body.config
@@ -272,6 +308,7 @@ async def delete_zone(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
+    require_write_access(user)
     cam_result = await session.execute(
         select(Camera.id).where(Camera.tenant_id == user.tenant_id)
     )

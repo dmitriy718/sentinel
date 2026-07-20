@@ -2,57 +2,62 @@
 
 from __future__ import annotations
 
-import time
-from collections import defaultdict
+import secrets
+from datetime import datetime, timedelta, timezone
+from hmac import compare_digest
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import (
     create_access_token,
     create_refresh_token,
+    decode_token,
     get_current_user,
     get_db_session,
+    token_digest,
 )
+from sentinel.config import load_config
+from sentinel.models.auth_session import AuthSession
 from sentinel.models.user import User
+from sentinel.middleware.rate_limit import (
+    _local_attempts,
+    clear_rate_limit,
+    enforce_rate_limit,
+)
 from sentinel.utils.audit import log_audit
-from sentinel.utils.security import verify_password
+from sentinel.utils.security import verify_password_or_dummy
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
-# Rate limiting: max 5 login attempts per IP per 60 seconds
-_login_attempts: dict[str, list[float]] = defaultdict(list)
-_MAX_ATTEMPTS = 5
-_WINDOW_S = 60.0
-_MAX_TRACKED_IPS = 10000  # cap dict size to prevent unbounded memory growth
-
-
-def _check_rate_limit(client_ip: str) -> None:
-    """Raise 429 if too many login attempts from this IP."""
-    now = time.monotonic()
-    cutoff = now - _WINDOW_S
-    _login_attempts[client_ip] = [t for t in _login_attempts[client_ip] if t > cutoff]
-
-    # Evict stale IPs to prevent unbounded dict growth
-    if len(_login_attempts) > _MAX_TRACKED_IPS:
-        stale = [ip for ip, times in _login_attempts.items() if not times]
-        for ip in stale:
-            del _login_attempts[ip]
-
-    if len(_login_attempts[client_ip]) >= _MAX_ATTEMPTS:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many login attempts. Try again in 60 seconds.",
-        )
-
-    _login_attempts[client_ip].append(now)
+# Compatibility alias for older test fixtures; the limiter itself is shared.
+_login_attempts = _local_attempts
 
 
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if (
+            len(normalized) > 254
+            or normalized.count("@") != 1
+            or not all(normalized.split("@"))
+        ):
+            raise ValueError("Enter a valid email address")
+        return normalized
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_size(cls, value: str) -> str:
+        if not value or len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be between 1 and 72 UTF-8 bytes")
+        return value
 
 
 class TokenResponse(BaseModel):
@@ -67,6 +72,7 @@ class UserResponse(BaseModel):
     role: str
     tenant_id: int
     is_active: bool
+    is_platform_admin: bool
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -75,16 +81,18 @@ class UserResponse(BaseModel):
 async def login(
     body: LoginRequest,
     request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
 ):
-    # Rate limit by client IP
     client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
+    await enforce_rate_limit(request, identity=body.email)
 
     result = await session.execute(select(User).where(User.email == body.email))
     user = result.scalar_one_or_none()
 
-    if user is None or not verify_password(body.password, user.password_hash):
+    if not verify_password_or_dummy(
+        body.password, user.password_hash if user is not None else None
+    ):
         # Audit failed login attempt
         if user is not None:
             await log_audit(
@@ -97,6 +105,10 @@ async def login(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
         )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
+        )
 
     # Audit successful login
     await log_audit(
@@ -105,65 +117,174 @@ async def login(
         details={"email": body.email},
         ip_address=client_ip,
     )
+    config = load_config()
+    now = datetime.now(timezone.utc)
+    refresh_jti = secrets.token_urlsafe(32)
+    auth_session = AuthSession(
+        user_id=user.id,
+        refresh_token_hash=token_digest(refresh_jti),
+        user_agent=request.headers.get("user-agent", "")[:500] or None,
+        ip_address=client_ip[:45],
+        expires_at=now + timedelta(days=config.security.refresh_token_expire_days),
+    )
+    session.add(auth_session)
+    await session.flush()
     await session.commit()
+    await clear_rate_limit(request, identity=body.email)
 
+    access_token = create_access_token(
+            user.id,
+            user.tenant_id,
+            user.role,
+            token_version=user.token_version,
+            is_platform_admin=user.is_platform_admin,
+            session_id=auth_session.id,
+        )
+    refresh_token_value = create_refresh_token(
+        user.id, auth_session.id, refresh_jti
+    )
+    _set_auth_cookies(
+        response, request, access_token, refresh_token_value
+    )
     return TokenResponse(
-        access_token=create_access_token(user.id, user.tenant_id, user.role),
-        refresh_token=create_refresh_token(user.id),
+        access_token=access_token,
+        refresh_token=refresh_token_value,
     )
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str
+    refresh_token: str | None = None
+
+
+def _set_auth_cookies(
+    response: Response,
+    request: Request,
+    access_token: str,
+    refresh_token: str,
+) -> None:
+    """Set same-site HttpOnly cookies for browser clients."""
+    secure = request.url.scheme == "https"
+    response.set_cookie(
+        "sentinel_access",
+        access_token,
+        max_age=load_config().security.access_token_expire_minutes * 60,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        path="/api",
+    )
+    response.set_cookie(
+        "sentinel_refresh",
+        refresh_token,
+        max_age=load_config().security.refresh_token_expire_days * 86400,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        path="/api/auth",
+    )
 
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh_token(
     body: RefreshRequest,
+    request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Exchange a valid refresh token for a new access + refresh token pair."""
-    from jose import JWTError, jwt as jose_jwt
-    from sentinel.api.deps import _get_jwt_secret, _ALGORITHM
-
-    try:
-        payload = jose_jwt.decode(
-            body.refresh_token, _get_jwt_secret(), algorithms=[_ALGORITHM]
-        )
-    except JWTError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired refresh token",
-        )
-
-    # Must be a refresh token, not an access token
-    if payload.get("type") != "refresh":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token is not a refresh token",
-        )
+    """Rotate a valid refresh token and revoke the old value."""
+    presented_token = body.refresh_token or request.cookies.get("sentinel_refresh")
+    if not presented_token:
+        raise HTTPException(status_code=401, detail="Refresh token is required")
+    payload = decode_token(presented_token, expected_type="refresh")
 
     try:
         user_id = int(payload["sub"])
+        session_id = int(payload["sid"])
+        refresh_jti = str(payload["jti"])
     except (KeyError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token payload",
         )
 
-    result = await session.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
+    result = await session.execute(
+        select(User, AuthSession)
+        .join(AuthSession, AuthSession.user_id == User.id)
+        .where(User.id == user_id, AuthSession.id == session_id)
+    )
+    row = result.one_or_none()
+    user, auth_session = row if row is not None else (None, None)
 
-    if user is None or not user.is_active:
+    now = datetime.now(timezone.utc)
+    expires_at = auth_session.expires_at if auth_session is not None else None
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    valid_session = (
+        auth_session is not None
+        and auth_session.revoked_at is None
+        and expires_at is not None
+        and expires_at > now
+        and compare_digest(auth_session.refresh_token_hash, token_digest(refresh_jti))
+    )
+    if user is None or not user.is_active or not valid_session:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found or inactive",
+            detail="Invalid or expired refresh token",
         )
 
-    return TokenResponse(
-        access_token=create_access_token(user.id, user.tenant_id, user.role),
-        refresh_token=create_refresh_token(user.id),
+    new_jti = secrets.token_urlsafe(32)
+    auth_session.refresh_token_hash = token_digest(new_jti)
+    auth_session.last_used_at = now
+    await session.commit()
+    access_token = create_access_token(
+            user.id,
+            user.tenant_id,
+            user.role,
+            token_version=user.token_version,
+            is_platform_admin=user.is_platform_admin,
+            session_id=auth_session.id,
+        )
+    refresh_token_value = create_refresh_token(user.id, auth_session.id, new_jti)
+    _set_auth_cookies(
+        response, request, access_token, refresh_token_value
     )
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token_value,
+    )
+
+
+@router.post("/logout", status_code=204)
+async def logout(
+    body: RefreshRequest,
+    request: Request,
+    response: Response,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Revoke the current refresh-token session."""
+    presented_token = body.refresh_token or request.cookies.get("sentinel_refresh")
+    if not presented_token:
+        raise HTTPException(status_code=401, detail="Refresh token is required")
+    payload = decode_token(presented_token, expected_type="refresh")
+    try:
+        session_id = int(payload["sid"])
+        token_user_id = int(payload["sub"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid token payload")
+    if token_user_id != user.id:
+        raise HTTPException(status_code=401, detail="Invalid token subject")
+    result = await session.execute(
+        select(AuthSession).where(
+            AuthSession.id == session_id, AuthSession.user_id == user.id
+        )
+    )
+    auth_session = result.scalar_one_or_none()
+    if auth_session is not None and auth_session.revoked_at is None:
+        auth_session.revoked_at = datetime.now(timezone.utc)
+        await session.commit()
+    response.delete_cookie("sentinel_access", path="/api")
+    response.delete_cookie("sentinel_refresh", path="/api/auth")
 
 
 @router.get("/me", response_model=UserResponse)

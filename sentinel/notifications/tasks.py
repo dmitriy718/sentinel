@@ -1,59 +1,25 @@
-"""Celery task definitions for async notification dispatch with retry logic."""
+"""Lightweight asynchronous notification dispatch with bounded retries."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 
-from celery import Celery
-
-from sentinel.config import load_config
-
 logger = logging.getLogger("sentinel.notifications.tasks")
 
-config = load_config()
-celery_app = Celery("sentinel", broker=config.redis.url)
-celery_app.conf.task_serializer = "json"
-celery_app.conf.result_serializer = "json"
-
-# Retry configuration: up to 3 retries with exponential backoff (2s, 4s, 8s)
 MAX_RETRIES = 3
-BASE_RETRY_DELAY = 2.0  # seconds
+BASE_RETRY_DELAY = 2.0
 
 
-@celery_app.task(bind=True, max_retries=MAX_RETRIES, default_retry_delay=30)
-def send_notification(
-    self,
-    channel: str,
-    alert_message: str,
-    channel_config: dict,
-    thumbnail_path: str | None = None,
-    clip_path: str | None = None,
-    html_body: str | None = None,
-):
-    """Dispatch a notification via the specified channel.
-
-    Retries up to 3 times with exponential backoff (2s, 4s, 8s) on failure.
-    Each retry attempt is logged with the attempt number and error details.
-    """
-    attempt = self.request.retries + 1
-    try:
-        success = asyncio.run(
-            _dispatch(channel, alert_message, channel_config, thumbnail_path, clip_path, html_body)
-        )
-        if not success:
-            raise RuntimeError(f"Channel {channel} returned failure")
-        logger.info(f"Notification sent via {channel} (attempt {attempt})")
-        return {"channel": channel, "status": "sent", "attempt": attempt}
-    except Exception as exc:
-        retry_delay = BASE_RETRY_DELAY * (2 ** self.request.retries)
-        logger.error(
-            f"Notification failed via {channel} (attempt {attempt}/{MAX_RETRIES + 1}): {exc}. "
-            f"{'Retrying in ' + str(retry_delay) + 's' if attempt <= MAX_RETRIES else 'No more retries'}"
-        )
-        if attempt <= MAX_RETRIES:
-            raise self.retry(exc=exc, countdown=retry_delay)
-        raise
+def _safe_error(exc: Exception) -> str:
+    """Classify provider failures without persisting URLs or credentials."""
+    if isinstance(exc, KeyError):
+        return "missing_channel_configuration"
+    if isinstance(exc, (ValueError, TypeError)):
+        return "invalid_channel_configuration"
+    if isinstance(exc, asyncio.TimeoutError):
+        return "provider_timeout"
+    return f"provider_error:{type(exc).__name__}"
 
 
 async def _dispatch(
@@ -78,7 +44,7 @@ async def _dispatch(
             thumbnail_path=thumbnail_path,
             body_html=html_body,
         )
-    elif channel == "sms":
+    if channel == "sms":
         from sentinel.notifications.sms import send_sms_alert
 
         return await send_sms_alert(
@@ -88,7 +54,7 @@ async def _dispatch(
             auth_token=config["auth_token"],
             from_number=config["from_number"],
         )
-    elif channel == "whatsapp":
+    if channel == "whatsapp":
         from sentinel.notifications.whatsapp import send_whatsapp_alert
 
         return await send_whatsapp_alert(
@@ -98,7 +64,7 @@ async def _dispatch(
             auth_token=config["auth_token"],
             from_number=config["from_number"],
         )
-    elif channel == "telegram":
+    if channel == "telegram":
         from sentinel.notifications.telegram import send_telegram_alert
 
         return await send_telegram_alert(
@@ -108,7 +74,7 @@ async def _dispatch(
             thumbnail_path=thumbnail_path,
             clip_path=clip_path,
         )
-    elif channel == "slack":
+    if channel == "slack":
         from sentinel.notifications.slack import send_slack_alert
 
         return await send_slack_alert(
@@ -117,9 +83,8 @@ async def _dispatch(
             severity=config.get("severity"),
             camera_name=config.get("camera_name"),
         )
-    else:
-        logger.error(f"Unknown channel: {channel}")
-        return False
+    logger.error("Unknown channel: %s", channel)
+    return False
 
 
 async def dispatch_with_tracking(
@@ -132,47 +97,51 @@ async def dispatch_with_tracking(
     max_retries: int = MAX_RETRIES,
     base_delay: float = BASE_RETRY_DELAY,
 ) -> dict:
-    """Dispatch a notification with inline retry logic and delivery tracking.
-
-    This function is used for direct (non-Celery) dispatch, e.g., for test
-    notifications. It retries with exponential backoff and returns a result
-    dict with delivery status.
-
-    Returns:
-        dict with keys: channel, delivery_status, retry_count, last_error
-    """
+    """Dispatch with exponential backoff and return a durable status payload."""
     last_error: str | None = None
-    for attempt in range(1, max_retries + 2):  # +2 because range is exclusive and we start at 1
+    for attempt in range(1, max_retries + 2):
         try:
             success = await _dispatch(
-                channel, message, channel_config, thumbnail_path, clip_path, html_body
+                channel,
+                message,
+                channel_config,
+                thumbnail_path,
+                clip_path,
+                html_body,
             )
             if success:
-                logger.info(f"Notification delivered via {channel} (attempt {attempt})")
+                logger.info(
+                    "Notification delivered via %s (attempt %d)",
+                    channel,
+                    attempt,
+                )
                 return {
                     "channel": channel,
                     "delivery_status": "delivered",
                     "retry_count": attempt - 1,
                     "last_error": None,
                 }
-            else:
-                last_error = f"Channel {channel} returned failure"
-                raise RuntimeError(last_error)
+            raise RuntimeError(f"Channel {channel} returned failure")
         except Exception as exc:
-            last_error = str(exc)
+            last_error = _safe_error(exc)
             if attempt <= max_retries:
                 delay = base_delay * (2 ** (attempt - 1))
                 logger.warning(
-                    f"Notification retry {attempt}/{max_retries} for {channel}: {exc}. "
-                    f"Retrying in {delay}s"
+                    "Notification retry %d/%d for %s in %.1fs: %s",
+                    attempt,
+                    max_retries,
+                    channel,
+                    delay,
+                    last_error,
                 )
                 await asyncio.sleep(delay)
-            else:
-                logger.error(
-                    f"Notification permanently failed for {channel} after "
-                    f"{max_retries + 1} attempts: {exc}"
-                )
 
+    logger.error(
+        "Notification permanently failed via %s after %d attempts: %s",
+        channel,
+        max_retries + 1,
+        last_error,
+    )
     return {
         "channel": channel,
         "delivery_status": "failed",

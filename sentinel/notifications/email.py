@@ -6,9 +6,11 @@ import logging
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from pathlib import Path
+from email.utils import parseaddr
 
 import aiosmtplib
+
+from sentinel.notifications.media import resolve_attachment
 
 logger = logging.getLogger("sentinel.notifications.email")
 
@@ -46,6 +48,16 @@ async def send_email_alert(
     """
     if from_email is None:
         from_email = smtp_user
+    for label, address in (("recipient", to_email), ("sender", from_email)):
+        _, parsed_address = parseaddr(address)
+        if (
+            not parsed_address
+            or "@" not in parsed_address
+            or "\r" in address
+            or "\n" in address
+        ):
+            logger.error("Email %s address is invalid", label)
+            return False
 
     msg = MIMEMultipart("related")
     msg["From"] = from_email
@@ -60,24 +72,32 @@ async def send_email_alert(
     msg.attach(alt)
 
     # Attach thumbnail as inline image
-    if thumbnail_path and Path(thumbnail_path).exists():
-        with open(thumbnail_path, "rb") as f:
+    thumbnail = resolve_attachment(
+        thumbnail_path,
+        max_bytes=5 * 1024 * 1024,
+        suffixes={".jpg", ".jpeg", ".png", ".webp"},
+    )
+    if thumbnail:
+        with thumbnail.open("rb") as f:
             img = MIMEImage(f.read())
             img.add_header("Content-ID", "<alert-thumbnail>")
             img.add_header("Content-Disposition", "inline", filename="alert.jpg")
             msg.attach(img)
 
     try:
+        implicit_tls = use_tls and smtp_port == 465
         await aiosmtplib.send(
             msg,
             hostname=smtp_host,
             port=smtp_port,
             username=smtp_user,
             password=smtp_password,
-            use_tls=use_tls,
+            use_tls=implicit_tls,
+            start_tls=use_tls and not implicit_tls,
+            timeout=15,
         )
-        logger.info(f"Email sent to {to_email}")
+        logger.info("Email sent to configured recipient")
         return True
-    except Exception as e:
-        logger.error(f"Email send failed: {e}")
+    except Exception as exc:
+        logger.error("Email send failed: %s", exc)
         return False

@@ -17,6 +17,7 @@ FLUSH_INTERVAL_MINUTES = 15
 
 def record_detection(
     r: redis_lib.Redis,
+    tenant_id: int,
     camera_id: int,
     cx_norm: float,
     cy_norm: float,
@@ -27,60 +28,68 @@ def record_detection(
     """
     row = min(int(cy_norm * GRID_ROWS), GRID_ROWS - 1)
     col = min(int(cx_norm * GRID_COLS), GRID_COLS - 1)
-    cell_key = f"{REDIS_KEY_PREFIX}:{camera_id}:{row}:{col}"
+    key = f"{REDIS_KEY_PREFIX}:{tenant_id}:{camera_id}"
+    field = f"{row}:{col}"
     try:
-        r.incr(cell_key)
-        r.expire(cell_key, 86400)  # expire after 24h if not flushed
+        pipe = r.pipeline(transaction=False)
+        pipe.hincrby(key, field, 1)
+        pipe.expire(key, 86400)
+        pipe.execute()
     except Exception:
         pass
 
 
-def flush_to_grid(r: redis_lib.Redis, camera_id: int) -> list[list[int]] | None:
+def flush_to_grid(
+    r: redis_lib.Redis, tenant_id: int, camera_id: int
+) -> list[list[int]] | None:
     """Read accumulated heatmap data from Redis and return as a 2D grid.
 
     Returns None if no data exists. Clears Redis keys after reading.
     """
     grid = [[0] * GRID_COLS for _ in range(GRID_ROWS)]
-    total = 0
-    keys_to_delete = []
-
-    for row in range(GRID_ROWS):
-        for col in range(GRID_COLS):
-            key = f"{REDIS_KEY_PREFIX}:{camera_id}:{row}:{col}"
-            try:
-                val = r.get(key)
-                if val is not None:
-                    count = int(val)
-                    grid[row][col] = count
-                    total += count
-                    keys_to_delete.append(key)
-            except Exception:
-                pass
-
-    if total == 0:
+    key = f"{REDIS_KEY_PREFIX}:{tenant_id}:{camera_id}"
+    try:
+        with r.pipeline(transaction=True) as pipe:
+            pipe.hgetall(key)
+            pipe.delete(key)
+            values, _ = pipe.execute()
+    except Exception:
+        logger.exception("Failed to flush heatmap for camera %s", camera_id)
         return None
 
-    if keys_to_delete:
+    if not values:
+        return None
+    for raw_field, raw_value in values.items():
         try:
-            r.delete(*keys_to_delete)
-        except Exception:
-            pass
+            row_text, col_text = raw_field.decode().split(":", 1)
+            row, col = int(row_text), int(col_text)
+            if 0 <= row < GRID_ROWS and 0 <= col < GRID_COLS:
+                grid[row][col] = int(raw_value)
+        except (UnicodeDecodeError, ValueError):
+            logger.warning("Ignored malformed heatmap field %r", raw_field)
 
     return grid
 
 
-def get_current_heatmap(r: redis_lib.Redis, camera_id: int) -> list[list[int]]:
+def get_current_heatmap(
+    r: redis_lib.Redis, tenant_id: int, camera_id: int
+) -> list[list[int]]:
     """Read current heatmap accumulator without clearing (for live preview)."""
     grid = [[0] * GRID_COLS for _ in range(GRID_ROWS)]
 
-    for row in range(GRID_ROWS):
-        for col in range(GRID_COLS):
-            key = f"{REDIS_KEY_PREFIX}:{camera_id}:{row}:{col}"
-            try:
-                val = r.get(key)
-                if val is not None:
-                    grid[row][col] = int(val)
-            except Exception:
-                pass
+    key = f"{REDIS_KEY_PREFIX}:{tenant_id}:{camera_id}"
+    try:
+        values = r.hgetall(key)
+    except Exception:
+        logger.exception("Failed to read heatmap for camera %s", camera_id)
+        return grid
+    for raw_field, raw_value in values.items():
+        try:
+            row_text, col_text = raw_field.decode().split(":", 1)
+            row, col = int(row_text), int(col_text)
+            if 0 <= row < GRID_ROWS and 0 <= col < GRID_COLS:
+                grid[row][col] = int(raw_value)
+        except (UnicodeDecodeError, ValueError):
+            logger.warning("Ignored malformed heatmap field %r", raw_field)
 
     return grid

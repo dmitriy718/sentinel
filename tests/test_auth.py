@@ -172,3 +172,43 @@ async def test_refresh_token_cannot_access_protected_endpoints(app):
             headers={"Authorization": f"Bearer {refresh_tok}"},
         )
     assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_is_single_use(app):
+    """A rotated refresh token cannot be replayed."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={
+            "email": "test@test.com",
+            "password": "password123",
+        })
+        refresh_tok = login.json()["refresh_token"]
+        first = await client.post(
+            "/api/auth/refresh", json={"refresh_token": refresh_tok}
+        )
+        replay = await client.post(
+            "/api/auth/refresh", json={"refresh_token": refresh_tok}
+        )
+    assert first.status_code == 200
+    assert replay.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_logout_revokes_refresh_session(app):
+    """Logout prevents the associated refresh token from being reused."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={
+            "email": "test@test.com",
+            "password": "password123",
+        })
+        tokens = login.json()
+        logout = await client.post(
+            "/api/auth/logout",
+            json={"refresh_token": tokens["refresh_token"]},
+            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+        )
+        replay = await client.post(
+            "/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+        )
+    assert logout.status_code == 204
+    assert replay.status_code == 401

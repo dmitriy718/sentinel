@@ -1,179 +1,813 @@
-"""Redis subscriber that persists alerts to database and dispatches notifications."""
+"""Durable alert ingestion and database-backed notification delivery."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import os
+import socket
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Literal
 
-import redis
-from sqlalchemy import select
+import redis.asyncio as async_redis
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from sentinel.config import load_config
+from sentinel.alert_engine import AlertEngine
+from sentinel.config import SentinelConfig, load_config
+from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.base import get_engine, get_session
-from sentinel.models.alert import Alert, AlertClip
+from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.models.webhook import Webhook
+from sentinel.models.webhook_delivery import WebhookDelivery
+from sentinel.models.zone import Zone
+from sentinel.maintenance import MaintenanceState, run_due_maintenance
+from sentinel.license import validate_license
 from sentinel.notifications.dispatcher import NotificationDispatcher
-from sentinel.notifications.tasks import send_notification
+from sentinel.notifications.preferences import decrypt_preferences
+from sentinel.notifications.tasks import dispatch_with_tracking
 
 logger = logging.getLogger("sentinel.alert_worker")
 
+STREAM_NAME = "sentinel:alerts"
+CONSUMER_GROUP = "sentinel-alert-workers"
+DEAD_LETTER_STREAM = "sentinel:alerts:dead-letter"
+RETRY_HASH = "sentinel:alerts:retry-count"
+MAX_STREAM_RETRIES = 5
+RECLAIM_INTERVAL_SECONDS = 30.0
+VALID_SEVERITIES = Literal["critical", "high", "medium", "low", "info"]
 
-async def persist_alert(engine: AsyncEngine, alert_data: dict) -> int | None:
-    """Save alert and clip to database. Returns alert ID."""
+
+class AlertEvent(BaseModel):
+    source_event_id: str | None = Field(
+        default=None, min_length=16, max_length=64
+    )
+    tenant_id: int = Field(gt=0)
+    camera_id: int = Field(gt=0)
+    zone_id: int | None = Field(default=None, gt=0)
+    alert_type: str = Field(min_length=1, max_length=50)
+    original_alert_type: str | None = Field(default=None, min_length=1, max_length=50)
+    severity: VALID_SEVERITIES
+    confidence: float = Field(ge=0.0, le=1.0)
+    class_name: str | None = Field(default=None, max_length=100)
+    bbox: dict | None = None
+    clip_path: str | None = Field(default=None, max_length=500)
+    thumbnail_path: str | None = Field(default=None, max_length=500)
+    timestamp: datetime
+    simulation: bool = False
+    model_config = ConfigDict(extra="forbid")
+
+
+class ClipFinalizedEvent(BaseModel):
+    event_kind: Literal["clip_finalized"]
+    source_event_id: str = Field(min_length=16, max_length=64)
+    tenant_id: int = Field(gt=0)
+    camera_id: int = Field(gt=0)
+    clip_path: str = Field(min_length=1, max_length=500)
+    thumbnail_path: str | None = Field(default=None, max_length=500)
+    duration_s: float = Field(gt=0, le=3600)
+    size_bytes: int = Field(ge=0, le=10 * 1024 * 1024 * 1024)
+    sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    error: str | None = Field(default=None, max_length=200)
+    model_config = ConfigDict(extra="forbid")
+
+
+def _safe_media_path(
+    value: str | None,
+    config: SentinelConfig,
+    tenant_id: int,
+    camera_id: int,
+) -> str | None:
+    if not value:
+        return None
+    camera_root = (
+        Path(config.storage.clips_dir) / str(tenant_id) / str(camera_id)
+    ).resolve()
+    resolved = Path(value).resolve()
+    if not resolved.is_relative_to(camera_root):
+        raise ValueError("Alert media path is outside the camera storage directory")
+    return str(resolved)
+
+
+async def persist_alert(
+    engine: AsyncEngine,
+    alert_data: dict,
+    source_event_id: str | None = None,
+    config: SentinelConfig | None = None,
+) -> tuple[int, bool] | None:
+    """Validate and persist an event idempotently, including delivery outbox rows."""
+    config = config or load_config()
+    event = AlertEvent.model_validate(alert_data)
+    event_id = event.source_event_id or source_event_id
+    dispatcher = NotificationDispatcher()
+
     async for session in get_session(engine):
+        if event_id:
+            existing = await session.execute(
+                select(Alert.id).where(Alert.source_event_id == event_id)
+            )
+            existing_id = existing.scalar_one_or_none()
+            if existing_id is not None:
+                return existing_id, False
+
+        camera_result = await session.execute(
+            select(Camera).where(
+                Camera.id == event.camera_id,
+                Camera.tenant_id == event.tenant_id,
+                Camera.deleted_at.is_(None),
+            )
+        )
+        camera = camera_result.scalar_one_or_none()
+        if camera is None:
+            raise ValueError("Alert camera does not belong to the event tenant")
+        if event.zone_id is not None:
+            zone_result = await session.execute(
+                select(Zone.id).where(
+                    Zone.id == event.zone_id,
+                    Zone.camera_id == event.camera_id,
+                )
+            )
+            if zone_result.scalar_one_or_none() is None:
+                raise ValueError("Alert zone does not belong to the event camera")
+
+        original_type = event.original_alert_type or event.alert_type
+        severity = AlertEngine().classify_severity(original_type)
         alert = Alert(
-            tenant_id=alert_data["tenant_id"],
-            camera_id=alert_data["camera_id"],
-            zone_id=alert_data.get("zone_id"),
-            alert_type=alert_data["alert_type"],
-            severity=alert_data["severity"],
-            confidence=alert_data["confidence"],
-            bbox=alert_data.get("bbox"),
-            metadata_={"class_name": alert_data.get("class_name")},
+            source_event_id=event_id,
+            tenant_id=event.tenant_id,
+            camera_id=event.camera_id,
+            zone_id=event.zone_id,
+            alert_type=event.alert_type,
+            severity=severity,
+            confidence=event.confidence,
+            bbox=event.bbox,
+            metadata_={
+                "class_name": event.class_name,
+                "original_alert_type": original_type,
+                "simulation": event.simulation,
+            },
+            created_at=event.timestamp.astimezone(timezone.utc),
         )
         session.add(alert)
         await session.flush()
 
-        if alert_data.get("clip_path"):
-            clip = AlertClip(
-                alert_id=alert.id,
-                file_path=alert_data["clip_path"],
-                thumbnail_path=alert_data.get("thumbnail_path"),
-                duration_s=30.0,
-                size_bytes=0,
+        webhook_result = await session.execute(
+            select(Webhook).where(
+                Webhook.tenant_id == event.tenant_id,
+                Webhook.active.is_(True),
             )
-            session.add(clip)
+        )
+        webhook_payload = {
+            "alert_id": alert.id,
+            "alert_type": alert.alert_type,
+            "severity": alert.severity,
+            "camera_id": alert.camera_id,
+            "confidence": alert.confidence,
+            "zone_id": alert.zone_id,
+        }
+        logical_delivery_id = event_id or uuid.uuid4().hex
+        for webhook in webhook_result.scalars():
+            if "alert.created" not in (webhook.events or []):
+                continue
+            session.add(
+                WebhookDelivery(
+                    tenant_id=event.tenant_id,
+                    webhook_id=webhook.id,
+                    event="alert.created",
+                    delivery_id=logical_delivery_id,
+                    payload=webhook_payload,
+                    next_attempt_at=datetime.now(timezone.utc),
+                )
+            )
 
-        await session.commit()
-        logger.info(f"Alert persisted: id={alert.id}, type={alert.alert_type}")
-        return alert.id
+        clip_path = _safe_media_path(
+            event.clip_path,
+            config,
+            event.tenant_id,
+            event.camera_id,
+        )
+        thumbnail_path = _safe_media_path(
+            event.thumbnail_path,
+            config,
+            event.tenant_id,
+            event.camera_id,
+        )
+        if clip_path:
+            session.add(
+                AlertClip(
+                    alert_id=alert.id,
+                    file_path=clip_path,
+                    thumbnail_path=thumbnail_path,
+                    duration_s=15.0,
+                    size_bytes=(
+                        Path(clip_path).stat().st_size
+                        if Path(clip_path).is_file()
+                        else 0
+                    ),
+                    recording_status="pending",
+                )
+            )
 
-    return None
-
-
-async def dispatch_notifications(
-    engine: AsyncEngine, alert_data: dict, dispatcher: NotificationDispatcher
-) -> None:
-    """Send notifications for an alert to all relevant users."""
-    severity = alert_data["severity"]
-
-    # Medium severity: delayed dispatch
-    if dispatcher.is_delayed(severity):
-        import asyncio
-        await asyncio.sleep(dispatcher.delay_seconds)
-
-    async for session in get_session(engine):
-        result = await session.execute(
+        license_info = validate_license()
+        users_result = await session.execute(
             select(User).where(
-                User.tenant_id == alert_data["tenant_id"],
+                User.tenant_id == event.tenant_id,
                 User.is_active.is_(True),
             )
         )
-        users = result.scalars().all()
-
-        text_message = dispatcher.format_message(
-            alert_type=alert_data["alert_type"],
-            severity=severity,
-            camera_name=f"Camera {alert_data['camera_id']}",
-            confidence=alert_data["confidence"],
-        )
-
-        html_message = dispatcher.format_html_email(
-            alert_type=alert_data["alert_type"],
-            severity=severity,
-            camera_name=f"Camera {alert_data['camera_id']}",
-            confidence=alert_data["confidence"],
-            thumbnail_cid="alert-thumbnail" if alert_data.get("thumbnail_path") else None,
-        )
-
+        users = users_result.scalars().all()
+        user_ids = [candidate.id for candidate in users]
+        recent_counts: dict[tuple[int, str], int] = {}
+        if user_ids and severity != "critical":
+            count_result = await session.execute(
+                select(
+                    AlertNotification.user_id,
+                    AlertNotification.channel,
+                    func.count(AlertNotification.id),
+                )
+                .join(Alert, Alert.id == AlertNotification.alert_id)
+                .where(
+                    AlertNotification.user_id.in_(user_ids),
+                    Alert.created_at
+                    >= datetime.now(timezone.utc) - timedelta(hours=1),
+                    AlertNotification.delivery_status != "failed",
+                )
+                .group_by(
+                    AlertNotification.user_id,
+                    AlertNotification.channel,
+                )
+            )
+            recent_counts = {
+                (row[0], row[1]): int(row[2])
+                for row in count_result.all()
+            }
+        due_at = datetime.now(timezone.utc)
+        if dispatcher.is_delayed(severity):
+            due_at += timedelta(seconds=dispatcher.delay_seconds)
         for user in users:
-            prefs = user.notification_prefs or {}
-            channels = dispatcher.get_channels(severity, prefs)
-
-            for channel in channels:
-                # Per-channel rate limiting
-                if dispatcher.should_rate_limit(user.id, channel, alert_data["alert_type"]):
-                    logger.info(f"Rate-limited {channel} for user {user.id}")
+            if not license_info.notifications_enabled:
+                continue
+            preferences = decrypt_preferences(user.notification_prefs or {})
+            for channel in dispatcher.get_channels(severity, preferences):
+                channel_config = preferences.get(channel, {})
+                configured_budget = (
+                    channel_config.get("hourly_budget", 60)
+                    if isinstance(channel_config, dict)
+                    else 60
+                )
+                budget = (
+                    configured_budget
+                    if isinstance(configured_budget, int)
+                    else 60
+                )
+                if (
+                    severity != "critical"
+                    and recent_counts.get((user.id, channel), 0) >= budget
+                ):
+                    logger.info(
+                        "Notification alert budget reached for user=%s channel=%s",
+                        user.id,
+                        channel,
+                    )
                     continue
-
-                channel_config = prefs.get(channel, {})
-                send_notification.delay(
-                    channel=channel,
-                    alert_message=text_message,
-                    channel_config=channel_config,
-                    thumbnail_path=alert_data.get("thumbnail_path"),
-                    clip_path=alert_data.get("clip_path"),
-                    html_body=html_message if channel == "email" else None,
+                session.add(
+                    AlertNotification(
+                        alert_id=alert.id,
+                        user_id=user.id,
+                        channel=channel,
+                        status="queued",
+                        delivery_status="pending",
+                        next_attempt_at=due_at,
+                    )
                 )
 
-        # Dispatch to extra recipients from profile config (e.g., weapons scan -> support@horizonsvc.com)
-        profile_config = alert_data.get("profile_config", {})
-        for recipient in dispatcher.get_extra_recipients(profile_config):
-            if recipient.get("channel") == "email" and recipient.get("address"):
-                send_notification.delay(
-                    channel="email",
-                    alert_message=text_message,
-                    channel_config={"enabled": True, "to_email": recipient["address"]},
-                    thumbnail_path=alert_data.get("thumbnail_path"),
-                    clip_path=alert_data.get("clip_path"),
-                    html_body=html_message,
-                )
+        await session.commit()
+        logger.info(
+            "Alert persisted: id=%s source=%s type=%s severity=%s",
+            alert.id,
+            event_id,
+            alert.alert_type,
+            severity,
+        )
+        return alert.id, True
+    return None
 
-        # Deliver to webhooks
+
+async def finalize_clip(
+    engine: AsyncEngine,
+    data: dict,
+    config: SentinelConfig,
+) -> bool:
+    """Finalize one pending clip only for its authenticated event/camera path."""
+    event = ClipFinalizedEvent.model_validate(data)
+    clip_path = _safe_media_path(
+        event.clip_path,
+        config,
+        event.tenant_id,
+        event.camera_id,
+    )
+    thumbnail_path = _safe_media_path(
+        event.thumbnail_path,
+        config,
+        event.tenant_id,
+        event.camera_id,
+    )
+    async for session in get_session(engine):
+        result = await session.execute(
+            select(AlertClip)
+            .join(Alert, Alert.id == AlertClip.alert_id)
+            .where(
+                Alert.source_event_id == event.source_event_id,
+                Alert.tenant_id == event.tenant_id,
+                Alert.camera_id == event.camera_id,
+                AlertClip.file_path == clip_path,
+            )
+        )
+        clip = result.scalar_one_or_none()
+        if clip is None:
+            return False
+        output = Path(clip_path)
+        ready = (
+            event.error is None
+            and event.size_bytes > 0
+            and output.is_file()
+            and output.stat().st_size == event.size_bytes
+        )
+        clip.recording_status = "ready" if ready else "failed"
+        clip.duration_s = event.duration_s
+        clip.size_bytes = event.size_bytes if ready else 0
+        clip.sha256 = event.sha256 if ready else None
+        clip.thumbnail_path = thumbnail_path
+        clip.failure_reason = None if ready else (
+            event.error or "Clip output was not finalized correctly"
+        )
+        clip.finalized_at = datetime.now(timezone.utc)
+        await session.commit()
+        return ready
+    return False
+
+
+async def deliver_pending_notifications(
+    engine: AsyncEngine,
+    limit: int = 1,
+) -> int:
+    """Deliver a small due batch so RAM and outbound concurrency remain bounded."""
+    now = datetime.now(timezone.utc)
+    dispatcher = NotificationDispatcher()
+    delivered_count = 0
+    async for session in get_session(engine):
+        result = await session.execute(
+            select(AlertNotification, Alert, User, Camera, AlertClip)
+            .join(Alert, Alert.id == AlertNotification.alert_id)
+            .join(User, User.id == AlertNotification.user_id)
+            .outerjoin(Camera, Camera.id == Alert.camera_id)
+            .outerjoin(AlertClip, AlertClip.alert_id == Alert.id)
+            .where(
+                AlertNotification.delivery_status == "pending",
+                or_(
+                    AlertClip.id.is_(None),
+                    AlertClip.recording_status.in_(("ready", "failed")),
+                ),
+                or_(
+                    AlertNotification.next_attempt_at.is_(None),
+                    AlertNotification.next_attempt_at <= now,
+                ),
+            )
+            .order_by(AlertNotification.id)
+            .limit(limit)
+        )
+        rows = result.all()
+        for notification, alert, user, camera, clip in rows:
+            preferences = decrypt_preferences(user.notification_prefs or {})
+            channel_config = preferences.get(notification.channel)
+            if not isinstance(channel_config, dict) or not channel_config.get("enabled"):
+                notification.delivery_status = "failed"
+                notification.status = "failed"
+                notification.last_error = "Notification channel is disabled or invalid"
+                continue
+
+            message = dispatcher.format_message(
+                alert_type=alert.alert_type,
+                severity=alert.severity,
+                camera_name=camera.name if camera else "Removed camera",
+                confidence=alert.confidence,
+                timestamp=alert.created_at,
+            )
+            html = dispatcher.format_html_email(
+                alert_type=alert.alert_type,
+                severity=alert.severity,
+                camera_name=camera.name if camera else "Removed camera",
+                confidence=alert.confidence,
+                timestamp=alert.created_at,
+                thumbnail_cid=(
+                    "alert-thumbnail" if clip and clip.thumbnail_path else None
+                ),
+            )
+            outcome = await dispatch_with_tracking(
+                channel=notification.channel,
+                message=message,
+                channel_config=channel_config,
+                thumbnail_path=clip.thumbnail_path if clip else None,
+                clip_path=clip.file_path if clip else None,
+                html_body=html if notification.channel == "email" else None,
+                max_retries=0,
+            )
+            if outcome["delivery_status"] == "delivered":
+                notification.delivery_status = "delivered"
+                notification.status = "sent"
+                notification.last_error = None
+                notification.sent_at = datetime.now(timezone.utc)
+                delivered_count += 1
+            else:
+                notification.retry_count += 1
+                notification.last_error = outcome["last_error"]
+                if notification.retry_count >= 4:
+                    notification.delivery_status = "failed"
+                    notification.status = "failed"
+                    notification.next_attempt_at = None
+                else:
+                    notification.delivery_status = "pending"
+                    notification.status = "queued"
+                    notification.next_attempt_at = now + timedelta(
+                        seconds=min(
+                            300,
+                            2 ** notification.retry_count * 5,
+                        )
+                    )
+        await session.commit()
+    return delivered_count
+
+
+async def deliver_pending_webhooks(
+    engine: AsyncEngine,
+    limit: int = 1,
+) -> int:
+    """Attempt a bounded due webhook batch independently of ingestion."""
+    from sentinel.notifications.webhook import deliver_webhook_attempt
+
+    now = datetime.now(timezone.utc)
+    delivered = 0
+    async for session in get_session(engine):
+        result = await session.execute(
+            select(WebhookDelivery, Webhook)
+            .join(Webhook, Webhook.id == WebhookDelivery.webhook_id)
+            .where(
+                WebhookDelivery.delivery_status == "pending",
+                or_(
+                    WebhookDelivery.next_attempt_at.is_(None),
+                    WebhookDelivery.next_attempt_at <= now,
+                ),
+            )
+            .order_by(WebhookDelivery.id)
+            .limit(limit)
+        )
+        for delivery, webhook in result.all():
+            if not webhook.active:
+                delivery.delivery_status = "failed"
+                delivery.last_error = "webhook_disabled"
+                continue
+            success, _status_code, error = await deliver_webhook_attempt(
+                webhook,
+                event=delivery.event,
+                data=delivery.payload,
+                delivery_id=delivery.delivery_id,
+            )
+            webhook.last_triggered_at = now
+            if success:
+                delivery.delivery_status = "delivered"
+                delivery.delivered_at = now
+                delivery.last_error = None
+                webhook.failure_count = 0
+                delivered += 1
+            else:
+                delivery.retry_count += 1
+                delivery.last_error = error
+                webhook.failure_count += 1
+                if delivery.retry_count >= 5:
+                    delivery.delivery_status = "failed"
+                    delivery.next_attempt_at = None
+                else:
+                    delivery.next_attempt_at = now + timedelta(
+                        seconds=min(600, 2 ** delivery.retry_count * 10)
+                    )
+                if webhook.failure_count >= 10:
+                    webhook.active = False
+        await session.commit()
+    return delivered
+
+
+async def _delivery_loop(engine: AsyncEngine) -> None:
+    """Run slow outbound providers outside the Redis ingestion loop."""
+    while True:
         try:
-            from sentinel.api.webhooks import deliver_webhook
+            await deliver_pending_notifications(engine)
+            await deliver_pending_webhooks(engine)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Outbound delivery cycle failed")
+        await asyncio.sleep(1)
 
-            await deliver_webhook(
-                session=session,
-                tenant_id=alert_data["tenant_id"],
-                event="alert.created",
-                data={
-                    "alert_type": alert_data["alert_type"],
-                    "severity": severity,
-                    "camera_id": alert_data["camera_id"],
-                    "confidence": alert_data["confidence"],
-                    "zone_id": alert_data.get("zone_id"),
-                },
+
+async def _process_stream_message(
+    redis_client,
+    engine: AsyncEngine,
+    message_id: bytes | str,
+    fields: dict,
+    config: SentinelConfig,
+) -> None:
+    event_id = message_id.decode() if isinstance(message_id, bytes) else message_id
+    payload = fields.get(b"payload", fields.get("payload"))
+    if isinstance(payload, bytes):
+        payload = payload.decode("utf-8")
+    if not isinstance(payload, str):
+        raise ValueError("Alert stream message has no payload")
+    alert_data = json.loads(payload)
+    if not isinstance(alert_data, dict):
+        raise ValueError("Alert stream payload must be an object")
+    if alert_data.get("event_kind") == "clip_finalized":
+        await finalize_clip(engine, alert_data, config)
+        await redis_client.xack(
+            STREAM_NAME,
+            CONSUMER_GROUP,
+            message_id,
+        )
+        await redis_client.hdel(RETRY_HASH, event_id)
+        return
+    await persist_alert(engine, alert_data, event_id, config)
+    await redis_client.xack(STREAM_NAME, CONSUMER_GROUP, message_id)
+    await redis_client.hdel(RETRY_HASH, event_id)
+
+
+def _stream_payload(fields: dict) -> str:
+    value = fields.get(b"payload", fields.get("payload", ""))
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+async def _dead_letter(
+    redis_client,
+    message_id: bytes | str,
+    fields: dict,
+    reason: str,
+) -> None:
+    """Quarantine one permanent failure before acknowledging its source."""
+    event_id = (
+        message_id.decode()
+        if isinstance(message_id, bytes)
+        else str(message_id)
+    )
+    await redis_client.xadd(
+        DEAD_LETTER_STREAM,
+        {
+            "source_stream": STREAM_NAME,
+            "source_message_id": event_id,
+            "reason": reason[:500],
+            "failed_at": datetime.now(timezone.utc).isoformat(),
+            "payload": _stream_payload(fields)[:65_536],
+        },
+        maxlen=1_000,
+        approximate=True,
+    )
+    await redis_client.xack(STREAM_NAME, CONSUMER_GROUP, message_id)
+    await redis_client.hdel(RETRY_HASH, event_id)
+
+
+async def _handle_stream_entry(
+    redis_client,
+    engine: AsyncEngine,
+    message_id: bytes | str,
+    fields: dict,
+    config: SentinelConfig,
+) -> None:
+    """Process one stream entry with durable poison-message handling."""
+    event_id = (
+        message_id.decode()
+        if isinstance(message_id, bytes)
+        else str(message_id)
+    )
+    try:
+        await _process_stream_message(
+            redis_client,
+            engine,
+            message_id,
+            fields,
+            config,
+        )
+    except (ValidationError, ValueError, json.JSONDecodeError) as exc:
+        logger.exception("Quarantining invalid alert event %s", message_id)
+        await _dead_letter(
+            redis_client,
+            message_id,
+            fields,
+            f"{type(exc).__name__}: {exc}",
+        )
+    except Exception as exc:
+        attempts = int(await redis_client.hincrby(RETRY_HASH, event_id, 1))
+        if attempts >= MAX_STREAM_RETRIES:
+            logger.exception(
+                "Quarantining alert event %s after %s attempts",
+                message_id,
+                attempts,
+            )
+            await _dead_letter(
+                redis_client,
+                message_id,
+                fields,
+                f"Retry limit reached: {type(exc).__name__}",
+            )
+        else:
+            logger.exception(
+                "Alert event %s remains pending (attempt %s/%s)",
+                message_id,
+                attempts,
+                MAX_STREAM_RETRIES,
+            )
+
+
+async def reconcile_pending_clips(
+    engine: AsyncEngine,
+    *,
+    limit: int = 16,
+) -> int:
+    """Recover finalization events lost to a process crash without blocking."""
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=30)
+    failed_cutoff = now - timedelta(minutes=2)
+    updated = 0
+    async for session in get_session(engine):
+        result = await session.execute(
+            select(AlertClip)
+            .where(
+                AlertClip.recording_status == "pending",
+                AlertClip.created_at <= cutoff,
+            )
+            .order_by(AlertClip.id)
+            .limit(limit)
+        )
+        for clip in result.scalars():
+            path = Path(clip.file_path)
+            stat = await asyncio.to_thread(
+                lambda candidate=path: (
+                    candidate.stat() if candidate.is_file() else None
+                )
+            )
+            if stat is not None and stat.st_size > 0:
+                clip.recording_status = "ready"
+                clip.size_bytes = stat.st_size
+                clip.sha256 = await asyncio.to_thread(
+                    _sha256_file,
+                    path,
+                )
+                clip.finalized_at = now
+                updated += 1
+            else:
+                created_at = clip.created_at
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+            if stat is None and created_at <= failed_cutoff:
+                clip.recording_status = "failed"
+                clip.failure_reason = "Recording did not finalize before timeout"
+                clip.finalized_at = now
+                updated += 1
+        if updated:
+            await session.commit()
+    return updated
+
+
+def _sha256_file(path: Path) -> str:
+    """Hash a file with bounded memory for crash reconciliation."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+async def trim_acknowledged_alerts(redis_client) -> int:
+    """Trim only stream entries older than every pending consumer message."""
+    if await redis_client.xlen(STREAM_NAME) < 1_000:
+        return 0
+    pending = await redis_client.xpending(STREAM_NAME, CONSUMER_GROUP)
+    boundary = pending.get("min") if pending.get("pending", 0) else None
+    if boundary is None:
+        groups = await redis_client.xinfo_groups(STREAM_NAME)
+        for group in groups:
+            name = group.get(b"name", group.get("name"))
+            if name in {CONSUMER_GROUP, CONSUMER_GROUP.encode()}:
+                boundary = group.get(
+                    b"last-delivered-id",
+                    group.get("last-delivered-id"),
+                )
+                break
+    if not boundary:
+        return 0
+    return int(
+        await redis_client.xtrim(
+            STREAM_NAME,
+            minid=boundary,
+            approximate=False,
+        )
+    )
+
+
+async def run_alert_worker() -> None:
+    config = load_config()
+    engine = get_engine(config.database.url)
+    redis_client = async_redis.Redis.from_url(
+        config.redis.url,
+        socket_connect_timeout=5,
+        socket_timeout=10,
+        health_check_interval=30,
+    )
+    consumer = f"{socket.gethostname()}-{os.getpid()}"
+    maintenance_state = MaintenanceState()
+    delivery_task: asyncio.Task | None = None
+    try:
+        try:
+            await redis_client.xgroup_create(
+                STREAM_NAME,
+                CONSUMER_GROUP,
+                id="0",
+                mkstream=True,
             )
         except Exception as exc:
-            logger.error(f"Webhook delivery failed: {exc}", exc_info=True)
+            if "BUSYGROUP" not in str(exc):
+                raise
+        logger.info(
+            "Durable alert worker started (stream=%s consumer=%s)",
+            STREAM_NAME,
+            consumer,
+        )
+        delivery_task = asyncio.create_task(
+            _delivery_loop(engine),
+            name="sentinel-outbound-delivery",
+        )
+        last_reclaim_at = 0.0
 
-
-async def _process_alert(
-    engine: AsyncEngine, alert_data: dict, dispatcher: NotificationDispatcher
-) -> None:
-    """Process a single alert: persist + dispatch."""
-    alert_id = await persist_alert(engine, alert_data)
-    if alert_id:
-        await dispatch_notifications(engine, alert_data, dispatcher)
+        while True:
+            messages = await redis_client.xreadgroup(
+                CONSUMER_GROUP,
+                consumer,
+                {STREAM_NAME: ">"},
+                count=8,
+                block=1000,
+            )
+            for _, entries in messages:
+                for message_id, fields in entries:
+                    await _handle_stream_entry(
+                        redis_client,
+                        engine,
+                        message_id,
+                        fields,
+                        config,
+                    )
+            now_monotonic = asyncio.get_running_loop().time()
+            if now_monotonic - last_reclaim_at >= RECLAIM_INTERVAL_SECONDS:
+                last_reclaim_at = now_monotonic
+                claimed = await redis_client.xautoclaim(
+                    STREAM_NAME,
+                    CONSUMER_GROUP,
+                    consumer,
+                    min_idle_time=60_000,
+                    start_id="0-0",
+                    count=20,
+                )
+                for message_id, fields in claimed[1]:
+                    await _handle_stream_entry(
+                        redis_client,
+                        engine,
+                        message_id,
+                        fields,
+                        config,
+                    )
+            await reconcile_pending_clips(engine)
+            try:
+                await trim_acknowledged_alerts(redis_client)
+            except Exception:
+                logger.warning("Could not trim acknowledged alert history")
+            try:
+                await run_due_maintenance(maintenance_state, engine, config)
+            except Exception:
+                logger.exception("Scheduled maintenance task failed")
+    finally:
+        if delivery_task is not None:
+            delivery_task.cancel()
+            await asyncio.gather(delivery_task, return_exceptions=True)
+        await redis_client.aclose()
+        await engine.dispose()
 
 
 def run_alert_subscriber() -> None:
-    """Subscribe to Redis alert channel and process alerts."""
-    config = load_config()
-    engine = get_engine(config.database.url)
-    dispatcher = NotificationDispatcher()
-    r = redis.Redis.from_url(config.redis.url)
-    pubsub = r.pubsub()
-    pubsub.subscribe("sentinel:alerts")
-
-    loop = asyncio.new_event_loop()
-    logger.info("Alert subscriber started, listening on sentinel:alerts")
-
-    try:
-        for message in pubsub.listen():
-            if message["type"] != "message":
-                continue
-            try:
-                alert_data = json.loads(message["data"])
-                loop.run_until_complete(_process_alert(engine, alert_data, dispatcher))
-            except Exception as e:
-                logger.error(f"Alert processing error: {e}", exc_info=True)
-    finally:
-        loop.run_until_complete(engine.dispose())
-        loop.close()
+    """Compatibility entry point retained for existing service files."""
+    asyncio.run(run_alert_worker())
 
 
 if __name__ == "__main__":

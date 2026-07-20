@@ -4,38 +4,41 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.api.alerts import _media_url
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.camera import Camera
-from sentinel.models.incident import Incident
+from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.models.user import User
+from sentinel.utils.export import csv_safe
 
 router = APIRouter(prefix="/api/incidents", tags=["incidents"])
+_EXPORT_LIMIT = 5_000
 
 
 class IncidentCreate(BaseModel):
-    title: str
-    description: str | None = None
-    alert_ids: list[int] = []
+    title: str = Field(min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=10_000)
+    alert_ids: list[int] = Field(default_factory=list, max_length=500)
 
 
 class IncidentUpdate(BaseModel):
-    title: str | None = None
-    description: str | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=10_000)
     status: str | None = None  # open, investigating, closed
 
 
 class IncidentAddAlerts(BaseModel):
-    alert_ids: list[int]
+    alert_ids: list[int] = Field(min_length=1, max_length=500)
 
 
 class AlertInIncident(BaseModel):
@@ -84,21 +87,24 @@ async def create_incident(
     session: AsyncSession = Depends(get_db_session),
 ):
     require_write_access(user)
+    requested_ids = sorted(set(body.alert_ids))
+    if len(requested_ids) != len(body.alert_ids):
+        raise HTTPException(status_code=422, detail="Duplicate alert IDs are not allowed")
 
     # Validate alert IDs belong to tenant
     camera_ids = set()
     severity = "low"
     severity_order = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 
-    if body.alert_ids:
+    if requested_ids:
         result = await session.execute(
             select(Alert).where(
-                Alert.id.in_(body.alert_ids),
+                Alert.id.in_(requested_ids),
                 Alert.tenant_id == user.tenant_id,
             )
         )
         alerts = result.scalars().all()
-        if len(alerts) != len(body.alert_ids):
+        if len(alerts) != len(requested_ids):
             raise HTTPException(status_code=400, detail="Some alert IDs not found")
 
         for alert in alerts:
@@ -111,21 +117,26 @@ async def create_incident(
         tenant_id=user.tenant_id,
         title=body.title,
         description=body.description,
-        alert_ids=body.alert_ids,
+        alert_ids=requested_ids,
         camera_ids=sorted(camera_ids),
         severity=severity,
     )
     session.add(incident)
+    await session.flush()
+    session.add_all(
+        IncidentAlert(incident_id=incident.id, alert_id=alert_id)
+        for alert_id in requested_ids
+    )
     await session.commit()
     await session.refresh(incident)
-    return _to_response(incident)
+    return _to_response(incident, alert_ids=requested_ids)
 
 
 @router.get("", response_model=IncidentListResponse)
 async def list_incidents(
     status_filter: str | None = Query(None, alias="status"),
-    limit: int = Query(50, le=200),
-    offset: int = Query(0),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -139,7 +150,14 @@ async def list_incidents(
 
     query = base_filter.order_by(Incident.created_at.desc()).limit(limit).offset(offset)
     result = await session.execute(query)
-    items = [_to_response(i) for i in result.scalars().all()]
+    incidents = result.scalars().all()
+    membership = await _incident_memberships(
+        [incident.id for incident in incidents], session
+    )
+    items = [
+        _to_response(incident, alert_ids=membership.get(incident.id, []))
+        for incident in incidents
+    ]
 
     return IncidentListResponse(items=items, total=total, limit=limit, offset=offset)
 
@@ -153,21 +171,39 @@ async def export_incidents(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Export incidents as CSV with optional date range filtering."""
+    if start is not None and end is not None:
+        if end < start:
+            raise HTTPException(status_code=400, detail="end must be after start")
+        if end - start > timedelta(days=366):
+            raise HTTPException(
+                status_code=400,
+                detail="Export date range cannot exceed 366 days",
+            )
     query = select(Incident).where(Incident.tenant_id == user.tenant_id)
     if start is not None:
         query = query.where(Incident.created_at >= start)
     if end is not None:
         query = query.where(Incident.created_at <= end)
-    query = query.order_by(Incident.created_at.desc())
+    query = query.order_by(Incident.created_at.desc()).limit(_EXPORT_LIMIT + 1)
 
     result = await session.execute(query)
     incidents = result.scalars().all()
+    if len(incidents) > _EXPORT_LIMIT:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Export exceeds {_EXPORT_LIMIT} rows; choose a smaller date range"
+            ),
+        )
 
-    # Collect all alert IDs across incidents to resolve camera names
-    all_alert_ids: set[int] = set()
-    for inc in incidents:
-        for aid in (inc.alert_ids or []):
-            all_alert_ids.add(aid)
+    membership = await _incident_memberships(
+        [incident.id for incident in incidents], session
+    )
+    all_alert_ids = {
+        alert_id
+        for alert_ids in membership.values()
+        for alert_id in alert_ids
+    }
 
     # Build camera name lookup from alerts
     camera_names: dict[int, str] = {}
@@ -197,13 +233,13 @@ async def export_incidents(
             camera_names[cid] for cid in (inc.camera_ids or []) if cid in camera_names
         ]
         writer.writerow([
-            inc.created_at.isoformat() if inc.created_at else "",
-            inc.title,
-            inc.status,
-            inc.severity,
-            len(inc.alert_ids or []),
-            "; ".join(inc_camera_names),
-            inc.closed_at.isoformat() if inc.closed_at else "",
+            csv_safe(inc.created_at.isoformat() if inc.created_at else ""),
+            csv_safe(inc.title),
+            csv_safe(inc.status),
+            csv_safe(inc.severity),
+            len(membership.get(inc.id, [])),
+            csv_safe("; ".join(inc_camera_names)),
+            csv_safe(inc.closed_at.isoformat() if inc.closed_at else ""),
         ])
 
     output.seek(0)
@@ -224,9 +260,14 @@ async def get_incident(
 
     # Fetch full alert details with batch clip loading
     alerts_detail = []
-    if incident.alert_ids:
+    membership = await _incident_memberships([incident.id], session)
+    incident_alert_ids = membership.get(incident.id, [])
+    if incident_alert_ids:
         result = await session.execute(
-            select(Alert).where(Alert.id.in_(incident.alert_ids))
+            select(Alert).where(
+                Alert.id.in_(incident_alert_ids),
+                Alert.tenant_id == user.tenant_id,
+            )
         )
         fetched_alerts = result.scalars().all()
 
@@ -249,13 +290,17 @@ async def get_incident(
                 confidence=alert.confidence,
                 camera_id=alert.camera_id,
                 created_at=alert.created_at.isoformat() if alert.created_at else "",
-                thumbnail_path=clip.thumbnail_path if clip else None,
+                thumbnail_path=(
+                    _media_url(alert.id, "thumbnail", clip.thumbnail_path)
+                    if clip
+                    else None
+                ),
             ))
 
     # Sort by created_at for timeline order
     alerts_detail.sort(key=lambda a: a.created_at)
 
-    resp = _to_response(incident)
+    resp = _to_response(incident, alert_ids=incident_alert_ids)
     resp["alerts"] = alerts_detail
     return resp
 
@@ -283,7 +328,8 @@ async def update_incident(
 
     await session.commit()
     await session.refresh(incident)
-    return _to_response(incident)
+    memberships = await _incident_memberships([incident.id], session)
+    return _to_response(incident, alert_ids=memberships.get(incident.id, []))
 
 
 @router.post("/{incident_id}/alerts", response_model=IncidentResponse)
@@ -295,21 +341,31 @@ async def add_alerts_to_incident(
 ):
     require_write_access(user)
     incident = await _get_incident(incident_id, user.tenant_id, session)
+    requested_ids = sorted(set(body.alert_ids))
+    if len(requested_ids) != len(body.alert_ids):
+        raise HTTPException(status_code=422, detail="Duplicate alert IDs are not allowed")
 
     # Validate new alerts
     result = await session.execute(
         select(Alert).where(
-            Alert.id.in_(body.alert_ids),
+            Alert.id.in_(requested_ids),
             Alert.tenant_id == user.tenant_id,
         )
     )
     alerts = result.scalars().all()
+    if len(alerts) != len(requested_ids):
+        raise HTTPException(status_code=400, detail="Some alert IDs not found")
 
-    existing_ids = set(incident.alert_ids or [])
+    memberships = await _incident_memberships([incident.id], session)
+    existing_ids = set(memberships.get(incident.id, []))
     camera_ids = set(incident.camera_ids or [])
 
     for alert in alerts:
-        existing_ids.add(alert.id)
+        if alert.id not in existing_ids:
+            session.add(
+                IncidentAlert(incident_id=incident.id, alert_id=alert.id)
+            )
+            existing_ids.add(alert.id)
         if alert.camera_id:
             camera_ids.add(alert.camera_id)
 
@@ -318,7 +374,7 @@ async def add_alerts_to_incident(
 
     await session.commit()
     await session.refresh(incident)
-    return _to_response(incident)
+    return _to_response(incident, alert_ids=sorted(existing_ids))
 
 
 @router.delete("/{incident_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -348,16 +404,38 @@ async def _get_incident(
     return incident
 
 
-def _to_response(incident: Incident) -> dict:
+async def _incident_memberships(
+    incident_ids: list[int], session: AsyncSession
+) -> dict[int, list[int]]:
+    """Batch-load authoritative incident membership without N+1 queries."""
+    if not incident_ids:
+        return {}
+    result = await session.execute(
+        select(IncidentAlert.incident_id, IncidentAlert.alert_id)
+        .where(IncidentAlert.incident_id.in_(incident_ids))
+        .order_by(IncidentAlert.incident_id, IncidentAlert.alert_id)
+    )
+    memberships: dict[int, list[int]] = {}
+    for incident_id, alert_id in result:
+        memberships.setdefault(incident_id, []).append(alert_id)
+    return memberships
+
+
+def _to_response(
+    incident: Incident, *, alert_ids: list[int] | None = None
+) -> dict:
+    resolved_alert_ids = (
+        alert_ids if alert_ids is not None else (incident.alert_ids or [])
+    )
     return {
         "id": incident.id,
         "title": incident.title,
         "description": incident.description,
         "status": incident.status,
         "severity": incident.severity,
-        "alert_ids": incident.alert_ids or [],
+        "alert_ids": resolved_alert_ids,
         "camera_ids": incident.camera_ids or [],
-        "alert_count": len(incident.alert_ids or []),
+        "alert_count": len(resolved_alert_ids),
         "created_at": incident.created_at.isoformat() if incident.created_at else "",
         "updated_at": incident.updated_at.isoformat() if incident.updated_at else "",
         "closed_at": incident.closed_at.isoformat() if incident.closed_at else None,

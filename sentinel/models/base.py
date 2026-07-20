@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 
-from sqlalchemy import MetaData
+from sqlalchemy import MetaData, event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -29,8 +29,19 @@ class Base(DeclarativeBase):
 
 
 def get_engine(url: str, echo: bool = False) -> AsyncEngine:
-    """Create an async SQLAlchemy engine."""
-    return create_async_engine(url, echo=echo)
+    """Create an async SQLAlchemy engine with safe SQLite defaults."""
+    engine = create_async_engine(url, echo=echo, pool_pre_ping=True)
+    if url.startswith("sqlite"):
+        @event.listens_for(engine.sync_engine, "connect")
+        def _configure_sqlite(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            if ":memory:" not in url and not url.endswith(":///"):
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.close()
+    return engine
 
 
 async def get_session(

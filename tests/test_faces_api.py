@@ -1,11 +1,50 @@
 """Tests for face recognition API endpoints."""
 
+import base64
 
 import pytest
-
+import sentinel.api.faces as faces_api
+import sentinel.services.face_recognition as face_service
+from sentinel.api.faces import face_recognition_capability
+from sentinel.config import SentinelConfig
+from sentinel.main import app
 from sentinel.models.base import get_session
 from sentinel.models.face import FaceRecognitionLog, KnownFace
-from tests.conftest import _fake_embedding_b64, _fake_embedding
+from tests.conftest import _fake_embedding
+
+
+@pytest.fixture(autouse=True)
+def enable_optional_face_api():
+    """Exercise dormant CRUD code without weakening the production gate."""
+    app.dependency_overrides[face_recognition_capability] = lambda: None
+    yield
+    app.dependency_overrides.pop(face_recognition_capability, None)
+
+
+def _fake_image_b64() -> str:
+    return base64.b64encode(b"test-image").decode()
+
+
+@pytest.fixture(autouse=True)
+def provision_fake_face_runtime(monkeypatch, tmp_path):
+    """API tests exercise the boundary without loading a heavyweight AI model."""
+    config = SentinelConfig(storage={"clips_dir": str(tmp_path)})
+    monkeypatch.setattr(faces_api, "load_config", lambda: config)
+    monkeypatch.setattr(
+        face_service,
+        "enroll_face_image",
+        lambda image_bytes, config: (_fake_embedding(), b"jpeg-thumbnail"),
+    )
+    monkeypatch.setattr(
+        face_service,
+        "model_status",
+        lambda config=None: {
+            "available": True,
+            "enabled": True,
+            "model": "insightface/buffalo_s",
+            "reason": None,
+        },
+    )
 
 
 # --- Known Faces CRUD ---
@@ -15,7 +54,7 @@ async def test_create_known_face(authed_client):
     resp = await authed_client.post("/api/faces/known", json={
         "name": "Alice",
         "label": "employee",
-        "embedding_b64": _fake_embedding_b64(),
+        "image_b64": _fake_image_b64(),
     })
     assert resp.status_code == 201
     data = resp.json()
@@ -29,7 +68,7 @@ async def test_create_known_face_invalid_label(authed_client):
     resp = await authed_client.post("/api/faces/known", json={
         "name": "Bad",
         "label": "invalid_label",
-        "embedding_b64": _fake_embedding_b64(),
+        "image_b64": _fake_image_b64(),
     })
     assert resp.status_code == 400
     assert "Label" in resp.json()["detail"]
@@ -40,7 +79,7 @@ async def test_create_known_face_invalid_base64(authed_client):
     resp = await authed_client.post("/api/faces/known", json={
         "name": "Bad",
         "label": "employee",
-        "embedding_b64": "not-valid-base64!!!",
+        "image_b64": "not-valid-base64!!!",
     })
     assert resp.status_code == 400
     assert "base64" in resp.json()["detail"].lower()
@@ -56,10 +95,10 @@ async def test_list_known_faces_empty(authed_client):
 @pytest.mark.asyncio
 async def test_list_known_faces_populated(authed_client):
     await authed_client.post("/api/faces/known", json={
-        "name": "Alice", "label": "employee", "embedding_b64": _fake_embedding_b64(),
+        "name": "Alice", "label": "employee", "image_b64": _fake_image_b64(),
     })
     await authed_client.post("/api/faces/known", json={
-        "name": "Bob", "label": "vip", "embedding_b64": _fake_embedding_b64(),
+        "name": "Bob", "label": "vip", "image_b64": _fake_image_b64(),
     })
     resp = await authed_client.get("/api/faces/known")
     assert len(resp.json()) == 2
@@ -68,10 +107,10 @@ async def test_list_known_faces_populated(authed_client):
 @pytest.mark.asyncio
 async def test_list_known_faces_filter_label(authed_client):
     await authed_client.post("/api/faces/known", json={
-        "name": "Alice", "label": "employee", "embedding_b64": _fake_embedding_b64(),
+        "name": "Alice", "label": "employee", "image_b64": _fake_image_b64(),
     })
     await authed_client.post("/api/faces/known", json={
-        "name": "Bob", "label": "banned", "embedding_b64": _fake_embedding_b64(),
+        "name": "Bob", "label": "banned", "image_b64": _fake_image_b64(),
     })
     resp = await authed_client.get("/api/faces/known?label=banned")
     assert len(resp.json()) == 1
@@ -81,7 +120,7 @@ async def test_list_known_faces_filter_label(authed_client):
 @pytest.mark.asyncio
 async def test_list_known_faces_active_only(authed_client):
     create = await authed_client.post("/api/faces/known", json={
-        "name": "Inactive", "label": "employee", "embedding_b64": _fake_embedding_b64(),
+        "name": "Inactive", "label": "employee", "image_b64": _fake_image_b64(),
     })
     fid = create.json()["id"]
     await authed_client.patch(f"/api/faces/known/{fid}", json={"is_active": False})
@@ -95,7 +134,7 @@ async def test_list_known_faces_active_only(authed_client):
 @pytest.mark.asyncio
 async def test_get_known_face(authed_client):
     create = await authed_client.post("/api/faces/known", json={
-        "name": "Charlie", "label": "visitor", "embedding_b64": _fake_embedding_b64(),
+        "name": "Charlie", "label": "visitor", "image_b64": _fake_image_b64(),
     })
     fid = create.json()["id"]
     resp = await authed_client.get(f"/api/faces/known/{fid}")
@@ -112,7 +151,7 @@ async def test_get_known_face_not_found(authed_client):
 @pytest.mark.asyncio
 async def test_update_known_face(authed_client):
     create = await authed_client.post("/api/faces/known", json={
-        "name": "Dave", "label": "employee", "embedding_b64": _fake_embedding_b64(),
+        "name": "Dave", "label": "employee", "image_b64": _fake_image_b64(),
     })
     fid = create.json()["id"]
     resp = await authed_client.patch(f"/api/faces/known/{fid}", json={
@@ -126,7 +165,7 @@ async def test_update_known_face(authed_client):
 @pytest.mark.asyncio
 async def test_delete_known_face(authed_client):
     create = await authed_client.post("/api/faces/known", json={
-        "name": "Delete Me", "label": "employee", "embedding_b64": _fake_embedding_b64(),
+        "name": "Delete Me", "label": "employee", "image_b64": _fake_image_b64(),
     })
     fid = create.json()["id"]
     resp = await authed_client.delete(f"/api/faces/known/{fid}")

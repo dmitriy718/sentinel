@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 import httpx
 
+from sentinel.utils.network import validate_slack_webhook_destination
+
 logger = logging.getLogger("sentinel.notifications.slack")
 
 # Severity-to-color mapping for Slack attachment sidebar
@@ -101,7 +103,12 @@ async def send_slack_alert(
     )
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        await validate_slack_webhook_destination(webhook_url)
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=3.0),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
             response = await client.post(
                 webhook_url,
                 content=json.dumps(payload),
@@ -111,10 +118,8 @@ async def send_slack_alert(
                 logger.info("Slack notification sent successfully")
                 return True
             else:
-                logger.error(
-                    f"Slack webhook returned {response.status_code}: {response.text}"
-                )
+                logger.error("Slack webhook returned HTTP %s", response.status_code)
                 return False
-    except Exception as e:
-        logger.error(f"Slack send failed: {e}")
+    except Exception as exc:
+        logger.error("Slack send failed: %s", exc)
         return False

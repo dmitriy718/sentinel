@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-import redis as redis_lib
+import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -15,7 +15,7 @@ from sentinel.config import load_config
 from sentinel.models.camera import Camera
 from sentinel.models.heatmap import HeatmapData
 from sentinel.models.user import User
-from sentinel.services.heatmap import GRID_COLS, GRID_ROWS, get_current_heatmap
+from sentinel.services.heatmap import GRID_COLS, GRID_ROWS
 
 router = APIRouter(prefix="/api/heatmap", tags=["heatmap"])
 
@@ -47,12 +47,27 @@ async def get_heatmap(
         raise HTTPException(status_code=404, detail="Camera not found")
 
     config = load_config()
-    r = redis_lib.from_url(config.redis.url)
+    r = redis_async.from_url(
+        config.redis.url,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
     try:
-        grid = get_current_heatmap(r, camera_id)
+        values = await r.hgetall(
+            f"sentinel:heatmap:{user.tenant_id}:{camera_id}"
+        )
+        grid = [[0] * GRID_COLS for _ in range(GRID_ROWS)]
+        for raw_field, raw_value in values.items():
+            try:
+                row_text, col_text = raw_field.decode().split(":", 1)
+                row, column = int(row_text), int(col_text)
+                if 0 <= row < GRID_ROWS and 0 <= column < GRID_COLS:
+                    grid[row][column] = int(raw_value)
+            except (UnicodeDecodeError, ValueError):
+                continue
         total = sum(sum(row) for row in grid)
     finally:
-        r.close()
+        await r.aclose()
 
     return HeatmapResponse(
         camera_id=camera_id,
@@ -67,7 +82,7 @@ async def get_heatmap(
 @router.get("/{camera_id}/history", response_model=list[HeatmapResponse])
 async def get_heatmap_history(
     camera_id: int,
-    hours: int = Query(24, le=168),
+    hours: int = Query(24, ge=1, le=168),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):

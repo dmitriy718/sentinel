@@ -5,20 +5,23 @@ from __future__ import annotations
 import json
 import logging
 
-import redis as redis_lib
+import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from sentinel.api.deps import get_current_user
+from sentinel.api.deps import get_current_user, require_ready_capability
 from sentinel.config import load_config
 from sentinel.models.user import User
 
 logger = logging.getLogger("sentinel.api.parking")
 
-router = APIRouter(prefix="/api/parking", tags=["parking"])
+parking_capability = require_ready_capability("parking")
 
-_PARKING_KEY = "sentinel:parking"
-
+router = APIRouter(
+    prefix="/api/parking",
+    tags=["parking"],
+    dependencies=[Depends(parking_capability)],
+)
 
 class ParkingSpotStatus(BaseModel):
     zone_id: int
@@ -35,7 +38,7 @@ class ParkingSummary(BaseModel):
     unverified: int
 
 
-def _read_parking_spots() -> list[ParkingSpotStatus]:
+async def _read_parking_spots(tenant_id: int) -> list[ParkingSpotStatus]:
     """Read all parking spot data from the ``sentinel:parking`` Redis hash.
 
     The pipeline and demo mode store each spot as a hash field keyed by
@@ -46,8 +49,17 @@ def _read_parking_spots() -> list[ParkingSpotStatus]:
     """
     try:
         config = load_config()
-        r = redis_lib.Redis.from_url(config.redis.url)
-        all_spots = r.hgetall(_PARKING_KEY)
+        r = redis_async.Redis.from_url(
+            config.redis.url,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        try:
+            all_spots = await r.hgetall(
+                f"sentinel:tenant:{tenant_id}:parking"
+            )
+        finally:
+            await r.aclose()
 
         spots: list[ParkingSpotStatus] = []
         for zone_id_bytes, value_bytes in all_spots.items():
@@ -77,7 +89,7 @@ async def get_parking_status(
     Reads from the ``sentinel:parking`` Redis hash where the inference
     pipeline publishes parking occupancy state.
     """
-    return _read_parking_spots()
+    return await _read_parking_spots(user.tenant_id)
 
 
 @router.get("/summary", response_model=ParkingSummary)
@@ -90,7 +102,7 @@ async def get_parking_summary(
     Returns all-zero summary when no spots are configured or Redis
     is unavailable.
     """
-    spots = _read_parking_spots()
+    spots = await _read_parking_spots(user.tenant_id)
 
     total = len(spots)
     occupied = sum(1 for s in spots if s.is_occupied)

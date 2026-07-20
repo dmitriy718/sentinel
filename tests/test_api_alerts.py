@@ -88,7 +88,7 @@ async def test_get_alert_detail(authed_client_with_alert):
     assert resp.status_code == 200
     data = resp.json()
     assert data["severity"] == "high"
-    assert data["clip_path"] == "test.mp4"
+    assert data["clip_path"] == "/api/alerts/media/1/clip"
 
 
 @pytest.mark.asyncio

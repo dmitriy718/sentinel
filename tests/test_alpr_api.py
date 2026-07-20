@@ -2,9 +2,18 @@
 
 
 import pytest
-
+from sentinel.api.alpr import alpr_capability
+from sentinel.main import app
 from sentinel.models.base import get_session
 from sentinel.models.plate_read import PlateRead
+
+
+@pytest.fixture(autouse=True)
+def enable_optional_alpr_api():
+    """Exercise dormant CRUD code without weakening the production gate."""
+    app.dependency_overrides[alpr_capability] = lambda: None
+    yield
+    app.dependency_overrides.pop(alpr_capability, None)
 
 
 @pytest.mark.asyncio

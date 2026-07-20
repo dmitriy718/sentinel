@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
+from typing import Any
 
 import numpy as np
+
+from sentinel.config import SentinelConfig, load_config
 
 logger = logging.getLogger("sentinel.services.face_recognition")
 
@@ -16,30 +20,105 @@ MATCH_THRESHOLD = 0.6  # cosine similarity threshold for positive match
 _detector = None
 _recognizer = None
 _lock = threading.Lock()
+_loaded_signature: tuple[str, str, int] | None = None
 
 
-def _load_models() -> bool:
+class FaceModelUnavailable(RuntimeError):
+    """Raised when biometric processing is disabled or not provisioned."""
+
+
+class FaceEnrollmentError(ValueError):
+    """Raised when an enrollment photo cannot produce one safe face sample."""
+
+
+def _model_directory(config: SentinelConfig) -> Path:
+    root = Path(config.storage.models_dir) / "insightface"
+    return root / "models" / config.inference.face_model
+
+
+def model_status(config: SentinelConfig | None = None) -> dict[str, Any]:
+    """Report readiness without importing or loading the model into memory."""
+    config = config or load_config()
+    model_name = config.inference.face_model
+    model_dir = _model_directory(config)
+    if not config.inference.face_recognition_enabled:
+        return {
+            "available": False,
+            "enabled": False,
+            "model": f"insightface/{model_name}",
+            "reason": "Face recognition is disabled in Sentinel configuration.",
+        }
+    if not model_dir.is_dir() or not any(model_dir.glob("*.onnx")):
+        return {
+            "available": False,
+            "enabled": True,
+            "model": f"insightface/{model_name}",
+            "reason": f"Provisioned model not found at {model_dir}.",
+        }
+    try:
+        import insightface  # noqa: F401
+    except ImportError:
+        return {
+            "available": False,
+            "enabled": True,
+            "model": f"insightface/{model_name}",
+            "reason": "The optional InsightFace runtime is not installed.",
+        }
+    return {
+        "available": True,
+        "enabled": True,
+        "model": f"insightface/{model_name}",
+        "reason": None,
+    }
+
+
+def _load_models(config: SentinelConfig | None = None) -> bool:
     """Lazy-load InsightFace models. Returns True if successful."""
-    global _detector, _recognizer
-    if _detector is not None:
+    global _detector, _recognizer, _loaded_signature
+    config = config or load_config()
+    status = model_status(config)
+    if not status["available"]:
+        logger.warning("Face recognition unavailable: %s", status["reason"])
+        return False
+
+    signature = (
+        str(Path(config.storage.models_dir).resolve()),
+        config.inference.face_model,
+        config.inference.face_detection_size,
+    )
+    if _detector is not None and _loaded_signature == signature:
         return True
 
     with _lock:
         # Double-check after acquiring lock
-        if _detector is not None:
+        if _detector is not None and _loaded_signature == signature:
             return True
 
         try:
             from insightface.app import FaceAnalysis
 
+            root = Path(config.storage.models_dir) / "insightface"
+            providers = [
+                "TensorrtExecutionProvider",
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            ]
             _detector = FaceAnalysis(
-                name="buffalo_s",  # lightweight model suitable for Jetson
+                name=config.inference.face_model,
+                root=str(root),
                 allowed_modules=["detection", "recognition"],
-                providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+                providers=providers,
             )
-            _detector.prepare(ctx_id=0, det_size=(640, 640))
+            size = config.inference.face_detection_size
+            _detector.prepare(ctx_id=0, det_size=(size, size))
             _recognizer = _detector  # FaceAnalysis includes both
-            logger.info("InsightFace models loaded")
+            _loaded_signature = signature
+            logger.info(
+                "InsightFace model loaded (model=%s, input=%dx%d)",
+                config.inference.face_model,
+                size,
+                size,
+            )
             return True
         except ImportError:
             logger.warning("InsightFace not installed — facial recognition unavailable")
@@ -49,16 +128,19 @@ def _load_models() -> bool:
             return False
 
 
-def detect_faces(frame_rgb: np.ndarray) -> list[dict]:
+def detect_faces(
+    frame_bgr: np.ndarray,
+    config: SentinelConfig | None = None,
+) -> list[dict]:
     """Detect faces in a frame and return bounding boxes + embeddings.
 
     Returns list of dicts with keys: bbox, embedding, det_score
     """
-    if not _load_models():
+    if not _load_models(config):
         return []
 
     try:
-        faces = _detector.get(frame_rgb)
+        faces = _detector.get(frame_bgr)
         results = []
         for face in faces:
             bbox = face.bbox.astype(int).tolist()
@@ -78,12 +160,23 @@ def detect_faces(frame_rgb: np.ndarray) -> list[dict]:
 
 def embedding_to_bytes(embedding: np.ndarray) -> bytes:
     """Serialize a face embedding to bytes for database storage."""
-    return embedding.astype(np.float32).tobytes()
+    vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    if vector.size != EMBEDDING_DIM or not np.isfinite(vector).all():
+        raise ValueError(f"Face embedding must contain {EMBEDDING_DIM} finite values")
+    if float(np.linalg.norm(vector)) <= 0:
+        raise ValueError("Face embedding cannot be a zero vector")
+    return vector.tobytes()
 
 
 def bytes_to_embedding(data: bytes) -> np.ndarray:
     """Deserialize bytes back to a face embedding vector."""
-    return np.frombuffer(data, dtype=np.float32)
+    expected_size = EMBEDDING_DIM * np.dtype(np.float32).itemsize
+    if len(data) != expected_size:
+        raise ValueError(f"Stored face embedding must be {expected_size} bytes")
+    vector = np.frombuffer(data, dtype=np.float32)
+    if not np.isfinite(vector).all():
+        raise ValueError("Stored face embedding contains non-finite values")
+    return vector
 
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
@@ -113,7 +206,11 @@ def match_face(
     best_match = (None, None, None, 0.0, False)
 
     for face_id, name, label, emb_bytes, alert_on_sight in known_faces:
-        stored_emb = bytes_to_embedding(emb_bytes)
+        try:
+            stored_emb = bytes_to_embedding(emb_bytes)
+        except ValueError:
+            logger.warning("Skipping malformed stored embedding for known face %s", face_id)
+            continue
         score = cosine_similarity(query_embedding, stored_emb)
         if score > best_match[3]:
             best_match = (face_id, name, label, score, alert_on_sight)
@@ -124,10 +221,68 @@ def match_face(
     return (None, None, None, best_match[3], False)
 
 
-def is_available() -> bool:
-    """Check if facial recognition models can be loaded."""
+def enroll_face_image(
+    image_bytes: bytes,
+    config: SentinelConfig | None = None,
+) -> tuple[bytes, bytes]:
+    """Validate a photo and return a normalized embedding plus JPEG thumbnail."""
+    config = config or load_config()
+    status = model_status(config)
+    if not status["available"]:
+        raise FaceModelUnavailable(status["reason"])
+    if len(image_bytes) > 5 * 1024 * 1024:
+        raise FaceEnrollmentError("Enrollment photo must be 5 MB or smaller")
+
     try:
-        import insightface  # noqa: F401
-        return True
-    except ImportError:
-        return False
+        import cv2
+    except ImportError as exc:
+        raise FaceModelUnavailable("OpenCV is required for face enrollment.") from exc
+
+    encoded = np.frombuffer(image_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    if frame is None:
+        raise FaceEnrollmentError("Enrollment photo is not a supported image")
+    height, width = frame.shape[:2]
+    if width < 80 or height < 80:
+        raise FaceEnrollmentError("Enrollment photo is too small")
+    if width * height > 16_000_000:
+        raise FaceEnrollmentError("Enrollment photo exceeds the 16 megapixel limit")
+
+    detected = detect_faces(frame, config)
+    if len(detected) != 1:
+        detail = "No face was detected" if not detected else "Use a photo containing exactly one face"
+        raise FaceEnrollmentError(detail)
+
+    sample = detected[0]
+    embedding = embedding_to_bytes(sample["embedding"])
+    bbox = sample["bbox"]
+    x1 = max(0, int(bbox["x1"]))
+    y1 = max(0, int(bbox["y1"]))
+    x2 = min(width, int(bbox["x2"]))
+    y2 = min(height, int(bbox["y2"]))
+    if x2 <= x1 or y2 <= y1:
+        raise FaceEnrollmentError("Detected face has an invalid bounding box")
+
+    pad_x = max(8, (x2 - x1) // 5)
+    pad_y = max(8, (y2 - y1) // 5)
+    crop = frame[
+        max(0, y1 - pad_y):min(height, y2 + pad_y),
+        max(0, x1 - pad_x):min(width, x2 + pad_x),
+    ]
+    max_side = max(crop.shape[:2])
+    if max_side > 512:
+        scale = 512 / max_side
+        crop = cv2.resize(
+            crop,
+            (max(1, int(crop.shape[1] * scale)), max(1, int(crop.shape[0] * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, thumbnail = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise FaceEnrollmentError("Could not create the enrollment thumbnail")
+    return embedding, thumbnail.tobytes()
+
+
+def is_available(config: SentinelConfig | None = None) -> bool:
+    """Check readiness without loading model weights into RAM."""
+    return bool(model_status(config)["available"])

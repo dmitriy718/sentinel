@@ -213,6 +213,7 @@ async def trigger_hotkey(
 
     Called by the frontend when a keyboard shortcut is pressed.
     """
+    require_write_access(user)
     key_combo = key_combo.lower().strip()
 
     result = await session.execute(
@@ -228,18 +229,32 @@ async def trigger_hotkey(
 
     # Fetch camera and profile names for the response
     cam_result = await session.execute(
-        select(Camera).where(Camera.id == hotkey.camera_id)
+        select(Camera).where(
+            Camera.id == hotkey.camera_id,
+            Camera.tenant_id == user.tenant_id,
+        )
     )
     camera = cam_result.scalar_one_or_none()
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera no longer exists")
 
     prof_result = await session.execute(
-        select(CameraProfile).where(CameraProfile.id == hotkey.profile_id)
+        select(CameraProfile).where(
+            CameraProfile.id == hotkey.profile_id,
+            CameraProfile.camera_id == hotkey.camera_id,
+        )
     )
     profile = prof_result.scalar_one_or_none()
     if profile is None:
         raise HTTPException(status_code=404, detail="Profile no longer exists")
+    from sentinel.capabilities import profile_is_supported
+
+    config = load_config()
+    if not profile_is_supported(config, profile.template):
+        raise HTTPException(
+            status_code=409,
+            detail="This profile requires a model capability that is not installed",
+        )
 
     # Deactivate all profiles for this camera, activate the target
     await session.execute(
@@ -255,14 +270,13 @@ async def trigger_hotkey(
 
     # Publish zone-reload signal
     try:
-        import redis as redis_lib
+        import redis.asyncio as redis_async
 
-        config = load_config()
-        r = redis_lib.from_url(config.redis.url)
+        r = redis_async.from_url(config.redis.url)
         try:
-            r.publish(f"sentinel:zone-reload:{hotkey.camera_id}", "reload")
+            await r.publish(f"sentinel:zone-reload:{hotkey.camera_id}", "reload")
         finally:
-            r.close()
+            await r.aclose()
     except Exception:
         logger.warning("Failed to publish zone-reload for camera %s", hotkey.camera_id)
 

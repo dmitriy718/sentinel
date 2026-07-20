@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import redis as redis_lib
+import redis.asyncio as async_redis
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncEngine
 
-from sentinel.config import load_config
+from sentinel.config import SentinelConfig, load_config
+from sentinel.capabilities import profile_is_supported
 from sentinel.models.base import get_engine, get_session
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.schedule import ProfileSchedule
+from sentinel.models.tenant import Tenant
 
 logger = logging.getLogger("sentinel.services.scheduler")
 
@@ -28,28 +32,57 @@ def _time_in_range(start: str, end: str, now_str: str) -> bool:
     return now_str >= start or now_str < end
 
 
-async def check_schedules() -> None:
+def _schedule_is_active(
+    days_of_week: str,
+    start: str,
+    end: str,
+    local_now: datetime,
+) -> bool:
+    """Evaluate a range, assigning post-midnight hours to the start day."""
+    now_str = local_now.strftime("%H:%M")
+    relevant_day = local_now.weekday()
+    if start > end and now_str < end:
+        relevant_day = (relevant_day - 1) % 7
+    return (
+        str(relevant_day) in days_of_week.split(",")
+        and _time_in_range(start, end, now_str)
+    )
+
+
+async def check_schedules(
+    engine: AsyncEngine | None = None,
+    config: SentinelConfig | None = None,
+) -> None:
     """Evaluate all enabled schedule rules and activate matching profiles."""
-    config = load_config()
-    engine = get_engine(config.database.url)
+    config = config or load_config()
+    owns_engine = engine is None
+    engine = engine or get_engine(config.database.url)
 
     try:
         async for session in get_session(engine):
-            now = datetime.now(timezone.utc)
-            current_time = now.strftime("%H:%M")
-            current_day = str(now.weekday())  # 0=Mon
-
             result = await session.execute(
-                select(ProfileSchedule).where(ProfileSchedule.is_enabled.is_(True))
+                select(ProfileSchedule, Tenant.timezone)
+                .join(Tenant, Tenant.id == ProfileSchedule.tenant_id)
+                .where(ProfileSchedule.is_enabled.is_(True))
             )
-            schedules = result.scalars().all()
+            schedules = result.all()
 
-            for schedule in schedules:
-                days = schedule.days_of_week.split(",")
-                if current_day not in days:
-                    continue
-
-                if not _time_in_range(schedule.start_time, schedule.end_time, current_time):
+            for schedule, timezone_name in schedules:
+                try:
+                    local_now = datetime.now(ZoneInfo(timezone_name or "UTC"))
+                except ZoneInfoNotFoundError:
+                    logger.error(
+                        "Tenant %s has invalid timezone %r; using UTC",
+                        schedule.tenant_id,
+                        timezone_name,
+                    )
+                    local_now = datetime.now(timezone.utc)
+                if not _schedule_is_active(
+                    schedule.days_of_week,
+                    schedule.start_time,
+                    schedule.end_time,
+                    local_now,
+                ):
                     continue
 
                 # Check if profile is already active (lock row to prevent race)
@@ -60,6 +93,13 @@ async def check_schedules() -> None:
                 )
                 profile = prof_result.scalar_one_or_none()
                 if profile is None or profile.is_active:
+                    continue
+                if not profile_is_supported(config, profile.template):
+                    logger.warning(
+                        "Skipped unsupported scheduled profile %s (%s)",
+                        profile.id,
+                        profile.template,
+                    )
                     continue
 
                 # Deactivate all profiles for this camera
@@ -77,9 +117,9 @@ async def check_schedules() -> None:
                 await session.commit()
 
                 # Publish zone-reload signal
-                r = redis_lib.from_url(config.redis.url)
+                r = async_redis.from_url(config.redis.url)
                 try:
-                    r.publish(
+                    await r.publish(
                         f"sentinel:zone-reload:{schedule.camera_id}", "reload"
                     )
                 except Exception:
@@ -88,7 +128,7 @@ async def check_schedules() -> None:
                         schedule.camera_id,
                     )
                 finally:
-                    r.close()
+                    await r.aclose()
 
                 logger.info(
                     "Schedule activated profile %s for camera %s (%s-%s)",
@@ -98,7 +138,8 @@ async def check_schedules() -> None:
                     schedule.end_time,
                 )
     finally:
-        await engine.dispose()
+        if owns_engine:
+            await engine.dispose()
 
 
 async def run_scheduler_loop() -> None:

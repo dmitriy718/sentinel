@@ -6,19 +6,38 @@ contact info, subscription tier, add-ons) which require contacting Horizon Servi
 
 from __future__ import annotations
 
-import re
+import asyncio
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_platform_admin,
+    require_write_access,
+)
 from sentinel.config import load_config
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
+from sentinel.notifications.preferences import (
+    SECRET_KEYS,
+    decrypt_preferences,
+    encrypt_preferences,
+)
 from sentinel.utils.audit import log_audit
+from sentinel.utils.config_file import update_config_file
+from sentinel.utils.runtime_flags import get_runtime_flags, set_runtime_flag
+from sentinel.utils.passwords import (
+    MAX_PASSWORD_BYTES,
+    MIN_PASSWORD_CHARACTERS,
+    password_policy_message,
+    validate_password_policy,
+)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -28,26 +47,27 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 class NotificationChannelConfig(BaseModel):
     """Configuration for a single notification channel."""
     enabled: bool = False
+    hourly_budget: int | None = Field(default=None, ge=1, le=1000)
 
     # Email (SMTP)
-    to_email: str | None = None
-    smtp_host: str | None = None
-    smtp_port: int | None = None
-    smtp_user: str | None = None
-    smtp_password: str | None = None
+    to_email: str | None = Field(default=None, max_length=254)
+    smtp_host: str | None = Field(default=None, max_length=253)
+    smtp_port: int | None = Field(default=None, ge=1, le=65535)
+    smtp_user: str | None = Field(default=None, max_length=254)
+    smtp_password: str | None = Field(default=None, max_length=1024)
 
     # Telegram
-    bot_token: str | None = None
-    chat_id: str | None = None
+    bot_token: str | None = Field(default=None, max_length=512)
+    chat_id: str | None = Field(default=None, max_length=128)
 
     # SMS / WhatsApp (Twilio)
-    account_sid: str | None = None
-    auth_token: str | None = None
-    from_number: str | None = None
-    to_number: str | None = None
+    account_sid: str | None = Field(default=None, max_length=128)
+    auth_token: str | None = Field(default=None, max_length=512)
+    from_number: str | None = Field(default=None, max_length=32)
+    to_number: str | None = Field(default=None, max_length=32)
 
     # Slack (Incoming Webhook)
-    webhook_url: str | None = None
+    webhook_url: str | None = Field(default=None, max_length=1000)
 
 
 class NotificationPrefsUpdate(BaseModel):
@@ -67,48 +87,17 @@ class NotificationPrefsResponse(BaseModel):
     slack: dict | None = None
 
 
-_SECRET_KEYS = {"smtp_password", "bot_token", "auth_token", "account_sid", "webhook_url"}
+_SECRET_KEYS = SECRET_KEYS
 
 
 def _encrypt_secrets(prefs: dict) -> dict:
     """Encrypt secret fields before storing in the database."""
-    from sentinel.utils.security import encrypt_value, get_device_key
-    key = get_device_key()
-    encrypted = {}
-    for channel, config in prefs.items():
-        if not isinstance(config, dict):
-            encrypted[channel] = config
-            continue
-        ch = {}
-        for k, v in config.items():
-            if k in _SECRET_KEYS and v and isinstance(v, str) and not v.startswith("gAAAAA"):
-                ch[k] = encrypt_value(v, key)
-            else:
-                ch[k] = v
-        encrypted[channel] = ch
-    return encrypted
+    return encrypt_preferences(prefs)
 
 
 def _decrypt_secrets(prefs: dict) -> dict:
     """Decrypt secret fields when reading from the database."""
-    from sentinel.utils.security import decrypt_value, get_device_key
-    key = get_device_key()
-    decrypted = {}
-    for channel, config in prefs.items():
-        if not isinstance(config, dict):
-            decrypted[channel] = config
-            continue
-        ch = {}
-        for k, v in config.items():
-            if k in _SECRET_KEYS and v and isinstance(v, str) and v.startswith("gAAAAA"):
-                try:
-                    ch[k] = decrypt_value(v, key)
-                except Exception:
-                    ch[k] = v  # Return as-is if decryption fails
-            else:
-                ch[k] = v
-        decrypted[channel] = ch
-    return decrypted
+    return decrypt_preferences(prefs)
 
 
 def _mask_secrets(prefs: dict | None) -> dict:
@@ -194,7 +183,7 @@ async def test_notification_channel(
     if not channel_config or not channel_config.get("enabled"):
         raise HTTPException(status_code=400, detail=f"Channel '{channel}' is not configured or enabled")
 
-    from sentinel.notifications.tasks import send_notification
+    from sentinel.notifications.tasks import dispatch_with_tracking
     test_message = (
         "\U0001f514 Sentinel Test Notification\n"
         "This is a test message from your Sentinel AI system.\n"
@@ -202,14 +191,19 @@ async def test_notification_channel(
     )
 
     try:
-        send_notification.delay(
+        result = await dispatch_with_tracking(
             channel=channel,
-            alert_message=test_message,
+            message=test_message,
             channel_config=channel_config,
+            max_retries=1,
+            base_delay=1.0,
         )
-        return {"status": "sent", "channel": channel}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to queue test: {str(e)}")
+        return {"status": result["delivery_status"], "channel": channel}
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="The notification provider test could not be completed",
+        )
 
 
 @router.post("/notifications/test")
@@ -277,16 +271,20 @@ class SystemConfigResponse(BaseModel):
     model_name: str
     precision: str
     input_size: int
+    resource_mode: str
 
     # Read-only (displayed but not editable via this API)
     subscription_tier: str
     storage_quota_gb: int
     tenant_name: str
+    can_manage_appliance: bool
+    timezone: str
 
 
 _VALID_MODELS = {"yolov8n", "yolov8s", "yolov8m"}
 _VALID_PRECISIONS = {"fp16", "fp32", "int8"}
 _VALID_INPUT_SIZES = {320, 480, 640}
+_VALID_RESOURCE_MODES = {"efficiency", "balanced", "detail"}
 
 
 class SystemConfigUpdate(BaseModel):
@@ -296,6 +294,8 @@ class SystemConfigUpdate(BaseModel):
     model_name: str | None = None
     precision: str | None = None
     input_size: int | None = None
+    resource_mode: str | None = None
+    timezone: str | None = None
 
     from pydantic import model_validator
 
@@ -307,10 +307,22 @@ class SystemConfigUpdate(BaseModel):
             raise ValueError(f"precision must be one of: {', '.join(sorted(_VALID_PRECISIONS))}")
         if self.input_size is not None and self.input_size not in _VALID_INPUT_SIZES:
             raise ValueError(f"input_size must be one of: {', '.join(str(s) for s in sorted(_VALID_INPUT_SIZES))}")
+        if (
+            self.resource_mode is not None
+            and self.resource_mode not in _VALID_RESOURCE_MODES
+        ):
+            raise ValueError(
+                "resource_mode must be efficiency, balanced, or detail"
+            )
         if self.confidence_threshold is not None and not (0.05 <= self.confidence_threshold <= 0.99):
             raise ValueError("confidence_threshold must be between 0.05 and 0.99")
         if self.retention_days is not None and not (1 <= self.retention_days <= 365):
             raise ValueError("retention_days must be between 1 and 365")
+        if self.timezone is not None:
+            try:
+                ZoneInfo(self.timezone)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ValueError("timezone must be a valid IANA timezone") from exc
         return self
 
 
@@ -326,30 +338,26 @@ async def get_system_config(
     result = await session.execute(select(Tenant).where(Tenant.id == user.tenant_id))
     tenant = result.scalar_one_or_none()
 
-    # Get toggle states from Redis
-    clip_saving = True
-    detect_all = True
+    flags = {"save_clips": True, "detect_all": True}
     try:
-        import redis as redis_lib
-        r = redis_lib.Redis.from_url(config.redis.url)
-        save_clips_val = r.get("sentinel:config:save_clips")
-        detect_all_val = r.get("sentinel:config:detect_all")
-        clip_saving = save_clips_val != b"0" if save_clips_val is not None else True
-        detect_all = detect_all_val != b"0" if detect_all_val is not None else True
+        flags = await get_runtime_flags(config, user.tenant_id)
     except Exception:
         pass
 
     return SystemConfigResponse(
         confidence_threshold=config.inference.confidence_threshold,
-        retention_days=config.storage.retention_days,
-        clip_saving=clip_saving,
-        detect_all=detect_all,
+        retention_days=tenant.retention_days if tenant else config.storage.retention_days,
+        clip_saving=flags["save_clips"],
+        detect_all=flags["detect_all"],
         model_name=config.inference.model_name,
         precision=config.inference.precision,
         input_size=config.inference.input_size,
+        resource_mode=config.inference.resource_mode,
         subscription_tier=tenant.subscription_tier if tenant else "basic",
         storage_quota_gb=tenant.storage_quota_gb if tenant else 100,
         tenant_name=tenant.name if tenant else "Unknown",
+        can_manage_appliance=user.is_platform_admin,
+        timezone=tenant.timezone if tenant else "UTC",
     )
 
 
@@ -357,50 +365,105 @@ async def get_system_config(
 async def update_system_config(
     body: SystemConfigUpdate,
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
 ):
-    """Update system configuration. Changes written to sentinel.yaml."""
+    """Update tenant retention and, for platform admins, appliance inference."""
     require_write_access(user)
-
-    import yaml
-    from pathlib import Path
-
-    config_path = Path("/opt/sentinel/config/sentinel.yaml")
-    if not config_path.exists():
-        raise HTTPException(status_code=500, detail="Config file not found on device")
-
-    with open(config_path) as f:
-        config = yaml.safe_load(f) or {}
-
+    current = load_config()
     changes: dict[str, Any] = {}
-
-    if body.confidence_threshold is not None:
-        config.setdefault("inference", {})["confidence_threshold"] = body.confidence_threshold
-        changes["confidence_threshold"] = body.confidence_threshold
-
     if body.retention_days is not None:
-        config.setdefault("storage", {})["retention_days"] = body.retention_days
+        tenant_result = await session.execute(
+            select(Tenant).where(Tenant.id == user.tenant_id)
+        )
+        tenant = tenant_result.scalar_one_or_none()
+        if tenant is None:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        tenant.retention_days = body.retention_days
         changes["retention_days"] = body.retention_days
+    if body.timezone is not None:
+        tenant_result = await session.execute(
+            select(Tenant).where(Tenant.id == user.tenant_id)
+        )
+        tenant = tenant_result.scalar_one_or_none()
+        if tenant is None:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        tenant.timezone = body.timezone
+        changes["timezone"] = body.timezone
 
-    if body.model_name is not None:
-        config.setdefault("inference", {})["model_name"] = body.model_name
-        changes["model_name"] = body.model_name
+    inference_changes = {
+        key: value
+        for key, value in {
+            "confidence_threshold": body.confidence_threshold,
+            "model_name": body.model_name,
+            "precision": body.precision,
+            "input_size": body.input_size,
+            "resource_mode": body.resource_mode,
+        }.items()
+        if value is not None
+    }
+    if inference_changes and (
+        body.retention_days is not None or body.timezone is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Save tenant retention and appliance inference in separate requests",
+        )
+    if inference_changes:
+        require_platform_admin(user)
+        from sentinel.inference.engine import ModelManager
 
-    if body.precision is not None:
-        config.setdefault("inference", {})["precision"] = body.precision
-        changes["precision"] = body.precision
+        model_name = str(
+            inference_changes.get("model_name", current.inference.model_name)
+        )
+        precision = str(
+            inference_changes.get("precision", current.inference.precision)
+        )
+        try:
+            await asyncio.to_thread(
+                ModelManager(current.storage.models_dir).resolve_runtime_model,
+                model_name,
+                precision,
+            )
+            await asyncio.to_thread(
+                update_config_file,
+                {"inference": inference_changes},
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        changes.update(inference_changes)
+        if body.resource_mode is not None:
+            try:
+                import redis.asyncio as redis_async
 
-    if body.input_size is not None:
-        config.setdefault("inference", {})["input_size"] = body.input_size
-        changes["input_size"] = body.input_size
+                client = redis_async.from_url(current.redis.url)
+                try:
+                    await client.set(
+                        "sentinel:control:resource_mode",
+                        body.resource_mode,
+                    )
+                finally:
+                    await client.aclose()
+            except Exception:
+                # The file is authoritative and will apply on process restart.
+                pass
 
     if changes:
-        with open(config_path, "w") as f:
-            yaml.dump(config, f, default_flow_style=False)
-
-    if changes:
+        await log_audit(
+            session,
+            user.tenant_id,
+            user.id,
+            action="settings.system_update",
+            resource_type="settings",
+            details={"fields": sorted(changes)},
+        )
+        await session.commit()
         _send_audit_notification(user.email, "System config updated",
                                  f"Changed: {', '.join(f'{k}={v}' for k, v in changes.items())}")
-    return {"status": "applied", "changes": changes, "restart_required": bool(changes)}
+    return {
+        "status": "applied",
+        "changes": changes,
+        "restart_required": bool(inference_changes),
+    }
 
 
 # --- Pipeline Toggles (convenience wrappers) ---
@@ -412,10 +475,8 @@ async def toggle_clip_saving(
 ):
     """Toggle clip saving on/off. Takes effect immediately."""
     require_write_access(user)
-    import redis as redis_lib
     config = load_config()
-    r = redis_lib.Redis.from_url(config.redis.url)
-    r.set("sentinel:config:save_clips", "1" if enabled else "0")
+    await set_runtime_flag(config, user.tenant_id, "save_clips", enabled)
     _send_audit_notification(user.email, "Clip saving toggled",
                              f"Clip saving {'enabled' if enabled else 'disabled'}")
     return {"clip_saving": enabled}
@@ -428,10 +489,8 @@ async def toggle_detect_all(
 ):
     """Toggle detect-all mode. Takes effect immediately."""
     require_write_access(user)
-    import redis as redis_lib
     config = load_config()
-    r = redis_lib.Redis.from_url(config.redis.url)
-    r.set("sentinel:config:detect_all", "1" if enabled else "0")
+    await set_runtime_flag(config, user.tenant_id, "detect_all", enabled)
     _send_audit_notification(user.email, "Detect-all toggled",
                              f"Detect-all mode {'enabled' if enabled else 'disabled'}")
     return {"detect_all": enabled}
@@ -446,8 +505,8 @@ class AccountInfoResponse(BaseModel):
     storage_quota_gb: int
     user_email: str
     user_role: str
-    support_contact: str = "support@horizonservices.com"
-    support_phone: str = "1-800-HORIZON"
+    support_contact: str = "support@horizonsvc.com"
+    support_phone: str = "1-866-218-1218"
 
 
 @router.get("/account")
@@ -470,47 +529,32 @@ async def get_account_info(
 
 # --- Password Change ---
 
-PASSWORD_RULES = {
-    "min_length": 12,
-    "require_uppercase": True,
-    "require_number": True,
-    "require_symbol": True,
-}
-
-SYMBOL_PATTERN = re.compile(r'[!@#$%^&*()_+\-=\[\]{};\':"\\|,.<>\/?]')
-
-
 class PasswordChangeRequest(BaseModel):
-    current_password: str
-    new_password: str
+    current_password: str = Field(min_length=1, max_length=72)
+    new_password: str = Field(min_length=1, max_length=72)
 
 
 class PasswordValidation(BaseModel):
     """Password validation result with per-rule status."""
     valid: bool
     min_length: bool
+    within_max_bytes: bool
     has_uppercase: bool
+    has_lowercase: bool
     has_number: bool
     has_symbol: bool
+    has_no_whitespace: bool
+    min_characters: int = MIN_PASSWORD_CHARACTERS
+    max_utf8_bytes: int = MAX_PASSWORD_BYTES
 
 
 def validate_password(password: str) -> PasswordValidation:
     """Validate password against all rules."""
-    min_length = len(password) >= PASSWORD_RULES["min_length"]
-    has_uppercase = any(c.isupper() for c in password)
-    has_number = any(c.isdigit() for c in password)
-    has_symbol = bool(SYMBOL_PATTERN.search(password))
-    return PasswordValidation(
-        valid=all([min_length, has_uppercase, has_number, has_symbol]),
-        min_length=min_length,
-        has_uppercase=has_uppercase,
-        has_number=has_number,
-        has_symbol=has_symbol,
-    )
+    return PasswordValidation(**validate_password_policy(password).as_dict())
 
 
 class PasswordValidateRequest(BaseModel):
-    password: str
+    password: str = Field(max_length=256)
 
 
 @router.post("/password/validate", response_model=PasswordValidation)
@@ -538,22 +582,16 @@ async def change_password(
     # Validate new password
     validation = validate_password(body.new_password)
     if not validation.valid:
-        failures = []
-        if not validation.min_length:
-            failures.append("at least 12 characters")
-        if not validation.has_uppercase:
-            failures.append("at least 1 uppercase letter")
-        if not validation.has_number:
-            failures.append("at least 1 number")
-        if not validation.has_symbol:
-            failures.append("at least 1 symbol")
         raise HTTPException(
             status_code=400,
-            detail=f"Password must contain: {', '.join(failures)}",
+            detail=password_policy_message(
+                validate_password_policy(body.new_password)
+            ),
         )
 
     # Update password
     user.password_hash = hash_password(body.new_password)
+    user.token_version += 1
     await log_audit(
         session, user.tenant_id, user.id,
         action="password.change", resource_type="user",
@@ -571,37 +609,15 @@ async def change_password(
 # --- Audit Trail Notifications ---
 
 def _send_audit_notification(user_email: str, action: str, details: str) -> None:
-    """Send audit notification to customer and Horizon support when settings change."""
-    try:
-        from sentinel.notifications.tasks import send_notification
-        from datetime import datetime, timezone
+    """Record settings changes locally; outbound audit requires user opt-in."""
+    import logging
 
-        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        message = (
-            f"📋 Sentinel Settings Change Notification\n\n"
-            f"Action: {action}\n"
-            f"User: {user_email}\n"
-            f"Time: {timestamp}\n"
-            f"Details: {details}\n"
-        )
-
-        # Notify Horizon support
-        send_notification.delay(
-            channel="email",
-            alert_message=message,
-            channel_config={
-                "enabled": True,
-                "to_email": "support@horizonsvc.com",
-                "smtp_host": "",
-                "smtp_port": 587,
-                "smtp_user": "",
-                "smtp_password": "",
-            },
-        )
-    except Exception:
-        # Never let audit notification failure break the API
-        import logging
-        logging.getLogger("sentinel.audit").warning(f"Audit notification failed for: {action}")
+    logging.getLogger("sentinel.audit").info(
+        "Settings audit: user=%s action=%s details=%s",
+        user_email,
+        action,
+        details,
+    )
 
 
 # --- Notification Preferences (granular toggle per notification type) ---

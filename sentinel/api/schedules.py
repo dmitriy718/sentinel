@@ -6,7 +6,7 @@ import logging
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,11 +40,19 @@ class ScheduleCreate(BaseModel):
     @field_validator("days_of_week")
     @classmethod
     def validate_days(cls, v: str) -> str:
-        parts = v.split(",")
+        parts = [part.strip() for part in v.split(",")]
+        if not parts or len(parts) != len(set(parts)):
+            raise ValueError("days_of_week cannot be empty or contain duplicates")
         for p in parts:
-            if p.strip() not in {"0", "1", "2", "3", "4", "5", "6"}:
+            if p not in {"0", "1", "2", "3", "4", "5", "6"}:
                 raise ValueError("days_of_week must be comma-separated 0-6 (Mon-Sun)")
-        return v
+        return ",".join(sorted(parts, key=int))
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.start_time == self.end_time:
+            raise ValueError("start_time and end_time must be different")
+        return self
 
 
 class ScheduleUpdate(BaseModel):
@@ -59,6 +67,13 @@ class ScheduleUpdate(BaseModel):
         if v is not None and not TIME_RE.match(v):
             raise ValueError("Time must be in HH:MM format (00:00–23:59)")
         return v
+
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_days(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return ScheduleCreate.validate_days(value)
 
 
 class ScheduleResponse(BaseModel):
@@ -149,6 +164,11 @@ async def update_schedule(
         schedule.days_of_week = body.days_of_week
     if body.is_enabled is not None:
         schedule.is_enabled = body.is_enabled
+    if schedule.start_time == schedule.end_time:
+        raise HTTPException(
+            status_code=422,
+            detail="start_time and end_time must be different",
+        )
 
     await session.commit()
     await session.refresh(schedule)

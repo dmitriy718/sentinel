@@ -1,7 +1,7 @@
 """Tests for heatmap API endpoints."""
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -12,10 +12,9 @@ from sentinel.models.heatmap import HeatmapData
 @pytest.mark.asyncio
 async def test_live_heatmap(authed_client_full):
     client, tenant, camera, *_ = authed_client_full
-    fake_redis = MagicMock()
-    fake_redis.get.return_value = None
-    fake_redis.close.return_value = None
-    with patch("sentinel.api.heatmap.redis_lib") as mock_redis:
+    fake_redis = AsyncMock()
+    fake_redis.hgetall.return_value = {}
+    with patch("sentinel.api.heatmap.redis_async") as mock_redis:
         mock_redis.from_url.return_value = fake_redis
         resp = await client.get(f"/api/heatmap/{camera.id}")
     assert resp.status_code == 200

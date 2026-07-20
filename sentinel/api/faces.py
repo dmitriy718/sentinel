@@ -2,37 +2,54 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import binascii
+import os
+import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_ready_capability,
+    require_write_access,
+)
+from sentinel.config import load_config
 from sentinel.models.face import FaceRecognitionLog, KnownFace
 from sentinel.models.user import User
 
-router = APIRouter(prefix="/api/faces", tags=["faces"])
+face_recognition_capability = require_ready_capability("face_recognition")
+
+router = APIRouter(
+    prefix="/api/faces",
+    tags=["faces"],
+    dependencies=[Depends(face_recognition_capability)],
+)
 
 
 # --- Schemas ---
 
 class KnownFaceCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=100)
     label: str = "employee"  # employee, vip, banned, visitor
-    embedding_b64: str  # base64-encoded face embedding from client-side detection
-    thumbnail_path: str | None = None
+    image_b64: str = Field(min_length=4, max_length=7_100_000)
     alert_on_sight: bool = False
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=1000)
 
 
 class KnownFaceUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=100)
     label: str | None = None
     alert_on_sight: bool | None = None
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=1000)
     is_active: bool | None = None
 
 
@@ -93,23 +110,65 @@ async def create_known_face(
             detail=f"Label must be one of: {', '.join(sorted(VALID_LABELS))}",
         )
 
+    encoded = body.image_b64
+    if encoded.startswith("data:"):
+        try:
+            header, encoded = encoded.split(",", 1)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid image data URI") from exc
+        if not header.startswith("data:image/") or ";base64" not in header:
+            raise HTTPException(status_code=400, detail="Only base64 image data is accepted")
     try:
-        embedding_bytes = base64.b64decode(body.embedding_b64)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid base64 embedding data")
+        image_bytes = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 image data") from exc
+    if len(image_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Enrollment photo must be 5 MB or smaller")
+
+    from sentinel.services.face_recognition import (
+        FaceEnrollmentError,
+        FaceModelUnavailable,
+        enroll_face_image,
+    )
+
+    config = load_config()
+    try:
+        embedding_bytes, thumbnail_bytes = await asyncio.to_thread(
+            enroll_face_image, image_bytes, config
+        )
+    except FaceModelUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except FaceEnrollmentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     face = KnownFace(
         tenant_id=user.tenant_id,
         name=body.name.strip(),
         label=body.label,
         embedding=embedding_bytes,
-        thumbnail_path=body.thumbnail_path,
         alert_on_sight=body.alert_on_sight,
-        notes=body.notes,
+        notes=body.notes.strip() if body.notes else None,
     )
     session.add(face)
-    await session.commit()
-    await session.refresh(face)
+    thumbnail_path: Path | None = None
+    try:
+        await session.flush()
+        thumbnail_dir = (
+            Path(config.storage.clips_dir) / str(user.tenant_id) / "faces"
+        )
+        thumbnail_dir.mkdir(parents=True, exist_ok=True)
+        thumbnail_path = thumbnail_dir / f"{face.id}_{uuid.uuid4().hex}.jpg"
+        temp_path = thumbnail_path.with_suffix(".tmp")
+        await asyncio.to_thread(temp_path.write_bytes, thumbnail_bytes)
+        await asyncio.to_thread(os.replace, temp_path, thumbnail_path)
+        face.thumbnail_path = str(thumbnail_path)
+        await session.commit()
+        await session.refresh(face)
+    except Exception:
+        await session.rollback()
+        if thumbnail_path is not None:
+            thumbnail_path.unlink(missing_ok=True)
+        raise
     return _face_to_response(face)
 
 
@@ -178,8 +237,44 @@ async def delete_known_face(
 ):
     require_write_access(user)
     face = await _get_face(face_id, user.tenant_id, session)
+    thumbnail_path = face.thumbnail_path
     await session.delete(face)
     await session.commit()
+    if thumbnail_path:
+        await asyncio.to_thread(_delete_managed_thumbnail, thumbnail_path)
+
+
+@router.get("/media/{record_type}/{record_id}", response_class=FileResponse)
+async def get_face_media(
+    record_type: str,
+    record_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Serve biometric thumbnails only after tenant authorization."""
+    if record_type == "known":
+        record = await _get_face(record_id, user.tenant_id, session)
+    elif record_type == "log":
+        result = await session.execute(
+            select(FaceRecognitionLog).where(
+                FaceRecognitionLog.id == record_id,
+                FaceRecognitionLog.tenant_id == user.tenant_id,
+            )
+        )
+        record = result.scalar_one_or_none()
+        if record is None:
+            raise HTTPException(status_code=404, detail="Face event not found")
+    else:
+        raise HTTPException(status_code=404, detail="Face media not found")
+
+    selected = record.thumbnail_path
+    if not selected:
+        raise HTTPException(status_code=404, detail="Face thumbnail not found")
+    root = Path(load_config().storage.clips_dir).resolve()
+    resolved = Path(selected).resolve()
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Face thumbnail not found")
+    return FileResponse(resolved, media_type="image/jpeg")
 
 
 # --- Recognition Log ---
@@ -189,9 +284,9 @@ async def list_recognition_log(
     camera_id: int | None = Query(None),
     recognized_only: bool = Query(False),
     name: str | None = Query(None),
-    hours: int = Query(24, le=168),
-    limit: int = Query(100, le=500),
-    offset: int = Query(0),
+    hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -282,10 +377,11 @@ async def face_recognition_status(
     user: User = Depends(get_current_user),
 ):
     """Check if facial recognition is available."""
-    from sentinel.services.face_recognition import is_available
+    from sentinel.services.face_recognition import model_status
+
+    current = model_status(load_config())
     return {
-        "available": is_available(),
-        "model": "insightface/buffalo_s",
+        **current,
         "embedding_dim": 512,
         "match_threshold": 0.6,
     }
@@ -313,7 +409,9 @@ def _face_to_response(face: KnownFace) -> dict:
         "id": face.id,
         "name": face.name,
         "label": face.label,
-        "thumbnail_path": face.thumbnail_path,
+        "thumbnail_path": (
+            f"/api/faces/media/known/{face.id}" if face.thumbnail_path else None
+        ),
         "alert_on_sight": face.alert_on_sight,
         "notes": face.notes,
         "is_active": face.is_active,
@@ -330,7 +428,16 @@ def _log_to_response(log: FaceRecognitionLog) -> dict:
         "matched_name": log.matched_name,
         "matched_label": log.matched_label,
         "confidence": log.confidence,
-        "thumbnail_path": log.thumbnail_path,
+        "thumbnail_path": (
+            f"/api/faces/media/log/{log.id}" if log.thumbnail_path else None
+        ),
         "is_recognized": log.is_recognized,
         "created_at": log.created_at.isoformat() if log.created_at else "",
     }
+
+
+def _delete_managed_thumbnail(selected: str) -> None:
+    root = Path(load_config().storage.clips_dir).resolve()
+    resolved = Path(selected).resolve()
+    if resolved.is_relative_to(root):
+        resolved.unlink(missing_ok=True)

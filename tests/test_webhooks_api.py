@@ -60,7 +60,7 @@ async def test_create_webhook_invalid_url(authed_client):
         "events": ["alert.created"],
     })
     assert resp.status_code == 400
-    assert "URL must start with" in resp.json()["detail"]
+    assert "URL scheme" in resp.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -115,11 +115,19 @@ async def test_test_webhook(authed_client):
     })
     wh_id = create.json()["id"]
 
-    # Mock the httpx call
+    # Mock the shared, hardened delivery implementation.
     mock_response = AsyncMock()
     mock_response.status_code = 200
 
-    with patch("sentinel.api.webhooks.httpx.AsyncClient") as mock_client_cls:
+    with (
+        patch(
+            "sentinel.notifications.webhook.httpx.AsyncClient"
+        ) as mock_client_cls,
+        patch(
+            "sentinel.notifications.webhook.validate_public_webhook_destination",
+            new=AsyncMock(return_value="https://example.com/hook"),
+        ),
+    ):
         mock_client = AsyncMock()
         mock_client.post.return_value = mock_response
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)

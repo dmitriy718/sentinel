@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
 import logging
 import secrets
 import uuid
 from datetime import datetime, timezone
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
+from sentinel.utils.network import (
+    UnsafeURL,
+    validate_webhook_url_syntax,
+)
+from sentinel.utils.security import encrypt_value, get_device_key
+from sentinel.notifications.webhook import (
+    deliver_webhook_attempt,
+    sign_payload as sign_payload,
+)
 
 logger = logging.getLogger("sentinel.api.webhooks")
 
@@ -33,9 +38,9 @@ VALID_EVENTS = {
 
 
 class WebhookCreate(BaseModel):
-    url: str
-    events: list[str]
-    secret: str | None = None
+    url: str = Field(min_length=8, max_length=1000)
+    events: list[str] = Field(max_length=4)
+    secret: str | None = Field(default=None, min_length=8, max_length=255)
 
 
 class WebhookResponse(BaseModel):
@@ -60,13 +65,6 @@ def _to_response(wh: Webhook) -> dict:
         "last_triggered_at": wh.last_triggered_at.isoformat() if wh.last_triggered_at else None,
         "created_at": wh.created_at.isoformat() if wh.created_at else "",
     }
-
-
-def sign_payload(payload: bytes, secret: str) -> str:
-    """Generate HMAC-SHA256 signature for a webhook payload."""
-    return hmac.new(
-        secret.encode(), payload, hashlib.sha256
-    ).hexdigest()
 
 
 @router.get("", response_model=list[WebhookResponse])
@@ -104,8 +102,21 @@ async def create_webhook(
     if not body.events:
         raise HTTPException(status_code=400, detail="At least one event is required")
 
-    if not body.url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
+    try:
+        validate_webhook_url_syntax(body.url)
+    except UnsafeURL as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    count_result = await session.execute(
+        select(func.count(Webhook.id)).where(
+            Webhook.tenant_id == user.tenant_id
+        )
+    )
+    if (count_result.scalar() or 0) >= 10:
+        raise HTTPException(
+            status_code=409,
+            detail="A tenant may configure at most 10 webhooks",
+        )
 
     # Generate a secret if not provided
     secret = body.secret or secrets.token_hex(32)
@@ -114,7 +125,7 @@ async def create_webhook(
         tenant_id=user.tenant_id,
         url=body.url,
         events=body.events,
-        secret=secret,
+        secret=encrypt_value(secret, get_device_key()),
     )
     session.add(webhook)
     await session.commit()
@@ -166,39 +177,21 @@ async def test_webhook(
 
     delivery_id = str(uuid.uuid4())
     event = "webhook.test"
-    payload = json.dumps({
-        "event": event,
-        "delivery_id": delivery_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "data": {
+    success, status_code, error = await deliver_webhook_attempt(
+        webhook,
+        event=event,
+        data={
             "message": "This is a test webhook delivery from Sentinel.",
             "webhook_id": webhook.id,
         },
-    }).encode()
-
-    signature = sign_payload(payload, webhook.secret)
-    headers = {
-        "Content-Type": "application/json",
-        "X-Sentinel-Signature": signature,
-        "X-Sentinel-Event": event,
-        "X-Sentinel-Delivery": delivery_id,
+        delivery_id=delivery_id,
+    )
+    return {
+        "success": success,
+        "status_code": status_code,
+        "error": error,
+        "delivery_id": delivery_id,
     }
-
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(webhook.url, content=payload, headers=headers)
-        return {
-            "success": resp.status_code < 400,
-            "status_code": resp.status_code,
-            "delivery_id": delivery_id,
-        }
-    except httpx.HTTPError as exc:
-        logger.warning(f"Webhook test failed for {webhook.url}: {exc}")
-        return {
-            "success": False,
-            "error": str(exc),
-            "delivery_id": delivery_id,
-        }
 
 
 async def deliver_webhook(
@@ -206,6 +199,7 @@ async def deliver_webhook(
     tenant_id: int,
     event: str,
     data: dict,
+    delivery_id: str | None = None,
 ) -> None:
     """Deliver a webhook payload to all matching active webhooks for a tenant.
 
@@ -219,56 +213,33 @@ async def deliver_webhook(
     )
     webhooks = result.scalars().all()
 
-    delivery_id = str(uuid.uuid4())
-    payload = json.dumps({
-        "event": event,
-        "delivery_id": delivery_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "data": data,
-    }).encode()
+    delivery_id = delivery_id or str(uuid.uuid4())
 
     for webhook in webhooks:
         if event not in (webhook.events or []):
             continue
 
-        signature = sign_payload(payload, webhook.secret)
-        headers = {
-            "Content-Type": "application/json",
-            "X-Sentinel-Signature": signature,
-            "X-Sentinel-Event": event,
-            "X-Sentinel-Delivery": delivery_id,
-        }
-
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(webhook.url, content=payload, headers=headers)
-
-            if resp.status_code >= 400:
-                webhook.failure_count += 1
-                logger.warning(
-                    f"Webhook {webhook.id} delivery failed: HTTP {resp.status_code}"
-                )
-            else:
-                webhook.failure_count = 0
-
-            webhook.last_triggered_at = datetime.now(timezone.utc)
-
-            # Disable webhooks with too many consecutive failures
-            if webhook.failure_count >= 10:
-                webhook.active = False
-                logger.error(
-                    f"Webhook {webhook.id} disabled after {webhook.failure_count} failures"
-                )
-
-        except httpx.HTTPError as exc:
-            webhook.failure_count += 1
-            webhook.last_triggered_at = datetime.now(timezone.utc)
-            logger.warning(f"Webhook {webhook.id} delivery error: {exc}")
-
-            if webhook.failure_count >= 10:
-                webhook.active = False
-                logger.error(
-                    f"Webhook {webhook.id} disabled after {webhook.failure_count} failures"
-                )
+        success, status_code, error = await deliver_webhook_attempt(
+            webhook,
+            event=event,
+            data=data,
+            delivery_id=delivery_id,
+        )
+        webhook.failure_count = 0 if success else webhook.failure_count + 1
+        webhook.last_triggered_at = datetime.now(timezone.utc)
+        if not success:
+            logger.warning(
+                "Webhook %s delivery failed (%s, status=%s)",
+                webhook.id,
+                error,
+                status_code,
+            )
+        if webhook.failure_count >= 10:
+            webhook.active = False
+            logger.error(
+                "Webhook %s disabled after %s failures",
+                webhook.id,
+                webhook.failure_count,
+            )
 
     await session.commit()

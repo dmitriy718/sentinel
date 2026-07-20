@@ -1,26 +1,21 @@
 """FastAPI application entry point for the Sentinel API.
 
-API Version History
-===================
-v1.0  2025-01-15  Initial release — authentication, cameras, alerts, analytics,
-                  incidents, parking, settings, system health, webhooks.
-v1.1  2025-04-01  Added ALPR (license plate recognition), face recognition,
-                  natural-language search, heatmap overlays, privacy zones,
-                  timelapse generation, and keyboard hotkey bindings.
-v1.2  2025-06-10  Added daily/weekly email digests, user profiles with switching,
-                  monitoring schedules, detection zones, live streaming endpoints,
-                  and smart search with metadata filtering.
+The runtime capability manifest is the source of truth for installed and ready
+features. Route presence does not imply that an optional inference pipeline is
+available.
 """
 
 from __future__ import annotations
 
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncGenerator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from sentinel.api.admin import router as admin_router
@@ -47,11 +42,17 @@ from sentinel.api.timelapse import router as timelapse_router
 from sentinel.api.webhooks import router as webhooks_router
 from sentinel.api.zones import router as zones_router
 from sentinel.config import load_config
+from sentinel.version import API_VERSION, __version__
 from sentinel.middleware.error_handler import GlobalErrorHandler
 from sentinel.middleware.request_id import RequestIDMiddleware
+from sentinel.middleware.rate_limit import RateLimitMiddleware
 from sentinel.middleware.security_headers import SecurityHeadersMiddleware
+from sentinel.migrations import run_migrations
+from sentinel.models.base import Base, get_engine
+import sentinel.models  # noqa: F401 -- registers all tables with Base.metadata
 
-API_VERSION = "1.0"
+_application_config = load_config()
+_interactive_docs_enabled = _application_config.environment != "production"
 
 # ---------------------------------------------------------------------------
 # OpenAPI tag metadata — groups endpoints in Swagger UI and ReDoc
@@ -95,22 +96,22 @@ tags_metadata = [
     {
         "name": "parking",
         "description": (
-            "Parking management. Monitor lot occupancy, track vehicle "
-            "entry/exit, and generate utilization reports."
+            "Optional parking management API. It returns service unavailable "
+            "unless a compatible model and parking pipeline are installed."
         ),
     },
     {
         "name": "alpr",
         "description": (
-            "Automatic License Plate Recognition. Detect, read, and search "
-            "license plates captured by surveillance cameras."
+            "Optional license plate API. It returns service unavailable unless "
+            "an approved ALPR model and pipeline are installed."
         ),
     },
     {
         "name": "faces",
         "description": (
-            "Face recognition. Manage known-face galleries, match detections "
-            "against enrolled identities, and review match history."
+            "Reserved optional face workflow. Live matching and enrollment are "
+            "not enabled in this release."
         ),
     },
     {
@@ -123,8 +124,8 @@ tags_metadata = [
     {
         "name": "nl-search",
         "description": (
-            "Natural-language search. Query events and footage using plain "
-            "English descriptions powered by on-device language models."
+            "Reserved natural-language search API. The optional embedding "
+            "worker is not enabled in this release."
         ),
     },
     {
@@ -179,8 +180,8 @@ tags_metadata = [
     {
         "name": "digest",
         "description": (
-            "Scheduled digests. Configure and preview daily or weekly email "
-            "summaries of alerts, analytics, and system health."
+            "On-demand digests. Preview daily or weekly summaries of alerts, "
+            "analytics, and system health."
         ),
     },
     {
@@ -227,25 +228,49 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     config = load_config()
     app.state.config = config
     app.state.started_at = time.monotonic()
-    yield
+    engine = get_engine(config.database.url, echo=config.database.echo)
+    app.state.engine = engine
+    heartbeat = None
+    try:
+        # A packaged appliance must be able to start against an empty volume.
+        # Account bootstrap remains an explicit deployment step.
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        await run_migrations(engine)
+        if config.remote.admin_url:
+            from sentinel.remote import HeartbeatClient
+
+            heartbeat = HeartbeatClient(
+                admin_url=config.remote.admin_url,
+                api_key=config.remote.api_key,
+                interval_s=config.remote.heartbeat_interval_s,
+            )
+            heartbeat.start()
+        yield
+    finally:
+        if heartbeat is not None:
+            heartbeat.stop()
+        await engine.dispose()
+        app.state.engine = None
 
 
 app = FastAPI(
     title="Sentinel by Horizon",
     description=(
-        "Edge AI Surveillance & Business Analytics API.\n\n"
-        "Sentinel runs entirely on-device (NVIDIA Jetson Orin Nano) with "
-        "zero cloud dependency, delivering real-time camera monitoring, "
-        "intelligent alerting, people counting, parking management, license "
-        "plate recognition, face matching, and natural-language search.\n\n"
+        "Edge-first camera operations and analytics API.\n\n"
+        "Sentinel runs on supported edge and workstation hardware with "
+        "local capture and inference, delivering camera monitoring, supported "
+        "object and zone alerts, structured search, people counting, heat maps, "
+        "incident evidence, schedules, and device health. Consult "
+        "`/api/system/capabilities` for installed and ready features.\n\n"
         "**Base URL:** `https://<appliance-ip>:8443/api/`\n\n"
-        "**Authentication:** All endpoints (except `/api/health` and "
-        "`/api/system/status`) require a valid JWT bearer token obtained "
-        "from the `/api/auth/login` endpoint.\n\n"
+        "**Authentication:** Operational endpoints require a valid JWT bearer "
+        "token obtained from `/api/auth/login`. Only explicitly documented "
+        "liveness and public appliance-information endpoints are anonymous.\n\n"
         "A product of **Horizon Services** — "
         "[horizonsvc.com](https://horizonsvc.com)"
     ),
-    version="1.3.0",
+    version=__version__,
     terms_of_service="https://horizonsvc.com/terms",
     contact={
         "name": "Horizon Services Support",
@@ -253,13 +278,15 @@ app = FastAPI(
         "email": "support@horizonsvc.com",
     },
     license_info={
-        "name": "Proprietary",
-        "url": "https://horizonsvc.com/license",
+        "name": "GNU Affero General Public License v3 or later",
+        "identifier": "AGPL-3.0-or-later",
+        "url": "https://www.gnu.org/licenses/agpl-3.0.html",
     },
     openapi_tags=tags_metadata,
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    openapi_url="/openapi.json" if _interactive_docs_enabled else None,
+    docs_url="/docs" if _interactive_docs_enabled else None,
+    redoc_url="/redoc" if _interactive_docs_enabled else None,
 )
 
 
@@ -288,11 +315,12 @@ app.add_middleware(GlobalErrorHandler)
 # Security headers — X-Content-Type-Options, X-Frame-Options, HSTS, etc.
 app.add_middleware(SecurityHeadersMiddleware)
 
-# API version header — X-API-Version: 1.0
+# API version header — sourced from sentinel.version.API_VERSION
 app.add_middleware(APIVersionMiddleware)
 
 # Request ID tracking — UUID per request, X-Request-ID header
 app.add_middleware(RequestIDMiddleware)
+app.add_middleware(RateLimitMiddleware)
 
 # CORS: only allow requests from the same origin (Nginx serves both API and SPA)
 # In development, also allow localhost:5173 (Vite dev server)
@@ -302,9 +330,10 @@ app.add_middleware(
         "https://localhost:8443",
         "https://127.0.0.1:8443",
         "http://localhost:5173",  # Vite dev server
+        "http://127.0.0.1:5173",
     ],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
     expose_headers=["X-Request-ID", "X-API-Version"],
 )
@@ -336,9 +365,58 @@ app.include_router(zones_router)
 
 @app.get("/api/health", tags=["system"])
 async def health_check() -> dict[str, str]:
-    """Health check endpoint (no auth required).
+    """Compatibility liveness probe. It intentionally checks only the process."""
+    return {"status": "alive", "version": app.version}
 
-    Returns the service status and current API version. Use this endpoint
-    for load-balancer probes and uptime monitoring.
-    """
-    return {"status": "ok", "version": app.version}
+
+@app.get("/api/live", tags=["system"])
+async def liveness_check() -> dict[str, str]:
+    """Minimal process liveness probe for supervisors."""
+    return {"status": "alive", "version": app.version}
+
+
+@app.get("/api/ready", tags=["system"])
+async def readiness_check(request: Request):
+    """Dependency readiness probe without customer or camera metadata."""
+    from sentinel.api.system import get_service_status
+
+    result = await get_service_status(request)
+    return JSONResponse(
+        status_code=200 if result.status == "ok" else 503,
+        content=result.model_dump(),
+    )
+
+
+# Native workstation runs do not have the deployment Nginx sidecar, so serve
+# the already-built dashboard directly. API routes remain registered first and
+# unknown /api paths keep their JSON 404 instead of falling through to the SPA.
+_dashboard_dir = Path(__file__).resolve().parent / "web" / "static"
+_dashboard_index = _dashboard_dir / "index.html"
+if _dashboard_index.is_file():
+    _dashboard_assets = _dashboard_dir / "assets"
+    if _dashboard_assets.is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=_dashboard_assets),
+            name="dashboard-assets",
+        )
+
+    @app.get("/", include_in_schema=False)
+    async def dashboard_index() -> FileResponse:
+        return FileResponse(_dashboard_index)
+
+    @app.get("/{spa_path:path}", include_in_schema=False)
+    async def dashboard_route(spa_path: str) -> FileResponse:
+        if spa_path == "api" or spa_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        requested = (_dashboard_dir / spa_path).resolve()
+        try:
+            requested.relative_to(_dashboard_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Not Found") from exc
+        if requested.is_file():
+            return FileResponse(requested)
+        if Path(spa_path).suffix:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(_dashboard_index)

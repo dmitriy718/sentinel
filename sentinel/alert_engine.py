@@ -24,6 +24,7 @@ SEVERITY_MAP: dict[str, str] = {
     "plate_read": "info",
     "occupancy": "low",
     "system": "info",
+    "multiple_incidents": "high",
 }
 
 # Severity-aware dedup windows: critical alerts stay short so they're never
@@ -74,6 +75,12 @@ class AlertEngine:
         """
         key = (camera_id, alert_type, zone_id)
         now = time.monotonic()
+        oldest_relevant = now - max(_DEDUP_WINDOW_BY_SEVERITY.values())
+        self._last_alert = {
+            existing_key: timestamp
+            for existing_key, timestamp in self._last_alert.items()
+            if timestamp >= oldest_relevant
+        }
         last = self._last_alert.get(key)
         window = self._get_dedup_window(alert_type)
 
@@ -97,4 +104,8 @@ class AlertEngine:
         now = time.monotonic()
         cutoff = now - self.flood_window_s
         recent = [t for t in self._alert_times.get(camera_id, []) if t > cutoff]
+        if recent:
+            self._alert_times[camera_id] = recent
+        else:
+            self._alert_times.pop(camera_id, None)
         return len(recent) >= self.flood_threshold

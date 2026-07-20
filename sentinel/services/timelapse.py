@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,17 +13,24 @@ logger = logging.getLogger("sentinel.services.timelapse")
 
 TIMELAPSE_FPS = 10  # playback speed
 TIMELAPSE_DIR = "timelapses"
+_SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9_-]+")
+MAX_TIMELAPSE_FRAMES = 3_600
+MAX_FRAME_PIXELS = 3840 * 2160
+MAX_TIMELAPSES_LISTED = 500
 
 
-def get_timelapse_dir(config: SentinelConfig) -> Path:
-    """Get the timelapse output directory, creating it if needed."""
-    base = Path(config.storage.clips_dir).parent / TIMELAPSE_DIR
+def get_timelapse_dir(config: SentinelConfig, tenant_id: int) -> Path:
+    """Get an isolated tenant timelapse directory, creating it if needed."""
+    if tenant_id < 1:
+        raise ValueError("tenant_id must be positive")
+    base = Path(config.storage.clips_dir).parent / TIMELAPSE_DIR / str(tenant_id)
     base.mkdir(parents=True, exist_ok=True)
     return base
 
 
 def generate_timelapse(
     config: SentinelConfig,
+    tenant_id: int,
     camera_id: int,
     frames: list,
     label: str = "",
@@ -34,21 +42,32 @@ def generate_timelapse(
     if len(frames) < 5:
         logger.info("Not enough frames (%d) for timelapse", len(frames))
         return None
+    if len(frames) > MAX_TIMELAPSE_FRAMES:
+        raise ValueError(
+            f"Timelapse is limited to {MAX_TIMELAPSE_FRAMES} frames"
+        )
 
-    output_dir = get_timelapse_dir(config)
+    output_dir = get_timelapse_dir(config, tenant_id)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    safe_label = label.replace(" ", "_")[:30] if label else "timelapse"
+    safe_label = _SAFE_LABEL_RE.sub("_", label).strip("_")[:30] or "timelapse"
     filename = f"camera{camera_id}_{safe_label}_{timestamp}.mp4"
     output_path = output_dir / filename
 
     import cv2
 
     h, w = frames[0].shape[:2]
+    if h < 1 or w < 1 or h * w > MAX_FRAME_PIXELS:
+        raise ValueError("Timelapse frame dimensions are unsupported")
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(output_path), fourcc, TIMELAPSE_FPS, (w, h))
+    if not writer.isOpened():
+        writer.release()
+        raise RuntimeError("Video encoder could not be opened")
 
     try:
         for frame in frames:
+            if frame is None or not hasattr(frame, "shape"):
+                raise ValueError("Timelapse contains an invalid frame")
             if frame.shape[:2] != (h, w):
                 frame = cv2.resize(frame, (w, h))
             writer.write(frame)
@@ -65,9 +84,14 @@ def generate_timelapse(
     return str(output_path)
 
 
-def list_timelapses(config: SentinelConfig, camera_id: int | None = None) -> list[dict]:
+def list_timelapses(
+    config: SentinelConfig,
+    tenant_id: int,
+    camera_ids: set[int],
+    camera_id: int | None = None,
+) -> list[dict]:
     """List available timelapse files, optionally filtered by camera."""
-    output_dir = get_timelapse_dir(config)
+    output_dir = get_timelapse_dir(config, tenant_id)
     results = []
 
     for f in sorted(output_dir.glob("*.mp4"), reverse=True):
@@ -81,18 +105,22 @@ def list_timelapses(config: SentinelConfig, camera_id: int | None = None) -> lis
         else:
             cam_id = None
 
+        if cam_id not in camera_ids:
+            continue
         if camera_id is not None and cam_id != camera_id:
             continue
 
         stat = f.stat()
         results.append({
             "filename": f.name,
-            "path": str(f),
+            "url": f"/api/timelapse/download/{f.name}",
             "camera_id": cam_id,
             "size_bytes": stat.st_size,
             "created_at": datetime.fromtimestamp(
                 stat.st_ctime, tz=timezone.utc
             ).isoformat(),
         })
+        if len(results) >= MAX_TIMELAPSES_LISTED:
+            break
 
     return results

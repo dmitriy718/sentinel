@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import json
+import os
+import subprocess
+import sys
+import zipfile
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -101,6 +107,7 @@ async def test_service_status_no_auth():
             yield s
 
     app.dependency_overrides[get_db_session] = override
+    app.state.engine = engine
     # Simulate startup time
     app.state.started_at = __import__("time").monotonic() - 120
 
@@ -117,16 +124,17 @@ async def test_service_status_no_auth():
         assert isinstance(data["uptime_seconds"], int)
         assert data["uptime_seconds"] >= 100  # simulated 120s
         assert data["database"] == "connected"
-        assert isinstance(data["cameras_total"], int)
-        assert isinstance(data["cameras_online"], int)
+        assert set(data) == {
+            "status", "version", "uptime_seconds", "redis", "database"
+        }
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_service_status_shows_camera_counts():
-    """Status endpoint returns correct camera totals."""
+async def test_service_status_does_not_expose_camera_counts():
+    """Public readiness data must not expose customer fleet metadata."""
     engine = await _setup_db()
     tenant, user, camera = await _seed_base(engine)
 
@@ -150,6 +158,7 @@ async def test_service_status_shows_camera_counts():
             yield s
 
     app.dependency_overrides[get_db_session] = override
+    app.state.engine = engine
     app.state.started_at = __import__("time").monotonic()
 
     try:
@@ -160,8 +169,8 @@ async def test_service_status_shows_camera_counts():
 
         assert resp.status_code == 200
         data = resp.json()
-        assert data["cameras_total"] == 2
-        assert data["cameras_online"] == 1  # only cam2 is online
+        assert "cameras_total" not in data
+        assert "cameras_online" not in data
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
@@ -181,6 +190,7 @@ async def test_service_status_uptime_without_startup():
             yield s
 
     app.dependency_overrides[get_db_session] = override
+    app.state.engine = engine
 
     # Remove started_at if it exists
     if hasattr(app.state, "started_at"):
@@ -363,5 +373,118 @@ async def test_health_returns_version():
 
     assert resp.status_code == 200
     data = resp.json()
-    assert data["status"] == "ok"
+    assert data["status"] == "alive"
     assert data["version"] == app.version
+
+
+class _ReadyRedis:
+    async def ping(self):
+        return True
+
+    async def mget(self, _keys):
+        return [b"ready"]
+
+    async def xpending(self, _stream, _group):
+        return {"pending": 0}
+
+    async def xlen(self, _stream):
+        return 0
+
+    async def aclose(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_edge_operations_reports_are_sanitized(
+    authed_client,
+    monkeypatch,
+):
+    from sentinel.api import system as system_module
+
+    monkeypatch.setattr(
+        system_module.redis_async,
+        "from_url",
+        lambda *_args, **_kwargs: _ReadyRedis(),
+    )
+    monkeypatch.setattr(
+        system_module,
+        "capability_manifest",
+        lambda _config: {
+            "model": "yolov8s",
+            "precision": "fp16",
+            "model_ready": True,
+        },
+    )
+    monkeypatch.setattr(
+        system_module,
+        "collect_hardware_info",
+        lambda: {
+            "hardware_profile": "Test ARM64 · 8 GB RAM",
+            "cpu": "Test ARM64",
+            "gpu": None,
+            "memory_gb": 8,
+            "operating_system": "Linux",
+        },
+    )
+
+    readiness = await authed_client.get("/api/system/readiness")
+    assert readiness.status_code == 200
+    assert readiness.json()["resource_mode"] in {
+        "efficiency",
+        "balanced",
+        "detail",
+    }
+    assert all(check["ready"] for check in readiness.json()["checks"])
+
+    continuity = await authed_client.get("/api/system/continuity")
+    assert continuity.status_code == 200
+    assert continuity.json()["alert_stream"]["reachable"] is True
+    assert "payload" not in json.dumps(continuity.json()).lower()
+
+    outbound = await authed_client.get("/api/system/outbound-map")
+    assert outbound.status_code == 200
+    assert outbound.json()["local_processing"] is True
+
+    report = await authed_client.get("/api/system/commissioning-report")
+    assert report.status_code == 200
+    assert "attachment" in report.headers["content-disposition"]
+    assert report.json()["version"]
+
+    bundle = await authed_client.get("/api/system/support-bundle")
+    assert bundle.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(bundle.content)) as archive:
+        assert set(archive.namelist()) == {
+            "readiness.json",
+            "continuity.json",
+            "outbound-map.json",
+            "safe-config.json",
+            "hardware.json",
+        }
+        text = "\n".join(
+            archive.read(name).decode("utf-8")
+            for name in archive.namelist()
+        )
+        assert "password_hash" not in text
+        assert "test@test.com" not in text
+
+
+def test_production_disables_interactive_api_schema():
+    environment = os.environ.copy()
+    environment["SENTINEL_ENVIRONMENT"] = "production"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from sentinel.main import app; "
+                "print(app.openapi_url, app.docs_url, app.redoc_url)"
+            ),
+        ],
+        cwd=os.getcwd(),
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert result.stdout.strip() == "None None None"
