@@ -1,0 +1,47 @@
+# Portable inference runtime for x86_64 workstations and CPU ARM64 systems.
+# Jetson deployments should use Dockerfile.jetson through the supplied override.
+FROM python:3.10-slim-bookworm@sha256:9643927a6fc74bd81b0f1bbb5cce3cb4a491f46b4c5dbee770f28e575f180015 AS dependencies
+
+ARG TARGETARCH
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN python -m venv /opt/sentinel/venv
+COPY requirements-inference-amd64.lock requirements-inference-arm64.lock /tmp/
+RUN /opt/sentinel/venv/bin/pip install --upgrade pip \
+    && case "$TARGETARCH" in \
+         amd64) lock=/tmp/requirements-inference-amd64.lock ;; \
+         arm64) lock=/tmp/requirements-inference-arm64.lock ;; \
+         *) echo "Unsupported inference architecture: $TARGETARCH" >&2; exit 2 ;; \
+       esac \
+    && /opt/sentinel/venv/bin/pip install \
+       --extra-index-url https://download.pytorch.org/whl/cpu \
+       --no-deps --require-hashes -r "$lock"
+
+FROM python:3.10-slim-bookworm@sha256:9643927a6fc74bd81b0f1bbb5cce3cb4a491f46b4c5dbee770f28e575f180015 AS runtime
+
+ENV PATH="/opt/sentinel/venv/bin:${PATH}" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    YOLO_CONFIG_DIR=/tmp
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libglib2.0-0 v4l-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 sentinel \
+    && useradd --system --uid 10001 --gid sentinel --home /opt/sentinel sentinel \
+    && mkdir -p /opt/sentinel /mnt/sentinel-data/analytics \
+       /mnt/sentinel-data/clips /mnt/sentinel-data/models \
+       /mnt/sentinel-data/logs /mnt/sentinel-data/secrets \
+    && chown -R sentinel:sentinel /opt/sentinel /mnt/sentinel-data
+
+COPY --from=dependencies /opt/sentinel/venv /opt/sentinel/venv
+WORKDIR /opt/sentinel
+COPY --chown=sentinel:sentinel sentinel/ ./sentinel/
+COPY --chown=sentinel:sentinel scripts/ ./scripts/
+
+USER sentinel
+CMD ["python", "scripts/run_all_pipelines.py"]

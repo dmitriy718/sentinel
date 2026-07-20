@@ -9,16 +9,32 @@ User=sentinel
 Group=sentinel
 SupplementaryGroups=video
 WorkingDirectory=/opt/sentinel
-ExecStart=/opt/sentinel/venv/bin/python scripts/run_pipeline.py --camera-id 1 --source /dev/video0 --source-type usb
+ExecStart=/opt/sentinel/venv/bin/python scripts/run_all_pipelines.py
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal+console
 StandardError=journal+console
 Environment=CUDA_VISIBLE_DEVICES=0
 Environment=ONNXRUNTIME_LOG_SEVERITY_LEVEL=3
+Environment=SENTINEL_CONFIG_PATH=/opt/sentinel/config/sentinel.yaml
 
 # Allow access to all devices the user's groups permit (video group owns GPU devices)
 DevicePolicy=auto
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+ReadWritePaths=/mnt/sentinel-data /var/lib/sentinel
+TasksMax=512
+MemoryMax=5G
 
 [Install]
 WantedBy=multi-user.target

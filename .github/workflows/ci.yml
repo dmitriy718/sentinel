@@ -1,0 +1,151 @@
+name: Sentinel validation
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sentinel-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:8.2.4-alpine@sha256:a308ca111032fa8f306a2dc7be7ba5deb8b777ed5d258c733cddba48a1fd7904
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.10"
+          cache: pip
+      - name: Install locked runtimes and test tools
+        run: |
+          python -m pip install --require-hashes -r requirements-core.lock
+          python -m pip install --require-hashes -r requirements-inference-amd64.lock
+          python -m pip install -r requirements-dev.txt
+      - name: Static validation
+        run: |
+          python -m compileall -q sentinel scripts
+          python -m ruff check sentinel scripts tests
+          python scripts/check_release.py
+      - name: Backend tests and coverage floor
+        env:
+          SENTINEL_ENV: test
+          SENTINEL_REDIS_URL: redis://127.0.0.1:6379/0
+        run: python -m pytest --cov=sentinel --cov-report=term-missing --cov-fail-under=55
+
+  dashboard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test:run
+      - run: npm run build
+      - run: npm audit --audit-level=high
+
+  marketing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --audit-level=high
+
+  deployment-contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Validate shell entrypoints
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck scripts/*.sh
+      - name: Validate Compose renderings
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.camera.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.jetson.yml config --quiet
+
+  portable-images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            suffix: amd64
+          - platform: linux/arm64
+            suffix: arm64
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Enable ARM64 emulation
+        if: matrix.platform == 'linux/arm64'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build core image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: sentinel-core:ci-${{ matrix.suffix }}
+          cache-from: type=gha,scope=core-${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=core-${{ matrix.suffix }}
+      - name: Build inference image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.inference
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: sentinel-inference:ci-${{ matrix.suffix }}
+          cache-from: type=gha,scope=inference-${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=inference-${{ matrix.suffix }}
+      - name: Smoke imports under production filesystem constraints
+        run: |
+          docker run --rm --read-only --tmpfs /tmp:size=64m \
+            sentinel-core:ci-${{ matrix.suffix }} \
+            python -c "from sentinel.version import __version__; from sentinel.main import app; print(__version__, app.title)"
+          docker run --rm --read-only --tmpfs /tmp:size=64m \
+            sentinel-inference:ci-${{ matrix.suffix }} \
+            python -c "import torch, cv2, ultralytics; from sentinel.version import __version__; print(__version__, torch.__version__, cv2.__version__, ultralytics.__version__)"

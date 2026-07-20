@@ -67,3 +67,16 @@ def test_track_has_position_history():
     ])
     assert len(tracks[0].positions) == 2
     assert tracks[0].prev_centroid is not None
+
+
+def test_tracker_never_relabels_a_track_to_a_different_class():
+    tracker = CentroidTracker(iou_threshold=0.1)
+    first = tracker.update([
+        {"cx": 0.5, "cy": 0.5, "x1": 40, "y1": 40, "x2": 60, "y2": 60, "class_name": "person", "confidence": 0.9},
+    ])
+    person_id = first[0].track_id
+    tracks = tracker.update([
+        {"cx": 0.5, "cy": 0.5, "x1": 40, "y1": 40, "x2": 60, "y2": 60, "class_name": "car", "confidence": 0.9},
+    ])
+    assert tracker.tracks[person_id].class_name == "person"
+    assert any(track.class_name == "car" for track in tracks)

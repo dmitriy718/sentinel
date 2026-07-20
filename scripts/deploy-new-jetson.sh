@@ -1,127 +1,104 @@
 #!/usr/bin/env bash
-# ============================================================================
-# Sentinel — Deploy to a New Jetson
-# ============================================================================
-# One-command deployment to a fresh Jetson Orin with Docker + NVIDIA runtime.
-#
-# Usage:
-#   ./scripts/deploy-new-jetson.sh <jetson-host> [--customer "Acme Corp"] [--password auto]
-#
-# Prerequisites on the Jetson:
-#   - Docker installed with NVIDIA container runtime
-#   - SSH access configured
-#   - /mnt/sentinel-data exists (or will be created)
-# ============================================================================
+# Deploy the ARM64 Sentinel containers to an SSH-accessible Jetson host.
 
 set -euo pipefail
+umask 077
 
-JETSON_HOST="${1:?Usage: $0 <jetson-host> [--customer NAME]}"
+usage() {
+  echo "Usage: $0 HOST [--customer NAME] [--tier basic|standard|premium] [--password-file FILE]"
+}
+
+[[ $# -ge 1 ]] || { usage >&2; exit 2; }
+JETSON_HOST="$1"
 shift
-
-CUSTOMER_NAME="Default Customer"
-ADMIN_PASSWORD=""
+CUSTOMER_NAME="System Admin"
+TIER="admin"
+PASSWORD_FILE=""
 
 while [[ $# -gt 0 ]]; do
-  case $1 in
-    --customer)  CUSTOMER_NAME="$2"; shift 2;;
-    --password)  ADMIN_PASSWORD="$2"; shift 2;;
-    *)           echo "Unknown option: $1"; exit 1;;
+  case "$1" in
+    --customer) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; CUSTOMER_NAME="$2"; shift 2 ;;
+    --tier) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; TIER="$2"; shift 2 ;;
+    --password-file) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; PASSWORD_FILE="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-if [ -z "$ADMIN_PASSWORD" ] || [ "$ADMIN_PASSWORD" = "auto" ]; then
-    ADMIN_PASSWORD=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 16)
+[[ "$JETSON_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9_.@:\[\]-]{0,252}$ ]] || {
+  echo "Invalid SSH host." >&2
+  exit 2
+}
+[[ "$CUSTOMER_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._\ -]{0,99}$ ]] || {
+  echo "Customer name may contain letters, digits, spaces, period, underscore, and hyphen." >&2
+  exit 2
+}
+[[ "$TIER" =~ ^(admin|basic|standard|premium)$ ]] || {
+  echo "Invalid tier." >&2
+  exit 2
+}
+
+SLUG="$(printf '%s' "$CUSTOMER_NAME" |
+  tr '[:upper:]' '[:lower:]' |
+  sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' |
+  cut -c1-64)"
+[[ -n "$SLUG" ]] || { echo "Customer name did not produce a valid slug." >&2; exit 2; }
+
+if [[ -n "$PASSWORD_FILE" ]]; then
+  [[ -f "$PASSWORD_FILE" ]] || { echo "Password file not found." >&2; exit 2; }
+  IFS= read -r ADMIN_PASSWORD < "$PASSWORD_FILE"
+else
+  ADMIN_PASSWORD="S!$(openssl rand -hex 12)A1"
 fi
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CREDENTIAL_FILE="${HOME}/sentinel-bootstrap-${SLUG}-$(date +%Y%m%d%H%M%S).txt"
 
-echo "============================================"
-echo "  Sentinel — Container Deployment"
-echo "  Target: ${JETSON_HOST}"
-echo "  Customer: ${CUSTOMER_NAME}"
-echo "============================================"
-echo ""
+echo "Deploying Sentinel to ${JETSON_HOST} for ${CUSTOMER_NAME}..."
+rsync -az --delete \
+  --exclude='.git' --exclude='.venv' --exclude='node_modules' \
+  --exclude='web/node_modules' --exclude='frontend/node_modules' \
+  --exclude='.sentinel-data' --exclude='sentinel/reviews' \
+  --exclude='nginx/ssl/*.key' --exclude='nginx/ssl/*.crt' \
+  "${PROJECT_DIR}/" "${JETSON_HOST}:/opt/sentinel-deploy/"
 
-# --- 1. Sync project files ---
-echo "[1/5] Syncing project to ${JETSON_HOST}..."
-rsync -avz --exclude='node_modules' --exclude='__pycache__' --exclude='.git' \
-    --exclude='*.pyc' --exclude='.claude' --exclude='Tests/DailyTests' \
-    "${PROJECT_DIR}/" "${JETSON_HOST}:/opt/sentinel-deploy/" 2>&1 | tail -3
+ssh "$JETSON_HOST" '
+  set -eu
+  sudo install -d -o 10001 -g 10001 -m 0750 \
+    /mnt/sentinel-data/analytics /mnt/sentinel-data/clips \
+    /mnt/sentinel-data/models /mnt/sentinel-data/logs \
+    /mnt/sentinel-data/backups /mnt/sentinel-data/exports \
+    /mnt/sentinel-data/secrets
+  install -d -m 0700 /opt/sentinel-deploy/nginx/ssl
+  if [ ! -s /opt/sentinel-deploy/nginx/ssl/sentinel.crt ] ||
+     [ ! -s /opt/sentinel-deploy/nginx/ssl/sentinel.key ]; then
+    openssl req -x509 -nodes -days 825 -newkey rsa:3072 \
+      -keyout /opt/sentinel-deploy/nginx/ssl/sentinel.key \
+      -out /opt/sentinel-deploy/nginx/ssl/sentinel.crt \
+      -subj "/O=Sentinel/CN=sentinel.local" >/dev/null 2>&1
+    chmod 0600 /opt/sentinel-deploy/nginx/ssl/sentinel.key
+  fi
+  cd /opt/sentinel-deploy
+  docker compose -f docker-compose.yml -f docker-compose.jetson.yml build --pull
+  docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d
+'
 
-# --- 2. Prepare data directory ---
-echo "[2/5] Preparing data directories..."
-ssh "$JETSON_HOST" 'sudo mkdir -p /mnt/sentinel-data/{clips,models,logs,backups,exports,analytics} && sudo chmod -R 777 /mnt/sentinel-data'
+# Values below are deliberately expanded locally after strict allow-list
+# validation above; the password itself travels only through standard input.
+# shellcheck disable=SC2029
+printf '%s' "$ADMIN_PASSWORD" |
+  ssh "$JETSON_HOST" \
+    "cd /opt/sentinel-deploy && docker compose -f docker-compose.yml -f docker-compose.jetson.yml exec -T api python scripts/init_db.py --password-stdin --email admin@sentinel.com --tenant-name '$CUSTOMER_NAME' --tenant-slug '$SLUG' --tier '$TIER'"
 
-# --- 3. Generate TLS cert if missing ---
-echo "[3/5] Setting up TLS certificates..."
-ssh "$JETSON_HOST" 'mkdir -p /opt/sentinel-deploy/nginx/ssl && \
-    [ -f /opt/sentinel-deploy/nginx/ssl/sentinel.crt ] || \
-    openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-        -keyout /opt/sentinel-deploy/nginx/ssl/sentinel.key \
-        -out /opt/sentinel-deploy/nginx/ssl/sentinel.crt \
-        -subj "/C=US/ST=State/L=City/O=Sentinel AI/CN=sentinel.local" 2>/dev/null'
+IP="$(ssh "$JETSON_HOST" 'hostname -I | awk "{print \$1}"')"
+{
+  echo "Dashboard: https://${IP}:8443"
+  echo "Email: admin@sentinel.com"
+  echo "Password: ${ADMIN_PASSWORD}"
+} > "$CREDENTIAL_FILE"
+chmod 0600 "$CREDENTIAL_FILE"
+unset ADMIN_PASSWORD
 
-# --- 4. Build and start containers ---
-echo "[4/5] Building and starting containers..."
-ssh "$JETSON_HOST" 'cd /opt/sentinel-deploy && docker compose build --no-cache && docker compose up -d'
-
-# --- 5. Initialize database ---
-echo "[5/5] Initializing database..."
-SLUG=$(echo "$CUSTOMER_NAME" | tr '[:upper:]' '[:lower:]' | tr ' ' '-' | tr -cd 'a-z0-9-')
-ssh "$JETSON_HOST" "cd /opt/sentinel-deploy && docker compose exec api python -c \"
-import asyncio
-from sentinel.config import load_config
-from sentinel.models.base import Base, get_engine, get_session
-from sentinel.models.tenant import Tenant
-from sentinel.models.user import User
-from sentinel.utils.security import hash_password
-# Import all models to register tables
-from sentinel.models import alert, camera, camera_profile, face, frame_embedding, heatmap, hotkey, incident, plate_read, schedule, zone
-
-async def init():
-    config = load_config()
-    engine = get_engine(config.database.url)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async for session in get_session(engine):
-        from sqlalchemy import select
-        result = await session.execute(select(Tenant).where(Tenant.slug == '${SLUG}'))
-        if result.scalar_one_or_none() is None:
-            tenant = Tenant(name='${CUSTOMER_NAME}', slug='${SLUG}')
-            session.add(tenant)
-            await session.flush()
-            admin = User(
-                tenant_id=tenant.id,
-                email='admin@sentinel.local',
-                password_hash=hash_password('${ADMIN_PASSWORD}'),
-                role='admin',
-            )
-            session.add(admin)
-            await session.commit()
-            print(f'Tenant created: ${CUSTOMER_NAME}')
-        else:
-            print('Tenant already exists')
-    await engine.dispose()
-
-asyncio.run(init())
-\""
-
-IP=$(ssh "$JETSON_HOST" 'hostname -I | awk "{print \$1}"')
-
-echo ""
-echo "============================================"
-echo "  Deployment Complete!"
-echo "============================================"
-echo ""
-echo "  Dashboard:  https://${IP}:8443"
-echo "  Login:      admin@sentinel.local"
-echo "  Password:   ${ADMIN_PASSWORD}"
-echo ""
-echo "  Manage:"
-echo "    ssh ${JETSON_HOST}"
-echo "    cd /opt/sentinel-deploy"
-echo "    docker compose logs -f"
-echo "    docker compose restart"
-echo ""
-echo "  IMPORTANT: Save the admin password above!"
-echo "============================================"
+echo "Deployment complete: https://${IP}:8443"
+echo "Bootstrap credentials were written with mode 0600 to: ${CREDENTIAL_FILE}"
+echo "Delete that file after storing the password in an approved password manager."

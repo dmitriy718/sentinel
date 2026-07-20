@@ -1,5 +1,5 @@
 [Unit]
-Description=Sentinel AI — All Inference Pipelines
+Description=Sentinel AI — Shared Multi-Camera Inference Runtime
 After=network.target redis-server.service
 
 [Install]

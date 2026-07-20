@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
+.venv/
 dist/
 build/
 venv/
@@ -10,6 +11,12 @@ venv/
 *.engine
 .superpowers/
 node_modules/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.tsbuildinfo
+.sentinel-data/
 
 # Secrets & certificates — never commit private keys
 *.key

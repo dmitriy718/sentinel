@@ -13,3 +13,10 @@ frontend/dist
 *.log
 Tests/DailyTests
 docs/
+.venv/
+venv/
+web/
+frontend/
+tests/
+sentinel/reviews/
+*.md

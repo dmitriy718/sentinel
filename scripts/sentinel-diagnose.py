@@ -7,8 +7,6 @@ Run on the Jetson: sudo -u sentinel /opt/sentinel/venv/bin/python scripts/sentin
 Or: sudo sentinel-diagnose (if symlinked to /usr/local/bin/)
 """
 
-import json
-import os
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -123,7 +121,7 @@ def main():
     mem_out, _ = run("free -m | grep Mem")
     if mem_out:
         parts = mem_out.split()
-        total, used, free_mem = int(parts[1]), int(parts[2]), int(parts[3])
+        total, used = int(parts[1]), int(parts[2])
         pct = used / total * 100
         msg = f"RAM: {used}MB / {total}MB ({pct:.0f}% used)"
         if pct > 90:

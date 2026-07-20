@@ -135,6 +135,8 @@ class CentroidTracker:
         pairs = []
         for tid, track in self._tracks.items():
             for di, det in enumerate(detections):
+                if track.class_name != det["class_name"]:
+                    continue
                 det_box = (det["x1"], det["y1"], det["x2"], det["y2"])
                 iou = _iou(track.bbox, det_box)
                 if iou >= self.iou_threshold:

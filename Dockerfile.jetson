@@ -1,0 +1,37 @@
+# NVIDIA Jetson Orin inference runtime for JetPack 6.1 / Jetson Linux 36.4.
+# NVIDIA's 24.12 iGPU image is the documented PyTorch match for JetPack 6.1.
+FROM nvcr.io/nvidia/pytorch:24.12-py3-igpu@sha256:b0c114e2e2fa27196a30a224c5c0dd13e0d8f6d81655178c2537ff2685ec6084
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    YOLO_CONFIG_DIR=/tmp
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       python3-venv python3-opencv libglib2.0-0 libgl1 v4l-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv --system-site-packages /opt/sentinel/venv
+
+COPY requirements-jetson.lock /tmp/requirements-jetson.lock
+RUN /opt/sentinel/venv/bin/pip install --upgrade pip \
+    && /opt/sentinel/venv/bin/pip install \
+       --no-deps --require-hashes -r /tmp/requirements-jetson.lock
+
+ENV PATH="/opt/sentinel/venv/bin:${PATH}"
+
+RUN groupadd --system --gid 10001 sentinel \
+    && useradd --system --uid 10001 --gid sentinel --home /opt/sentinel sentinel \
+    && mkdir -p /opt/sentinel /mnt/sentinel-data/analytics \
+       /mnt/sentinel-data/clips /mnt/sentinel-data/models \
+       /mnt/sentinel-data/logs /mnt/sentinel-data/secrets \
+    && chown -R sentinel:sentinel /opt/sentinel /mnt/sentinel-data
+
+WORKDIR /opt/sentinel
+COPY --chown=sentinel:sentinel sentinel/ ./sentinel/
+COPY --chown=sentinel:sentinel scripts/ ./scripts/
+
+USER sentinel
+CMD ["python", "scripts/run_all_pipelines.py"]

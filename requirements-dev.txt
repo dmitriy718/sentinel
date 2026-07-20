@@ -1,0 +1,10 @@
+-r requirements-inference.txt
+
+pytest==9.1.1
+pytest-asyncio==1.4.0
+pytest-cov==7.1.0
+fakeredis==2.36.2
+black==26.5.1
+ruff==0.15.22
+pip-tools==7.6.0
+setuptools>=83.0.0,<84

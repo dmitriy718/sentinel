@@ -33,6 +33,18 @@ inference:
   confidence_threshold: 0.5
   input_size: 640
   batch_size: 1
+  # Efficiency reduces sampling on thermally constrained edge devices;
+  # Balanced is the recommended default; Detail maximizes sampling when the
+  # measured thermal and memory headroom supports it.
+  resource_mode: "balanced"
+  # Concurrent capture reads prevent one slow network camera from stalling all
+  # other feeds. Four is a balanced default for an 8 GB Orin Nano.
+  capture_workers: 4
+  # Optional biometric processing is disabled until its model is explicitly
+  # provisioned. This prevents surprise downloads and memory pressure on edge hardware.
+  face_recognition_enabled: false
+  face_model: "buffalo_s"
+  face_detection_size: 320
 
 security:
   jwt_algorithm: "HS256"
@@ -46,5 +58,9 @@ remote:
   admin_url: null  # e.g., "https://admin.sentinel-ai.com"
   api_key: null
   heartbeat_interval_s: 300
+
+# Production mode requires a valid signed license. Development mode is
+# intentionally explicit for local demos and engineering work.
+environment: "production"
 
 debug: false

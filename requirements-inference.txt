@@ -1,0 +1,23 @@
+# Sentinel inference worker. Keep the API, notification, and web stacks out of
+# this process so edge images and resident memory stay bounded.
+SQLAlchemy[asyncio]==2.0.51
+greenlet==3.2.4
+aiosqlite==0.22.1
+redis==8.0.1
+cryptography==49.0.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+PyYAML==6.0.3
+pydantic==2.13.4
+pydantic-settings==2.14.2
+
+# Python 3.10 remains required by JetPack 6.1. Newer hosts receive the newer
+# wheels; Jetson uses requirements-jetson.txt and NVIDIA's matched GPU stack.
+numpy==1.26.4; python_version < "3.11"
+numpy==2.4.4; python_version >= "3.11"
+Pillow==12.3.0
+ultralytics==8.4.102
+opencv-python==4.11.0.86; platform_system == "Windows" and python_version < "3.11"
+opencv-python==5.0.0.93; platform_system == "Windows" and python_version >= "3.11"
+opencv-python-headless==4.11.0.86; platform_system == "Linux" and python_version < "3.11"
+opencv-python-headless==5.0.0.93; platform_system == "Linux" and python_version >= "3.11"

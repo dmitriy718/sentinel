@@ -1,0 +1,14 @@
+# Optional least-privilege Linux V4L2 camera access.
+#
+# Set SENTINEL_VIDEO_DEVICE for a different node. For multiple cameras, copy
+# the device entry once per node in a site-local override file.
+services:
+  api:
+    group_add:
+      - video
+    devices:
+      - "${SENTINEL_VIDEO_DEVICE:-/dev/video0}:${SENTINEL_VIDEO_DEVICE:-/dev/video0}"
+
+  inference:
+    devices:
+      - "${SENTINEL_VIDEO_DEVICE:-/dev/video0}:${SENTINEL_VIDEO_DEVICE:-/dev/video0}"

@@ -11,6 +11,22 @@ WorkingDirectory=/opt/sentinel
 ExecStart=/opt/sentinel/venv/bin/python -m sentinel.watchdog.runner
 Restart=on-failure
 RestartSec=3
+Environment=SENTINEL_CONFIG_PATH=/opt/sentinel/config/sentinel.yaml
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/mnt/sentinel-data /var/lib/sentinel
+TasksMax=128
+MemoryMax=256M
 StandardOutput=journal+console
 StandardError=journal+console
 

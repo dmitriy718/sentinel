@@ -8,15 +8,14 @@ import os
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import inch, mm
-from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT, TA_JUSTIFY
+from reportlab.lib.units import inch
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
-    PageBreak, HRFlowable, KeepTogether, ListFlowable, ListItem,
+    Paragraph, Spacer, Table, TableStyle,
+    PageBreak, HRFlowable,
 )
 from reportlab.platypus.doctemplate import PageTemplate, BaseDocTemplate, Frame
 from reportlab.lib.colors import HexColor
-from reportlab.pdfgen import canvas
 
 # ── Brand Colors ──────────────────────────────────────────────────────────────
 NAVY = HexColor("#1B2A4A")
@@ -747,7 +746,7 @@ def build_section_1(styles):
     ], styles))
     elements.append(spacer(4))
     elements.append(Paragraph(
-        f"<b>Section 1 Total:  ____ / 30</b>",
+        "<b>Section 1 Total:  ____ / 30</b>",
         ParagraphStyle("ScoreTotal", parent=styles["BodyBold"],
                        fontSize=11, textColor=NAVY)
     ))
