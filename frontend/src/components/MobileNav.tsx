@@ -6,6 +6,7 @@ import {
   Bell,
   BarChart3,
   Settings,
+  BookOpen,
 } from 'lucide-react';
 
 const mobileNavItems = [
@@ -14,6 +15,7 @@ const mobileNavItems = [
   { path: '/alerts', label: 'Alerts', icon: Bell },
   { path: '/analytics', label: 'Stats', icon: BarChart3 },
   { path: '/settings', label: 'Settings', icon: Settings },
+  { path: '/knowledge-base', label: 'Knowledge', icon: BookOpen },
 ];
 
 export default function MobileNav() {
@@ -36,7 +38,7 @@ export default function MobileNav() {
               key={item.path}
               to={item.path}
               className={cn(
-                'flex flex-col items-center gap-1 px-3 py-1.5 rounded-lg transition-colors min-w-[56px]',
+                'flex flex-col items-center gap-1 px-2 py-1.5 rounded-lg transition-colors min-w-[52px]',
                 isActive ? 'text-horizon-400' : 'text-slate-600'
               )}
             >

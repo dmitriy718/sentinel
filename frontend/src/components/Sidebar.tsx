@@ -24,6 +24,7 @@ import {
   Car,
   UserCheck,
   Keyboard,
+  BookOpen,
 } from 'lucide-react';
 
 const navSections = [
@@ -61,6 +62,7 @@ const navSections = [
     label: 'System',
     items: [
       { path: '/settings', label: 'Settings', icon: Settings },
+      { path: '/knowledge-base', label: 'Knowledge Base', icon: BookOpen },
     ],
   },
 ];

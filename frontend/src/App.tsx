@@ -26,6 +26,7 @@ const Hotkeys = lazy(() => import('./pages/Hotkeys'));
 const CameraSetup = lazy(() => import('./pages/CameraSetup'));
 const ProfileManager = lazy(() => import('./pages/ProfileManager'));
 const ZoneEditor = lazy(() => import('./pages/ZoneEditor'));
+const KnowledgeBase = lazy(() => import('./pages/KnowledgeBase'));
 
 function LoadingSpinner() {
   return (
@@ -65,6 +66,7 @@ export default function App() {
                 <Route path="/faces" element={<CapabilityRoute capability="face_recognition"><FaceRecognition /></CapabilityRoute>} />
                 <Route path="/hotkeys" element={<Hotkeys />} />
                 <Route path="/settings" element={<Settings />} />
+                <Route path="/knowledge-base" element={<KnowledgeBase />} />
                 <Route path="/roi" element={<ROI />} />
                 <Route path="/cameras/:id/setup" element={<CameraSetup />} />
                 <Route path="/cameras/:id/profiles" element={<ProfileManager />} />
