@@ -27,6 +27,15 @@ api.interceptors.response.use(
   async (error) => {
     const originalRequest = error.config;
 
+    if (
+      error.response?.status === 403
+      && error.response?.data?.detail?.code === 'password_change_required'
+      && window.location.pathname !== '/change-password'
+    ) {
+      window.location.href = '/change-password';
+      return Promise.reject(error);
+    }
+
     if (error.response?.status === 401) {
       // Don't attempt refresh for the refresh endpoint itself or if already retried.
       const canRefresh =
@@ -75,6 +84,17 @@ api.interceptors.response.use(
 export interface LoginResponse {
   access_token: string;
   refresh_token: string;
+  password_change_required: boolean;
+}
+
+export interface AuthenticatedUser {
+  id: number;
+  email: string;
+  role: string;
+  tenant_id: number;
+  is_active: boolean;
+  is_platform_admin: boolean;
+  password_change_required: boolean;
 }
 
 export interface Alert {
@@ -203,7 +223,7 @@ export const auth = {
     api.post<LoginResponse>('/auth/login', { email, password }),
   refresh: () => api.post<LoginResponse>('/auth/refresh', {}),
   logout: () => api.post('/auth/logout', {}),
-  me: () => api.get('/auth/me'),
+  me: () => api.get<AuthenticatedUser>('/auth/me'),
 };
 
 export interface DetectedDevice {

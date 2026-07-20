@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
 import { SentinelLogo, HorizonFooter } from '@/components/ui/Logo';
 import { auth } from '@/lib/api';
@@ -11,6 +11,7 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -18,8 +19,8 @@ export default function Login() {
     setLoading(true);
 
     try {
-      await auth.login(email, password);
-      navigate('/');
+      const { data } = await auth.login(email, password);
+      navigate(data.password_change_required ? '/change-password' : '/');
     } catch {
       setError('Invalid email or password');
     } finally {
@@ -58,6 +59,15 @@ export default function Login() {
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-5">
+            {searchParams.get('password-changed') === '1' && (
+              <div
+                role="status"
+                className="text-sm px-4 py-2.5 rounded-lg text-emerald-300"
+                style={{ background: 'rgba(52, 211, 153, 0.08)', border: '1px solid rgba(52, 211, 153, 0.15)' }}
+              >
+                Password changed. Sign in with your new password.
+              </div>
+            )}
             <div>
               <label className="section-label mb-2 block">Email</label>
               <input

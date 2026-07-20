@@ -8,6 +8,7 @@ export const handlers = [
       return HttpResponse.json({
         access_token: 'mock-jwt-token',
         refresh_token: 'mock-refresh-token',
+        password_change_required: false,
       })
     }
     return HttpResponse.json({ detail: 'Invalid credentials' }, { status: 401 })
@@ -15,7 +16,13 @@ export const handlers = [
 
   http.get('/api/auth/me', () => {
     return HttpResponse.json({
-      id: 1, email: 'test@test.com', role: 'owner', tenant_id: 1,
+      id: 1,
+      email: 'test@test.com',
+      role: 'owner',
+      tenant_id: 1,
+      is_active: true,
+      is_platform_admin: false,
+      password_change_required: false,
     })
   }),
 
@@ -192,6 +199,18 @@ export const handlers = [
       tenant_name: 'Sentinel Demo',
       can_manage_appliance: true,
       timezone: 'America/New_York',
+    })
+  }),
+
+  http.get('/api/settings/account', () => {
+    return HttpResponse.json({
+      tenant_name: 'Sentinel Demo',
+      subscription_tier: 'basic',
+      storage_quota_gb: 100,
+      user_email: 'test@test.com',
+      user_role: 'owner',
+      support_contact: 'support@horizonsvc.com',
+      support_phone: '864-555-0100',
     })
   }),
 

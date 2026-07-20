@@ -8,25 +8,27 @@ import { useHotkeyListener } from '@/hooks/useHotkeys';
 import { auth } from '@/lib/api';
 
 export default function Layout() {
-  const [authenticated, setAuthenticated] = useState<boolean | null>(null);
+  const [authState, setAuthState] = useState<'checking' | 'authenticated' | 'password-change' | 'anonymous'>('checking');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const { notifications, dismissNotification } = useHotkeyListener();
 
   useEffect(() => {
     let active = true;
     auth.me()
-      .then(() => {
-        if (active) setAuthenticated(true);
+      .then(({ data }) => {
+        if (active) {
+          setAuthState(data.password_change_required ? 'password-change' : 'authenticated');
+        }
       })
       .catch(() => {
-        if (active) setAuthenticated(false);
+        if (active) setAuthState('anonymous');
       });
     return () => {
       active = false;
     };
   }, []);
 
-  if (authenticated === null) {
+  if (authState === 'checking') {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 text-slate-400">
         Verifying session...
@@ -34,8 +36,11 @@ export default function Layout() {
     );
   }
 
-  if (!authenticated) {
+  if (authState === 'anonymous') {
     return <Navigate to="/login" replace />;
+  }
+  if (authState === 'password-change') {
+    return <Navigate to="/change-password" replace />;
   }
 
   return (

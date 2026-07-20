@@ -27,6 +27,7 @@ const CameraSetup = lazy(() => import('./pages/CameraSetup'));
 const ProfileManager = lazy(() => import('./pages/ProfileManager'));
 const ZoneEditor = lazy(() => import('./pages/ZoneEditor'));
 const KnowledgeBase = lazy(() => import('./pages/KnowledgeBase'));
+const ForcePasswordChange = lazy(() => import('./pages/ForcePasswordChange'));
 
 function LoadingSpinner() {
   return (
@@ -50,6 +51,7 @@ export default function App() {
           <Suspense fallback={<LoadingSpinner />}>
             <Routes>
               <Route path="/login" element={<Login />} />
+              <Route path="/change-password" element={<ForcePasswordChange />} />
               <Route element={<Layout />}>
                 <Route path="/" element={<Dashboard />} />
                 <Route path="/live" element={<LiveView />} />

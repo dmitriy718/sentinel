@@ -7,6 +7,11 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
+import {
+  checkPasswordPolicy,
+  passwordPolicyIsValid,
+  PASSWORD_RULE_LABELS,
+} from '@/lib/passwordPolicy';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge, StatusDot } from '@/components/ui/Badge';
 import { useToast } from '@/components/ToastContext';
@@ -18,10 +23,14 @@ import {
 } from '@/lib/api';
 
 type SettingsTab = 'cameras' | 'notifications' | 'preferences' | 'system' | 'password' | 'account';
-const PASSWORD_SYMBOLS = `!@#$%^&*()_+-=[]{};':"\\|,.<>/?`;
+type DirtyChangeHandler = (dirty: boolean) => void;
+const EMPTY_CAMERA_FORM = { name: '', source_type: 'usb', source_uri: '' };
 
 export default function Settings() {
   const [activeTab, setActiveTab] = useState<SettingsTab>('cameras');
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [resetVersion, setResetVersion] = useState(0);
+  const { addToast } = useToast();
 
   const tabs: { key: SettingsTab; label: string; icon: typeof Camera }[] = [
     { key: 'cameras', label: 'Cameras', icon: Camera },
@@ -31,6 +40,60 @@ export default function Settings() {
     { key: 'password', label: 'Security', icon: Key },
     { key: 'account', label: 'Account', icon: Shield },
   ];
+  const activeLabel = tabs.find((tab) => tab.key === activeTab)?.label ?? 'Settings';
+  const blockedMessage = `Save or discard changes in ${activeLabel} before switching sections.`;
+
+  const reportBlockedNavigation = useCallback(() => {
+    addToast(blockedMessage, 'warning');
+  }, [addToast, blockedMessage]);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warnBeforeUnload);
+    return () => window.removeEventListener('beforeunload', warnBeforeUnload);
+  }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const blockDashboardLink = (event: MouseEvent) => {
+      if (!(event.target instanceof Element)) return;
+      const anchor = event.target.closest<HTMLAnchorElement>('a[href]');
+      if (!anchor || anchor.target === '_blank' || anchor.hasAttribute('download')) return;
+      const destination = new URL(anchor.href, window.location.href);
+      if (
+        destination.origin !== window.location.origin
+        || destination.pathname.startsWith('/api/')
+        || destination.pathname === '/settings'
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      reportBlockedNavigation();
+    };
+    document.addEventListener('click', blockDashboardLink, true);
+    return () => document.removeEventListener('click', blockDashboardLink, true);
+  }, [hasUnsavedChanges, reportBlockedNavigation]);
+
+  const selectTab = (nextTab: SettingsTab) => {
+    if (nextTab === activeTab) return;
+    if (hasUnsavedChanges) {
+      reportBlockedNavigation();
+      return;
+    }
+    setHasUnsavedChanges(false);
+    setActiveTab(nextTab);
+  };
+
+  const discardChanges = () => {
+    setHasUnsavedChanges(false);
+    setResetVersion((version) => version + 1);
+    addToast(`${activeLabel} changes discarded`, 'info');
+  };
 
   return (
     <div className="space-y-6 animate-fade-in max-w-5xl">
@@ -44,7 +107,8 @@ export default function Settings() {
         {tabs.map((tab) => (
           <button
             key={tab.key}
-            onClick={() => setActiveTab(tab.key)}
+            onClick={() => selectTab(tab.key)}
+            aria-disabled={hasUnsavedChanges && activeTab !== tab.key}
             className={cn(
               'flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-all duration-200 flex-1 justify-center',
               activeTab === tab.key
@@ -58,17 +122,41 @@ export default function Settings() {
           >
             <tab.icon className="w-4 h-4" />
             <span className="hidden sm:inline">{tab.label}</span>
+            {hasUnsavedChanges && activeTab !== tab.key && (
+              <Lock className="w-3 h-3 text-slate-600" aria-hidden="true" />
+            )}
           </button>
         ))}
       </div>
 
+      {hasUnsavedChanges && (
+        <div
+          role="status"
+          className="rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+          style={{ background: 'rgba(245, 158, 11, 0.07)', border: '1px solid rgba(245, 158, 11, 0.2)' }}
+        >
+          <div className="flex items-start gap-3">
+            <Lock className="w-4 h-4 text-horizon-400 mt-0.5 flex-shrink-0" />
+            <div>
+              <p className="text-sm font-medium text-horizon-200">Unsaved {activeLabel} changes</p>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Save this subsection before opening another dashboard section.
+              </p>
+            </div>
+          </div>
+          <button type="button" onClick={discardChanges} className="btn-ghost text-xs whitespace-nowrap">
+            Discard changes
+          </button>
+        </div>
+      )}
+
       {/* Tab Content */}
-      <div className="animate-fade-in">
-        {activeTab === 'cameras' && <CamerasTab />}
-        {activeTab === 'notifications' && <NotificationsTab />}
-        {activeTab === 'preferences' && <NotificationPreferencesTab />}
-        {activeTab === 'system' && <SystemTab />}
-        {activeTab === 'password' && <PasswordTab />}
+      <div className="animate-fade-in" key={`${activeTab}-${resetVersion}`}>
+        {activeTab === 'cameras' && <CamerasTab onDirtyChange={setHasUnsavedChanges} />}
+        {activeTab === 'notifications' && <NotificationsTab onDirtyChange={setHasUnsavedChanges} />}
+        {activeTab === 'preferences' && <NotificationPreferencesTab onDirtyChange={setHasUnsavedChanges} />}
+        {activeTab === 'system' && <SystemTab onDirtyChange={setHasUnsavedChanges} />}
+        {activeTab === 'password' && <PasswordTab onDirtyChange={setHasUnsavedChanges} />}
         {activeTab === 'account' && <AccountTab />}
       </div>
     </div>
@@ -78,13 +166,13 @@ export default function Settings() {
 // ============================================================================
 // CAMERAS TAB
 // ============================================================================
-function CamerasTab() {
+function CamerasTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
   const navigate = useNavigate();
   const { addToast } = useToast();
   const [cameraList, setCameraList] = useState<CameraType[]>([]);
   const [showScanner, setShowScanner] = useState(false);
   const [showAddCamera, setShowAddCamera] = useState(false);
-  const [newCamera, setNewCamera] = useState({ name: '', source_type: 'usb', source_uri: '' });
+  const [newCamera, setNewCamera] = useState(EMPTY_CAMERA_FORM);
   const [setupPromptCameraId, setSetupPromptCameraId] = useState<number | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
   const [addLoading, setAddLoading] = useState(false);
@@ -95,6 +183,18 @@ function CamerasTab() {
   const [addingDevicePath, setAddingDevicePath] = useState<string | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
+  const manualFormDirty = (
+    showAddCamera
+    && (
+      newCamera.name !== EMPTY_CAMERA_FORM.name
+      || newCamera.source_type !== EMPTY_CAMERA_FORM.source_type
+      || newCamera.source_uri !== EMPTY_CAMERA_FORM.source_uri
+    )
+  );
+
+  useEffect(() => {
+    onDirtyChange(manualFormDirty);
+  }, [manualFormDirty, onDirtyChange]);
 
   const fetchCameras = () => {
     setListLoading(true);
@@ -125,6 +225,10 @@ function CamerasTab() {
   };
 
   const startScan = () => {
+    if (manualFormDirty) {
+      addToast('Save or cancel the manual camera before starting a scan', 'warning');
+      return;
+    }
     setShowScanner(true);
     setShowAddCamera(false);
     setAddError(null);
@@ -192,7 +296,7 @@ function CamerasTab() {
     try {
       const { data: created } = await camerasApi.create(newCamera);
       addToast(`Camera "${newCamera.name}" added successfully`, 'success');
-      setNewCamera({ name: '', source_type: 'usb', source_uri: '' });
+      setNewCamera(EMPTY_CAMERA_FORM);
       setShowAddCamera(false);
       fetchCameras();
       setSetupPromptCameraId(created.id);
@@ -244,6 +348,10 @@ function CamerasTab() {
             </button>
             <button
               onClick={() => {
+                if (manualFormDirty) {
+                  addToast('Save or cancel the manual camera before closing it', 'warning');
+                  return;
+                }
                 setShowAddCamera(!showAddCamera);
                 setShowScanner(false);
                 setAddError(null);
@@ -420,7 +528,17 @@ function CamerasTab() {
                 )}
 
                 <div className="flex gap-2 justify-end">
-                  <button type="button" onClick={() => { setShowAddCamera(false); setAddError(null); }} className="btn-ghost text-xs">Cancel</button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewCamera(EMPTY_CAMERA_FORM);
+                      setShowAddCamera(false);
+                      setAddError(null);
+                    }}
+                    className="btn-ghost text-xs"
+                  >
+                    Cancel
+                  </button>
                   <button type="submit" disabled={addLoading} className="btn-primary text-xs py-2 flex items-center gap-1.5">
                     {addLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                     {addLoading ? 'Adding...' : 'Save Camera'}
@@ -467,7 +585,13 @@ function CamerasTab() {
                   </div>
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => navigate(`/cameras/${cam.id}/profiles`)}
+                      onClick={() => {
+                        if (manualFormDirty) {
+                          addToast('Save or cancel the manual camera before opening profiles', 'warning');
+                          return;
+                        }
+                        navigate(`/cameras/${cam.id}/profiles`);
+                      }}
                       className="btn-ghost text-xs flex items-center gap-1.5 py-1.5 px-2.5"
                     >
                       <Settings2 className="w-3.5 h-3.5" /> Manage Profiles
@@ -583,9 +707,10 @@ function CommissioningModal({
 // ============================================================================
 // NOTIFICATIONS TAB
 // ============================================================================
-function NotificationsTab() {
+function NotificationsTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
   const { addToast } = useToast();
   const [prefs, setPrefs] = useState<NotificationPrefs>({});
+  const [savedPrefs, setSavedPrefs] = useState<NotificationPrefs | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
@@ -595,14 +720,23 @@ function NotificationsTab() {
   useEffect(() => {
     settings.getNotifications().then(({ data }) => {
       setPrefs(data);
+      setSavedPrefs(data);
       setLoading(false);
     }).catch(() => setLoading(false));
   }, []);
+
+  const isDirty = savedPrefs !== null && JSON.stringify(prefs) !== JSON.stringify(savedPrefs);
+  useEffect(() => {
+    onDirtyChange(isDirty);
+  }, [isDirty, onDirtyChange]);
 
   const handleSave = async () => {
     setSaving(true);
     try {
       await settings.updateNotifications(prefs);
+      const { data } = await settings.getNotifications();
+      setPrefs(data);
+      setSavedPrefs(data);
       addToast('Notification settings saved', 'success');
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
@@ -692,7 +826,7 @@ function NotificationsTab() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-sm text-slate-400">Configure where and how you receive alert notifications</p>
-        <button onClick={handleSave} disabled={saving} className="btn-primary text-xs py-2 flex items-center gap-1.5">
+        <button onClick={handleSave} disabled={saving || !isDirty} className="btn-primary text-xs py-2 flex items-center gap-1.5">
           {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />}
           Save All Changes
         </button>
@@ -805,7 +939,7 @@ function NotificationsTab() {
 // ============================================================================
 // SYSTEM TAB
 // ============================================================================
-function SystemTab() {
+function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
   const { addToast } = useToast();
   const [config, setConfig] = useState<SystemConfig | null>(null);
   const [loading, setLoading] = useState(true);
@@ -815,6 +949,19 @@ function SystemTab() {
   const [continuity, setContinuity] = useState<Awaited<ReturnType<typeof systemApi.continuity>>['data'] | null>(null);
   const [modelRecommendation, setModelRecommendation] = useState<ModelRecommendationResponse | null>(null);
   const [applyingRecommendation, setApplyingRecommendation] = useState(false);
+  const isDirty = config !== null && (
+    localConfig.confidence_threshold !== config.confidence_threshold
+    || localConfig.retention_days !== config.retention_days
+    || localConfig.model_name !== config.model_name
+    || localConfig.precision !== config.precision
+    || localConfig.input_size !== config.input_size
+    || localConfig.resource_mode !== config.resource_mode
+    || localConfig.timezone !== config.timezone
+  );
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+  }, [isDirty, onDirtyChange]);
 
   const refreshReadiness = useCallback(() => {
     systemApi.readiness().then(({ data }) => setReadiness(data)).catch(() => setReadiness(null));
@@ -975,7 +1122,7 @@ function SystemTab() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-sm text-slate-400">AI inference and storage configuration</p>
-        <button onClick={handleSave} disabled={saving} className="btn-primary text-xs py-2 flex items-center gap-1.5">
+        <button onClick={handleSave} disabled={saving || !isDirty} className="btn-primary text-xs py-2 flex items-center gap-1.5">
           {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />}
           Save & Apply
         </button>
@@ -1390,22 +1537,24 @@ function AccountTab() {
 // ============================================================================
 // PASSWORD TAB
 // ============================================================================
-function PasswordTab() {
+function PasswordTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
   const { addToast } = useToast();
+  const navigate = useNavigate();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<{ success: boolean; message: string } | null>(null);
 
-  const validation = {
-    min_length: newPassword.length >= 12,
-    has_uppercase: /[A-Z]/.test(newPassword),
-    has_number: /\d/.test(newPassword),
-    has_symbol: [...newPassword].some((character) => PASSWORD_SYMBOLS.includes(character)),
-    passwords_match: newPassword === confirmPassword && newPassword.length > 0,
-  };
-  const allValid = validation.min_length && validation.has_uppercase && validation.has_number && validation.has_symbol && validation.passwords_match;
+  const validation = checkPasswordPolicy(newPassword);
+  const passwordsMatch = newPassword === confirmPassword && newPassword.length > 0;
+  const passwordChanged = newPassword.length > 0 && newPassword !== currentPassword;
+  const allValid = passwordPolicyIsValid(validation) && passwordsMatch && passwordChanged;
+  const isDirty = Boolean(currentPassword || newPassword || confirmPassword);
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+  }, [isDirty, onDirtyChange]);
 
   const handleSubmit = async () => {
     if (!allValid) return;
@@ -1413,11 +1562,11 @@ function PasswordTab() {
     setResult(null);
     try {
       await settings.changePassword(currentPassword, newPassword);
-      setResult({ success: true, message: 'Password changed successfully' });
-      addToast('Password changed successfully', 'success');
+      onDirtyChange(false);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      navigate('/login?password-changed=1', { replace: true });
     } catch (e: unknown) {
       const err = e as { response?: { data?: { detail?: string } } };
       const msg = err.response?.data?.detail || 'Failed to change password';
@@ -1429,11 +1578,13 @@ function PasswordTab() {
   };
 
   const rules = [
-    { key: 'min_length', label: 'At least 12 characters', met: validation.min_length },
-    { key: 'has_uppercase', label: 'At least 1 uppercase letter', met: validation.has_uppercase },
-    { key: 'has_number', label: 'At least 1 number', met: validation.has_number },
-    { key: 'has_symbol', label: 'At least 1 symbol (!@#$%...)', met: validation.has_symbol },
-    { key: 'passwords_match', label: 'Passwords match', met: validation.passwords_match },
+    ...PASSWORD_RULE_LABELS.map((rule) => ({
+      key: rule.key,
+      label: rule.label,
+      met: validation[rule.key],
+    })),
+    { key: 'password_changed', label: 'Different from the current password', met: passwordChanged },
+    { key: 'passwords_match', label: 'Passwords match', met: passwordsMatch },
   ];
 
   return (
@@ -1446,20 +1597,20 @@ function PasswordTab() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div>
-            <label className="section-label mb-1.5 block">Current Password</label>
-            <input type="password" value={currentPassword}
+            <label htmlFor="settings-current-password" className="section-label mb-1.5 block">Current Password</label>
+            <input id="settings-current-password" type="password" autoComplete="current-password" value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
               className="input-field" placeholder="Enter current password" />
           </div>
           <div>
-            <label className="section-label mb-1.5 block">New Password</label>
-            <input type="password" value={newPassword}
+            <label htmlFor="settings-new-password" className="section-label mb-1.5 block">New Password</label>
+            <input id="settings-new-password" type="password" autoComplete="new-password" value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               className="input-field" placeholder="Enter new password" />
           </div>
           <div>
-            <label className="section-label mb-1.5 block">Confirm New Password</label>
-            <input type="password" value={confirmPassword}
+            <label htmlFor="settings-confirm-password" className="section-label mb-1.5 block">Confirm New Password</label>
+            <input id="settings-confirm-password" type="password" autoComplete="new-password" value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               className="input-field" placeholder="Confirm new password" />
           </div>
@@ -1512,24 +1663,36 @@ function PasswordTab() {
 // ============================================================================
 // NOTIFICATION PREFERENCES TAB
 // ============================================================================
-function NotificationPreferencesTab() {
+function NotificationPreferencesTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
   const { addToast } = useToast();
   const [prefs, setPrefs] = useState<NotificationTypePrefs | null>(null);
+  const [savedPrefs, setSavedPrefs] = useState<NotificationTypePrefs | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     settings.getNotificationTypes().then(({ data }) => {
       setPrefs(data);
+      setSavedPrefs(data);
       setLoading(false);
     }).catch(() => setLoading(false));
   }, []);
+
+  const isDirty = (
+    prefs !== null
+    && savedPrefs !== null
+    && JSON.stringify(prefs) !== JSON.stringify(savedPrefs)
+  );
+  useEffect(() => {
+    onDirtyChange(isDirty);
+  }, [isDirty, onDirtyChange]);
 
   const handleSave = async () => {
     if (!prefs) return;
     setSaving(true);
     try {
       await settings.updateNotificationTypes(prefs);
+      setSavedPrefs(prefs);
       addToast('Alert preferences saved', 'success');
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
@@ -1590,7 +1753,7 @@ function NotificationPreferencesTab() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-sm text-slate-400">Choose which notifications you want to receive</p>
-        <button onClick={handleSave} disabled={saving} className="btn-primary text-xs py-2 flex items-center gap-1.5">
+        <button onClick={handleSave} disabled={saving || !isDirty} className="btn-primary text-xs py-2 flex items-center gap-1.5">
           {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />}
           Save Preferences
         </button>

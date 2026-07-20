@@ -150,3 +150,63 @@ describe('Settings hardware-aware model recommendation', () => {
     expect(requestBodies[1]).toEqual({ retention_days: 45 })
   })
 })
+
+describe('Settings unsaved-change protection', () => {
+  it('blocks subsection switching until System changes are saved', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    await user.click(screen.getByRole('button', { name: 'System' }))
+    const confidence = await screen.findByLabelText('Confidence Threshold')
+    fireEvent.change(confidence, { target: { value: '0.55' } })
+
+    expect(await screen.findByText('Unsaved System changes')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Account' }))
+    expect(screen.getByText('AI inference and storage configuration')).toBeInTheDocument()
+    expect(screen.queryByText('Account Information')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }))
+    await user.click(screen.getByRole('button', { name: 'Account' }))
+    expect(await screen.findByText('Account Information')).toBeInTheDocument()
+  })
+
+  it('does not silently hide a partially entered manual camera', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    await user.click(await screen.findByRole('button', { name: /add manually/i }))
+    await user.type(screen.getByPlaceholderText('Front Door'), 'Warehouse Door')
+    expect(await screen.findByText('Unsaved Cameras changes')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'System' }))
+    expect(screen.getByDisplayValue('Warehouse Door')).toBeInTheDocument()
+    expect(screen.queryByText('AI inference and storage configuration')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    await user.click(screen.getByRole('button', { name: 'System' }))
+    expect(await screen.findByText('AI inference and storage configuration')).toBeInTheDocument()
+  })
+
+  it('warns the browser and blocks dashboard links while a subsection is dirty', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+    await user.click(screen.getByRole('button', { name: 'System' }))
+    fireEvent.change(await screen.findByLabelText('Confidence Threshold'), {
+      target: { value: '0.55' },
+    })
+    await screen.findByText('Unsaved System changes')
+
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented).toBe(true)
+
+    const link = document.createElement('a')
+    link.href = '/alerts'
+    link.textContent = 'Alerts link'
+    document.body.appendChild(link)
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true })
+    link.dispatchEvent(click)
+    expect(click.defaultPrevented).toBe(true)
+    link.remove()
+  })
+})

@@ -2,7 +2,9 @@ import { describe, it, expect, vi } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
+import { http, HttpResponse } from 'msw'
 import Login from '../Login'
+import { server } from '../../test/mocks/server'
 
 const mockNavigate = vi.fn()
 vi.mock('react-router-dom', async () => {
@@ -57,6 +59,25 @@ describe('Login', () => {
 
     await waitFor(() => {
       expect(mockNavigate).toHaveBeenCalledWith('/')
+    })
+  })
+
+  it('routes an assigned-password login directly to the required change screen', async () => {
+    server.use(
+      http.post('/api/auth/login', () => HttpResponse.json({
+        access_token: 'temporary-access',
+        refresh_token: 'temporary-refresh',
+        password_change_required: true,
+      })),
+    )
+    const user = userEvent.setup()
+    renderLogin()
+    await user.type(screen.getByPlaceholderText(/admin@sentinel/i), 'temporary@test.com')
+    await user.type(screen.getByPlaceholderText(/enter your password/i), 'Assigned-Edge9!')
+    await user.click(screen.getByRole('button', { name: /sign in/i }))
+
+    await waitFor(() => {
+      expect(mockNavigate).toHaveBeenCalledWith('/change-password')
     })
   })
 
