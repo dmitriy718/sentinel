@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.config import load_config
-from sentinel.capabilities import profile_is_supported
+from sentinel.capabilities import profile_availability, profile_is_supported
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.user import User
@@ -120,6 +120,12 @@ class ProfileTemplateResponse(BaseModel):
     min_zones: int
     max_zones: int
     instructions: str
+    status: str
+    enabled: bool
+    required_capability: str | None
+    requirement: str | None
+    minimum_accelerator_memory_mb: int | None
+    status_detail: str
 
 
 @router.get(
@@ -129,15 +135,14 @@ class ProfileTemplateResponse(BaseModel):
 async def list_profile_templates(
     user: User = Depends(get_current_user),
 ):
-    """Return the one capability-filtered template contract used by setup UIs."""
+    """Return every template with truthful readiness and requirement state."""
     config = load_config()
     responses: list[ProfileTemplateResponse] = []
     for key, template in PROFILE_TEMPLATES.items():
-        if not profile_is_supported(config, key):
-            continue
         presentation = PROFILE_PRESENTATION.get(
             key, {"icon": "◫", "color": "#94a3b8"}
         )
+        availability = profile_availability(config, key)
         responses.append(
             ProfileTemplateResponse(
                 key=key,
@@ -150,6 +155,24 @@ async def list_profile_templates(
                 min_zones=template.min_zones,
                 max_zones=template.max_zones,
                 instructions=template.drawing_instructions,
+                status=str(availability["status"]),
+                enabled=bool(availability["enabled"]),
+                required_capability=(
+                    str(availability["required_capability"])
+                    if availability["required_capability"] is not None
+                    else None
+                ),
+                requirement=(
+                    str(availability["requirement"])
+                    if availability["requirement"] is not None
+                    else None
+                ),
+                minimum_accelerator_memory_mb=(
+                    int(availability["minimum_accelerator_memory_mb"])
+                    if availability["minimum_accelerator_memory_mb"] is not None
+                    else None
+                ),
+                status_detail=str(availability["detail"]),
             )
         )
     return responses

@@ -82,6 +82,45 @@ async def test_create_profile(authed_client):
 
 
 @pytest.mark.asyncio
+async def test_template_catalog_keeps_unavailable_profiles_visible(
+    authed_client,
+    monkeypatch,
+):
+    from sentinel.api import profiles as profiles_module
+
+    monkeypatch.setattr(
+        profiles_module,
+        "profile_availability",
+        lambda _config, key: {
+            "status": "ready" if key == "foot_traffic" else "module_required",
+            "enabled": key == "foot_traffic",
+            "required_capability": "test-capability",
+            "requirement": None if key == "foot_traffic" else "Test module",
+            "minimum_accelerator_memory_mb": None,
+            "detail": "Ready" if key == "foot_traffic" else "Install module",
+        },
+    )
+
+    response = await authed_client.get("/api/profile-templates")
+
+    assert response.status_code == 200
+    templates = response.json()
+    assert len(templates) == 11
+    assert {item["key"] for item in templates} >= {
+        "foot_traffic",
+        "weapons_scan",
+        "face_recognition",
+    }
+    foot_traffic = next(
+        item for item in templates if item["key"] == "foot_traffic"
+    )
+    weapons = next(item for item in templates if item["key"] == "weapons_scan")
+    assert foot_traffic["enabled"] is True
+    assert weapons["enabled"] is False
+    assert weapons["status"] == "module_required"
+
+
+@pytest.mark.asyncio
 async def test_create_profile_custom_name(authed_client):
     cams = await authed_client.get("/api/cameras")
     camera_id = cams.json()[0]["id"]

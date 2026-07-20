@@ -10,8 +10,10 @@ import os
 import re
 import shutil
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("sentinel.inference.engine")
 
@@ -179,9 +181,22 @@ class ModelManager:
         *,
         trust_existing: bool = False,
         source: str | None = None,
+        download_url: str | None = None,
+        expected_sha256: str | None = None,
+        expected_size: int | None = None,
     ) -> Path:
         """Explicitly download YOLO weights and install them atomically."""
         model_name = self._validate_model_name(model_name)
+        if expected_sha256 is not None and not re.fullmatch(
+            r"[0-9a-fA-F]{64}", expected_sha256
+        ):
+            raise ValueError("Expected model SHA-256 is invalid")
+        if expected_size is not None and not 1024 <= expected_size <= 2 * 1024**3:
+            raise ValueError("Expected model size is outside the supported range")
+        if download_url is not None:
+            parsed = urlsplit(download_url)
+            if parsed.scheme != "https" or parsed.hostname != "github.com":
+                raise ValueError("Model download URL must be an allow-listed GitHub HTTPS asset")
         pt_path = self.get_pt_path(model_name)
         if pt_path.exists():
             checksum = self._checksum_path(pt_path)
@@ -208,6 +223,13 @@ class ModelManager:
                     f"{pt_path} has no provenance record. Re-run with "
                     "--trust-existing and --source-url only after verifying origin."
                 )
+            actual = self.calculate_sha256(pt_path)
+            if expected_sha256 and not hmac.compare_digest(
+                expected_sha256.lower(), actual
+            ):
+                raise RuntimeError(f"Pinned model checksum mismatch: {pt_path}")
+            if expected_size and pt_path.stat().st_size != expected_size:
+                raise RuntimeError(f"Pinned model size mismatch: {pt_path}")
             logger.info("Verified existing model: %s", pt_path)
             return pt_path
 
@@ -225,22 +247,67 @@ class ModelManager:
         os.close(lock_fd)
         staging = self.models_dir / f".{model_name}.{os.getpid()}.part"
         try:
-            logger.info("Downloading %s through Ultralytics asset registry", model_name)
-            from ultralytics.utils.downloads import attempt_download_asset
+            if download_url:
+                logger.info("Downloading pinned model asset %s", model_name)
+                request = urllib.request.Request(
+                    download_url,
+                    headers={"User-Agent": "Sentinel-model-provisioner/2.2"},
+                )
+                digest = hashlib.sha256()
+                size = 0
+                maximum = expected_size or 2 * 1024**3
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    with staging.open("xb") as output:
+                        while True:
+                            chunk = response.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > maximum:
+                                raise RuntimeError(
+                                    "Model download exceeded its pinned size"
+                                )
+                            digest.update(chunk)
+                            output.write(chunk)
+                        output.flush()
+                        os.fsync(output.fileno())
+                if expected_size is not None and size != expected_size:
+                    raise RuntimeError(
+                        f"Model size verification failed for {model_name}"
+                    )
+                if expected_sha256 and not hmac.compare_digest(
+                    digest.hexdigest(), expected_sha256.lower()
+                ):
+                    raise RuntimeError(
+                        f"Model checksum verification failed for {model_name}"
+                    )
+            else:
+                logger.info(
+                    "Downloading %s through Ultralytics asset registry",
+                    model_name,
+                )
+                from ultralytics.utils.downloads import attempt_download_asset
 
-            downloaded = Path(attempt_download_asset(f"{model_name}.pt")).resolve()
-            if not downloaded.is_file() or downloaded.stat().st_size < 1024:
-                raise RuntimeError(f"Downloaded model is invalid: {downloaded}")
-            shutil.copyfile(downloaded, staging)
+                downloaded = Path(
+                    attempt_download_asset(f"{model_name}.pt")
+                ).resolve()
+                if not downloaded.is_file() or downloaded.stat().st_size < 1024:
+                    raise RuntimeError(f"Downloaded model is invalid: {downloaded}")
+                shutil.copyfile(downloaded, staging)
             os.replace(staging, pt_path)
             self.write_checksum(pt_path)
             self.write_provenance(
                 pt_path,
                 source=(
                     source
+                    or download_url
                     or "https://github.com/ultralytics/assets/releases"
                 ),
-                acquisition="ultralytics-attempt-download-asset",
+                acquisition=(
+                    "pinned-https-asset"
+                    if download_url
+                    else "ultralytics-attempt-download-asset"
+                ),
             )
             logger.info("Model saved and verified: %s", pt_path)
             return pt_path

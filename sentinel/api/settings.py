@@ -22,6 +22,7 @@ from sentinel.api.deps import (
     require_write_access,
 )
 from sentinel.config import load_config
+from sentinel.inference.recommendation import SUPPORTED_DETECTORS
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.notifications.preferences import (
@@ -281,7 +282,7 @@ class SystemConfigResponse(BaseModel):
     timezone: str
 
 
-_VALID_MODELS = {"yolov8n", "yolov8s", "yolov8m"}
+_VALID_MODELS = SUPPORTED_DETECTORS
 _VALID_PRECISIONS = {"fp16", "fp32", "int8"}
 _VALID_INPUT_SIZES = {320, 480, 640}
 _VALID_RESOURCE_MODES = {"efficiency", "balanced", "detail"}

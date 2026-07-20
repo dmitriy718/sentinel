@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from sentinel.config import SentinelConfig
+from sentinel.inference.recommendation import HardwareSnapshot, probe_hardware
 
 STANDARD_DETECTION_CAPABILITIES = frozenset(
     {
@@ -32,6 +33,48 @@ PROFILE_CAPABILITY = {
     "smoke_fire": "smoke_fire_detection",
     "license_plate": "alpr",
     "face_recognition": "face_recognition",
+}
+PROFILE_REQUIREMENTS: dict[str, tuple[str, int, str]] = {
+    "loiter_detection": (
+        "Loiter analytics module",
+        2_048,
+        "Install and commission the loiter analytics module",
+    ),
+    "parking_occupancy": (
+        "Parking analytics module",
+        2_048,
+        "Install and commission the parking analytics module",
+    ),
+    "checkout_correlation": (
+        "Checkout correlation module",
+        4_096,
+        "Install and commission checkout/exit correlation",
+    ),
+    "weapon_detection": (
+        "Approved weapon-detection model",
+        6_144,
+        "Provision an approved specialist weapon model",
+    ),
+    "queue_analysis": (
+        "Queue analytics module",
+        2_048,
+        "Install and commission the queue analytics module",
+    ),
+    "smoke_fire_detection": (
+        "Approved smoke and fire model",
+        6_144,
+        "Provision an approved specialist smoke/fire model",
+    ),
+    "alpr": (
+        "ALPR model and worker",
+        4_096,
+        "Install and commission the ALPR model and worker",
+    ),
+    "face_recognition": (
+        "Face-recognition model and privacy approval",
+        4_096,
+        "Enable the face module only after model and privacy provisioning",
+    ),
 }
 
 
@@ -61,16 +104,27 @@ def model_capabilities(config: SentinelConfig) -> set[str]:
     return set()
 
 
-def model_is_provisioned(config: SentinelConfig) -> bool:
-    model = config.inference.model_name
+def model_is_provisioned(
+    config: SentinelConfig,
+    model_name: str | None = None,
+) -> bool:
+    model = model_name or config.inference.model_name
     models_dir = Path(config.storage.models_dir)
     for artifact in (
-        models_dir / f"{model}_{config.inference.precision}.engine",
+        (
+            models_dir / f"{model}_{config.inference.precision}.engine"
+            if model == config.inference.model_name
+            else models_dir / f"{model}_fp16.engine"
+        ),
         models_dir / f"{model}.pt",
     ):
-        if artifact.is_file() and artifact.with_suffix(
-            f"{artifact.suffix}.sha256"
-        ).is_file():
+        if (
+            artifact.is_file()
+            and artifact.with_suffix(f"{artifact.suffix}.sha256").is_file()
+            and artifact.with_suffix(
+                f"{artifact.suffix}.provenance.json"
+            ).is_file()
+        ):
             return True
     return False
 
@@ -78,6 +132,70 @@ def model_is_provisioned(config: SentinelConfig) -> bool:
 def profile_is_supported(config: SentinelConfig, template: str) -> bool:
     required = PROFILE_CAPABILITY.get(template)
     return required is not None and required in model_capabilities(config)
+
+
+def profile_availability(
+    config: SentinelConfig,
+    template: str,
+    hardware: HardwareSnapshot | None = None,
+) -> dict[str, str | bool | int | None]:
+    """Explain a template without implying that every blocker is hardware."""
+    required = PROFILE_CAPABILITY.get(template)
+    if required is None:
+        return {
+            "status": "module_required",
+            "enabled": False,
+            "required_capability": None,
+            "requirement": "A compatible Sentinel module",
+            "minimum_accelerator_memory_mb": None,
+            "detail": "This template has no installed runtime contract",
+        }
+    if required in model_capabilities(config) and model_is_provisioned(config):
+        return {
+            "status": "ready",
+            "enabled": True,
+            "required_capability": required,
+            "requirement": None,
+            "minimum_accelerator_memory_mb": None,
+            "detail": "Ready with the active verified model",
+        }
+    if required in model_capabilities(config):
+        return {
+            "status": "upgrade_available",
+            "enabled": False,
+            "required_capability": required,
+            "requirement": "Verified general detector",
+            "minimum_accelerator_memory_mb": None,
+            "detail": "The configured detector must be provisioned before use",
+        }
+
+    label, minimum_mb, action = PROFILE_REQUIREMENTS.get(
+        required,
+        ("Compatible specialist module", 0, "Provision a compatible module"),
+    )
+    snapshot = hardware or probe_hardware()
+    accelerator_mb = snapshot.accelerator_memory_mb
+    if minimum_mb and accelerator_mb < minimum_mb:
+        available_gb = accelerator_mb / 1024
+        return {
+            "status": "hardware_limited",
+            "enabled": False,
+            "required_capability": required,
+            "requirement": label,
+            "minimum_accelerator_memory_mb": minimum_mb,
+            "detail": (
+                f"Requires at least {minimum_mb // 1024} GB accelerator memory; "
+                f"{available_gb:.1f} GB detected"
+            ),
+        }
+    return {
+        "status": "module_required",
+        "enabled": False,
+        "required_capability": required,
+        "requirement": label,
+        "minimum_accelerator_memory_mb": minimum_mb or None,
+        "detail": action,
+    }
 
 
 def capability_manifest(config: SentinelConfig) -> dict:
@@ -135,4 +253,9 @@ def capability_manifest(config: SentinelConfig) -> dict:
             for template in PROFILE_CAPABILITY
             if template != "general" and profile_is_supported(config, template)
         ),
+        "profile_template_statuses": {
+            template: profile_availability(config, template)
+            for template in PROFILE_CAPABILITY
+            if template != "general"
+        },
     }

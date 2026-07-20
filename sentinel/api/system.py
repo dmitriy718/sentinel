@@ -26,15 +26,27 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 import redis.asyncio as redis_async
 
-from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_platform_admin,
+    require_write_access,
+)
 from sentinel.config import load_config
-from sentinel.capabilities import capability_manifest
+from sentinel.capabilities import capability_manifest, model_is_provisioned
+from sentinel.inference.recommendation import (
+    DETECTOR_CATALOG,
+    probe_hardware,
+    recommend_detector,
+)
 from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident
 from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
 from sentinel.models.webhook_delivery import WebhookDelivery
+from sentinel.utils.audit import log_audit
+from sentinel.utils.config_file import update_config_file
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +72,9 @@ class SystemInfoResponse(BaseModel):
     gpu: str | None
     memory_gb: int
     operating_system: str
+    architecture: str = ""
+    gpu_memory_mb: int | None = None
+    device_model: str | None = None
 
 
 def _clean_hardware_name(value: str) -> str:
@@ -150,6 +165,7 @@ def collect_hardware_info() -> dict[str, str | int | None]:
     gpu = _get_gpu_name()
     device_model = _get_device_model()
     memory_gb = _installed_memory_gb(psutil.virtual_memory().total)
+    snapshot = probe_hardware()
 
     if device_model and "jetson" in device_model.lower():
         profile = device_model
@@ -168,6 +184,9 @@ def collect_hardware_info() -> dict[str, str | int | None]:
         "gpu": gpu,
         "memory_gb": memory_gb,
         "operating_system": f"{platform_lib.system()} {platform_lib.release()}",
+        "architecture": platform_lib.machine().lower(),
+        "gpu_memory_mb": snapshot.gpu_memory_mb,
+        "device_model": device_model,
     }
 
 
@@ -181,6 +200,160 @@ async def get_system_info(
         version=request.app.version,
         **collect_hardware_info(),
     )
+
+
+async def _tenant_camera_count(
+    user: User,
+    session: AsyncSession,
+) -> int:
+    result = await session.execute(
+        select(func.count(Camera.id)).where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+            Camera.is_enabled.is_(True),
+        )
+    )
+    return int(result.scalar_one())
+
+
+def _model_recommendation_payload(camera_count: int) -> dict:
+    config = load_config()
+    hardware = probe_hardware()
+    recommendation = recommend_detector(hardware, camera_count)
+    installed = {
+        spec.name: model_is_provisioned(config, spec.name)
+        for spec in DETECTOR_CATALOG
+    }
+    recommended_installed = installed[recommendation.detector.name]
+    return {
+        "hardware": {
+            "architecture": hardware.architecture,
+            "system_memory_gb": hardware.system_memory_gb,
+            "gpu_name": hardware.gpu_name,
+            "gpu_memory_mb": hardware.gpu_memory_mb,
+            "device_model": hardware.device_model,
+        },
+        "current": {
+            "model": config.inference.model_name,
+            "precision": config.inference.precision,
+            "input_size": config.inference.input_size,
+            "resource_mode": config.inference.resource_mode,
+            "provisioned": model_is_provisioned(config),
+        },
+        "recommendation": {
+            **recommendation.as_public_dict(),
+            "installed": recommended_installed,
+            "active": (
+                config.inference.model_name == recommendation.detector.name
+                and config.inference.precision == recommendation.precision
+                and config.inference.input_size == recommendation.input_size
+                and config.inference.resource_mode == recommendation.resource_mode
+            ),
+        },
+        "available_detectors": [
+            {**spec.as_public_dict(), "installed": installed[spec.name]}
+            for spec in DETECTOR_CATALOG
+        ],
+    }
+
+
+@router.get("/model-recommendation")
+async def get_model_recommendation(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Recommend the strongest conservative detector for local hardware."""
+    require_platform_admin(user)
+    return _model_recommendation_payload(
+        await _tenant_camera_count(user, session)
+    )
+
+
+@router.post("/model-recommendation/apply")
+async def apply_model_recommendation(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Provision and activate the pinned hardware recommendation."""
+    require_write_access(user)
+    require_platform_admin(user)
+    camera_count = await _tenant_camera_count(user, session)
+    hardware = probe_hardware()
+    recommendation = recommend_detector(hardware, camera_count)
+    spec = recommendation.detector
+    config = load_config()
+
+    from sentinel.inference.engine import ModelManager
+
+    try:
+        manager = ModelManager(config.storage.models_dir)
+        await asyncio.to_thread(
+            manager.download_model,
+            spec.name,
+            source=spec.download_url,
+            download_url=spec.download_url,
+            expected_sha256=spec.sha256,
+            expected_size=spec.artifact_size_bytes,
+        )
+        await asyncio.to_thread(
+            update_config_file,
+            {
+                "inference": {
+                    "model_name": spec.name,
+                    "precision": recommendation.precision,
+                    "input_size": recommendation.input_size,
+                    "resource_mode": recommendation.resource_mode,
+                }
+            },
+        )
+    except (OSError, RuntimeError, ValueError):
+        logger.exception("Recommended model installation failed")
+        raise HTTPException(
+            status_code=502,
+            detail="The verified recommended model could not be installed",
+        )
+
+    restart_requested = False
+    client = redis_async.from_url(
+        config.redis.url,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
+    try:
+        await client.set(
+            "sentinel:control:restart_inference",
+            "1",
+            ex=120,
+        )
+        restart_requested = True
+    except Exception:
+        logger.warning(
+            "Model was installed but inference restart could not be requested"
+        )
+    finally:
+        await client.aclose()
+
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="model.recommendation_apply",
+        resource_type="model",
+        resource_id=spec.name,
+        details={
+            "precision": recommendation.precision,
+            "input_size": recommendation.input_size,
+            "resource_mode": recommendation.resource_mode,
+            "camera_count": camera_count,
+        },
+    )
+    await session.commit()
+    return {
+        "status": "applied",
+        "model": spec.name,
+        "restart_requested": restart_requested,
+        "recommendation": recommendation.as_public_dict(),
+    }
 
 
 # ---------------------------------------------------------------------------

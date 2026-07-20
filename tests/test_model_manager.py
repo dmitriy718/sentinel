@@ -1,5 +1,7 @@
 """Offline model integrity and provenance contracts."""
 
+import hashlib
+import io
 import sys
 import types
 from pathlib import Path
@@ -89,3 +91,55 @@ def test_tensorrt_export_uses_unified_precision_option(tmp_path, monkeypatch):
     assert "half" not in export_options
     assert "int8" not in export_options
     assert manager.verify_provenance(engine_path)["parent_sha256"]
+
+
+def test_pinned_download_verifies_size_and_sha256(tmp_path, monkeypatch):
+    from sentinel.inference import engine as engine_module
+
+    payload = b"pinned-sentinel-model" * 128
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(
+        engine_module.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: io.BytesIO(payload),
+    )
+    manager = ModelManager(str(tmp_path))
+
+    artifact = manager.download_model(
+        "pinned-model",
+        source="https://github.com/example/assets/releases/download/v1/model.pt",
+        download_url=(
+            "https://github.com/example/assets/releases/download/v1/model.pt"
+        ),
+        expected_sha256=digest,
+        expected_size=len(payload),
+    )
+
+    assert artifact.read_bytes() == payload
+    assert manager.resolve_runtime_model("pinned-model", "fp32") == artifact
+    assert manager.verify_provenance(artifact)["acquisition"] == "pinned-https-asset"
+
+
+def test_pinned_download_rejects_substituted_bytes(tmp_path, monkeypatch):
+    from sentinel.inference import engine as engine_module
+
+    payload = b"substituted-model" * 128
+    monkeypatch.setattr(
+        engine_module.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: io.BytesIO(payload),
+    )
+    manager = ModelManager(str(tmp_path))
+
+    with pytest.raises(RuntimeError, match="checksum verification failed"):
+        manager.download_model(
+            "pinned-model",
+            download_url=(
+                "https://github.com/example/assets/releases/download/v1/model.pt"
+            ),
+            expected_sha256="0" * 64,
+            expected_size=len(payload),
+        )
+
+    assert not manager.get_pt_path("pinned-model").exists()
+    assert not list(tmp_path.glob("*.part"))

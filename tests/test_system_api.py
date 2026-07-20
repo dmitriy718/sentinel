@@ -17,6 +17,7 @@ from httpx import ASGITransport, AsyncClient
 from sentinel.models.base import get_session
 from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident
+from sentinel.inference.recommendation import HardwareSnapshot
 
 from tests.conftest import _setup_db, _seed_base, _make_client
 
@@ -86,6 +87,124 @@ def test_installed_memory_normalizes_hardware_reserved_capacity():
     from sentinel.api.system import _installed_memory_gb
 
     assert _installed_memory_gb(int(31.1 * 1024 ** 3)) == 32
+
+
+@pytest.mark.asyncio
+async def test_model_recommendation_requires_platform_admin(authed_client):
+    response = await authed_client.get("/api/system/model-recommendation")
+
+    assert response.status_code == 403
+
+
+async def _platform_admin_client():
+    engine = await _setup_db()
+    tenant, user, camera = await _seed_base(engine)
+    async for session in get_session(engine):
+        stored = await session.get(type(user), user.id)
+        stored.is_platform_admin = True
+        await session.commit()
+    return engine, await _make_client(engine)
+
+
+@pytest.mark.asyncio
+async def test_model_recommendation_uses_gpu_vram_and_camera_count(monkeypatch):
+    from sentinel.api import system as system_module
+    from sentinel.main import app
+
+    engine, client = await _platform_admin_client()
+    monkeypatch.setattr(
+        system_module,
+        "probe_hardware",
+        lambda: HardwareSnapshot(
+            architecture="amd64",
+            system_memory_gb=32,
+            gpu_name="NVIDIA GeForce RTX 5090 Laptop GPU",
+            gpu_memory_mb=24_463,
+            device_model=None,
+        ),
+    )
+    monkeypatch.setattr(
+        system_module,
+        "model_is_provisioned",
+        lambda _config, model_name=None: model_name == "yolo11x",
+    )
+    try:
+        response = await client.get("/api/system/model-recommendation")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["recommendation"]["name"] == "yolo11x"
+        assert data["recommendation"]["precision"] == "fp16"
+        assert data["recommendation"]["camera_count"] == 1
+        assert data["hardware"]["gpu_memory_mb"] == 24_463
+        assert data["recommendation"]["installed"] is True
+    finally:
+        await client.aclose()
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+class _ModelApplyRedis:
+    def __init__(self):
+        self.values = {}
+
+    async def set(self, key, value, **_kwargs):
+        self.values[key] = value
+        return True
+
+    async def aclose(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_apply_model_recommendation_is_pinned_and_requests_restart(
+    monkeypatch,
+):
+    from sentinel.api import system as system_module
+    from sentinel.inference.engine import ModelManager
+    from sentinel.main import app
+
+    engine, client = await _platform_admin_client()
+    hardware = HardwareSnapshot(
+        architecture="amd64",
+        system_memory_gb=32,
+        gpu_name="NVIDIA GeForce RTX 5090 Laptop GPU",
+        gpu_memory_mb=24_463,
+        device_model=None,
+    )
+    monkeypatch.setattr(system_module, "probe_hardware", lambda: hardware)
+    download_call = {}
+    config_change = {}
+    redis = _ModelApplyRedis()
+
+    def fake_download(_manager, name, **kwargs):
+        download_call.update({"name": name, **kwargs})
+
+    monkeypatch.setattr(ModelManager, "download_model", fake_download)
+    monkeypatch.setattr(
+        system_module,
+        "update_config_file",
+        lambda changes: config_change.update(changes),
+    )
+    monkeypatch.setattr(
+        system_module.redis_async,
+        "from_url",
+        lambda *_args, **_kwargs: redis,
+    )
+    try:
+        response = await client.post("/api/system/model-recommendation/apply")
+        assert response.status_code == 200
+        assert response.json()["model"] == "yolo11x"
+        assert response.json()["restart_requested"] is True
+        assert download_call["expected_sha256"]
+        assert download_call["download_url"].endswith("/v8.3.0/yolo11x.pt")
+        assert config_change["inference"]["model_name"] == "yolo11x"
+        assert (
+            redis.values["sentinel:control:restart_inference"] == "1"
+        )
+    finally:
+        await client.aclose()
+        app.dependency_overrides.clear()
+        await engine.dispose()
 
 
 # ---------------------------------------------------------------------------
