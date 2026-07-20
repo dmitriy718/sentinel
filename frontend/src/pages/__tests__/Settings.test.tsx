@@ -201,7 +201,7 @@ describe('Settings unsaved-change protection', () => {
     expect(unload.defaultPrevented).toBe(true)
 
     const link = document.createElement('a')
-    link.href = '/alerts'
+    link.href = '/#alerts'
     link.textContent = 'Alerts link'
     document.body.appendChild(link)
     const click = new MouseEvent('click', { bubbles: true, cancelable: true })
