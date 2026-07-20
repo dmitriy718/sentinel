@@ -45,4 +45,3 @@ async def test_init_db_is_idempotent_and_does_not_reset_password(
             break
     finally:
         await engine.dispose()
-

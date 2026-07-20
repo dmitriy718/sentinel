@@ -65,4 +65,3 @@ check on ARM64 hardware.
 - Update `CHANGELOG.md`, the release note, user/operator docs, and tests.
 - Use Semantic Versioning from `sentinel/version.py`; synchronize dashboard and
   marketing package versions when they are part of the same release.
-

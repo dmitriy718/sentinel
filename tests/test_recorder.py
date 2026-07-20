@@ -98,4 +98,3 @@ def test_transcode_uses_resolved_executable(tmp_path, monkeypatch):
     assert invocation[0] == executable
     assert destination.read_bytes() == b"h264"
     assert not source.exists()
-

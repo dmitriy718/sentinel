@@ -7,4 +7,3 @@ architecture that no longer matches the running application.
 Do not use them as deployment, recovery, security, or customer-facing
 instructions. Current operational documentation begins at the repository
 `README.md` and `docs/QUICK_START_GUIDE.md`.
-
