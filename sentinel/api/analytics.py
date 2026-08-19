@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -203,4 +204,37 @@ async def get_activity_heatmap(
         days=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
         hours=list(range(24)),
         counts=counts,
+    )
+
+
+@router.get("/active-learning/stats")
+async def get_active_learning_stats(
+    user: User = Depends(get_current_user),
+):
+    """Return active learning collection volume, error reasons, and fine-tuning readiness."""
+    from sentinel.services.active_learning import ActiveLearningManager
+
+    manager = ActiveLearningManager()
+    return manager.get_dataset_stats(user.tenant_id)
+
+
+@router.post("/active-learning/export")
+async def export_active_learning_dataset(
+    user: User = Depends(get_current_user),
+):
+    """Export the tenant's active learning dataset in YOLO format as a ZIP archive."""
+    import tempfile
+    from pathlib import Path
+    from fastapi.responses import FileResponse
+    from sentinel.services.active_learning import ActiveLearningManager
+
+    manager = ActiveLearningManager()
+    temp_dir = Path(tempfile.gettempdir())
+    zip_path = temp_dir / f"sentinel_active_learning_tenant_{user.tenant_id}.zip"
+    exported_zip = await asyncio.to_thread(manager.export_yolo_zip, user.tenant_id, zip_path)
+
+    return FileResponse(
+        exported_zip,
+        media_type="application/zip",
+        filename="yolo_active_learning_dataset.zip",
     )

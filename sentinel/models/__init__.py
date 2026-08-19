@@ -1,18 +1,32 @@
 """Database models."""
 
+from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
 from sentinel.models.alert import Alert, AlertClip, AlertNotification
-from sentinel.models.auth_session import AuthSession
 from sentinel.models.audit import AuditLog
+from sentinel.models.audit_chain import MerkleAuditBlock, MerkleEpochSeal
+from sentinel.models.auth_session import AuthSession
 from sentinel.models.base import Base, get_engine, get_session
+from sentinel.models.cellular import CellularModeConfig, DeferredClipRequest
+from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.face import FaceRecognitionLog, KnownFace
+from sentinel.models.floor_plan import CameraCalibration, FloorPlan
+from sentinel.models.frame_embedding import FrameEmbedding
+from sentinel.models.ha_bridge import HABridgeConfig
 from sentinel.models.heatmap import HeatmapData
 from sentinel.models.hotkey import HotkeyBinding
 from sentinel.models.incident import Incident, IncidentAlert
-from sentinel.models.frame_embedding import FrameEmbedding
+from sentinel.models.mesh import MeshNode, MeshStreamLease
+from sentinel.models.motion_proposal import MotionProposalConfig
+from sentinel.models.onboarding import OnboardingProgress
 from sentinel.models.plate_read import PlateRead, VehicleOfInterest
+from sentinel.models.plugin import InstalledPlugin
+from sentinel.models.reid import CameraHandover, CameraTopologyEdge, GlobalTrack
+from sentinel.models.rule_graph import VisualRuleGraph
 from sentinel.models.schedule import ProfileSchedule
+from sentinel.models.simulator import VirtualStreamConfig
+from sentinel.models.sso import SSOIdentityLink, SSOProvider
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
@@ -20,26 +34,49 @@ from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.models.zone import Zone
 
 __all__ = [
+    "AcousticConfig",
+    "AcousticEventLog",
     "Alert",
     "AlertClip",
     "AlertNotification",
+    "ArchivedClipMetadata",
     "AuditLog",
     "AuthSession",
     "Base",
     "Camera",
+    "CameraCalibration",
+    "CameraHandover",
     "CameraProfile",
+    "CameraTopologyEdge",
+    "CellularModeConfig",
+    "DeferredClipRequest",
     "FaceRecognitionLog",
+    "FloorPlan",
     "FrameEmbedding",
+    "GlobalTrack",
+    "HABridgeConfig",
     "HeatmapData",
     "HotkeyBinding",
     "Incident",
     "IncidentAlert",
+    "InstalledPlugin",
     "KnownFace",
+    "MerkleAuditBlock",
+    "MerkleEpochSeal",
+    "MeshNode",
+    "MeshStreamLease",
+    "MotionProposalConfig",
+    "OnboardingProgress",
     "PlateRead",
     "ProfileSchedule",
+    "S3ArchiveConfig",
+    "SSOIdentityLink",
+    "SSOProvider",
     "Tenant",
     "User",
     "VehicleOfInterest",
+    "VirtualStreamConfig",
+    "VisualRuleGraph",
     "Webhook",
     "WebhookDelivery",
     "Zone",

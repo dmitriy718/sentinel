@@ -1,0 +1,219 @@
+"""3D Digital Twin & Floor Plan Calibration API Router."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.models.camera import Camera
+from sentinel.models.floor_plan import CameraCalibration, FloorPlan
+from sentinel.models.user import User
+from sentinel.services.digital_twin import HomographyCalibrator, global_digital_twin_service
+
+router = APIRouter(prefix="/api/digital-twin", tags=["digital-twin"])
+
+
+class CreateFloorPlanRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    image_url: str = Field(..., min_length=1, max_length=512)
+    width_meters: float = Field(50.0, gt=0.0)
+    height_meters: float = Field(30.0, gt=0.0)
+
+
+class PointCorrespondence(BaseModel):
+    src: list[float] = Field(..., min_length=2, max_length=2, description="[u, v] camera coordinate")
+    dst: list[float] = Field(..., min_length=2, max_length=2, description="[X, Y] floor plan coordinate (meters)")
+
+
+class CalibrateCameraRequest(BaseModel):
+    camera_id: int
+    floor_plan_id: int
+    points_mapping: list[PointCorrespondence] = Field(..., min_length=4)
+    camera_position_xyz: list[float] | None = Field(None, min_length=3, max_length=3)
+
+
+class ProjectPointsRequest(BaseModel):
+    camera_id: int
+    floor_plan_id: int
+    points: list[list[float]] | None = None
+    bboxes: list[list[float]] | None = None
+
+
+@router.get("/floor-plans", summary="List all floor plans")
+async def list_floor_plans(
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """List facility floor plans / blueprints for tenant."""
+    res = await db.execute(
+        select(FloorPlan).where(FloorPlan.tenant_id == current_user.tenant_id)
+    )
+    fps = res.scalars().all()
+    return {
+        "total_floor_plans": len(fps),
+        "floor_plans": [fp.to_dict() for fp in fps],
+    }
+
+
+@router.post("/floor-plans", status_code=status.HTTP_201_CREATED, summary="Create a floor plan")
+async def create_floor_plan(
+    payload: CreateFloorPlanRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Create a new facility floor plan / blueprint."""
+    require_owner(current_user)
+    fp = FloorPlan(
+        tenant_id=current_user.tenant_id,
+        name=payload.name,
+        image_url=payload.image_url,
+        width_meters=payload.width_meters,
+        height_meters=payload.height_meters,
+    )
+    db.add(fp)
+    await db.commit()
+    await db.refresh(fp)
+    return fp.to_dict()
+
+
+@router.get("/floor-plans/{floor_plan_id}", summary="Get floor plan with calibrations")
+async def get_floor_plan(
+    floor_plan_id: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Get floor plan details and all calibrated cameras bound to it."""
+    res = await db.execute(
+        select(FloorPlan).where(
+            FloorPlan.tenant_id == current_user.tenant_id, FloorPlan.id == floor_plan_id
+        )
+    )
+    fp = res.scalar_one_or_none()
+    if not fp:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Floor plan not found")
+
+    calibrations = await global_digital_twin_service.get_calibrations_for_floor_plan(
+        db, current_user.tenant_id, floor_plan_id
+    )
+
+    return {
+        "floor_plan": fp.to_dict(),
+        "calibrations": [c.to_dict() for c in calibrations],
+    }
+
+
+@router.delete("/floor-plans/{floor_plan_id}", summary="Delete floor plan")
+async def delete_floor_plan(
+    floor_plan_id: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Delete a floor plan and its associated camera calibrations."""
+    require_owner(current_user)
+    res = await db.execute(
+        select(FloorPlan).where(
+            FloorPlan.tenant_id == current_user.tenant_id, FloorPlan.id == floor_plan_id
+        )
+    )
+    fp = res.scalar_one_or_none()
+    if not fp:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Floor plan not found")
+
+    await db.execute(
+        delete(CameraCalibration).where(
+            CameraCalibration.tenant_id == current_user.tenant_id,
+            CameraCalibration.floor_plan_id == floor_plan_id,
+        )
+    )
+    await db.delete(fp)
+    await db.commit()
+    return {"message": f"Floor plan {floor_plan_id} deleted successfully"}
+
+
+@router.post("/calibrate", summary="Calibrate camera homography mapping")
+async def calibrate_camera(
+    payload: CalibrateCameraRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Compute and store 3x3 homography matrix from camera to floor plan coordinates."""
+    require_owner(current_user)
+
+    # Verify camera exists
+    cam_res = await db.execute(
+        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == payload.camera_id)
+    )
+    if not cam_res.scalar_one_or_none():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+
+    # Verify floor plan exists
+    fp_res = await db.execute(
+        select(FloorPlan).where(
+            FloorPlan.tenant_id == current_user.tenant_id, FloorPlan.id == payload.floor_plan_id
+        )
+    )
+    if not fp_res.scalar_one_or_none():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Floor plan not found")
+
+    raw_mapping = [{"src": p.src, "dst": p.dst} for p in payload.points_mapping]
+
+    calib = await global_digital_twin_service.calibrate_camera(
+        db=db,
+        tenant_id=current_user.tenant_id,
+        camera_id=payload.camera_id,
+        floor_plan_id=payload.floor_plan_id,
+        points_mapping=raw_mapping,
+        camera_position_xyz=payload.camera_position_xyz,
+    )
+
+    return calib.to_dict()
+
+
+@router.post("/project", summary="Project camera detections onto floor plan")
+async def project_points(
+    payload: ProjectPointsRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Project camera points or bounding boxes onto floor plan coordinates."""
+    res = await db.execute(
+        select(CameraCalibration).where(
+            CameraCalibration.tenant_id == current_user.tenant_id,
+            CameraCalibration.camera_id == payload.camera_id,
+            CameraCalibration.floor_plan_id == payload.floor_plan_id,
+        )
+    )
+    calib = res.scalar_one_or_none()
+    if not calib:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Camera is not calibrated for this floor plan",
+        )
+
+    import json
+
+    h_matrix = json.loads(calib.homography_matrix_json)
+
+    projected_points: list[dict[str, Any]] = []
+    if payload.points:
+        for pt in payload.points:
+            proj_x, proj_y = HomographyCalibrator.project_point(h_matrix, (pt[0], pt[1]))
+            projected_points.append({"src": pt, "projected_floor_plan": [proj_x, proj_y]})
+
+    projected_bboxes: list[dict[str, Any]] = []
+    if payload.bboxes:
+        for bbox in payload.bboxes:
+            proj_x, proj_y = HomographyCalibrator.project_bbox_feet(h_matrix, bbox)
+            projected_bboxes.append({"bbox": bbox, "projected_feet_floor_plan": [proj_x, proj_y]})
+
+    return {
+        "camera_id": payload.camera_id,
+        "floor_plan_id": payload.floor_plan_id,
+        "projected_points": projected_points,
+        "projected_bboxes": projected_bboxes,
+    }

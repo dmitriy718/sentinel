@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Literal
 import json
 import asyncio
 import io
@@ -356,6 +357,79 @@ async def apply_model_recommendation(
     }
 
 
+class BuildEngineRequest(BaseModel):
+    model_name: str = "yolo11s"
+    precision: Literal["fp32", "fp16", "int8"] = "fp16"
+    input_size: int = 640
+    batch_size: int = 1
+    calibration_data: str | None = None
+    workspace_mb: int = 2048
+
+
+@router.post("/models/build-engine")
+async def build_tensorrt_engine(
+    body: BuildEngineRequest,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Queue asynchronous compilation of a TensorRT engine."""
+    require_write_access(user)
+    require_platform_admin(user)
+    config = load_config()
+
+    from sentinel.inference.tensorrt_builder import TensorRTBuilder
+    builder = TensorRTBuilder(config.storage.models_dir)
+    job = builder.start_build(
+        model_name=body.model_name,
+        precision=body.precision,
+        input_size=body.input_size,
+        batch_size=body.batch_size,
+        calibration_data=body.calibration_data,
+        workspace_mb=body.workspace_mb,
+    )
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="model.build_engine",
+        resource_type="model",
+        resource_id=body.model_name,
+        details={"precision": body.precision, "job_id": job.job_id},
+    )
+    await session.commit()
+    from dataclasses import asdict
+    return asdict(job)
+
+
+@router.get("/models/build-status/{job_id}")
+async def get_engine_build_status(
+    job_id: str,
+    user: User = Depends(get_current_user),
+):
+    """Get real-time build status and logs of a TensorRT compilation job."""
+    config = load_config()
+    from sentinel.inference.tensorrt_builder import TensorRTBuilder
+    from dataclasses import asdict
+
+    builder = TensorRTBuilder(config.storage.models_dir)
+    job = builder.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Build job not found")
+    return asdict(job)
+
+
+@router.get("/models/engines")
+async def list_tensorrt_engines(
+    user: User = Depends(get_current_user),
+):
+    """List compiled TensorRT execution engines in the appliance storage."""
+    config = load_config()
+    from sentinel.inference.tensorrt_builder import TensorRTBuilder
+
+    builder = TensorRTBuilder(config.storage.models_dir)
+    return {"engines": builder.list_compiled_engines(), "jobs": builder.list_jobs()}
+
+
 # ---------------------------------------------------------------------------
 # Hardware health (watchdog data from Redis) — requires auth
 # ---------------------------------------------------------------------------
@@ -381,13 +455,18 @@ async def get_system_health(
     Reads the latest health snapshot published by the watchdog to Redis.
     """
     config = load_config()
-    r = redis_async.from_url(
-        config.redis.url, socket_connect_timeout=2, socket_timeout=2
-    )
+    health_data = None
     try:
-        health_data = await r.get("sentinel:health")
-    finally:
-        await r.aclose()
+        r = redis_async.from_url(
+            config.redis.url, socket_connect_timeout=0.5, socket_timeout=0.5
+        )
+        try:
+            health_data = await r.get("sentinel:health")
+        finally:
+            await r.aclose()
+    except Exception as exc:
+        logger.warning("Redis unavailable for watchdog health lookup: %s", exc)
+
     if health_data is None:
         raise HTTPException(status_code=503, detail="Health data not available (watchdog may not be running)")
 

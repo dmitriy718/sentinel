@@ -1,0 +1,224 @@
+"""Cryptographic Merkle Audit Trail & SEI Watermarking API Router."""
+
+from __future__ import annotations
+
+import base64
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.models.audit_chain import MerkleAuditBlock
+from sentinel.models.user import User
+from sentinel.security.merkle_audit import (
+    MerkleTree,
+    global_merkle_engine,
+)
+from sentinel.security.sei_watermark import global_sei_watermarker
+
+router = APIRouter(prefix="/api/audit/chain", tags=["audit_chain"])
+
+
+class RecordAuditEventRequest(BaseModel):
+    action: str = Field(..., max_length=100, description="Action descriptor, e.g. camera.create")
+    payload: dict[str, Any] = Field(default_factory=dict, description="Structured event payload")
+
+
+class SealEpochRequest(BaseModel):
+    start_sequence: int = Field(..., ge=1, description="Starting sequence number")
+    end_sequence: int = Field(..., ge=1, description="Ending sequence number")
+
+
+class VerifyWatermarkRequest(BaseModel):
+    video_base64: str = Field(..., description="Base64 encoded H.264/H.265 video clip or NAL unit")
+
+
+@router.get("/verify", summary="Verify complete Merkle audit chain integrity")
+async def verify_audit_chain(
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Verify contiguous cryptographic hash links across all audit blocks."""
+    res = await db.execute(
+        select(MerkleAuditBlock)
+        .where(MerkleAuditBlock.tenant_id == current_user.tenant_id)
+        .order_by(MerkleAuditBlock.sequence_number.asc())
+    )
+    blocks = res.scalars().all()
+
+    valid, bad_seq, message = global_merkle_engine.verify_chain_integrity(list(blocks))
+    return {
+        "valid": valid,
+        "total_blocks": len(blocks),
+        "corrupted_sequence_number": bad_seq,
+        "message": message,
+    }
+
+
+@router.get("/blocks", summary="List audit chain blocks")
+async def list_audit_blocks(
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Retrieve paginated audit blocks for the current tenant."""
+    res = await db.execute(
+        select(MerkleAuditBlock)
+        .where(MerkleAuditBlock.tenant_id == current_user.tenant_id)
+        .order_by(MerkleAuditBlock.sequence_number.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    blocks = res.scalars().all()
+
+    return {
+        "total": len(blocks),
+        "blocks": [
+            {
+                "id": b.id,
+                "sequence_number": b.sequence_number,
+                "prev_hash": b.prev_hash,
+                "block_hash": b.block_hash,
+                "actor_id": b.actor_id,
+                "action": b.action,
+                "payload": b.payload_json,
+                "created_at": b.created_at.isoformat(),
+            }
+            for b in blocks
+        ],
+    }
+
+
+@router.post("/record", summary="Append cryptographic audit event", status_code=status.HTTP_201_CREATED)
+async def record_audit_event(
+    payload: RecordAuditEventRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Append a tamper-evident audit event block into the Merkle hash chain."""
+    block = await global_merkle_engine.append_block(
+        db=db,
+        tenant_id=current_user.tenant_id,
+        action=payload.action,
+        payload=payload.payload,
+        actor_id=current_user.id,
+    )
+    return {
+        "sequence_number": block.sequence_number,
+        "block_hash": block.block_hash,
+        "prev_hash": block.prev_hash,
+        "action": block.action,
+        "created_at": block.created_at.isoformat(),
+    }
+
+
+@router.post("/seal", summary="Generate signed Merkle Epoch Seal")
+async def seal_merkle_epoch(
+    payload: SealEpochRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Seal a range of audit blocks into a signed Merkle Root (owner/admin only)."""
+    require_owner(current_user)
+    if payload.end_sequence < payload.start_sequence:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="end_sequence must be >= start_sequence",
+        )
+
+    try:
+        seal = await global_merkle_engine.seal_epoch(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            start_seq=payload.start_sequence,
+            end_seq=payload.end_sequence,
+        )
+        return {
+            "epoch_index": seal.epoch_index,
+            "start_sequence": seal.start_sequence,
+            "end_sequence": seal.end_sequence,
+            "merkle_root": seal.merkle_root,
+            "signature_base64": seal.signature_base64,
+            "public_key_fingerprint": seal.public_key_fingerprint,
+            "sealed_at": seal.sealed_at.isoformat(),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.get("/proof/{sequence_number}", summary="Generate Merkle inclusion proof for audit block")
+async def get_inclusion_proof(
+    sequence_number: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Generate Merkle proof path for a given audit sequence number."""
+    # Find matching epoch seal or construct range proof
+    block_res = await db.execute(
+        select(MerkleAuditBlock).where(
+            MerkleAuditBlock.tenant_id == current_user.tenant_id,
+            MerkleAuditBlock.sequence_number == sequence_number,
+        )
+    )
+    target_block = block_res.scalar_one_or_none()
+    if target_block is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Audit block sequence {sequence_number} not found",
+        )
+
+    # Fetch blocks in same epoch range
+    all_blocks_res = await db.execute(
+        select(MerkleAuditBlock)
+        .where(MerkleAuditBlock.tenant_id == current_user.tenant_id)
+        .order_by(MerkleAuditBlock.sequence_number.asc())
+    )
+    blocks = all_blocks_res.scalars().all()
+    leaf_hashes = [b.block_hash for b in blocks]
+    leaf_idx = next((i for i, b in enumerate(blocks) if b.sequence_number == sequence_number), 0)
+
+    tree = MerkleTree(leaf_hashes)
+    proof = tree.get_proof(leaf_idx)
+
+    return {
+        "sequence_number": sequence_number,
+        "block_hash": target_block.block_hash,
+        "merkle_root": tree.root,
+        "proof_path": proof,
+        "valid": MerkleTree.verify_proof(target_block.block_hash, proof, tree.root),
+    }
+
+
+@router.post("/watermark/verify", summary="Verify SEI NAL watermark in video stream")
+async def verify_video_watermark(
+    payload: VerifyWatermarkRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Extract and cryptographically verify all SEI watermarks within a video bitstream."""
+    try:
+        video_bytes = base64.b64decode(payload.video_base64)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid base64 video payload: {str(e)}",
+        )
+
+    watermarks = global_sei_watermarker.extract_watermarks(video_bytes)
+    results = []
+    for wm in watermarks:
+        valid, msg = global_sei_watermarker.verify_watermark(wm)
+        results.append({
+            "valid": valid,
+            "manifest": wm.get("manifest"),
+            "message": msg,
+        })
+
+    return {
+        "watermarks_found": len(watermarks),
+        "all_valid": len(results) > 0 and all(r["valid"] for r in results),
+        "results": results,
+    }

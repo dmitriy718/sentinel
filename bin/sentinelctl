@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""Executable entrypoint for sentinelctl."""
+
+import sys
+from sentinel.cli.sentinelctl import main
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -56,6 +56,23 @@ def main() -> int:
             "optional override for a registry download."
         ),
     )
+    parser.add_argument(
+        "--build-engine",
+        action="store_true",
+        help="Compile a high-performance TensorRT engine for this model after downloading.",
+    )
+    parser.add_argument(
+        "--precision",
+        choices=["fp32", "fp16", "int8"],
+        default="fp16",
+        help="TensorRT engine precision (default: fp16).",
+    )
+    parser.add_argument(
+        "--workspace-mb",
+        type=int,
+        default=2048,
+        help="TensorRT builder workspace pool in MB (default: 2048).",
+    )
     args = parser.parse_args()
     if args.recommended and args.model:
         parser.error("--recommended and --model cannot be combined")
@@ -106,6 +123,20 @@ def main() -> int:
     print(f"Ready: {path}")
     print(f"SHA-256: {manager.calculate_sha256(path)}")
     print(f"Provenance: {manager._provenance_path(path)}")
+
+    if args.build_engine:
+        print(f"\nInitiating TensorRT compilation for {model_name} ({args.precision})...")
+        try:
+            engine_path = manager.export_to_engine(
+                model_name=model_name,
+                precision=args.precision,
+                imgsz=recommendation.input_size if recommendation else config.inference.input_size,
+            )
+            print(f"TensorRT Engine Built: {engine_path}")
+            print(f"Engine SHA-256: {manager.calculate_sha256(engine_path)}")
+        except Exception as exc:
+            print(f"WARNING: TensorRT engine build was skipped or failed: {exc}", file=sys.stderr)
+
     print("Sentinel runtime will not contact the network to load this model.")
     return 0
 

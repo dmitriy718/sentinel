@@ -347,3 +347,72 @@ async def update_alert_status(
         )
 
     return {"id": alert_id, "status": new_status}
+
+
+class AlertFeedbackRequest(BaseModel):
+    is_false_positive: bool
+    reason: str = "other"
+    notes: str | None = None
+    corrected_class: str | None = None
+    corrected_bbox: dict | None = None
+
+
+@router.post("/{alert_id}/feedback")
+async def submit_alert_feedback(
+    alert_id: int,
+    body: AlertFeedbackRequest,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Record operator verification or false-positive feedback for active learning."""
+    require_write_access(user)
+    result = await session.execute(
+        select(Alert).where(Alert.id == alert_id, Alert.tenant_id == user.tenant_id)
+    )
+    alert = result.scalar_one_or_none()
+    if alert is None:
+        raise HTTPException(status_code=404, detail="Alert not found")
+
+    new_status = "false_positive" if body.is_false_positive else "reviewed"
+    alert.status = new_status
+    alert.reviewed_by = user.id
+
+    clip_result = await session.execute(
+        select(AlertClip).where(AlertClip.alert_id == alert_id)
+    )
+    clip = clip_result.scalar_one_or_none()
+
+    from sentinel.services.active_learning import ActiveLearningManager, FeedbackSubmission
+
+    manager = ActiveLearningManager()
+    submission = FeedbackSubmission(
+        alert_id=alert_id,
+        camera_id=alert.camera_id,
+        is_false_positive=body.is_false_positive,
+        reason=body.reason,
+        notes=body.notes,
+        corrected_class=body.corrected_class,
+        corrected_bbox=body.corrected_bbox,
+        submitted_by=user.id,
+    )
+    await asyncio.to_thread(
+        manager.record_feedback,
+        submission=submission,
+        thumbnail_path=clip.thumbnail_path if clip else None,
+        original_bbox=alert.bbox,
+        original_class=(alert.metadata_ or {}).get("class_name") or alert.alert_type,
+        confidence=alert.confidence,
+        tenant_id=user.tenant_id,
+    )
+
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="alert.active_learning_feedback",
+        resource_type="alert",
+        resource_id=str(alert_id),
+        details={"status": new_status, "reason": body.reason},
+    )
+    await session.commit()
+    return {"id": alert_id, "status": new_status, "reason": body.reason, "recorded": True}

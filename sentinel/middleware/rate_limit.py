@@ -78,35 +78,49 @@ def _rate_key(
     )
 
 
+_last_redis_failure: float = 0.0
+_REDIS_COOLDOWN_SEC: float = 2.0
+
+
 async def enforce_rate_limit(
     request: Request,
     *,
     identity: str | None = None,
 ) -> tuple[int, int, int]:
     """Count a request and return (limit, remaining, retry_after)."""
+    global _last_redis_failure
     group, maximum, window = _get_limit_for_path(request.url.path)
     key, local_key = _rate_key(request, group, window, identity)
 
-    client = redis_async.from_url(
-        load_config().redis.url,
-        socket_connect_timeout=0.5,
-        socket_timeout=0.5,
-    )
-    try:
-        current = await client.incr(key)
-        if current == 1:
-            await client.expire(key, window + 1)
-        remaining = max(0, maximum - current)
-        retry_after = max(1, window - (int(time.time()) % window))
-    except Exception:
-        # Authentication must remain protected during a Redis outage. Other
-        # paths also receive the bounded local fallback, preserving appliance
-        # availability without becoming unlimited.
+    now = time.monotonic()
+    if now - _last_redis_failure < _REDIS_COOLDOWN_SEC:
         remaining, retry_after = _local_enforce(local_key, maximum, window)
         current = maximum - remaining
-        logger.warning("Redis rate limiter unavailable; using local fallback")
-    finally:
-        await client.aclose()
+    else:
+        client = redis_async.from_url(
+            load_config().redis.url,
+            socket_connect_timeout=0.2,
+            socket_timeout=0.2,
+        )
+        try:
+            current = await client.incr(key)
+            if current == 1:
+                await client.expire(key, window + 1)
+            remaining = max(0, maximum - current)
+            retry_after = max(1, window - (int(time.time()) % window))
+        except Exception:
+            _last_redis_failure = time.monotonic()
+            # Authentication must remain protected during a Redis outage. Other
+            # paths also receive the bounded local fallback, preserving appliance
+            # availability without becoming unlimited.
+            remaining, retry_after = _local_enforce(local_key, maximum, window)
+            current = maximum - remaining
+            logger.warning("Redis rate limiter unavailable; using local fallback")
+        finally:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
     if current > maximum:
         raise HTTPException(

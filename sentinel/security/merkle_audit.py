@@ -1,0 +1,264 @@
+"""Cryptographic Merkle Hash-Chained Audit Trail and Epoch Sealing Engine."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.models.audit_chain import MerkleAuditBlock, MerkleEpochSeal
+from sentinel.security.hardware_rot import HardwareRootOfTrust, global_hardware_rot
+
+logger = logging.getLogger("sentinel.security.merkle")
+
+GENESIS_PREV_HASH = "0" * 64
+
+
+def canonical_json(data: Any) -> str:
+    """Serialize dictionary to deterministic canonical JSON."""
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def compute_block_hash(
+    sequence_number: int,
+    prev_hash: str,
+    created_at_iso: str,
+    tenant_id: int,
+    actor_id: int | None,
+    action: str,
+    payload_json: dict[str, Any],
+) -> str:
+    """Calculate cryptographic SHA-256 hash of an audit log block."""
+    payload_str = canonical_json(payload_json)
+    payload_hash = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
+
+    header = (
+        f"{sequence_number}|{prev_hash}|{created_at_iso}|{tenant_id}|"
+        f"{actor_id or 0}|{action}|{payload_hash}"
+    )
+    return hashlib.sha256(header.encode("utf-8")).hexdigest()
+
+
+class MerkleTree:
+    """Binary Merkle Tree for cryptographic inclusion proofs and epoch sealing."""
+
+    def __init__(self, leaf_hashes: list[str]) -> None:
+        if not leaf_hashes:
+            raise ValueError("Cannot construct MerkleTree with empty leaves")
+        self.leaves = list(leaf_hashes)
+        self.levels: list[list[str]] = [self.leaves]
+        self._build()
+
+    def _build(self) -> None:
+        current = self.leaves
+        while len(current) > 1:
+            next_level = []
+            for i in range(0, len(current), 2):
+                left = current[i]
+                right = current[i + 1] if i + 1 < len(current) else current[i]
+                combined = hashlib.sha256(f"{left}{right}".encode("utf-8")).hexdigest()
+                next_level.append(combined)
+            self.levels.append(next_level)
+            current = next_level
+
+    @property
+    def root(self) -> str:
+        """Root hash of the Merkle Tree."""
+        return self.levels[-1][0]
+
+    def get_proof(self, leaf_index: int) -> list[dict[str, str]]:
+        """Generate audit inclusion proof path for a leaf index."""
+        if leaf_index < 0 or leaf_index >= len(self.leaves):
+            raise IndexError(f"Leaf index {leaf_index} out of range")
+
+        proof = []
+        idx = leaf_index
+        for level in self.levels[:-1]:
+            is_right = idx % 2 == 1
+            sibling_idx = idx - 1 if is_right else idx + 1
+            if sibling_idx < len(level):
+                sibling_hash = level[sibling_idx]
+            else:
+                sibling_hash = level[idx]  # Odd duplication
+
+            proof.append({
+                "position": "left" if is_right else "right",
+                "hash": sibling_hash,
+            })
+            idx //= 2
+        return proof
+
+    @staticmethod
+    def verify_proof(leaf_hash: str, proof: list[dict[str, str]], expected_root: str) -> bool:
+        """Verify that a leaf hash belongs to the Merkle tree with given root."""
+        current = leaf_hash
+        for step in proof:
+            sibling = step["hash"]
+            if step["position"] == "left":
+                combined = f"{sibling}{current}"
+            else:
+                combined = f"{current}{sibling}"
+            current = hashlib.sha256(combined.encode("utf-8")).hexdigest()
+        return current == expected_root
+
+
+class MerkleAuditEngine:
+    """Manages appending, validating, and sealing the cryptographic Merkle audit trail."""
+
+    def __init__(self, rot: HardwareRootOfTrust | None = None) -> None:
+        self.rot = rot or global_hardware_rot
+
+    async def append_block(
+        self,
+        db: AsyncSession,
+        tenant_id: int,
+        action: str,
+        payload: dict[str, Any],
+        actor_id: int | None = None,
+    ) -> MerkleAuditBlock:
+        """Append a tamper-evident audit record to the persistent hash chain."""
+        # Find latest sequence and block hash
+        latest_res = await db.execute(
+            select(MerkleAuditBlock)
+            .where(MerkleAuditBlock.tenant_id == tenant_id)
+            .order_by(MerkleAuditBlock.sequence_number.desc())
+            .limit(1)
+        )
+        latest_block = latest_res.scalar_one_or_none()
+
+        next_seq = (latest_block.sequence_number + 1) if latest_block else 1
+        prev_hash = latest_block.block_hash if latest_block else GENESIS_PREV_HASH
+
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+
+        b_hash = compute_block_hash(
+            sequence_number=next_seq,
+            prev_hash=prev_hash,
+            created_at_iso=now_iso,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+            action=action,
+            payload_json=payload,
+        )
+
+        block = MerkleAuditBlock(
+            tenant_id=tenant_id,
+            sequence_number=next_seq,
+            prev_hash=prev_hash,
+            block_hash=b_hash,
+            actor_id=actor_id,
+            action=action,
+            payload_json=payload,
+            timestamp_iso=now_iso,
+            created_at=now_dt,
+        )
+        db.add(block)
+        await db.commit()
+        await db.refresh(block)
+        return block
+
+    @staticmethod
+    def verify_chain_integrity(blocks: list[MerkleAuditBlock]) -> tuple[bool, int | None, str]:
+        """
+        Verify contiguous hash chain linkage across a list of audit blocks.
+        Returns: (is_valid, corrupted_sequence_number_if_any, message).
+        """
+        if not blocks:
+            return True, None, "Empty audit chain"
+
+        sorted_blocks = sorted(blocks, key=lambda b: b.sequence_number)
+        prev_h = sorted_blocks[0].prev_hash
+
+        for b in sorted_blocks:
+            # 1. Check prev_hash link
+            if b.prev_hash != prev_h:
+                return (
+                    False,
+                    b.sequence_number,
+                    f"Chain break at sequence {b.sequence_number}: expected prev_hash {prev_h}, got {b.prev_hash}",
+                )
+
+            # 2. Check block hash computation
+            ts_str = getattr(b, "timestamp_iso", None) or b.created_at.isoformat()
+            expected_hash = compute_block_hash(
+                sequence_number=b.sequence_number,
+                prev_hash=b.prev_hash,
+                created_at_iso=ts_str,
+                tenant_id=b.tenant_id,
+                actor_id=b.actor_id,
+                action=b.action,
+                payload_json=b.payload_json,
+            )
+            if b.block_hash != expected_hash:
+                return (
+                    False,
+                    b.sequence_number,
+                    f"Tampered block hash at sequence {b.sequence_number}: expected {expected_hash}, recorded {b.block_hash}",
+                )
+
+            prev_h = b.block_hash
+
+        return True, None, f"Audit chain verified successfully across {len(blocks)} blocks"
+
+    async def seal_epoch(
+        self,
+        db: AsyncSession,
+        tenant_id: int,
+        start_seq: int,
+        end_seq: int,
+    ) -> MerkleEpochSeal:
+        """Construct a Merkle Tree over sequence range [start_seq, end_seq] and sign the root with Hardware RoT."""
+        res = await db.execute(
+            select(MerkleAuditBlock)
+            .where(
+                MerkleAuditBlock.tenant_id == tenant_id,
+                MerkleAuditBlock.sequence_number >= start_seq,
+                MerkleAuditBlock.sequence_number <= end_seq,
+            )
+            .order_by(MerkleAuditBlock.sequence_number.asc())
+        )
+        blocks = res.scalars().all()
+        if not blocks:
+            raise ValueError(f"No audit blocks found in sequence range [{start_seq}, {end_seq}]")
+
+        tree = MerkleTree([b.block_hash for b in blocks])
+        merkle_root = tree.root
+
+        # Sign Merkle Root with Hardware Root of Trust Ed25519 key
+        sig_raw = self.rot.sign_bytes(merkle_root.encode("utf-8"))
+        sig_b64 = base64.b64encode(sig_raw).decode("ascii")
+
+        # Find latest epoch index
+        latest_seal_res = await db.execute(
+            select(MerkleEpochSeal)
+            .where(MerkleEpochSeal.tenant_id == tenant_id)
+            .order_by(MerkleEpochSeal.epoch_index.desc())
+            .limit(1)
+        )
+        latest_seal = latest_seal_res.scalar_one_or_none()
+        next_epoch = (latest_seal.epoch_index + 1) if latest_seal else 1
+
+        seal = MerkleEpochSeal(
+            tenant_id=tenant_id,
+            epoch_index=next_epoch,
+            start_sequence=start_seq,
+            end_sequence=end_seq,
+            merkle_root=merkle_root,
+            signature_base64=sig_b64,
+            public_key_fingerprint=self.rot.public_key_fingerprint,
+        )
+        db.add(seal)
+        await db.commit()
+        await db.refresh(seal)
+        return seal
+
+
+# Global Merkle Audit Singleton
+global_merkle_engine = MerkleAuditEngine()

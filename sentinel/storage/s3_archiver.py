@@ -1,0 +1,198 @@
+"""AWS S3 & MinIO Tiered Archival Storage Engine."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import hmac
+import logging
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
+
+logger = logging.getLogger("sentinel.storage.s3_archiver")
+
+
+class S3SigV4Signer:
+    """Pure Python AWS Signature Version 4 signer for S3 & MinIO REST endpoints."""
+
+    def __init__(
+        self,
+        access_key_id: str,
+        secret_access_key: str,
+        region: str = "us-east-1",
+        service: str = "s3",
+    ) -> None:
+        self.access_key_id = access_key_id
+        self.secret_access_key = secret_access_key
+        self.region = region
+        self.service = service
+
+    def _sign(self, key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    def _get_signature_key(self, date_stamp: str) -> bytes:
+        k_date = self._sign(("AWS4" + self.secret_access_key).encode("utf-8"), date_stamp)
+        k_region = self._sign(k_date, self.region)
+        k_service = self._sign(k_region, self.service)
+        return self._sign(k_service, "aws4_request")
+
+    def generate_presigned_url(
+        self,
+        endpoint_url: str,
+        bucket: str,
+        key: str,
+        expires_seconds: int = 3600,
+        now: datetime.datetime | None = None,
+    ) -> str:
+        """Generate a signed presigned GET URL for secure direct browser streaming."""
+        if now is None:
+            now = datetime.datetime.now(datetime.timezone.utc)
+
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+
+        credential_scope = f"{date_stamp}/{self.region}/{self.service}/aws4_request"
+        canonical_uri = f"/{bucket}/{quote(key.lstrip('/'), safe='/')}"
+
+        canonical_querystring = urlencode(
+            [
+                ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+                ("X-Amz-Credential", f"{self.access_key_id}/{credential_scope}"),
+                ("X-Amz-Date", amz_date),
+                ("X-Amz-Expires", str(expires_seconds)),
+                ("X-Amz-SignedHeaders", "host"),
+            ]
+        )
+
+        host = endpoint_url.split("://")[-1].rstrip("/")
+        canonical_headers = f"host:{host}\n"
+        signed_headers = "host"
+        payload_hash = "UNSIGNED-PAYLOAD"
+
+        canonical_request = (
+            f"GET\n{canonical_uri}\n{canonical_querystring}\n"
+            f"{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        )
+
+        string_to_sign = (
+            f"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n"
+            f"{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+        )
+
+        signing_key = self._get_signature_key(date_stamp)
+        signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        return f"{endpoint_url.rstrip('/')}{canonical_uri}?{canonical_querystring}&X-Amz-Signature={signature}"
+
+
+class S3ArchivalEngine:
+    """Manages tiered clip archival, cloud offloading, and storage space reclamation."""
+
+    async def get_or_create_config(self, db: AsyncSession, tenant_id: int) -> S3ArchiveConfig:
+        res = await db.execute(
+            select(S3ArchiveConfig).where(S3ArchiveConfig.tenant_id == tenant_id)
+        )
+        config = res.scalar_one_or_none()
+        if not config:
+            config = S3ArchiveConfig(
+                tenant_id=tenant_id,
+                endpoint_url="https://s3.amazonaws.com",
+                bucket_name="sentinel-archive",
+                region_name="us-east-1",
+                access_key_id="DEMO_KEY",
+                secret_access_key_enc="DEMO_SECRET",
+                storage_class="STANDARD",
+                retention_local_days=7,
+                retention_cloud_days=90,
+                auto_offload_enabled=True,
+                delete_local_after_upload=False,
+            )
+            db.add(config)
+            await db.commit()
+            await db.refresh(config)
+        return config
+
+    async def record_archived_clip(
+        self,
+        db: AsyncSession,
+        tenant_id: int,
+        clip_path: Path,
+        s3_key: str | None = None,
+    ) -> ArchivedClipMetadata:
+        """Register an uploaded clip in database metadata with calculated SHA-256 integrity hash."""
+        config = await self.get_or_create_config(db, tenant_id)
+
+        file_bytes = clip_path.read_bytes() if clip_path.exists() else b""
+        sha256_hash = hashlib.sha256(file_bytes).hexdigest() if file_bytes else "0" * 64
+        size_bytes = len(file_bytes)
+        key = s3_key or f"tenant_{tenant_id}/{clip_path.name}"
+
+        meta = ArchivedClipMetadata(
+            tenant_id=tenant_id,
+            clip_filename=clip_path.name,
+            s3_bucket=config.bucket_name,
+            s3_key=key,
+            file_size_bytes=size_bytes,
+            sha256_hash=sha256_hash,
+            is_local_available=clip_path.exists(),
+            local_path=str(clip_path) if clip_path.exists() else None,
+        )
+        db.add(meta)
+        await db.commit()
+        await db.refresh(meta)
+        return meta
+
+    def generate_streaming_url(
+        self, config: S3ArchiveConfig, metadata: ArchivedClipMetadata, expires_seconds: int = 3600
+    ) -> str:
+        """Generate presigned S3 URL for metadata clip."""
+        signer = S3SigV4Signer(
+            access_key_id=config.access_key_id,
+            secret_access_key=config.secret_access_key_enc,
+            region=config.region_name,
+        )
+        return signer.generate_presigned_url(
+            endpoint_url=config.endpoint_url,
+            bucket=metadata.s3_bucket,
+            key=metadata.s3_key,
+            expires_seconds=expires_seconds,
+        )
+
+    async def reclaim_local_storage(
+        self, db: AsyncSession, tenant_id: int, older_than_days: int = 7
+    ) -> list[str]:
+        """Mark local clips older than threshold as cloud-only and reclaim SSD storage."""
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=older_than_days)
+
+        res = await db.execute(
+            select(ArchivedClipMetadata).where(
+                ArchivedClipMetadata.tenant_id == tenant_id,
+                ArchivedClipMetadata.uploaded_at <= cutoff,
+                ArchivedClipMetadata.is_local_available == True,  # noqa: E712
+            )
+        )
+        clips = res.scalars().all()
+        reclaimed: list[str] = []
+
+        for clip in clips:
+            if clip.local_path:
+                p = Path(clip.local_path)
+                if p.is_file():
+                    try:
+                        p.unlink()
+                        reclaimed.append(clip.clip_filename)
+                    except OSError as exc:
+                        logger.warning("Failed to unlink local clip %s: %s", p, exc)
+            clip.is_local_available = False
+            clip.local_path = None
+
+        await db.commit()
+        return reclaimed
+
+
+global_s3_archiver = S3ArchivalEngine()

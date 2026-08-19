@@ -56,10 +56,13 @@ def save_false_positive(
         if tenant_id < 1:
             raise ValueError("tenant_id must be positive")
         fp_dir /= str(tenant_id)
-    fp_dir.mkdir(parents=True, exist_ok=True)
-
-    record_dir = fp_dir / str(alert_id)
-    record_dir.mkdir(exist_ok=True)
+    try:
+        fp_dir.mkdir(parents=True, exist_ok=True)
+        record_dir = fp_dir / str(alert_id)
+        record_dir.mkdir(exist_ok=True)
+    except OSError as exc:
+        logger.warning(f"Could not create false positive directory {fp_dir}: {exc}")
+        return None
 
     # Copy the thumbnail frame
     if thumbnail_path and Path(thumbnail_path).exists():

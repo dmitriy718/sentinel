@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 
 import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends, Query
@@ -17,6 +18,7 @@ from sentinel.models.heatmap import HeatmapData
 from sentinel.models.user import User
 from sentinel.services.heatmap import GRID_COLS, GRID_ROWS
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/heatmap", tags=["heatmap"])
 
 
@@ -52,11 +54,12 @@ async def get_heatmap(
         socket_connect_timeout=2,
         socket_timeout=2,
     )
+    grid = [[0] * GRID_COLS for _ in range(GRID_ROWS)]
+    total = 0
     try:
         values = await r.hgetall(
             f"sentinel:heatmap:{user.tenant_id}:{camera_id}"
         )
-        grid = [[0] * GRID_COLS for _ in range(GRID_ROWS)]
         for raw_field, raw_value in values.items():
             try:
                 row_text, col_text = raw_field.decode().split(":", 1)
@@ -66,8 +69,13 @@ async def get_heatmap(
             except (UnicodeDecodeError, ValueError):
                 continue
         total = sum(sum(row) for row in grid)
+    except Exception as exc:
+        logger.warning("Redis unavailable for heatmap lookup (%s), returning zeroed grid", exc)
     finally:
-        await r.aclose()
+        try:
+            await r.aclose()
+        except Exception:
+            pass
 
     return HeatmapResponse(
         camera_id=camera_id,

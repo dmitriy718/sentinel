@@ -18,27 +18,46 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from sentinel.api.acoustic import router as acoustic_router
 from sentinel.api.admin import router as admin_router
 from sentinel.api.alerts import router as alerts_router
 from sentinel.api.alpr import router as alpr_router
 from sentinel.api.analytics import router as analytics_router
+from sentinel.api.audit_chain import router as audit_chain_router
 from sentinel.api.auth import router as auth_router
 from sentinel.api.cameras import router as cameras_router
+from sentinel.api.cellular import router as cellular_router
 from sentinel.api.digest import router as digest_router
+from sentinel.api.digital_twin import router as digital_twin_router
 from sentinel.api.faces import router as faces_router
+from sentinel.api.ha_bridge import router as ha_bridge_router
 from sentinel.api.heatmap import router as heatmap_router
 from sentinel.api.hotkeys import router as hotkeys_router
 from sentinel.api.incidents import router as incidents_router
+from sentinel.api.mesh import router as mesh_router
+from sentinel.api.metrics import router as metrics_router
+from sentinel.api.motion_proposal import router as motion_proposal_router
 from sentinel.api.nl_search import router as nl_search_router
+from sentinel.api.onboarding import router as onboarding_router
+from sentinel.api.onvif import router as onvif_router
 from sentinel.api.parking import router as parking_router
-from sentinel.api.schedules import router as schedules_router
-from sentinel.api.stream import router as stream_router
-from sentinel.api.system import router as system_router
+from sentinel.api.plugins import router as plugins_router
+from sentinel.api.preroll import router as preroll_router
 from sentinel.api.privacy import router as privacy_router
+from sentinel.api.profiles import router as profiles_router
+from sentinel.api.reid import router as reid_router
+from sentinel.api.rules import router as rules_router
+from sentinel.api.s3_archive import router as s3_archive_router
+from sentinel.api.schedules import router as schedules_router
+from sentinel.api.sdk import router as sdk_router
 from sentinel.api.search import router as search_router
 from sentinel.api.settings import router as settings_router
-from sentinel.api.profiles import router as profiles_router
+from sentinel.api.simulator import router as simulator_router
+from sentinel.api.sso import router as sso_router
+from sentinel.api.stream import router as stream_router
+from sentinel.api.system import router as system_router
 from sentinel.api.timelapse import router as timelapse_router
+from sentinel.api.trust import router as trust_router
 from sentinel.api.webhooks import router as webhooks_router
 from sentinel.api.zones import router as zones_router
 from sentinel.config import load_config
@@ -338,27 +357,46 @@ app.add_middleware(
     expose_headers=["X-Request-ID", "X-API-Version"],
 )
 
+app.include_router(acoustic_router)
 app.include_router(admin_router)
 app.include_router(alpr_router)
+app.include_router(analytics_router)
+app.include_router(audit_chain_router)
 app.include_router(auth_router)
 app.include_router(cameras_router)
+app.include_router(cellular_router)
 app.include_router(alerts_router)
-app.include_router(analytics_router)
 app.include_router(digest_router)
+app.include_router(digital_twin_router)
 app.include_router(faces_router)
+app.include_router(ha_bridge_router)
 app.include_router(heatmap_router)
 app.include_router(hotkeys_router)
 app.include_router(incidents_router)
+app.include_router(mesh_router)
+app.include_router(metrics_router)
+app.include_router(motion_proposal_router)
 app.include_router(nl_search_router)
+app.include_router(onboarding_router)
+app.include_router(onvif_router)
 app.include_router(parking_router)
+app.include_router(plugins_router)
+app.include_router(preroll_router)
 app.include_router(privacy_router)
 app.include_router(profiles_router)
+app.include_router(reid_router)
+app.include_router(rules_router)
+app.include_router(s3_archive_router)
 app.include_router(schedules_router)
+app.include_router(sdk_router)
 app.include_router(search_router)
 app.include_router(settings_router)
+app.include_router(simulator_router)
+app.include_router(sso_router)
 app.include_router(stream_router)
 app.include_router(system_router)
 app.include_router(timelapse_router)
+app.include_router(trust_router)
 app.include_router(webhooks_router)
 app.include_router(zones_router)
 

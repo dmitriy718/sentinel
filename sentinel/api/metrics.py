@@ -1,0 +1,57 @@
+"""Prometheus & OpenTelemetry Metrics API Router."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, Response
+
+from sentinel.api.deps import get_current_user
+from sentinel.metrics.exporter import global_metrics_registry
+from sentinel.models.user import User
+
+router = APIRouter(tags=["metrics"])
+
+
+@router.get(
+    "/metrics",
+    summary="Prometheus metrics exposition endpoint",
+    response_class=Response,
+)
+async def get_prometheus_metrics() -> Response:
+    """Standard Prometheus scrape endpoint formatted in Prometheus text format (version 0.0.4)."""
+    text_metrics = global_metrics_registry.generate_prometheus_text()
+    return Response(content=text_metrics, media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+@router.get(
+    "/api/metrics/summary",
+    summary="Get current metrics summary in JSON format",
+)
+async def get_metrics_summary(
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Retrieve full in-memory metrics registry as JSON."""
+    return global_metrics_registry.get_summary_dict()
+
+
+@router.get(
+    "/api/metrics/grafana-dashboard",
+    summary="Get official pre-built Grafana dashboard JSON",
+)
+async def get_grafana_dashboard() -> dict[str, Any]:
+    """Retrieve official Sentinel Grafana Dashboard configuration."""
+    dashboard_path = Path(__file__).parent.parent.parent / "grafana" / "sentinel_dashboard.json"
+    if dashboard_path.is_file():
+        try:
+            return json.loads(dashboard_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    return {
+        "title": "Sentinel AI - Vision Appliance Overview",
+        "uid": "sentinel-overview",
+        "panels": [],
+    }

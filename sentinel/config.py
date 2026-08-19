@@ -57,6 +57,9 @@ class InferenceConfig(BaseModel):
     face_recognition_enabled: bool = False
     face_model: Literal["buffalo_s"] = "buffalo_s"
     face_detection_size: int = Field(default=320, ge=160, le=640, multiple_of=32)
+    hardware_acceleration: Literal["auto", "deepstream", "gstreamer_nvmm", "cuda", "cpu"] = "auto"
+    deepstream_enabled: bool = False
+    deepstream_pipeline_override: str | None = None
 
 
 class SecurityConfig(BaseModel):
@@ -73,6 +76,13 @@ class RemoteConfig(BaseModel):
     heartbeat_interval_s: int = 300
 
 
+class StreamingConfig(BaseModel):
+    webrtc_enabled: bool = True
+    webrtc_gateway_url: str = "http://127.0.0.1:1984"
+    webrtc_stun_server: str = "stun:stun.l.google.com:19302"
+    mjpeg_fallback_enabled: bool = True
+
+
 class SentinelConfig(BaseSettings):
     """Root configuration.
 
@@ -85,6 +95,7 @@ class SentinelConfig(BaseSettings):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     camera_defaults: CameraDefaults = Field(default_factory=CameraDefaults)
     inference: InferenceConfig = Field(default_factory=InferenceConfig)
+    streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     remote: RemoteConfig = Field(default_factory=RemoteConfig)
     environment: Literal["development", "production"] = "development"
@@ -137,6 +148,9 @@ def _apply_legacy_env(data: dict[str, Any]) -> None:
         for field_name in section_type.model_fields:
             env_name = f"SENTINEL_{section_name}_{field_name}".upper()
             if env_name in os.environ:
+                nested_env = f"SENTINEL_{section_name}__{field_name}".upper()
+                if nested_env not in os.environ:
+                    os.environ[nested_env] = os.environ[env_name]
                 section = dict(data.get(section_name) or {})
                 section[field_name] = os.environ[env_name]
                 data[section_name] = section

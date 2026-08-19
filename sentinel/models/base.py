@@ -30,6 +30,16 @@ class Base(DeclarativeBase):
 
 def get_engine(url: str, echo: bool = False) -> AsyncEngine:
     """Create an async SQLAlchemy engine with safe SQLite defaults."""
+    if url.startswith("sqlite") and ":memory:" not in url and not url.endswith(":///"):
+        from pathlib import Path
+
+        db_path = url.split("sqlite+aiosqlite:///")[-1].split("sqlite:///")[-1]
+        if db_path and not db_path.startswith(":"):
+            try:
+                Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+
     engine = create_async_engine(url, echo=echo, pool_pre_ping=True)
     if url.startswith("sqlite"):
         @event.listens_for(engine.sync_engine, "connect")

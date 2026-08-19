@@ -81,9 +81,9 @@ async def download_timelapse(
     if camera_result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Timelapse not found")
 
-    root = get_timelapse_dir(config, user.tenant_id).resolve()
-    file_path = root / filename
     try:
+        root = get_timelapse_dir(config, user.tenant_id).resolve()
+        file_path = root / filename
         resolved = file_path.resolve(strict=True)
         resolved.relative_to(root)
     except (FileNotFoundError, OSError, ValueError):

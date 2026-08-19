@@ -1,0 +1,206 @@
+"""Decentralized Sentinel Mesh API Router."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.mesh.orchestrator import global_mesh_orchestrator
+from sentinel.models.mesh import MeshNode, MeshStreamLease
+from sentinel.models.user import User
+
+router = APIRouter(prefix="/api/mesh", tags=["mesh"])
+
+
+class RegisterMeshNodeRequest(BaseModel):
+    node_id: str = Field(..., max_length=64, description="Unique node identifier, e.g. orin-node-02")
+    hostname: str = Field(..., max_length=100)
+    ip_address: str = Field(..., max_length=45)
+    port: int = Field(8000, ge=1, le=65535)
+    capacity: int = Field(8, ge=1, le=64, description="Maximum concurrent video streams")
+    role: str = Field("follower", description="Initial role: leader or follower")
+
+
+class MeshHeartbeatRequest(BaseModel):
+    node_id: str = Field(..., max_length=64)
+    hostname: str = Field(..., max_length=100)
+    ip_address: str = Field(..., max_length=45)
+    port: int = Field(8000)
+    capacity: int = Field(8)
+    role: str = Field("follower")
+    term: int = Field(1, ge=1)
+
+
+class TriggerFailoverRequest(BaseModel):
+    failed_node_id: str = Field(..., max_length=64, description="ID of offline/failed node")
+
+
+@router.get("/nodes", summary="List cluster peer nodes")
+async def list_mesh_nodes(
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Retrieve all cluster nodes and live health status."""
+    # Sync in-memory state to DB
+    await global_mesh_orchestrator.sync_nodes_to_db(db, current_user.tenant_id)
+
+    res = await db.execute(
+        select(MeshNode).where(MeshNode.tenant_id == current_user.tenant_id)
+    )
+    nodes = res.scalars().all()
+
+    return {
+        "leader_id": global_mesh_orchestrator.leader_id,
+        "current_term": global_mesh_orchestrator.current_term,
+        "local_node_id": global_mesh_orchestrator.node_id,
+        "total_nodes": len(nodes),
+        "nodes": [
+            {
+                "id": n.id,
+                "node_id": n.node_id,
+                "hostname": n.hostname,
+                "ip_address": n.ip_address,
+                "port": n.port,
+                "role": n.role,
+                "capacity": n.capacity_streams,
+                "is_active": n.is_active,
+                "last_heartbeat": n.last_heartbeat_at.isoformat(),
+            }
+            for n in nodes
+        ],
+    }
+
+
+@router.post("/nodes/register", summary="Register or join cluster node", status_code=status.HTTP_201_CREATED)
+async def register_mesh_node(
+    payload: RegisterMeshNodeRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Register a new edge appliance node into the local mesh cluster."""
+    require_owner(current_user)
+
+    global_mesh_orchestrator.record_heartbeat(
+        node_id=payload.node_id,
+        hostname=payload.hostname,
+        ip_address=payload.ip_address,
+        port=payload.port,
+        capacity=payload.capacity,
+        role=payload.role,
+        term=global_mesh_orchestrator.current_term,
+    )
+    await global_mesh_orchestrator.sync_nodes_to_db(db, current_user.tenant_id)
+
+    return {
+        "node_id": payload.node_id,
+        "status": "registered",
+        "leader_id": global_mesh_orchestrator.leader_id,
+        "term": global_mesh_orchestrator.current_term,
+    }
+
+
+@router.post("/heartbeat", summary="Ingest peer node heartbeat")
+async def node_heartbeat(
+    payload: MeshHeartbeatRequest,
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Ingest periodic heartbeat from peer cluster node."""
+    global_mesh_orchestrator.record_heartbeat(
+        node_id=payload.node_id,
+        hostname=payload.hostname,
+        ip_address=payload.ip_address,
+        port=payload.port,
+        capacity=payload.capacity,
+        role=payload.role,
+        term=payload.term,
+    )
+    return {
+        "status": "acknowledged",
+        "leader_id": global_mesh_orchestrator.leader_id,
+        "term": global_mesh_orchestrator.current_term,
+    }
+
+
+@router.get("/leases", summary="List distributed camera stream leases")
+async def list_stream_leases(
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """List all camera stream leases distributed across the cluster."""
+    res = await db.execute(
+        select(MeshStreamLease).where(MeshStreamLease.tenant_id == current_user.tenant_id)
+    )
+    leases = res.scalars().all()
+
+    return {
+        "total_leases": len(leases),
+        "leases": [
+            {
+                "id": lease.id,
+                "camera_id": lease.camera_id,
+                "assigned_node_id": lease.assigned_node_id,
+                "primary_node_id": lease.primary_node_id,
+                "is_failover_active": lease.is_failover_active,
+                "updated_at": lease.lease_updated_at.isoformat(),
+            }
+            for lease in leases
+        ],
+    }
+
+
+@router.post("/leases/rebalance", summary="Rebalance camera stream leases across cluster")
+async def rebalance_leases(
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Evenly distribute camera streams across all active cluster nodes."""
+    require_owner(current_user)
+    leases = await global_mesh_orchestrator.rebalance_leases(db, current_user.tenant_id)
+
+    return {
+        "rebalanced_count": len(leases),
+        "message": f"Successfully distributed {len(leases)} camera streams across cluster",
+    }
+
+
+@router.post("/failover", summary="Trigger node failover evacuation")
+async def trigger_failover(
+    payload: TriggerFailoverRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Evacuate all camera streams from an offline node to healthy peer nodes."""
+    require_owner(current_user)
+    reassigned = await global_mesh_orchestrator.failover_node(
+        db=db,
+        tenant_id=current_user.tenant_id,
+        failed_node_id=payload.failed_node_id,
+    )
+    return {
+        "failed_node_id": payload.failed_node_id,
+        "evacuated_streams": len(reassigned),
+        "reassigned_leases": [
+            {"camera_id": lease.camera_id, "new_node_id": lease.assigned_node_id}
+            for lease in reassigned
+        ],
+    }
+
+
+@router.post("/election", summary="Trigger Raft leader election")
+async def trigger_election(
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Trigger leader election across edge nodes."""
+    require_owner(current_user)
+    won, msg = global_mesh_orchestrator.start_election()
+    return {
+        "election_successful": won,
+        "leader_id": global_mesh_orchestrator.leader_id,
+        "term": global_mesh_orchestrator.current_term,
+        "message": msg,
+    }
