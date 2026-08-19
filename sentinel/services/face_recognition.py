@@ -7,7 +7,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 from sentinel.config import SentinelConfig, load_config
 
@@ -158,8 +161,10 @@ def detect_faces(
         return []
 
 
-def embedding_to_bytes(embedding: np.ndarray) -> bytes:
+def embedding_to_bytes(embedding: Any) -> bytes:
     """Serialize a face embedding to bytes for database storage."""
+    if np is None:
+        raise RuntimeError("NumPy is required for face embedding serialization")
     vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
     if vector.size != EMBEDDING_DIM or not np.isfinite(vector).all():
         raise ValueError(f"Face embedding must contain {EMBEDDING_DIM} finite values")
@@ -168,8 +173,10 @@ def embedding_to_bytes(embedding: np.ndarray) -> bytes:
     return vector.tobytes()
 
 
-def bytes_to_embedding(data: bytes) -> np.ndarray:
+def bytes_to_embedding(data: bytes) -> Any:
     """Deserialize bytes back to a face embedding vector."""
+    if np is None:
+        raise RuntimeError("NumPy is required for face embedding deserialization")
     expected_size = EMBEDDING_DIM * np.dtype(np.float32).itemsize
     if len(data) != expected_size:
         raise ValueError(f"Stored face embedding must be {expected_size} bytes")
@@ -179,8 +186,10 @@ def bytes_to_embedding(data: bytes) -> np.ndarray:
     return vector
 
 
-def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+def cosine_similarity(a: Any, b: Any) -> float:
     """Compute cosine similarity between two face embeddings."""
+    if np is None or a is None or b is None:
+        return 0.0
     dot = np.dot(a, b)
     norm_a = np.linalg.norm(a)
     norm_b = np.linalg.norm(b)
@@ -190,7 +199,7 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def match_face(
-    query_embedding: np.ndarray,
+    query_embedding: Any,
     known_faces: list[tuple[int, str, str, bytes, bool]],
 ) -> tuple[int | None, str | None, str | None, float, bool]:
     """Match a detected face against the known faces database.

@@ -17,6 +17,12 @@ node_modules/
 htmlcov/
 *.tsbuildinfo
 .sentinel-data/
+/data/
+/models/
+docker-compose.override.yml
+nginx/ssl/
+frontend/playwright-report/
+frontend/test-results/
 
 # Secrets & certificates — never commit private keys
 *.key

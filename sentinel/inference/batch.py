@@ -11,8 +11,15 @@ import logging
 import time
 from typing import Any
 
-import cv2
-import numpy as np
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 from sentinel.inference.capture import open_video_capture
 

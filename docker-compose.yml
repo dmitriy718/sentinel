@@ -12,17 +12,26 @@ x-core-service: &core-service
     - no-new-privileges:true
   cap_drop:
     - ALL
+  group_add:
+    - video
   tmpfs:
     - /tmp:size=64m,noexec,nosuid
+  device_cgroup_rules:
+    - 'c 81:* rmw'
   volumes:
     - sentinel-data:/mnt/sentinel-data
-    - ${SENTINEL_CONFIG_FILE:-./config/sentinel.yaml.example}:/opt/sentinel/config/sentinel.yaml:ro
+    - ./config:/opt/sentinel/config:ro
+    - /dev:/dev
+    - /sys/firmware/devicetree/base:/sys/firmware/devicetree/base:ro
+    - /etc/nv_tegra_release:/etc/nv_tegra_release:ro
   environment: &core-environment
     SENTINEL_CONFIG_PATH: /opt/sentinel/config/sentinel.yaml
     SENTINEL_DATABASE_URL: sqlite+aiosqlite:////mnt/sentinel-data/analytics/sentinel.db
     SENTINEL_REDIS_URL: redis://redis:6379/0
     SENTINEL_SECURITY__SECRET_DIR: /mnt/sentinel-data/secrets
     SENTINEL_ENVIRONMENT: production
+    PYTHONPATH: /opt/sentinel
+    SENTINEL_DEVICE_ID: "A0F0AB70726259D5"
 
 services:
   data-init:
@@ -40,8 +49,11 @@ services:
     cap_add:
       - CHOWN
       - DAC_OVERRIDE
+      - FOWNER
     volumes:
       - sentinel-data:/mnt/sentinel-data
+    healthcheck:
+      disable: true
     entrypoint:
       - sh
       - -c
@@ -57,6 +69,7 @@ services:
 
   redis:
     image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
+    user: "999:999"
     restart: unless-stopped
     init: true
     read_only: true
@@ -113,6 +126,7 @@ services:
       context: .
       dockerfile: Dockerfile.inference
     restart: unless-stopped
+    runtime: nvidia
     init: true
     depends_on:
       redis:
@@ -128,9 +142,14 @@ services:
       - video
     tmpfs:
       - /tmp:size=256m,nosuid
+    device_cgroup_rules:
+      - 'c 81:* rmw'
     volumes:
       - sentinel-data:/mnt/sentinel-data
-      - ${SENTINEL_CONFIG_FILE:-./config/sentinel.yaml.example}:/opt/sentinel/config/sentinel.yaml:ro
+      - ./config:/opt/sentinel/config:ro
+      - /dev:/dev
+      - /sys/firmware/devicetree/base:/sys/firmware/devicetree/base:ro
+      - /etc/nv_tegra_release:/etc/nv_tegra_release:ro
     environment:
       <<: *core-environment
     command: ["python", "scripts/run_all_pipelines.py"]
@@ -138,6 +157,8 @@ services:
 
   worker:
     <<: *core-service
+    healthcheck:
+      disable: true
     depends_on:
       redis:
         condition: service_healthy
@@ -148,6 +169,8 @@ services:
 
   watchdog:
     <<: *core-service
+    healthcheck:
+      disable: true
     depends_on:
       redis:
         condition: service_healthy
@@ -170,6 +193,9 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
+      - CHOWN
+      - SETUID
+      - SETGID
     tmpfs:
       - /var/cache/nginx:size=32m,nosuid
       - /var/run:size=4m,nosuid

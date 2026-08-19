@@ -140,13 +140,20 @@ def _installed_memory_gb(total_bytes: int) -> int:
 
 
 def _device_model() -> str | None:
-    path = Path("/proc/device-tree/model")
-    try:
-        if path.is_file():
-            value = path.read_text(errors="ignore").replace("\x00", "").strip()
-            return value or None
-    except OSError:
-        pass
+    for path in (
+        Path("/proc/device-tree/model"),
+        Path("/sys/firmware/devicetree/base/model"),
+        Path("/etc/nv_tegra_release"),
+    ):
+        try:
+            if path.is_file():
+                value = path.read_text(errors="ignore").replace("\x00", "").strip()
+                if value:
+                    if path.name == "nv_tegra_release":
+                        return "NVIDIA Jetson Tegra"
+                    return value
+        except OSError:
+            pass
     return None
 
 

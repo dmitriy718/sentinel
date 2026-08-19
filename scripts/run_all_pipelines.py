@@ -252,38 +252,41 @@ class SharedInferenceRuntime:
                 if now - self.last_reconcile >= 5:
                     self._reconcile()
                     self.last_reconcile = now
-                if self.cameras:
-                    sample = next(iter(self.cameras.values())).pipeline.redis_client
-                    try:
-                        if sample.getdel(
-                            "sentinel:control:restart_inference"
-                        ) == b"1":
-                            logger.warning("Clean inference restart requested")
-                            self.restart_requested = True
-                            return
-                        raw_level = sample.get("sentinel:control:throttle")
-                        level = raw_level.decode() if raw_level else None
-                        raw_mode = sample.get("sentinel:control:resource_mode")
-                        resource_mode = (
-                            raw_mode.decode()
-                            if raw_mode
-                            else self.config.inference.resource_mode
-                        )
-                    except Exception:
-                        level = None
-                        resource_mode = self.config.inference.resource_mode
-                    if level == "pause":
-                        if self._throttle_level != "pause":
-                            logger.warning("Inference paused for thermal safety")
-                            for runtime in self.cameras.values():
-                                if runtime.capture is not None:
-                                    runtime.capture.release()
-                                    runtime.capture = None
-                        self._throttle_level = level
-                        time.sleep(0.5)
-                        continue
+                if not self.cameras:
+                    time.sleep(1.0)
+                    continue
+
+                sample = next(iter(self.cameras.values())).pipeline.redis_client
+                try:
+                    if sample.getdel(
+                        "sentinel:control:restart_inference"
+                    ) == b"1":
+                        logger.warning("Clean inference restart requested")
+                        self.restart_requested = True
+                        return
+                    raw_level = sample.get("sentinel:control:throttle")
+                    level = raw_level.decode() if raw_level else None
+                    raw_mode = sample.get("sentinel:control:resource_mode")
+                    resource_mode = (
+                        raw_mode.decode()
+                        if raw_mode
+                        else self.config.inference.resource_mode
+                    )
+                except Exception:
+                    level = None
+                    resource_mode = self.config.inference.resource_mode
+                if level == "pause":
+                    if self._throttle_level != "pause":
+                        logger.warning("Inference paused for thermal safety")
+                        for runtime in self.cameras.values():
+                            if runtime.capture is not None:
+                                runtime.capture.release()
+                                runtime.capture = None
                     self._throttle_level = level
-                    self._cycle += 1
+                    time.sleep(0.5)
+                    continue
+                self._throttle_level = level
+                self._cycle += 1
 
                 runtime_items = list(self.cameras.items())
                 futures = [

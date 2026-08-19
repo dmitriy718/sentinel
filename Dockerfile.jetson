@@ -20,7 +20,8 @@ RUN /opt/sentinel/venv/bin/pip install --upgrade pip \
     && /opt/sentinel/venv/bin/pip install \
        --no-deps --require-hashes -r /tmp/requirements-jetson.lock
 
-ENV PATH="/opt/sentinel/venv/bin:${PATH}"
+ENV PATH="/opt/sentinel/venv/bin:${PATH}" \
+    PYTHONPATH="/opt/sentinel"
 
 RUN groupadd --system --gid 10001 sentinel \
     && useradd --system --uid 10001 --gid sentinel --home /opt/sentinel sentinel \

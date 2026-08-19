@@ -16,6 +16,7 @@ RUN /opt/sentinel/venv/bin/pip install --upgrade pip \
 FROM python:3.10-slim-bookworm@sha256:9643927a6fc74bd81b0f1bbb5cce3cb4a491f46b4c5dbee770f28e575f180015 AS runtime
 
 ENV PATH="/opt/sentinel/venv/bin:${PATH}" \
+    PYTHONPATH="/opt/sentinel" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 

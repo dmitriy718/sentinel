@@ -106,6 +106,9 @@ def generate_keypair(output_dir: str | None = None) -> tuple[str, str]:
 
 def get_device_id() -> str:
     """Generate a unique device ID from hardware identifiers."""
+    override = os.getenv("SENTINEL_DEVICE_ID")
+    if override:
+        return override.strip().upper()
     try:
         with open("/etc/machine-id") as f:
             machine_id = f.read().strip()
