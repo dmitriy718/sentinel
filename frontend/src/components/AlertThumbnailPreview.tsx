@@ -38,6 +38,8 @@ export function AlertThumbnailPreview({
 
     let active = true;
     if (shouldPlay) {
+      video.muted = true;
+      video.defaultMuted = true;
       video.currentTime = 0;
       video.playbackRate = 1.0;
       const playPromise = video.play();
@@ -91,9 +93,10 @@ export function AlertThumbnailPreview({
           ref={videoRef}
           src={clipUrl}
           muted
+          autoPlay={false}
           loop
           playsInline
-          preload="metadata"
+          preload="auto"
           onError={() => setVideoError(true)}
           className={cn(
             'absolute inset-0 w-full h-full object-cover transition-opacity duration-200',
