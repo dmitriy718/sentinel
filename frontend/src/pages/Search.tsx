@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Search as SearchIcon, SlidersHorizontal, X, Play, Image as ImageIcon } from 'lucide-react';
+import { Search as SearchIcon, SlidersHorizontal, X, AlertTriangle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
+import { AlertThumbnailPreview } from '@/components/AlertThumbnailPreview';
 import {
   detectionSearch,
   cameras as camerasApi,
@@ -24,6 +25,51 @@ function localDayBoundary(value: string, endOfDay: boolean): string {
     endOfDay ? 999 : 0,
   );
   return date.toISOString();
+}
+
+function SearchResultCard({
+  alert,
+  isSelected,
+  onSelect,
+}: {
+  alert: Alert;
+  isSelected: boolean;
+  onSelect: () => void;
+}) {
+  const [isHovered, setIsHovered] = useState(false);
+
+  return (
+    <button
+      onClick={onSelect}
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+      className={cn(
+        'glass-card-hover overflow-hidden text-left group transition-all',
+        isSelected && 'ring-1 ring-horizon-500'
+      )}
+    >
+      <div className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
+        <AlertThumbnailPreview
+          alert={alert}
+          isParentHovered={isHovered}
+          className="w-full h-full rounded-none border-0"
+        />
+      </div>
+      <div className="p-3">
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-xs font-semibold text-slate-200 capitalize truncate">
+            {alert.alert_type.replace(/_/g, ' ')}
+          </span>
+          <Badge variant={alert.severity === 'critical' ? 'critical' : alert.severity === 'high' ? 'high' : 'info'}>
+            {(alert.confidence * 100).toFixed(0)}%
+          </Badge>
+        </div>
+        <p className="text-[11px] text-slate-500 mt-1">
+          {new Date(alert.created_at).toLocaleString()}
+        </p>
+      </div>
+    </button>
+  );
 }
 
 export default function Search() {
@@ -218,49 +264,12 @@ export default function Search() {
           ) : (
             <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
               {alertList.map((alert) => (
-                <button
+                <SearchResultCard
                   key={alert.id}
-                  onClick={() => setSelectedAlert(alert)}
-                  className={cn(
-                    'glass-card-hover overflow-hidden text-left',
-                    selectedAlert?.id === alert.id && 'ring-1 ring-horizon-500'
-                  )}
-                >
-                  <div className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
-                    {alert.thumbnail_path ? (
-                      <img
-                        src={alert.thumbnail_path}
-                        alt="Detection"
-                        className="w-full h-full object-cover"
-                        onError={(e) => {
-                          (e.target as HTMLImageElement).style.display = 'none';
-                          (e.target as HTMLImageElement).parentElement?.querySelector('.img-fallback')?.classList.remove('hidden');
-                        }}
-                      />
-                    ) : null}
-                    <div className={`img-fallback flex items-center justify-center ${alert.thumbnail_path ? 'hidden' : ''}`}>
-                      <ImageIcon className="w-6 h-6 text-slate-600" />
-                    </div>
-                    {alert.clip_path && (
-                      <div className="absolute bottom-2 right-2 p-1 rounded bg-black/60">
-                        <Play className="w-3 h-3 text-white" />
-                      </div>
-                    )}
-                  </div>
-                  <div className="p-3">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-xs font-medium text-slate-200 truncate">
-                        {alert.alert_type.replace(/_/g, ' ')}
-                      </span>
-                      <Badge variant={alert.severity === 'critical' ? 'critical' : alert.severity === 'high' ? 'high' : 'info'}>
-                        {(alert.confidence * 100).toFixed(0)}%
-                      </Badge>
-                    </div>
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      {new Date(alert.created_at).toLocaleString()}
-                    </p>
-                  </div>
-                </button>
+                  alert={alert}
+                  isSelected={selectedAlert?.id === alert.id}
+                  onSelect={() => setSelectedAlert(alert)}
+                />
               ))}
             </div>
           )}
@@ -270,11 +279,13 @@ export default function Search() {
         <div>
           {selectedAlert ? (
             <div className="glass-card overflow-hidden sticky top-6 animate-slide-in-right">
-              <div className="aspect-video bg-slate-800/80 flex items-center justify-center">
+              <div className="aspect-video bg-slate-800/80 flex items-center justify-center overflow-hidden">
                 {selectedAlert.clip_path ? (
                   <video
                     src={selectedAlert.clip_path}
                     controls
+                    autoPlay
+                    playsInline
                     className="w-full h-full object-contain"
                   />
                 ) : selectedAlert.thumbnail_path ? (
@@ -284,27 +295,35 @@ export default function Search() {
                     className="w-full h-full object-contain"
                   />
                 ) : (
-                  <p className="text-slate-500">No media available</p>
+                  <div className="text-center p-6">
+                    <AlertTriangle className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+                    <p className="text-slate-500 text-sm">No media available</p>
+                  </div>
                 )}
               </div>
               <div className="p-5 space-y-4">
-                <h3 className="font-semibold text-lg text-white">
-                  {selectedAlert.alert_type.replace(/_/g, ' ')}
-                </h3>
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-lg text-white capitalize">
+                    {selectedAlert.alert_type.replace(/_/g, ' ')}
+                  </h3>
+                  <Badge variant={selectedAlert.severity === 'critical' ? 'critical' : selectedAlert.severity === 'high' ? 'high' : 'info'}>
+                    {selectedAlert.severity}
+                  </Badge>
+                </div>
                 <div className="grid grid-cols-2 gap-3 text-sm">
                   <div>
                     <p className="text-xs text-slate-500 mb-0.5">Confidence</p>
                     <p className="text-slate-200 font-medium">{(selectedAlert.confidence * 100).toFixed(0)}%</p>
                   </div>
                   <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Severity</p>
-                    <Badge variant={selectedAlert.severity === 'critical' ? 'critical' : selectedAlert.severity === 'high' ? 'high' : 'info'}>
-                      {selectedAlert.severity}
-                    </Badge>
+                    <p className="text-xs text-slate-500 mb-0.5">Status</p>
+                    <p className="text-slate-200 font-medium capitalize">{selectedAlert.status}</p>
                   </div>
                   <div>
                     <p className="text-xs text-slate-500 mb-0.5">Camera</p>
-                    <p className="text-slate-200">{cameraList.find(c => c.id === selectedAlert.camera_id)?.name || `Camera ${selectedAlert.camera_id}`}</p>
+                    <p className="text-slate-200">
+                      {cameraList.find(c => c.id === selectedAlert.camera_id)?.name || `Camera ${selectedAlert.camera_id ?? '?'}`}
+                    </p>
                   </div>
                   <div>
                     <p className="text-xs text-slate-500 mb-0.5">Time</p>

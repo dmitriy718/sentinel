@@ -159,6 +159,7 @@ async def get_authenticated_user(
         credentials.credentials
         if credentials is not None
         else request.cookies.get("sentinel_access")
+        or request.query_params.get("token")
     )
     if token is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")

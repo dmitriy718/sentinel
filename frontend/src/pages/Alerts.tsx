@@ -4,6 +4,7 @@ import { cn, formatTimeAgo } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { AlertItemSkeleton } from '@/components/ui/Skeleton';
+import { AlertThumbnailPreview } from '@/components/AlertThumbnailPreview';
 import {
   alerts as alertsApi,
   cameras as camerasApi,
@@ -26,6 +27,84 @@ const statusConfig: Record<string, { color: string; label: string }> = {
   false_positive: { color: 'bg-amber-500', label: 'False Positive' },
   escalated: { color: 'bg-red-500', label: 'Escalated' },
 };
+
+function AlertRowItem({
+  alert,
+  isSelected,
+  onSelect,
+  getCameraName,
+  index,
+}: {
+  alert: Alert;
+  isSelected: boolean;
+  onSelect: () => void;
+  getCameraName: (id: number | null) => string;
+  index: number;
+}) {
+  const [isHovered, setIsHovered] = useState(false);
+
+  return (
+    <button
+      onClick={onSelect}
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+      className={cn(
+        'glass-card-hover p-3.5 w-full text-left animate-fade-in transition-all',
+        isSelected && 'ring-1 ring-horizon-500 bg-horizon-500/5'
+      )}
+      style={{ animationDelay: `${index * 30}ms` }}
+    >
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3.5 min-w-0">
+          {/* Severity color bar */}
+          <div
+            className={cn(
+              'w-1.5 h-12 rounded-full flex-shrink-0',
+              alert.severity === 'critical' && 'bg-red-500',
+              alert.severity === 'high' && 'bg-orange-500',
+              alert.severity === 'medium' && 'bg-amber-500',
+              alert.severity === 'low' && 'bg-blue-500',
+              alert.severity === 'info' && 'bg-slate-500'
+            )}
+          />
+
+          {/* Alert Thumbnail / 5s Mini-Clip Preview on Hover */}
+          <AlertThumbnailPreview
+            alert={alert}
+            isParentHovered={isHovered}
+            className="w-24 h-14 sm:w-28 sm:h-16 flex-shrink-0 shadow-xs"
+          />
+
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-slate-100 capitalize">
+                {alert.alert_type.replace(/_/g, ' ')}
+              </span>
+              <Badge variant={severityVariants[alert.severity] || 'info'}>
+                {alert.severity}
+              </Badge>
+            </div>
+            <div className="flex items-center gap-3 mt-1.5 text-xs text-slate-400">
+              <span className="font-medium text-slate-300">{getCameraName(alert.camera_id)}</span>
+              <span className="text-slate-600">•</span>
+              <span>{(alert.confidence * 100).toFixed(0)}% confidence</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 flex-shrink-0">
+          {alert.status !== 'new' && (
+            <span className="text-xs text-slate-500">{statusConfig[alert.status]?.label}</span>
+          )}
+          <div className={cn('w-2 h-2 rounded-full', statusConfig[alert.status]?.color || 'bg-slate-500')} />
+          <span className="text-xs text-slate-500 whitespace-nowrap">
+            {formatTimeAgo(alert.created_at)}
+          </span>
+        </div>
+      </div>
+    </button>
+  );
+}
 
 export default function Alerts() {
   const [alertList, setAlertList] = useState<Alert[]>([]);
@@ -143,56 +222,17 @@ export default function Alerts() {
             </Card>
           ) : (
             alertList.map((alert, i) => (
-              <button
+              <AlertRowItem
                 key={alert.id}
-                onClick={() => {
+                alert={alert}
+                isSelected={selectedAlert?.id === alert.id}
+                onSelect={() => {
                   setReceipt(null);
                   alertsApi.get(alert.id).then(({ data }) => setSelectedAlert(data));
                 }}
-                className={cn(
-                  'glass-card-hover p-4 w-full text-left animate-fade-in',
-                  selectedAlert?.id === alert.id && 'ring-1 ring-horizon-500 bg-horizon-500/5'
-                )}
-                style={{ animationDelay: `${i * 30}ms` }}
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    {/* Severity color bar */}
-                    <div className={cn(
-                      'w-1 h-10 rounded-full flex-shrink-0',
-                      alert.severity === 'critical' && 'bg-red-500',
-                      alert.severity === 'high' && 'bg-orange-500',
-                      alert.severity === 'medium' && 'bg-amber-500',
-                      alert.severity === 'low' && 'bg-blue-500',
-                    )} />
-
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium text-slate-200">
-                          {alert.alert_type.replace(/_/g, ' ')}
-                        </span>
-                        <Badge variant={severityVariants[alert.severity] || 'info'}>
-                          {alert.severity}
-                        </Badge>
-                      </div>
-                      <div className="flex items-center gap-3 mt-1 text-xs text-slate-500">
-                        <span>{getCameraName(alert.camera_id)}</span>
-                        <span>{(alert.confidence * 100).toFixed(0)}% confidence</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-3 flex-shrink-0">
-                    {alert.status !== 'new' && (
-                      <span className="text-xs text-slate-500">{statusConfig[alert.status]?.label}</span>
-                    )}
-                    <div className={cn('w-2 h-2 rounded-full', statusConfig[alert.status]?.color || 'bg-slate-500')} />
-                    <span className="text-xs text-slate-500 whitespace-nowrap">
-                      {formatTimeAgo(alert.created_at)}
-                    </span>
-                  </div>
-                </div>
-              </button>
+                getCameraName={getCameraName}
+                index={i}
+              />
             ))
           )}
         </div>
@@ -202,24 +242,32 @@ export default function Alerts() {
           {selectedAlert ? (
             <div className="glass-card overflow-hidden sticky top-6 animate-slide-in-right">
               {/* Video/Image */}
-              <div className="aspect-video bg-slate-800/80 flex items-center justify-center">
+              <div className="aspect-video bg-slate-800/80 flex items-center justify-center overflow-hidden relative">
                 {selectedAlert.clip_path ? (
                   <video
                     src={selectedAlert.clip_path}
                     controls
+                    autoPlay
+                    playsInline
+                    className="w-full h-full object-contain"
+                  />
+                ) : selectedAlert.thumbnail_path ? (
+                  <img
+                    src={selectedAlert.thumbnail_path}
+                    alt={selectedAlert.alert_type}
                     className="w-full h-full object-contain"
                   />
                 ) : (
-                  <div className="text-center">
+                  <div className="text-center p-6">
                     <AlertTriangle className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-                    <p className="text-slate-500 text-sm">No clip available</p>
+                    <p className="text-slate-500 text-sm">No clip or thumbnail recorded</p>
                   </div>
                 )}
               </div>
 
               <div className="p-5 space-y-4">
                 <div className="flex items-center justify-between">
-                  <h3 className="font-semibold text-lg text-white">
+                  <h3 className="font-semibold text-lg text-white capitalize">
                     {selectedAlert.alert_type.replace(/_/g, ' ')}
                   </h3>
                   <Badge variant={severityVariants[selectedAlert.severity] || 'info'}>
@@ -268,7 +316,7 @@ export default function Alerts() {
                     <button
                       onClick={() => void verifyEvidence()}
                       disabled={receiptLoading}
-                      className="text-xs text-horizon-400 flex items-center gap-1.5"
+                      className="text-xs text-horizon-400 flex items-center gap-1.5 hover:text-horizon-300 transition-colors"
                     >
                       {receiptLoading
                         ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
