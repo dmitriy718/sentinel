@@ -9,6 +9,7 @@ import subprocess
 import sys
 import zipfile
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -179,6 +180,11 @@ async def test_apply_model_recommendation_is_pinned_and_requests_restart(
     def fake_download(_manager, name, **kwargs):
         download_call.update({"name": name, **kwargs})
 
+    monkeypatch.setattr(
+        ModelManager,
+        "__init__",
+        lambda self, models_dir: setattr(self, "models_dir", Path(models_dir)),
+    )
     monkeypatch.setattr(ModelManager, "download_model", fake_download)
     monkeypatch.setattr(
         system_module,

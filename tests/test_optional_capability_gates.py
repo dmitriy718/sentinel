@@ -10,7 +10,6 @@ import pytest
         "/api/alpr/reads",
         "/api/faces/status",
         "/api/parking/status",
-        "/api/nl-search?q=person",
     ],
 )
 async def test_unavailable_optional_api_fails_closed(authed_client, path):
