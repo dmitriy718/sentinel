@@ -20,7 +20,10 @@ ENV PATH="/opt/sentinel/venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-RUN getent group video >/dev/null || groupadd --system video \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && (getent group video >/dev/null || groupadd --system video) \
     && groupadd --system --gid 10001 sentinel \
     && useradd --system --uid 10001 --gid sentinel --home /opt/sentinel sentinel \
     && mkdir -p /opt/sentinel /mnt/sentinel-data/analytics \

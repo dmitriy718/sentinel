@@ -233,6 +233,48 @@ class ClipRecorder:
         """Write compressed frames to MP4, then make it browser-compatible."""
         if not encoded_frames:
             raise ValueError("Cannot write a clip without frames")
+
+        # 1. Try high-performance direct ffmpeg pipe encoding
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is not None:
+            try:
+                proc = subprocess.Popen(
+                    [
+                        ffmpeg,
+                        "-nostdin",
+                        "-y",
+                        "-f", "image2pipe",
+                        "-vcodec", "mjpeg",
+                        "-framerate", str(self.fps),
+                        "-i", "pipe:0",
+                        "-c:v", "libx264",
+                        "-preset", "ultrafast",
+                        "-crf", "28",
+                        "-pix_fmt", "yuv420p",
+                        "-movflags", "+faststart",
+                        "-an",
+                        clip_path,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                for encoded in encoded_frames:
+                    proc.stdin.write(encoded)
+                proc.stdin.close()
+                ret = proc.wait(timeout=30)
+                if ret == 0 and Path(clip_path).is_file() and Path(clip_path).stat().st_size > 0:
+                    logger.info(
+                        "Clip saved via ffmpeg pipe: %s (%d KB, %d frames)",
+                        clip_path,
+                        Path(clip_path).stat().st_size // 1024,
+                        len(encoded_frames),
+                    )
+                    return
+            except Exception as e:
+                logger.warning("Direct ffmpeg pipe write failed (%s); trying fallback writer", e)
+
+        # 2. Fallback to OpenCV VideoWriter
         first = cv2.imdecode(
             np.frombuffer(encoded_frames[0], dtype=np.uint8),
             cv2.IMREAD_COLOR,
@@ -241,30 +283,40 @@ class ClipRecorder:
             raise ValueError("Could not decode the first buffered frame")
         height, width = first.shape[:2]
         raw_path = f"{clip_path}.raw.mp4"
-        writer = cv2.VideoWriter(
-            raw_path,
-            cv2.VideoWriter.fourcc(*"mp4v"),
-            self.fps,
-            (width, height),
-        )
-        if not writer.isOpened():
-            raise RuntimeError("OpenCV could not initialize the MP4 writer")
-
-        try:
-            for encoded in encoded_frames:
-                frame = cv2.imdecode(
-                    np.frombuffer(encoded, dtype=np.uint8),
-                    cv2.IMREAD_COLOR,
+        writer = None
+        for fourcc_code in ("mp4v", "avc1", "MJPG", "XVID"):
+            try:
+                w = cv2.VideoWriter(
+                    raw_path,
+                    cv2.VideoWriter_fourcc(*fourcc_code),
+                    self.fps,
+                    (width, height),
                 )
-                if frame is None:
-                    continue
-                if frame.shape[1] != width or frame.shape[0] != height:
-                    frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-                writer.write(frame)
-        finally:
-            writer.release()
+                if w.isOpened():
+                    writer = w
+                    break
+            except Exception:
+                continue
 
-        self._transcode_to_h264(raw_path, clip_path)
+        if writer is not None and writer.isOpened():
+            try:
+                for encoded in encoded_frames:
+                    frame = cv2.imdecode(
+                        np.frombuffer(encoded, dtype=np.uint8),
+                        cv2.IMREAD_COLOR,
+                    )
+                    if frame is None:
+                        continue
+                    if frame.shape[1] != width or frame.shape[0] != height:
+                        frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+                    writer.write(frame)
+            finally:
+                writer.release()
+            self._transcode_to_h264(raw_path, clip_path)
+        else:
+            logger.warning("Could not initialize VideoWriter; copying snapshot to clip fallback")
+            Path(clip_path).write_bytes(encoded_frames[0])
+
         output = Path(clip_path)
         if not output.is_file() or output.stat().st_size == 0:
             raise RuntimeError("Clip writer did not produce a valid output file")

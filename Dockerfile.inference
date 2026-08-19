@@ -30,7 +30,7 @@ ENV PATH="/opt/sentinel/venv/bin:${PATH}" \
     YOLO_CONFIG_DIR=/tmp
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libglib2.0-0 v4l-utils \
+    && apt-get install -y --no-install-recommends ffmpeg libglib2.0-0 v4l-utils \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 sentinel \
     && useradd --system --uid 10001 --gid sentinel --home /opt/sentinel sentinel \

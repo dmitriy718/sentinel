@@ -20,7 +20,8 @@ export function AlertThumbnailPreview({
   const [videoError, setVideoError] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  const shouldPlay = (isSelfHovered || isParentHovered) && Boolean(alert.clip_path) && !videoError;
+  const isHovered = isSelfHovered || isParentHovered;
+  const shouldPlay = isHovered && Boolean(alert.clip_path) && !videoError;
 
   // Append token to media URLs if available for auth resilience
   const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
@@ -65,8 +66,8 @@ export function AlertThumbnailPreview({
       onMouseEnter={() => setIsSelfHovered(true)}
       onMouseLeave={() => setIsSelfHovered(false)}
       className={cn(
-        'relative overflow-hidden rounded-lg bg-slate-900 border border-slate-700/60 flex-shrink-0 group/preview transition-all duration-200 select-none',
-        shouldPlay && 'border-horizon-500/80 shadow-md shadow-horizon-500/10 ring-1 ring-horizon-500/40',
+        'relative overflow-hidden rounded-lg bg-slate-900 border border-slate-700/60 flex-shrink-0 group/preview transition-all duration-200 select-none shadow-xs',
+        isHovered && 'border-horizon-500/80 shadow-md shadow-horizon-500/10 ring-1 ring-horizon-500/40',
         className
       )}
     >
@@ -77,8 +78,9 @@ export function AlertThumbnailPreview({
           alt={alert.alert_type}
           onError={() => setImgError(true)}
           className={cn(
-            'w-full h-full object-cover transition-transform duration-300',
-            isPlaying ? 'opacity-0' : 'opacity-100 group-hover/preview:scale-105'
+            'w-full h-full object-cover transition-all duration-300',
+            isPlaying ? 'opacity-0' : 'opacity-100',
+            isHovered && !isPlaying && 'scale-105 filter brightness-105'
           )}
         />
       ) : null}
@@ -111,26 +113,33 @@ export function AlertThumbnailPreview({
       )}
 
       {/* 4. Badges & Overlays */}
-      {/* Clip Duration / Play Indicator */}
-      {clipUrl && !videoError && (
-        <div className="absolute bottom-1 right-1 flex items-center gap-1 bg-black/70 backdrop-blur-xs text-[10px] font-mono px-1.5 py-0.5 rounded text-slate-200 border border-black/30 pointer-events-none">
-          {isPlaying ? (
-            <>
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping mr-0.5" />
-              <span className="text-emerald-300 font-semibold uppercase text-[9px] tracking-wider">Preview</span>
-            </>
-          ) : (
-            <>
+      {/* Duration / Snapshot Badge */}
+      <div className="absolute bottom-1 right-1 flex items-center gap-1 bg-black/75 backdrop-blur-xs text-[10px] font-mono px-1.5 py-0.5 rounded text-slate-200 border border-white/10 pointer-events-none transition-all">
+        {isPlaying ? (
+          <>
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping mr-0.5" />
+            <span className="text-emerald-300 font-semibold uppercase text-[9px] tracking-wider">Preview</span>
+          </>
+        ) : isHovered ? (
+          <>
+            <Play className="w-2.5 h-2.5 fill-current text-horizon-400" />
+            <span className="text-horizon-300 font-medium">{alert.clip_duration ? `${Math.round(alert.clip_duration)}s` : '5s'}</span>
+          </>
+        ) : (
+          <>
+            {alert.clip_path && !videoError ? (
               <Play className="w-2.5 h-2.5 fill-current text-slate-300" />
-              <span>{alert.clip_duration ? `${Math.round(alert.clip_duration)}s` : '5s'}</span>
-            </>
-          )}
-        </div>
-      )}
+            ) : (
+              <Camera className="w-2.5 h-2.5 text-slate-300" />
+            )}
+            <span>{alert.clip_duration ? `${Math.round(alert.clip_duration)}s` : '5s'}</span>
+          </>
+        )}
+      </div>
 
-      {/* Mini Progress Bar when playing */}
-      {isPlaying && (
-        <div className="absolute top-0 left-0 right-0 h-0.5 bg-horizon-500 animate-pulse" />
+      {/* Top Animated Accent Bar on Hover */}
+      {isHovered && (
+        <div className="absolute top-0 left-0 right-0 h-0.5 bg-gradient-to-r from-horizon-400 to-emerald-400 animate-pulse" />
       )}
     </div>
   );
