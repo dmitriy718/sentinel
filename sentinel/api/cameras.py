@@ -207,70 +207,48 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _query_v4l2_device(path: str) -> tuple[bool, str]:
+    """Query Linux V4L2 capabilities and card name without external binaries."""
+    import fcntl
+    import struct
+
+    VIDIOC_QUERYCAP = 0x80685600
+    V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+
+    try:
+        with open(path, "rb", buffering=0) as f:
+            buf = bytearray(104)
+            fcntl.ioctl(f.fileno(), VIDIOC_QUERYCAP, buf)
+            _driver, card, _bus_info, _version, caps, dev_caps, _reserved = struct.unpack(
+                "16s32s32sIII12s", buf[:104]
+            )
+            card_name = card.decode("utf-8", errors="ignore").rstrip("\x00")
+            effective_caps = dev_caps if dev_caps else caps
+            is_capture = bool(effective_caps & V4L2_CAP_VIDEO_CAPTURE)
+            return is_capture, card_name or path
+    except Exception:
+        return False, path
+
+
 def _detect_linux_devices(configured_uris: set[str]) -> list[DetectedDevice]:
     """Probe V4L2 nodes outside the API event loop."""
     import glob
-    import subprocess
 
     devices: list[DetectedDevice] = []
     for path in sorted(glob.glob("/dev/video*")):
-        name = path
-        is_capture_device = False
-        resolution = "1920x1080"
-        fps = 30
-        try:
-            out = subprocess.run(
-                ["v4l2-ctl", "--device", path, "--info"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
+        is_capture, name = _query_v4l2_device(path)
+        if not is_capture:
+            continue
+        devices.append(
+            DetectedDevice(
+                path=path,
+                name=name,
+                source_type="usb",
+                resolution="1920x1080",
+                fps=30,
+                in_use=path in configured_uris,
             )
-            in_device_caps = False
-            for line in out.stdout.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("Device Caps"):
-                    in_device_caps = True
-                elif in_device_caps and stripped.startswith("Video Capture"):
-                    is_capture_device = True
-                    break
-                elif in_device_caps and not line.startswith(("\t", " ")):
-                    break
-                if "Card type" in line:
-                    name = line.split(":", 1)[1].strip()
-
-            details = subprocess.run(
-                ["v4l2-ctl", "--device", path, "--get-fmt-video", "--get-parm"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-            size_match = re.search(
-                r"Width/Height\s*:\s*(\d+)\s*/\s*(\d+)", details.stdout
-            )
-            fps_match = re.search(
-                r"Frames per second\s*:\s*([\d.]+)", details.stdout
-            )
-            if size_match:
-                resolution = f"{size_match.group(1)}x{size_match.group(2)}"
-            if fps_match:
-                parsed_fps = round(float(fps_match.group(1)))
-                if 1 <= parsed_fps <= 120:
-                    fps = parsed_fps
-        except (FileNotFoundError, subprocess.SubprocessError, ValueError):
-            # OpenCV probing remains available when v4l-utils is not installed.
-            is_capture_device = True
-        if is_capture_device:
-            devices.append(
-                DetectedDevice(
-                    path=path,
-                    name=name,
-                    resolution=resolution,
-                    fps=fps,
-                    in_use=path in configured_uris,
-                )
-            )
+        )
     return devices
 
 

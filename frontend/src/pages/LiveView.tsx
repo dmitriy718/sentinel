@@ -10,6 +10,7 @@ import {
 } from '@/lib/api';
 import { useStreamTicket, getStreamUrl } from '@/hooks/useStreamTicket';
 import ZoneOverlay from '@/components/ZoneOverlay';
+import WebRTCPlayer from '@/components/WebRTCPlayer';
 
 interface CameraProfileData {
   profiles: CameraProfile[];
@@ -330,12 +331,14 @@ function CameraTileFeed({
           </button>
         </div>
       ) : (
-        <img
-          src={getStreamUrl(cam.id, streamTicket)}
+        <WebRTCPlayer
+          cameraId={cam.id}
+          ticket={streamTicket}
+          fallbackUrl={getStreamUrl(cam.id, streamTicket)}
           alt={`${cam.name} live feed`}
           className="w-full h-full object-contain"
           onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
-          onLoad={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
+          onLoaded={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
         />
       )}
       {/* Zone overlay (off by default) */}
@@ -400,12 +403,14 @@ function ExpandedFeed({
           </button>
         </div>
       ) : (
-        <img
-          src={getStreamUrl(cam.id, streamTicket)}
+        <WebRTCPlayer
+          cameraId={cam.id}
+          ticket={streamTicket}
+          fallbackUrl={getStreamUrl(cam.id, streamTicket)}
           alt={`${cam.name} live feed`}
           className="w-full h-full object-contain"
           onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
-          onLoad={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
+          onLoaded={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
         />
       )}
       {showZones && zones.length > 0 && dims.w > 0 && dims.h > 0 && (

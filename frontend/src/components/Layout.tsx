@@ -1,6 +1,8 @@
 import { Outlet, Navigate } from 'react-router-dom';
 import { useEffect, useState } from 'react';
+import { LogOut } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { SentinelLogo } from '@/components/ui/Logo';
 import Sidebar from './Sidebar';
 import MobileNav from './MobileNav';
 import HotkeyToast from './HotkeyToast';
@@ -28,6 +30,14 @@ export default function Layout() {
     };
   }, []);
 
+  const handleMobileLogout = async () => {
+    try {
+      await auth.logout();
+    } finally {
+      window.location.href = '/login';
+    }
+  };
+
   if (authState === 'checking') {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 text-slate-400">
@@ -45,6 +55,19 @@ export default function Layout() {
 
   return (
     <div className="min-h-screen noise-bg" style={{ background: '#0c111d' }}>
+      {/* Mobile Top Header */}
+      <header className="md:hidden sticky top-0 z-40 flex items-center justify-between px-4 py-3 bg-slate-900/90 backdrop-blur-md border-b border-slate-800/80">
+        <SentinelLogo size="sm" showText={true} />
+        <button
+          onClick={handleMobileLogout}
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-400 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+          title="Logout"
+        >
+          <LogOut className="w-4 h-4" />
+          <span>Logout</span>
+        </button>
+      </header>
+
       {/* Desktop Sidebar */}
       <div className="hidden md:block">
         <Sidebar collapsed={sidebarCollapsed} onToggle={() => setSidebarCollapsed(!sidebarCollapsed)} />

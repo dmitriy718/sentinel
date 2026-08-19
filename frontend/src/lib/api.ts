@@ -37,11 +37,19 @@ api.interceptors.response.use(
     }
 
     if (error.response?.status === 401) {
-      // Don't attempt refresh for the refresh endpoint itself or if already retried.
-      const canRefresh =
-        originalRequest &&
-        !originalRequest._retry &&
-        !originalRequest.url?.includes('/auth/refresh');
+      const url = originalRequest?.url || '';
+      const isAuthEndpoint =
+        url.includes('/auth/login') ||
+        url.includes('/auth/refresh') ||
+        url.includes('/auth/logout');
+
+      // For auth endpoints, simply reject without attempting refresh or redirect
+      if (isAuthEndpoint) {
+        return Promise.reject(error);
+      }
+
+      // Don't attempt refresh if already retried
+      const canRefresh = originalRequest && !originalRequest._retry;
       if (canRefresh) {
         if (isRefreshing) {
           // Queue this request until the refresh completes
@@ -68,14 +76,18 @@ api.interceptors.response.use(
           return api(originalRequest);
         } catch (refreshError) {
           processQueue(refreshError);
-          window.location.href = '/login';
+          if (window.location.pathname !== '/login') {
+            window.location.href = '/login';
+          }
           return Promise.reject(refreshError);
         } finally {
           isRefreshing = false;
         }
       }
 
-      window.location.href = '/login';
+      if (window.location.pathname !== '/login') {
+        window.location.href = '/login';
+      }
     }
     return Promise.reject(error);
   }

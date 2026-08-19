@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import os
 
+from sentinel.inference.deepstream import (
+    DeepStreamPipelineBuilder,
+    probe_deepstream_capabilities,
+)
+
 
 def usb_camera_spec(source_uri: str) -> tuple[int, str | None]:
     """Convert a device path/index and optional Windows backend hint."""
@@ -26,8 +31,14 @@ def usb_camera_index(source_uri: str) -> int:
     return usb_camera_spec(source_uri)[0]
 
 
-def _open_with_timeouts(source_uri: str, backend: int):
+def _open_with_timeouts(source_uri: str | int, backend: int):
     import cv2
+
+    if backend == cv2.CAP_V4L2 or (isinstance(source_uri, int) and os.name != "nt"):
+        cap = cv2.VideoCapture(source_uri, backend)
+        if cap.isOpened():
+            return cap
+        cap.release()
 
     parameters: list[int] = []
     if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
@@ -35,16 +46,49 @@ def _open_with_timeouts(source_uri: str, backend: int):
     if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
         parameters.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
     try:
-        return cv2.VideoCapture(source_uri, backend, parameters)
-    except (TypeError, cv2.error):
-        return cv2.VideoCapture(source_uri, backend)
+        cap = cv2.VideoCapture(source_uri, backend, parameters)
+        if cap.isOpened():
+            return cap
+        cap.release()
+    except (TypeError, cv2.error, Exception):
+        pass
+    return cv2.VideoCapture(source_uri, backend)
 
 
-def open_video_capture(source_uri: str, source_type: str):
-    """Open a camera using the native backend for the current platform."""
+def open_video_capture(
+    source_uri: str,
+    source_type: str,
+    config=None,
+):
+    """Open a camera using hardware-accelerated DeepStream/GStreamer or native platform backend."""
     import cv2
 
+    deepstream_enabled = False
+    hw_accel = "auto"
+    pipeline_override = None
+    if config is not None:
+        deepstream_enabled = getattr(config.inference, "deepstream_enabled", False)
+        hw_accel = getattr(config.inference, "hardware_acceleration", "auto")
+        pipeline_override = getattr(config.inference, "deepstream_pipeline_override", None)
+
+    profile = probe_deepstream_capabilities()
+    use_hw = (
+        deepstream_enabled
+        or hw_accel in {"deepstream", "gstreamer_nvmm"}
+        or (hw_accel == "auto" and profile.has_nvmm)
+    )
+
+    if pipeline_override:
+        return cv2.VideoCapture(pipeline_override, cv2.CAP_GSTREAMER)
+
     if source_type == "usb":
+        if use_hw and profile.has_nvv4l2decoder and source_uri.startswith("/dev/video"):
+            gst = DeepStreamPipelineBuilder.build_v4l2_pipeline(device_path=source_uri)
+            cap = cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
+            if cap.isOpened():
+                return cap
+            cap.release()
+
         index, backend_hint = usb_camera_spec(source_uri)
         if os.name != "nt":
             return _open_with_timeouts(index, cv2.CAP_V4L2)
@@ -64,15 +108,23 @@ def open_video_capture(source_uri: str, source_type: str):
         return _open_with_timeouts(index, cv2.CAP_MSMF)
 
     if source_type == "rtsp":
+        if use_hw and (profile.has_nvv4l2decoder or profile.has_nvmm):
+            gst = DeepStreamPipelineBuilder.build_rtsp_pipeline(
+                source_uri,
+                use_nvmm=profile.has_nvmm,
+            )
+            cap = cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
+            if cap.isOpened():
+                return cap
+            cap.release()
         return _open_with_timeouts(source_uri, cv2.CAP_FFMPEG)
 
     if source_type == "csi":
-        gst = (
-            "nvarguscamerasrc ! "
-            "video/x-raw(memory:NVMM),width=1920,height=1080,framerate=30/1 ! "
-            "nvvideoconvert ! video/x-raw,format=BGRx ! "
-            "videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
-        )
+        try:
+            sensor_id = int(source_uri.removeprefix("csi://").removeprefix("/dev/video"))
+        except ValueError:
+            sensor_id = 0
+        gst = DeepStreamPipelineBuilder.build_csi_pipeline(sensor_id=sensor_id)
         return cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
 
     return cv2.VideoCapture(source_uri)
