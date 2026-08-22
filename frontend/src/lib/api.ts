@@ -67,15 +67,21 @@ api.interceptors.response.use(
         isRefreshing = true;
 
         try {
-          await axios.post(
+          const refreshResp = await axios.post<LoginResponse>(
             '/api/auth/refresh',
             {},
             { withCredentials: true },
           );
+          if (refreshResp.data?.access_token && typeof window !== 'undefined') {
+            localStorage.setItem('token', refreshResp.data.access_token);
+          }
           processQueue(null);
           return api(originalRequest);
         } catch (refreshError) {
           processQueue(refreshError);
+          if (typeof window !== 'undefined') {
+            localStorage.removeItem('token');
+          }
           if (window.location.pathname !== '/login') {
             window.location.href = '/login';
           }
@@ -231,10 +237,29 @@ export interface AccountInfo {
 }
 
 export const auth = {
-  login: (email: string, password: string) =>
-    api.post<LoginResponse>('/auth/login', { email, password }),
-  refresh: () => api.post<LoginResponse>('/auth/refresh', {}),
-  logout: () => api.post('/auth/logout', {}),
+  login: async (email: string, password: string) => {
+    const res = await api.post<LoginResponse>('/auth/login', { email, password });
+    if (res.data?.access_token && typeof window !== 'undefined') {
+      localStorage.setItem('token', res.data.access_token);
+    }
+    return res;
+  },
+  refresh: async () => {
+    const res = await api.post<LoginResponse>('/auth/refresh', {});
+    if (res.data?.access_token && typeof window !== 'undefined') {
+      localStorage.setItem('token', res.data.access_token);
+    }
+    return res;
+  },
+  logout: async () => {
+    try {
+      return await api.post('/auth/logout', {});
+    } finally {
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('token');
+      }
+    }
+  },
   me: () => api.get<AuthenticatedUser>('/auth/me'),
 };
 

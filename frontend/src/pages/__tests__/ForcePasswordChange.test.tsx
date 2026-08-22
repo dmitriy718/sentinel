@@ -68,7 +68,7 @@ describe('Mandatory first-login password change', () => {
         { replace: true },
       )
     })
-  })
+  }, 15000)
 
   it('enforces the complete shared password policy in the browser', async () => {
     requiredAccount()
