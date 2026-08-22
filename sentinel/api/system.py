@@ -139,11 +139,22 @@ def _get_gpu_name() -> str | None:
 
 
 def _get_device_model() -> str | None:
-    model_path = Path("/proc/device-tree/model")
+    for candidate in (
+        Path("/proc/device-tree/model"),
+        Path("/sys/firmware/devicetree/base/model"),
+    ):
+        try:
+            if candidate.exists():
+                model = candidate.read_text(errors="ignore").replace("\x00", "").strip()
+                if model:
+                    return _clean_hardware_name(model)
+        except OSError:
+            pass
+
+    tegra_release = Path("/etc/nv_tegra_release")
     try:
-        if model_path.exists():
-            model = model_path.read_text(errors="ignore").replace("\x00", "").strip()
-            return _clean_hardware_name(model) if model else None
+        if tegra_release.exists():
+            return "NVIDIA Jetson (Tegra)"
     except OSError:
         pass
     return None

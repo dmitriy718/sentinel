@@ -154,7 +154,11 @@ async def _mjpeg_generator(camera_id: int) -> AsyncGenerator[bytes, None]:
 
     try:
         while True:
-            frame_data = await asyncio.to_thread(r.get, key)
+            try:
+                frame_data = await asyncio.to_thread(r.get, key)
+            except Exception:
+                await asyncio.sleep(0.5)
+                continue
             if frame_data:
                 content_type = (
                     b"image/svg+xml"
@@ -168,8 +172,13 @@ async def _mjpeg_generator(camera_id: int) -> AsyncGenerator[bytes, None]:
                     + b"\r\n"
                 )
             await asyncio.sleep(0.066)
+    except (asyncio.CancelledError, GeneratorExit):
+        pass
     finally:
-        r.close()
+        try:
+            r.close()
+        except Exception:
+            pass
 
 
 @router.get("/{camera_id}")

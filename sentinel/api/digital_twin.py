@@ -162,14 +162,19 @@ async def calibrate_camera(
 
     raw_mapping = [{"src": p.src, "dst": p.dst} for p in payload.points_mapping]
 
-    calib = await global_digital_twin_service.calibrate_camera(
-        db=db,
-        tenant_id=current_user.tenant_id,
-        camera_id=payload.camera_id,
-        floor_plan_id=payload.floor_plan_id,
-        points_mapping=raw_mapping,
-        camera_position_xyz=payload.camera_position_xyz,
-    )
+    try:
+        calib = await global_digital_twin_service.calibrate_camera(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            camera_id=payload.camera_id,
+            floor_plan_id=payload.floor_plan_id,
+            points_mapping=raw_mapping,
+            camera_position_xyz=payload.camera_position_xyz,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
 
     return calib.to_dict()
 

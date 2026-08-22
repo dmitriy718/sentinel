@@ -20,12 +20,20 @@ EMBEDDING_DIM = 512
 
 def _normalize(vector: Any) -> Any:
     """Normalize vector to unit L2 length."""
-    if np is None or vector is None:
+    if vector is None:
         return vector
-    norm = np.linalg.norm(vector)
-    if norm < 1e-9:
+    if np is not None and isinstance(vector, np.ndarray):
+        norm = float(np.linalg.norm(vector))
+        if norm < 1e-9:
+            return vector
+        return vector / norm
+    try:
+        norm = math.sqrt(sum(float(x) * float(x) for x in vector))
+        if norm < 1e-9:
+            return vector
+        return [float(x) / norm for x in vector]
+    except Exception:
         return vector
-    return vector / norm
 
 
 class ReIDFeatureExtractor:
@@ -115,13 +123,26 @@ class ReIDFeatureExtractor:
     @staticmethod
     def cosine_similarity(vec_a: Any, vec_b: Any) -> float:
         """Compute cosine similarity between two feature vectors in [-1.0, 1.0]."""
-        if np is None or vec_a is None or vec_b is None:
+        if vec_a is None or vec_b is None:
             return 0.0
-        norm_a = np.linalg.norm(vec_a)
-        norm_b = np.linalg.norm(vec_b)
-        if norm_a < 1e-9 or norm_b < 1e-9:
+        if np is not None and isinstance(vec_a, np.ndarray) and isinstance(vec_b, np.ndarray):
+            norm_a = float(np.linalg.norm(vec_a))
+            norm_b = float(np.linalg.norm(vec_b))
+            if norm_a < 1e-9 or norm_b < 1e-9:
+                return 0.0
+            return float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
+        try:
+            min_len = min(len(vec_a), len(vec_b))
+            if min_len == 0:
+                return 0.0
+            dot = sum(float(a) * float(b) for a, b in zip(vec_a[:min_len], vec_b[:min_len]))
+            sum_a = sum(float(a) * float(a) for a in vec_a[:min_len])
+            sum_b = sum(float(b) * float(b) for b in vec_b[:min_len])
+            if sum_a < 1e-9 or sum_b < 1e-9:
+                return 0.0
+            return float(dot / (math.sqrt(sum_a) * math.sqrt(sum_b)))
+        except Exception:
             return 0.0
-        return float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
 
 
 class CrossCameraHandoverManager:
@@ -308,10 +329,17 @@ class CrossCameraTracker:
             best_track.last_seen_camera_id = camera_id
             best_track.last_seen_at = timestamp
             # Update prototype embedding with exponential moving average
-            updated_feat = (
-                (1.0 - self.feature_momentum) * best_track.feature_vector
-                + self.feature_momentum * feature_vector
-            )
+            if np is not None and isinstance(best_track.feature_vector, np.ndarray) and isinstance(feature_vector, np.ndarray):
+                updated_feat = (
+                    (1.0 - self.feature_momentum) * best_track.feature_vector
+                    + self.feature_momentum * feature_vector
+                )
+            else:
+                m = self.feature_momentum
+                updated_feat = [
+                    (1.0 - m) * float(a) + m * float(b)
+                    for a, b in zip(best_track.feature_vector, feature_vector)
+                ]
             best_track.feature_vector = _normalize(updated_feat)
 
             # Record trajectory waypoint

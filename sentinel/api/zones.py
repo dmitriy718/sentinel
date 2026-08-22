@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -104,8 +104,6 @@ class ZoneCreate(BaseModel):
     config: dict | None = None
     is_enabled: bool = True
 
-    from pydantic import model_validator
-
     @model_validator(mode="after")
     def validate_fields(self):
         # Validate zone name
@@ -143,9 +141,7 @@ class ZoneUpdate(BaseModel):
     config: dict | None = None
     is_enabled: bool | None = None
 
-    from pydantic import model_validator as _update_validator
-
-    @_update_validator(mode="after")
+    @model_validator(mode="after")
     def validate_update_fields(self):
         if self.name is not None and not _ZONE_NAME_RE.match(self.name):
             raise ValueError(

@@ -16,6 +16,7 @@ from pydantic import (
     Field,
     field_serializer,
     field_validator,
+    model_validator,
 )
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,12 +57,6 @@ class CameraCreate(BaseModel):
     source_uri: str = Field(..., min_length=1, max_length=500)
     resolution: str = "1920x1080"
     fps: int = Field(default=30, ge=1, le=120)
-
-    @classmethod
-    def __get_validators__(cls):
-        yield cls.validate
-
-    from pydantic import model_validator
 
     @model_validator(mode="after")
     def validate_fields(self):

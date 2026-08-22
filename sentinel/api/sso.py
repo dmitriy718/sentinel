@@ -123,6 +123,30 @@ async def configure_sso_provider(
     }
 
 
+@router.delete("/providers/{provider_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Delete SSO identity provider")
+async def delete_sso_provider(
+    provider_id: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> None:
+    """Delete an SSO identity provider (owner only)."""
+    require_owner(current_user)
+    res = await db.execute(
+        select(SSOProvider).where(
+            SSOProvider.id == provider_id,
+            SSOProvider.tenant_id == current_user.tenant_id,
+        )
+    )
+    provider = res.scalar_one_or_none()
+    if provider is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"SSO Provider {provider_id} not found",
+        )
+    await db.delete(provider)
+    await db.commit()
+
+
 @router.get("/authorize/{provider_id}", summary="Initiate SSO authorization flow")
 async def initiate_sso_authorize(
     provider_id: int,

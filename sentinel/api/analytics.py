@@ -198,8 +198,16 @@ async def get_activity_heatmap(
     )
     counts = [[0 for _ in range(24)] for _ in range(7)]
     for sunday_based_day, hour_value, count in result:
-        monday_based_day = (int(sunday_based_day) + 6) % 7
-        counts[monday_based_day][int(hour_value)] = int(count)
+        if sunday_based_day is None or hour_value is None:
+            continue
+        try:
+            day_idx = int(float(sunday_based_day))
+            h_idx = int(float(hour_value))
+            monday_based_day = (day_idx + 6) % 7
+            if 0 <= monday_based_day < 7 and 0 <= h_idx < 24:
+                counts[monday_based_day][h_idx] = int(count or 0)
+        except (ValueError, TypeError):
+            continue
     return ActivityHeatmapResponse(
         days=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
         hours=list(range(24)),

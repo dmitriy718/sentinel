@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
+import struct
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -48,8 +50,9 @@ def _load_vision_language_model() -> str:
         # 1. Try SigLIP / OpenCLIP
         try:
             import open_clip
+            import torch
 
-            device = "cuda" if open_clip.torch.cuda.is_available() else "cpu"
+            device = "cuda" if torch.cuda.is_available() else "cpu"
             model, _, preprocess = open_clip.create_model_and_transforms(
                 "ViT-B-16-SigLIP", pretrained="webli", device=device
             )
@@ -83,8 +86,8 @@ def _load_vision_language_model() -> str:
         return _backend_type
 
 
-def embed_frame(frame_rgb: np.ndarray) -> bytes | None:
-    """Generate a vector embedding for a video frame (RGB numpy array)."""
+def embed_frame(frame_rgb: Any) -> bytes | None:
+    """Generate a vector embedding for a video frame (RGB array)."""
     backend = _load_vision_language_model()
 
     if backend in {"siglip", "clip"}:
@@ -104,8 +107,11 @@ def embed_frame(frame_rgb: np.ndarray) -> bytes | None:
                     features = _model.encode_image(image_input)
                 features = features / features.norm(dim=-1, keepdim=True)
 
-            embedding = features.cpu().numpy().flatten().astype(np.float32)
-            return embedding.tobytes()
+            if np is not None:
+                embedding = features.cpu().numpy().flatten().astype(np.float32)
+                return embedding.tobytes()
+            flat_list = features.cpu().squeeze().tolist()
+            return struct.pack(f"{len(flat_list)}f", *flat_list)
         except Exception:
             logger.exception("Failed to embed frame with %s", backend)
             return None
@@ -117,16 +123,20 @@ def embed_frame(frame_rgb: np.ndarray) -> bytes | None:
         resized = cv2.resize(frame_rgb, (32, 32))
         hsv = cv2.cvtColor(resized, cv2.COLOR_RGB2HSV)
         hist = cv2.calcHist([hsv], [0, 1], None, [16, 32], [0, 180, 0, 256]).flatten()
-        norm = np.linalg.norm(hist)
-        if norm > 0:
-            hist = hist / norm
-        return hist.astype(np.float32).tobytes()
+        if np is not None:
+            norm = np.linalg.norm(hist)
+            if norm > 0:
+                hist = hist / norm
+            return hist.astype(np.float32).tobytes()
+        norm = math.sqrt(sum(float(x) * float(x) for x in hist))
+        norm_hist = [float(x) / norm for x in hist] if norm > 0 else [float(x) for x in hist]
+        return struct.pack(f"{len(norm_hist)}f", *norm_hist)
     except Exception:
         logger.exception("Failed to generate fallback frame embedding")
         return None
 
 
-def embed_text(query: str) -> np.ndarray | None:
+def embed_text(query: str) -> Any:
     """Generate a normalized vector embedding for a text query."""
     backend = _load_vision_language_model()
 
@@ -145,48 +155,89 @@ def embed_text(query: str) -> np.ndarray | None:
                     features = _model.encode_text(text_input)
 
             features = features / features.norm(dim=-1, keepdim=True)
-            return features.cpu().numpy().flatten().astype(np.float32)
+            if np is not None:
+                return features.cpu().numpy().flatten().astype(np.float32)
+            return features.cpu().squeeze().tolist()
         except Exception:
             logger.exception("Failed to embed text query with %s", backend)
             return None
 
     # Text semantic hashing projection matching color/concept keywords
-    vec = np.zeros(EMBEDDING_DIM, dtype=np.float32)
     words = query.lower().split()
+    if np is not None:
+        vec = np.zeros(EMBEDDING_DIM, dtype=np.float32)
+        for word in words:
+            digest = hashlib.sha256(word.encode("utf-8")).digest()
+            idx = int.from_bytes(digest[:2], "big") % EMBEDDING_DIM
+            vec[idx] += 1.0
+        norm = float(np.linalg.norm(vec))
+        return (vec / norm) if norm > 0 else vec
+
+    vec_list = [0.0] * EMBEDDING_DIM
     for word in words:
         digest = hashlib.sha256(word.encode("utf-8")).digest()
         idx = int.from_bytes(digest[:2], "big") % EMBEDDING_DIM
-        vec[idx] += 1.0
-    norm = np.linalg.norm(vec)
-    return (vec / norm) if norm > 0 else vec
+        vec_list[idx] += 1.0
+    norm = math.sqrt(sum(x * x for x in vec_list))
+    if norm > 0:
+        vec_list = [x / norm for x in vec_list]
+    return vec_list
 
 
 def bytes_to_embedding(data: bytes) -> Any:
-    """Convert packed float32 bytes back to a numpy vector."""
-    if np is None:
+    """Convert packed float32 bytes back to a vector representation."""
+    if not data:
         return None
-    return np.frombuffer(data, dtype=np.float32)
+    if np is not None:
+        return np.frombuffer(data, dtype=np.float32)
+    count = len(data) // 4
+    if count == 0:
+        return None
+    return struct.unpack(f"{count}f", data)
 
 
 def cosine_similarity(a: Any, b: Any) -> float:
     """Compute normalized cosine similarity between vectors."""
-    if np is None or a is None or b is None:
+    if a is None or b is None:
         return 0.0
-    min_len = min(len(a), len(b))
-    if min_len == 0:
+    if np is not None and isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+        min_len = min(len(a), len(b))
+        if min_len == 0:
+            return 0.0
+        a_sub = a[:min_len]
+        b_sub = b[:min_len]
+        dot = float(np.dot(a_sub, b_sub))
+        norm_a = float(np.linalg.norm(a_sub))
+        norm_b = float(np.linalg.norm(b_sub))
+        if norm_a == 0 or norm_b == 0:
+            return 0.0
+        return float(np.clip(dot / (norm_a * norm_b), -1.0, 1.0))
+
+    # Pure Python fallback for list/tuple representations
+    try:
+        min_len = min(len(a), len(b))
+        if min_len == 0:
+            return 0.0
+        dot = 0.0
+        sum_sq_a = 0.0
+        sum_sq_b = 0.0
+        for i in range(min_len):
+            ai = float(a[i])
+            bi = float(b[i])
+            dot += ai * bi
+            sum_sq_a += ai * ai
+            sum_sq_b += bi * bi
+        if sum_sq_a <= 0.0 or sum_sq_b <= 0.0:
+            return 0.0
+        norm = math.sqrt(sum_sq_a) * math.sqrt(sum_sq_b)
+        sim = dot / norm
+        return max(-1.0, min(1.0, sim))
+    except Exception:
         return 0.0
-    a_sub = a[:min_len]
-    b_sub = b[:min_len]
-    dot = np.dot(a_sub, b_sub)
-    norm_a = np.linalg.norm(a_sub)
-    norm_b = np.linalg.norm(b_sub)
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return float(np.clip(dot / (norm_a * norm_b), -1.0, 1.0))
 
 
 def search_embeddings(
-    query_embedding: np.ndarray,
+    query_embedding: Any,
     stored_embeddings: list[tuple[int, bytes]],
     top_k: int = 20,
     min_similarity: float = 0.2,

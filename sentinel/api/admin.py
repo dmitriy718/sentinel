@@ -6,7 +6,7 @@ import asyncio
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -69,8 +69,6 @@ class UserCreate(BaseModel):
     email: str
     password: str
     role: str = "owner"
-
-    from pydantic import model_validator
 
     @model_validator(mode="after")
     def validate_role(self):

@@ -103,10 +103,7 @@ async def match_feature(
         import numpy as np
         vector = np.array(payload.feature_vector, dtype=np.float32)
     except ImportError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="NumPy is required for Re-ID feature matching",
-        )
+        vector = [float(x) for x in payload.feature_vector]
     matches = global_cross_camera_tracker.match_feature(
         tenant_id=current_user.tenant_id,
         query_vector=vector,
@@ -126,10 +123,7 @@ async def ingest_detection(
         import numpy as np
         vector = np.array(payload.feature_vector, dtype=np.float32)
     except ImportError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="NumPy is required for Re-ID detection ingestion",
-        )
+        vector = [float(x) for x in payload.feature_vector]
     track, is_new, score = global_cross_camera_tracker.process_detection(
         tenant_id=current_user.tenant_id,
         camera_id=payload.camera_id,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import struct
 import threading
 from pathlib import Path
 from typing import Any
@@ -163,39 +165,68 @@ def detect_faces(
 
 def embedding_to_bytes(embedding: Any) -> bytes:
     """Serialize a face embedding to bytes for database storage."""
-    if np is None:
-        raise RuntimeError("NumPy is required for face embedding serialization")
-    vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
-    if vector.size != EMBEDDING_DIM or not np.isfinite(vector).all():
+    if np is not None:
+        vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        if vector.size != EMBEDDING_DIM or not np.isfinite(vector).all():
+            raise ValueError(f"Face embedding must contain {EMBEDDING_DIM} finite values")
+        if float(np.linalg.norm(vector)) <= 0:
+            raise ValueError("Face embedding cannot be a zero vector")
+        return vector.tobytes()
+
+    # Pure Python fallback
+    try:
+        flat = [float(x) for x in embedding]
+    except Exception as exc:
+        raise ValueError("Invalid face embedding elements") from exc
+    if len(flat) != EMBEDDING_DIM or not all(math.isfinite(x) for x in flat):
         raise ValueError(f"Face embedding must contain {EMBEDDING_DIM} finite values")
-    if float(np.linalg.norm(vector)) <= 0:
+    norm = math.sqrt(sum(x * x for x in flat))
+    if norm <= 0:
         raise ValueError("Face embedding cannot be a zero vector")
-    return vector.tobytes()
+    return struct.pack(f"{EMBEDDING_DIM}f", *flat)
 
 
 def bytes_to_embedding(data: bytes) -> Any:
     """Deserialize bytes back to a face embedding vector."""
-    if np is None:
-        raise RuntimeError("NumPy is required for face embedding deserialization")
-    expected_size = EMBEDDING_DIM * np.dtype(np.float32).itemsize
+    expected_size = EMBEDDING_DIM * 4
     if len(data) != expected_size:
         raise ValueError(f"Stored face embedding must be {expected_size} bytes")
-    vector = np.frombuffer(data, dtype=np.float32)
-    if not np.isfinite(vector).all():
+    if np is not None:
+        vector = np.frombuffer(data, dtype=np.float32)
+        if not np.isfinite(vector).all():
+            raise ValueError("Stored face embedding contains non-finite values")
+        return vector
+
+    flat = struct.unpack(f"{EMBEDDING_DIM}f", data)
+    if not all(math.isfinite(x) for x in flat):
         raise ValueError("Stored face embedding contains non-finite values")
-    return vector
+    return flat
 
 
 def cosine_similarity(a: Any, b: Any) -> float:
     """Compute cosine similarity between two face embeddings."""
-    if np is None or a is None or b is None:
+    if a is None or b is None:
         return 0.0
-    dot = np.dot(a, b)
-    norm_a = np.linalg.norm(a)
-    norm_b = np.linalg.norm(b)
-    if norm_a == 0 or norm_b == 0:
+    if np is not None and isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+        dot = np.dot(a, b)
+        norm_a = np.linalg.norm(a)
+        norm_b = np.linalg.norm(b)
+        if norm_a == 0 or norm_b == 0:
+            return 0.0
+        return float(dot / (norm_a * norm_b))
+
+    try:
+        min_len = min(len(a), len(b))
+        if min_len == 0:
+            return 0.0
+        dot = sum(float(x) * float(y) for x, y in zip(a[:min_len], b[:min_len]))
+        sum_a = sum(float(x) * float(x) for x in a[:min_len])
+        sum_b = sum(float(x) * float(x) for x in b[:min_len])
+        if sum_a <= 0 or sum_b <= 0:
+            return 0.0
+        return float(dot / (math.sqrt(sum_a) * math.sqrt(sum_b)))
+    except Exception:
         return 0.0
-    return float(dot / (norm_a * norm_b))
 
 
 def match_face(
