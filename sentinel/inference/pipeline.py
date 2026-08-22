@@ -321,6 +321,10 @@ class DetectionPipeline:
 
     def _publish_frame(self, frame: np.ndarray) -> None:
         """Encode frame as JPEG and publish to Redis for live view streaming."""
+        now = time.monotonic()
+        if now - getattr(self, "_last_frame_publish", 0.0) < 0.066:
+            return
+        self._last_frame_publish = now
         try:
             _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
             self.redis_client.set(

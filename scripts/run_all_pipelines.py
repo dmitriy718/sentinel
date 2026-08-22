@@ -208,6 +208,14 @@ class SharedInferenceRuntime:
                     runtime.retry_at = 0
         if definitions:
             self._ensure_model()
+        if DetectionPipeline._cuda_available():
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        import gc
+        gc.collect()
 
     @staticmethod
     def _close_camera(runtime: CameraRuntime) -> None:
@@ -323,7 +331,7 @@ class SharedInferenceRuntime:
                 }.get(resource_mode, 2)
                 divisor = max(thermal_divisor, mode_divisor)
                 if self._cycle % divisor:
-                    time.sleep(0.02)
+                    time.sleep(0.03)
                     continue
                 if not frames or self.model is None:
                     time.sleep(0.05)
@@ -348,6 +356,22 @@ class SharedInferenceRuntime:
                         self.cameras[camera_id].pipeline.process_result(
                             frame, result
                         )
+
+                # Enforce smooth frame-rate pacing to prevent 100% CPU spinning
+                target_interval = {
+                    "efficiency": 0.10,  # ~10 FPS
+                    "balanced": 0.05,    # ~20 FPS
+                    "detail": 0.033,     # ~30 FPS
+                }.get(resource_mode, 0.05)
+                if self._throttle_level == "throttle":
+                    target_interval *= 2.0
+                elif self._throttle_level == "reduce":
+                    target_interval *= 1.5
+
+                elapsed = time.monotonic() - now
+                sleep_needed = target_interval - elapsed
+                if sleep_needed > 0.003:
+                    time.sleep(sleep_needed)
         finally:
             for runtime in self.cameras.values():
                 self._close_camera(runtime)
