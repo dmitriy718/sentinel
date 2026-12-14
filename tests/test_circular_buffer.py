@@ -63,3 +63,19 @@ def test_preroll_manager_multi_camera():
     telemetry = manager.get_global_telemetry()
     assert telemetry["active_camera_buffers"] == 2
     assert telemetry["total_frames_in_ram"] == 2
+
+
+def test_preroll_manager_telemetry_for_cameras_filters_buffers():
+    manager = PreRollManager()
+    manager.push_frame(camera_id=1, frame_bytes=b"a", timestamp=time.time())
+    manager.push_frame(camera_id=2, frame_bytes=b"bb", timestamp=time.time())
+    manager.push_frame(camera_id=2, frame_bytes=b"bb", timestamp=time.time())
+
+    scoped = manager.get_telemetry_for_cameras([2, 99])
+    assert scoped["active_camera_buffers"] == 1
+    assert scoped["total_frames_in_ram"] == 2
+    assert [c["camera_id"] for c in scoped["cameras"]] == [2]
+
+    empty = manager.get_telemetry_for_cameras([])
+    assert empty["active_camera_buffers"] == 0
+    assert empty["cameras"] == []

@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -185,10 +186,24 @@ class PreRollManager:
         return buf.get_preroll(duration_seconds)
 
     def get_global_telemetry(self) -> dict[str, Any]:
-        """System-wide telemetry of RAM buffers and flash wear metrics."""
+        """System-wide telemetry of RAM buffers and flash wear metrics.
+
+        Not tenant-scoped: never expose this directly to tenant users. Use
+        ``get_telemetry_for_cameras`` with an authorized camera ID set instead.
+        """
         with self._lock:
             buffers = list(self._buffers.values())
+        return self._aggregate_telemetry(buffers)
 
+    def get_telemetry_for_cameras(self, camera_ids: Iterable[int]) -> dict[str, Any]:
+        """Telemetry restricted to buffers belonging to the given camera IDs."""
+        allowed = set(camera_ids)
+        with self._lock:
+            buffers = [b for cid, b in self._buffers.items() if cid in allowed]
+        return self._aggregate_telemetry(buffers)
+
+    @staticmethod
+    def _aggregate_telemetry(buffers: list[PreRollCircularBuffer]) -> dict[str, Any]:
         per_camera = [b.get_telemetry() for b in buffers]
         total_ram = sum(b["current_memory_bytes"] for b in per_camera)
         total_avoided = sum(b["flash_writes_avoided_bytes"] for b in per_camera)
