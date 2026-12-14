@@ -157,6 +157,12 @@ class SharedInferenceRuntime:
             thread_name_prefix="camera-capture",
         )
 
+    @property
+    def _device_label(self) -> str:
+        if self.gpu is None:
+            return "GPU"
+        return f"cuda:{self.gpu.device_index} {self.gpu.name}"
+
     def stop(self, *_args) -> None:
         self.running = False
 
@@ -225,6 +231,12 @@ class SharedInferenceRuntime:
                 pipeline.running = True
                 self.cameras[camera_id] = CameraRuntime(definition, pipeline)
                 logger.info("Registered camera %s", camera_id)
+                pipeline.trace.emit(
+                    "system",
+                    f"camera attached · detector {self.config.inference.model_name} on "
+                    f"{self._device_label} · {len(definition.zones)} zone(s) · "
+                    f"confidence threshold {self.config.inference.confidence_threshold:.2f}",
+                )
             else:
                 source_changed = (
                     runtime.definition.source_uri != definition.source_uri
@@ -378,6 +390,7 @@ class SharedInferenceRuntime:
                 )
                 for offset in range(0, len(frames), batch_size):
                     chunk = frames[offset : offset + batch_size]
+                    started = time.perf_counter()
                     results = self.model(
                         [frame for _camera_id, frame in chunk],
                         verbose=False,
@@ -386,13 +399,14 @@ class SharedInferenceRuntime:
                         quantize=16 if self.use_half else None,
                         device=self.gpu.device_index,
                     )
+                    infer_ms = (time.perf_counter() - started) * 1000 / max(len(chunk), 1)
                     for (camera_id, frame), result in zip(
                         chunk,
                         results,
                         strict=True,
                     ):
                         self.cameras[camera_id].pipeline.process_result(
-                            frame, result
+                            frame, result, infer_ms=infer_ms, device=self._device_label
                         )
 
                 # Enforce smooth frame-rate pacing to prevent 100% CPU spinning

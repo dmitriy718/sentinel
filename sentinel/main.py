@@ -26,6 +26,7 @@ from sentinel.api.analytics import router as analytics_router
 from sentinel.api.audit_chain import router as audit_chain_router
 from sentinel.api.auth import router as auth_router
 from sentinel.api.camera_bridge import router as camera_bridge_router
+from sentinel.api.inference_trace import router as inference_trace_router
 from sentinel.api.cameras import router as cameras_router
 from sentinel.api.cellular import router as cellular_router
 from sentinel.api.digest import router as digest_router
@@ -368,6 +369,7 @@ app.include_router(analytics_router)
 app.include_router(audit_chain_router)
 app.include_router(auth_router)
 app.include_router(camera_bridge_router)
+app.include_router(inference_trace_router)
 app.include_router(cameras_router)
 app.include_router(cellular_router)
 app.include_router(alerts_router)

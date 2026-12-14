@@ -142,10 +142,6 @@ export default function SetupWizard() {
     }
   }, []);
 
-  useEffect(() => {
-    if (step === 'add' && connection === 'plugged' && devices === null) scanDevices();
-  }, [step, connection, devices, scanDevices]);
-
   const discover = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -281,7 +277,7 @@ export default function SetupWizard() {
             <button
               type="button"
               className={`glass-card p-5 text-left hover:border-horizon-500 border ${connection === 'plugged' ? 'border-horizon-500' : 'border-transparent'}`}
-              onClick={() => { setConnection('plugged'); setStep('add'); }}
+              onClick={() => { setConnection('plugged'); setStep('add'); if (devices === null) void scanDevices(); }}
             >
               <Usb className="w-6 h-6 text-horizon-400 mb-2" />
               <p className="font-medium text-slate-100">Plugged into this Sentinel device</p>

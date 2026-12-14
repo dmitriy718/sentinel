@@ -30,6 +30,25 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
   - `.env.example` was excluded by `.gitignore`;
   - the camera override duplicated the `video` group.
 
+### Added
+
+- First-run camera setup wizard (`/setup`). It asks whether cameras are
+  networked or plugged in, and can add cameras shared from another computer
+  through the new camera bridge (`scripts/camera_bridge.py`: MediaMTX with
+  authenticated RTSP, MJPEG capture, RTSP over TCP).
+- Live model trace in Live View: a terminal-style panel beside the expanded
+  video that streams what the models actually reported for that camera
+  (detector classes, confidences, GPU time, tracker changes, rule decisions,
+  suppressed duplicates, alerts). Metadata only, with no pixels or biometric
+  data; tenant-scoped `GET /api/inference/trace/{camera_id}`; kept in a capped
+  Redis stream that expires one hour after inference stops.
+
+### Changed
+
+- Inference is GPU-only. Inference refuses to start on CPU and reports
+  `gpu_unavailable` in readiness. The inference image is CUDA 13.0 (cu130) on amd64
+  only (NVIDIA driver 580+).
+
 ---
 
 ## [2.4.0] — 2026-12-13

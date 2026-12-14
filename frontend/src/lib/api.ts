@@ -331,6 +331,31 @@ export const cameraBridge = {
     }),
 };
 
+export type TraceStage = 'system' | 'detect' | 'track' | 'rule' | 'alert' | 'face' | 'pattern';
+
+export interface TraceEntry {
+  id: string;
+  ts: string | null;
+  stage: TraceStage;
+  message: string;
+  data: Record<string, unknown> | null;
+}
+
+export interface TraceResponse {
+  camera_id: number;
+  entries: TraceEntry[];
+  cursor: string | null;
+  inference: { state: string; device: string | null };
+  models: Array<{ stage: TraceStage; name: string; available: boolean }>;
+}
+
+export const inferenceTrace = {
+  get: (cameraId: number, after?: string | null) =>
+    api.get<TraceResponse>(`/inference/trace/${cameraId}`, {
+      params: after ? { after } : undefined,
+    }),
+};
+
 export interface OnboardingStatus {
   is_completed: boolean;
   current_step: number;

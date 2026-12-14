@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
-import { Video, Maximize2, X, AlertTriangle, Layers } from 'lucide-react';
+import { Video, Maximize2, X, AlertTriangle, Layers, Terminal } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { Badge, StatusDot } from '@/components/ui/Badge';
@@ -11,6 +11,7 @@ import {
 import { useStreamTicket, getStreamUrl } from '@/hooks/useStreamTicket';
 import ZoneOverlay from '@/components/ZoneOverlay';
 import WebRTCPlayer from '@/components/WebRTCPlayer';
+import InferenceTracePanel from '@/components/InferenceTracePanel';
 
 interface CameraProfileData {
   profiles: CameraProfile[];
@@ -25,6 +26,12 @@ export default function LiveView() {
   const [loading, setLoading] = useState(true);
   const [profileData, setProfileData] = useState<Record<number, CameraProfileData>>({});
   const [showZones, setShowZones] = useState(false);
+  const [showTrace, setShowTrace] = useState(
+    () => localStorage.getItem('sentinel-show-trace') !== '0',
+  );
+  useEffect(() => {
+    localStorage.setItem('sentinel-show-trace', showTrace ? '1' : '0');
+  }, [showTrace]);
 
   const fetchProfileData = useCallback(async (cameras: Camera[]) => {
     const results: Record<number, CameraProfileData> = {};
@@ -148,6 +155,20 @@ export default function LiveView() {
                 Zones
               </button>
             )}
+            <button
+              onClick={() => setShowTrace((v) => !v)}
+              className={cn(
+                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all',
+                showTrace
+                  ? 'bg-emerald-600/15 text-emerald-400 border border-emerald-500/20'
+                  : 'btn-ghost'
+              )}
+              aria-pressed={showTrace}
+              title={showTrace ? 'Hide model trace' : 'Show model trace'}
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              Model trace
+            </button>
             <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
               {!streamErrors[cam.id] ? 'Live' : 'Offline'}
             </Badge>
@@ -158,14 +179,19 @@ export default function LiveView() {
           <UnconfiguredBanner cameraId={cam.id} />
         )}
 
-        <div className="glass-card overflow-hidden">
-          <ExpandedFeed
-            cam={cam}
-            streamErrors={streamErrors}
-            setStreamErrors={setStreamErrors}
-            zones={expandedZones}
-            showZones={showZones}
-          />
+        <div className={cn('grid gap-4', showTrace && 'lg:grid-cols-[minmax(0,1fr)_380px]')}>
+          <div className="glass-card overflow-hidden self-start">
+            <ExpandedFeed
+              cam={cam}
+              streamErrors={streamErrors}
+              setStreamErrors={setStreamErrors}
+              zones={expandedZones}
+              showZones={showZones}
+            />
+          </div>
+          {showTrace && (
+            <InferenceTracePanel key={cam.id} cameraId={cam.id} className="h-[420px] lg:h-auto lg:max-h-[calc(100vh-12rem)] lg:min-h-[360px]" />
+          )}
         </div>
 
         {/* Camera selector strip */}

@@ -34,6 +34,7 @@ from sentinel.inference.capture import open_video_capture
 from sentinel.inference.counter import PeopleCounter
 from sentinel.inference.engine import ModelManager
 from sentinel.inference.recorder import ClipRecorder
+from sentinel.inference.trace import InferenceTrace
 from sentinel.inference.tracker import CentroidTracker
 from sentinel.inference.zones import point_in_polygon
 from sentinel.services.heatmap import record_detection
@@ -120,6 +121,8 @@ class DetectionPipeline:
         # Minimum person bounding box area (normalized) to count as real
         # A person on a small TV will have a tiny bounding box
         self._min_person_area = 0.01  # 1% of frame
+        # Human-readable record of what the models actually output (no pixels).
+        self.trace = InferenceTrace(self.redis_client, camera_id)
 
     @staticmethod
     def _boxes_overlap(
@@ -307,8 +310,16 @@ class DetectionPipeline:
     def stop(self):
         self.running = False
 
-    def process_result(self, frame: np.ndarray, result) -> None:
+    def process_result(
+        self,
+        frame: np.ndarray,
+        result,
+        *,
+        infer_ms: float | None = None,
+        device: str = "GPU",
+    ) -> None:
         """Process one externally or locally inferred frame for this camera."""
+        self._trace_detections(result, infer_ms=infer_ms, device=device)
         self.recorder.feed_frame(frame)
         h, w = frame.shape[:2]
         self._update_screen_boxes(result, w, h)
@@ -317,6 +328,22 @@ class DetectionPipeline:
         self._publish_frame(self._draw_detections(frame, result))
         self._publish_people_count()
         self._heartbeat()
+
+    def _trace_detections(self, result, *, infer_ms: float | None, device: str) -> None:
+        detections: list[tuple[str, float]] = []
+        boxes = getattr(result, "boxes", None)
+        if boxes is not None:
+            for box in boxes:
+                detections.append(
+                    (result.names.get(int(box.cls[0]), "unknown"), float(box.conf[0]))
+                )
+        self.trace.detections(
+            detections,
+            model=self._model_name,
+            device=device,
+            infer_ms=infer_ms,
+            threshold=self.config.inference.confidence_threshold,
+        )
 
     def shutdown(self) -> None:
         """Release camera-specific resources in a shared-model runtime."""
@@ -446,6 +473,10 @@ class DetectionPipeline:
             if class_name in self.DETECT_ALL_CLASSES and self._is_on_screen(
                 (x1 / w, y1 / h, x2 / w, y2 / h)
             ):
+                self.trace.emit_throttled(
+                    f"screen:{class_name}", 10.0, "rule",
+                    f"ignored {class_name} {conf:.2f}: inside a TV/monitor area, not a real {class_name}",
+                )
                 continue
 
             # Record detection for heatmap (person class only)
@@ -524,10 +555,17 @@ class DetectionPipeline:
         - Always: count people by track appearance/disappearance as fallback
         """
         if result.boxes is None or len(result.boxes) == 0:
-            prev_tracks = set(self.tracker.tracks.keys())
+            prev_info = {
+                tid: (t.class_name, t.timestamps[0] if t.timestamps else None)
+                for tid, t in self.tracker.tracks.items()
+            }
+            prev_tracks = set(prev_info)
             self.tracker.update([])
             # Check for disappeared person tracks
             for tid in prev_tracks - set(self.tracker.tracks.keys()):
+                cls, first_seen = prev_info[tid]
+                seen = f" after {time.monotonic() - first_seen:.1f}s" if first_seen else ""
+                self.trace.emit("track", f"track #{tid} {cls} left the scene{seen}", track=tid, cls=cls)
                 if tid in self._active_person_tracks:
                     self._active_person_tracks.discard(tid)
                     self._exited_count += 1
@@ -557,8 +595,25 @@ class DetectionPipeline:
             })
 
         prev_track_ids = set(self.tracker.tracks.keys())
+        prev_tracks = {
+            tid: (t.class_name, t.timestamps[0] if t.timestamps else None)
+            for tid, t in self.tracker.tracks.items()
+        }
         tracks = self.tracker.update(detections)
         curr_track_ids = set(self.tracker.tracks.keys())
+        for track in tracks:
+            if track.track_id not in prev_track_ids:
+                cx, cy = track.centroid
+                self.trace.emit(
+                    "track",
+                    f"track #{track.track_id} {track.class_name} appeared at "
+                    f"({cx:.2f}, {cy:.2f})",
+                    track=track.track_id, cls=track.class_name,
+                )
+        for tid in prev_track_ids - curr_track_ids:
+            cls, first_seen = prev_tracks.get(tid, ("object", None))
+            seen = f" after {time.monotonic() - first_seen:.1f}s" if first_seen else ""
+            self.trace.emit("track", f"track #{tid} {cls} left the scene{seen}", track=tid, cls=cls)
 
         # --- Appearance-based counting (always active) ---
         # Daily reset
@@ -637,7 +692,14 @@ class DetectionPipeline:
         bbox: dict,
         zone_id: int | None,
     ) -> None:
+        zone_label = f" in zone {zone_id}" if zone_id is not None else ""
         if self.alert_engine.should_suppress(self.camera_id, alert_type, zone_id):
+            self.trace.emit_throttled(
+                f"suppressed:{alert_type}:{zone_id}", 15.0, "rule",
+                f"{alert_type}: {class_name} {confidence:.2f}{zone_label} matches, "
+                "but an identical alert was raised recently, so it is suppressed",
+                alert_type=alert_type, zone_id=zone_id,
+            )
             return
 
         original_alert_type = alert_type
@@ -687,6 +749,12 @@ class DetectionPipeline:
                     "Could not fully drain the alert outage spool",
                     exc_info=True,
                 )
+        self.trace.emit(
+            "alert",
+            f"ALERT {alert_type} ({severity}): {class_name} {confidence:.2f}{zone_label}"
+            + (" · recording clip" if clip_path else " · clip saving off"),
+            alert_type=alert_type, severity=severity, event=source_event_id,
+        )
         logger.info(
             "Alert: %s (%s) on camera %s, class=%s, conf=%.2f",
             alert_type,
