@@ -265,3 +265,14 @@
 .animate-count-up { animation: countUp 0.6s ease-out; }
 .animate-pulse-dot { animation: pulseDot 2s ease-in-out infinite; }
 .animate-float { animation: float 3s ease-in-out infinite; }
+
+/* AI Vision heartbeat: one blink per real detector pass (duration set inline). */
+@keyframes liveHeartbeat {
+  0% { opacity: 1; transform: scale(1.25); }
+  35% { opacity: 0.35; transform: scale(1); }
+  100% { opacity: 0.35; transform: scale(1); }
+}
+.live-heartbeat { animation-name: liveHeartbeat; animation-iteration-count: infinite; animation-timing-function: ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .live-heartbeat { animation: none; }
+}

@@ -59,13 +59,15 @@ ALPR, face, weapon, smoke/fire, checkout, parking, or queue modules.
 
 ## 4. Start live inference
 
-The API presents the dashboard. Redis carries current frames and durable alert
-events between inference, API, and worker processes.
+The API presents the dashboard. Redis carries durable alert events between
+inference, API, and worker processes. A second, non-persistent Redis
+(`redis-transient`) carries live video frames; they are never written to disk.
 
 Native development terminals:
 
 ```powershell
 redis-server
+redis-server --port 6380 --appendonly no --save ""
 .\.venv\Scripts\python.exe scripts\start_api.py
 .\.venv\Scripts\python.exe scripts\run_all_pipelines.py
 .\.venv\Scripts\python.exe -m sentinel.alert_worker

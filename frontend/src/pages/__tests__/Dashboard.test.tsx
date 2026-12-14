@@ -5,9 +5,8 @@ import { http, HttpResponse } from 'msw'
 import { server } from '../../test/mocks/server'
 import Dashboard from '../Dashboard'
 
-vi.mock('@/hooks/useStreamTicket', () => ({
-  useStreamTicket: () => 'mock-ticket',
-  getStreamUrl: (id: number) => `/stream/${id}`,
+vi.mock('@/components/live/AIVisionPlayer', () => ({
+  default: ({ cameraName }: { cameraName: string }) => <div>{cameraName} AI Vision preview</div>,
 }))
 
 function renderDashboard() {

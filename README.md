@@ -68,7 +68,8 @@ Provisioning creates both `.sha256` and `.provenance.json` sidecars. Runtime
 inference is offline-only and refuses an artifact whose checksum, origin record,
 or filename does not match.
 
-Open `http://127.0.0.1:8000`. Start Redis and
+Open `http://127.0.0.1:8000`. Start Redis, a transient Redis for live video
+(`redis-server --port 6380 --appendonly no --save ""`), and
 `scripts\run_all_pipelines.py` in separate terminals when running live
 inference.
 

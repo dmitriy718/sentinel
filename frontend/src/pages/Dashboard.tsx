@@ -20,7 +20,10 @@ import {
   type ParkingSummary,
   type SystemHealth,
 } from '@/lib/api';
-import { useStreamTicket, getStreamUrl } from '@/hooks/useStreamTicket';
+import AIVisionPlayer from '@/components/live/AIVisionPlayer';
+import type { HudToggles } from '@/components/live/LiveHUD';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
+import type { ConnectionStatus } from '@/lib/live/liveConnection';
 
 function SystemHealthPanel({
   health,
@@ -269,23 +272,30 @@ function RecentActivityFeed({
   );
 }
 
-function DashboardCameraImage({
+const PREVIEW_TOGGLES: HudToggles = { boxes: true, trails: false, faces: true, zones: false, hud: false };
+
+/** Compact AI Vision preview: calm Guard overlay, no controls. */
+function DashboardCameraPreview({
   camera,
-  onError,
-  onLoad,
+  onStatus,
 }: {
   camera: Camera;
-  onError: () => void;
-  onLoad: () => void;
+  onStatus: (status: ConnectionStatus) => void;
 }) {
-  const ticket = useStreamTicket(camera.id);
+  const reducedMotion = useReducedMotion();
   return (
-    <img
-      src={getStreamUrl(camera.id, ticket)}
-      alt={`${camera.name} live feed`}
-      className="w-full h-full object-contain"
-      onError={onError}
-      onLoad={onLoad}
+    <AIVisionPlayer
+      cameraId={camera.id}
+      cameraName={camera.name}
+      zones={[]}
+      mode="guard"
+      allowedModes={['guard']}
+      toggles={PREVIEW_TOGGLES}
+      onToggle={() => undefined}
+      reducedMotion={reducedMotion}
+      compact
+      className="h-full w-full"
+      onStatusChange={onStatus}
     />
   );
 }
@@ -302,7 +312,8 @@ export default function Dashboard() {
     unreviewed_alerts: 0,
     critical_alerts_today: 0,
   });
-  const [streamErrors, setStreamErrors] = useState<Record<number, boolean>>({});
+  const [streamStatus, setStreamStatus] = useState<Record<number, ConnectionStatus>>({});
+  const isLive = (cameraId: number) => (streamStatus[cameraId] ?? 'connecting') === 'live';
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -433,28 +444,20 @@ export default function Dashboard() {
                   className="glass-card-hover overflow-hidden group"
                 >
                   <div className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
-                    {streamErrors[cam.id] ? (
-                      <div className="text-center">
-                        <Video className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-                        <p className="text-slate-500 text-sm">Stream unavailable</p>
-                      </div>
-                    ) : (
-                      <DashboardCameraImage
-                        camera={cam}
-                        onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
-                        onLoad={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
-                      />
-                    )}
+                    <DashboardCameraPreview
+                      camera={cam}
+                      onStatus={(status) => setStreamStatus((prev) => ({ ...prev, [cam.id]: status }))}
+                    />
                     {/* Overlay gradient */}
                     <div className="absolute inset-0 bg-gradient-to-t from-black/50 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
                   </div>
                   <div className="px-4 py-3 flex items-center justify-between">
                     <div className="flex items-center gap-2">
-                      <StatusDot status={!streamErrors[cam.id] ? 'online' : 'offline'} />
+                      <StatusDot status={isLive(cam.id) ? 'online' : 'offline'} />
                       <span className="text-sm font-medium text-slate-200">{cam.name}</span>
                     </div>
-                    <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
-                      {!streamErrors[cam.id] ? 'Live' : 'Offline'}
+                    <Badge variant={isLive(cam.id) ? 'live' : 'offline'}>
+                      {isLive(cam.id) ? 'Live' : 'Offline'}
                     </Badge>
                   </div>
                 </Link>

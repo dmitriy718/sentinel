@@ -6,20 +6,29 @@ Sentinel separates orchestration from inference so the control plane remains
 small on edge devices:
 
 ```text
-camera sources -> shared inference runtime -> Redis frames/events
-                                             |          |
-                                             v          v
-                                        FastAPI      alert worker
-                                             |
-                                        React dashboard
+camera sources -> capture readers -> shared inference runtime -> Redis events
+                       |                     |                       |
+                       v                     v                       v
+                 redis-transient  <-- perception packets        alert worker
+                 (frames, live)                 |
+                       |                        v
+                       +-------------------> FastAPI (live relay, API)
+                                                |
+                                         React dashboard
 ```
 
 - **API**: authentication, tenant-scoped configuration, media authorization,
   analytics, system information, and the dashboard.
 - **Inference**: one model instance shared across enabled cameras; each camera
   retains separate capture, tracker, profile, zone, recorder, and retry state.
-- **Redis**: bounded current-frame data and durable consumer-group event
-  streams. Production uses append-only persistence and `noeviction`.
+- **Redis**: durable consumer-group event streams, tickets and runtime state.
+  Production uses append-only persistence and `noeviction`. It never holds
+  video frames.
+- **redis-transient**: a separate, non-persistent Redis (no AOF, no RDB
+  snapshots, `allkeys-lru`, 64 MB, bounded pub/sub buffers, password from a
+  generated secret file, internal network) for live frames, the setup still
+  and live demand keys. Nothing depends on it at startup: if it is down, live
+  view reports "unavailable" and detection continues.
 - **Worker**: consumes alert events through a Redis consumer group, persists
   alerts/outboxes before acknowledgement, periodically reclaims abandoned
   entries, quarantines poison events, and services bounded due deliveries.
@@ -139,12 +148,88 @@ Selection order:
 INT8 requires a calibrated TensorRT engine. FP16 is used only when supported by
 the selected artifact and CUDA runtime; otherwise inference falls back safely.
 
-Camera capture runs concurrently so one slow source does not block every feed.
-Input batching is bounded. Backoff limits repeated camera-open failures.
+Each camera has one capture reader thread (capped by the licensed camera
+count). It reads continuously at the source rate, owns reconnect/backoff and
+the 5 s OpenCV open/read timeouts (the Jetson nvv4l2 hardware-decode path is
+kept), and stores only the newest frame in a lock-protected `(frame, seq,
+capture_ts)` slot. The inference loop takes the newest frame and never infers
+the same or a stale frame twice, so latency cannot drift. Input batching is
+bounded. Backoff limits repeated camera-open failures.
 Pre-roll frames are JPEG-compressed and bounded by both count and bytes; one
 writer per camera prevents clip-write storms. FFmpeg H.264 conversion is
 optional, invoked only through a resolved executable path, and falls back to
 MP4V without losing the clip.
+
+## Live view (AI Vision)
+
+**Video plane.** While a viewer is connected the API keeps
+`sentinel:live:{camera}:demand` (and `:demand:1` / `:demand:2` for lower
+quality levels) alive on redis-transient with a 5 s expiry, refreshed every
+2 s. Only then does the capture reader JPEG-encode raw frames (longest side
+≤ 1280, quality 72/55/40 per level) at source fps, capped by
+`streaming.live_max_fps` and a global budget (`live_encode_budget_fps`,
+default 60 encodes/s shared evenly across cameras). Frames are published on
+`sentinel:live:{camera}:v[:level]` as a 16-byte little-endian header
+(`seq` u64, `capture_ts` f64) followed by the JPEG. The setup still
+`sentinel:frame:{camera}` is refreshed at 5 fps while a setup preview is open
+(`sentinel:frame:{camera}:demand`) and at 1 fps otherwise. With no viewers
+there is no live encode.
+
+**Perception plane.** After every detector pass the pipeline publishes a JSON
+packet (≤ 4 KB) on `sentinel:live:{camera}:m`:
+
+```json
+{"t":"p","seq":1234,"ts":1797240000.123,"w":1280,"h":720,"ms":6.1,"fps":11.8,
+ "objs":[{"id":3,"c":"person","p":0.91,"b":[x1,y1,x2,y2],"age":14.2,"v":[dx,dy]}],
+ "zones":[{"id":2,"hit":[3]}],"focus":[3]}
+```
+
+`seq`/`ts` identify the captured frame; `v` is pixels per second from
+EMA-smoothed centres in the capture-time domain, capped so a 300 ms
+extrapolation moves at most half a box width. Alerts are published as
+`{"t":"e","kind":"alert",…}` with the matched track id. The faces service
+publishes `{"t":"f",…,"identity_id":…}` packets (never names) and
+`{"t":"s","faces":"ok|stale"}` status.
+
+**Relay.** `/ws/live/{camera_id}?ticket=…` (ticket purpose `live`). Each API
+process holds one transient subscription per viewed camera and fans out to
+its sockets. Per socket: a 2-frame video queue (drop oldest, so backpressure
+drops video, never metadata), a 64-packet metadata queue, and one sender with
+a 2 s send timeout (close 4408). Packets are rebuilt from a per-type whitelist;
+names come from `sentinel.services.live_identity.resolve_identity_names`
+only for owner/admin sockets in Analyst mode, others get "Known"/"New". The
+browser reports its receive rate every 2 s; the relay lowers JPEG quality,
+then fps, to keep the queue at one frame or less.
+
+| Close code | Meaning |
+|---|---|
+| 4000 | Session ended (access-token expiry or 12 h cap); the browser reconnects. A warning 30 s earlier lets it roll over to a fresh ticket first. |
+| 4401 | Ticket invalid or reused, or the user was signed out, deactivated or changed role |
+| 4403 | Origin not allowed, ticket for another camera or purpose, or another tenant |
+| 4404 | Camera missing or deleted |
+| 4408 | Send timeout |
+| 4429 | Viewer cap (4 per camera, 12 per process, 6 per user; `streaming.live_*`) |
+| 4503 | Runtime broker (main Redis) unavailable |
+
+**Browser.** One canvas per view. Frames wait in a jitter buffer of about the
+p95 metadata latency (≤ 200 ms) so the overlay interpolates between packets;
+past the newest packet boxes are extrapolated with decaying velocity, drawn
+with dashed corners, and dropped after max(300 ms, 2× the packet interval).
+With no packet for max(1 s, 2× the interval), or a stale faces heartbeat, the
+overlay stops moving, greys out and shows "AI PAUSED – video only". Modes are
+Guard (default, saved per user via `/api/live/preferences`), Analyst
+(owner/admin) and Cinematic (no names or counts); `prefers-reduced-motion`
+forces Guard without animation.
+
+**Metrics** (`/metrics`): `sentinel_live_reader_fps`, `…_reader_drops_total`,
+`…_encode_ms`, `…_encoded_frames_total`, `…_reader_frame_age_seconds`,
+`sentinel_live_viewers`, `sentinel_live_relay_bytes_total{kind}`,
+`sentinel_live_drops_total{kind,reason}`, `sentinel_transient_redis_up`,
+`…_memory_bytes`, `…_pubsub_clients`.
+
+Budget: decoding two 720p 15 fps cameras plus live encoding is about one CPU
+core, and a viewed camera at full quality is about 0.8 MB/s. JPEG encoding is
+not inference; detection remains GPU-only.
 
 ## Edge sizing
 
@@ -230,6 +315,10 @@ must be protected by the site's offline backup policy.
 - `/api/system/support-bundle`: allow-listed diagnostic ZIP
 - `/api/system/license`: license state
 - `/api/cameras/{id}/commissioning`: capture and first-frame preflight
+  (the live-view check reads the still from redis-transient)
+- `/api/stream/ticket`: purpose-bound tickets (`live` is single use)
+- `/ws/live/{camera_id}`: AI Vision live view (see "Live view")
+- `/api/live/preferences`: per-user overlay mode
 - `/api/alerts/{id}/receipt`: local evidence digest verification
 
 OpenAPI is available at `/docs` only outside production. Production sets

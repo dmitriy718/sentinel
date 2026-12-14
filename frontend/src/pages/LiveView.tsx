@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Video, Maximize2, X, AlertTriangle, Layers, Terminal } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
@@ -8,10 +8,14 @@ import {
   cameras as camerasApi, profiles as profilesApi, zones as zonesApi,
   type Camera, type CameraProfile, type Zone,
 } from '@/lib/api';
-import { useStreamTicket, getStreamUrl } from '@/hooks/useStreamTicket';
-import ZoneOverlay from '@/components/ZoneOverlay';
-import WebRTCPlayer from '@/components/WebRTCPlayer';
 import InferenceTracePanel from '@/components/InferenceTracePanel';
+import AIVisionPlayer from '@/components/live/AIVisionPlayer';
+import LiveLinkProvider from '@/components/live/LiveLinkProvider';
+import type { HudToggles } from '@/components/live/LiveHUD';
+import { useLivePreferences } from '@/hooks/useLivePreferences';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
+import type { ConnectionStatus } from '@/lib/live/liveConnection';
+import type { LiveModeName } from '@/lib/live/protocol';
 
 interface CameraProfileData {
   profiles: CameraProfile[];
@@ -19,34 +23,61 @@ interface CameraProfileData {
   zones: Zone[];
 }
 
+const TOGGLES_KEY = 'sentinel-live-toggles';
+const DEFAULT_TOGGLES: HudToggles = { boxes: true, trails: true, faces: true, zones: false, hud: true };
+
+function loadToggles(): HudToggles {
+  try {
+    const stored = JSON.parse(localStorage.getItem(TOGGLES_KEY) ?? 'null') as Partial<HudToggles> | null;
+    return { ...DEFAULT_TOGGLES, ...(stored ?? {}) };
+  } catch {
+    return DEFAULT_TOGGLES;
+  }
+}
+
 export default function LiveView() {
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [expandedCamera, setExpandedCamera] = useState<number | null>(null);
-  const [streamErrors, setStreamErrors] = useState<Record<number, boolean>>({});
+  const [streamStatus, setStreamStatus] = useState<Record<number, ConnectionStatus>>({});
   const [loading, setLoading] = useState(true);
   const [profileData, setProfileData] = useState<Record<number, CameraProfileData>>({});
-  const [showZones, setShowZones] = useState(false);
+  const [toggles, setToggles] = useState<HudToggles>(loadToggles);
   const [showTrace, setShowTrace] = useState(
     () => localStorage.getItem('sentinel-show-trace') !== '0',
   );
+  const prefs = useLivePreferences();
+  const reducedMotion = useReducedMotion();
+  const mode: LiveModeName = prefs.mode;
+  const shownMode: LiveModeName = reducedMotion ? 'guard' : mode;
+
   useEffect(() => {
     localStorage.setItem('sentinel-show-trace', showTrace ? '1' : '0');
   }, [showTrace]);
+  useEffect(() => {
+    localStorage.setItem(TOGGLES_KEY, JSON.stringify(toggles));
+  }, [toggles]);
+
+  const onToggle = useCallback((key: keyof HudToggles) => {
+    setToggles((current) => ({ ...current, [key]: !current[key] }));
+  }, []);
+  const statusSetter = useCallback(
+    (cameraId: number) => (status: ConnectionStatus) =>
+      setStreamStatus((prev) => (prev[cameraId] === status ? prev : { ...prev, [cameraId]: status })),
+    [],
+  );
+  const isLive = (cameraId: number) => streamStatus[cameraId] === 'live';
 
   const fetchProfileData = useCallback(async (cameras: Camera[]) => {
     const results: Record<number, CameraProfileData> = {};
-    // Batch-fetch profiles for all cameras
     const profileResults = await Promise.all(
       cameras.map((cam) => profilesApi.list(cam.id).then(({ data }) => ({ camId: cam.id, profiles: data })).catch(() => ({ camId: cam.id, profiles: [] as CameraProfile[] })))
     );
-    // Build map and find active profiles
     const activeProfiles: { camId: number; profile: CameraProfile }[] = [];
     for (const { camId, profiles: profs } of profileResults) {
       const active = profs.find((p) => p.is_active) ?? null;
       results[camId] = { profiles: profs, activeProfile: active, zones: [] };
       if (active) activeProfiles.push({ camId, profile: active });
     }
-    // Batch-fetch zones for cameras with active profiles
     const zoneResults = await Promise.all(
       activeProfiles.map(({ camId, profile }) =>
         zonesApi.list({ profile_id: profile.id }).then(({ data }) => ({ camId, zones: data })).catch(() => ({ camId, zones: [] as Zone[] }))
@@ -83,7 +114,6 @@ export default function LiveView() {
 
   const handleProfileSwitch = async (camId: number, profileId: number) => {
     await profilesApi.activate(profileId);
-    // Refresh profile data for this camera
     const { data: profs } = await profilesApi.list(camId);
     const active = profs.find((p) => p.is_active) ?? null;
     let camZones: Zone[] = [];
@@ -97,6 +127,24 @@ export default function LiveView() {
     }));
   };
 
+  const zonesButton = (size: 'sm' | 'md') => (
+    <button
+      onClick={() => onToggle('zones')}
+      className={cn(
+        'flex items-center gap-1.5 rounded-lg font-medium transition-all',
+        size === 'sm' ? 'px-2.5 py-1.5 text-xs' : 'px-3 py-2 text-sm',
+        toggles.zones
+          ? 'bg-horizon-600/15 text-horizon-400 border border-horizon-500/20'
+          : 'btn-ghost'
+      )}
+      aria-pressed={toggles.zones}
+      title={toggles.zones ? 'Hide zone overlay' : 'Show zone overlay'}
+    >
+      <Layers className={size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} />
+      Zones
+    </button>
+  );
+
   // Full-screen expanded view
   if (expandedCamera !== null) {
     const cam = cameraList.find(c => c.id === expandedCamera);
@@ -107,112 +155,108 @@ export default function LiveView() {
     const expandedProfiles = camData?.profiles ?? [];
 
     return (
-      <div className="space-y-4 animate-fade-in">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setExpandedCamera(null)}
-              className="btn-ghost p-2"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <div>
-              <h1 className="text-xl font-bold text-white flex items-center gap-2">
-                <StatusDot status={!streamErrors[cam.id] ? 'online' : 'offline'} />
-                {cam.name}
-              </h1>
-              <p className="text-xs text-slate-400">{cam.resolution} @ {cam.fps}fps | {cam.source_type}</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-3">
-            {expandedProfiles.length > 0 && (
-              <select
-                value={expandedActiveProfile?.id ?? ''}
-                onChange={(e) => {
-                  const id = Number(e.target.value);
-                  if (id) handleProfileSwitch(cam.id, id);
-                }}
-                className="input-field text-xs py-1.5 px-2 w-auto"
-              >
-                <option value="" disabled>Select profile</option>
-                {expandedProfiles.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}{p.is_active ? ' (active)' : ''}</option>
-                ))}
-              </select>
-            )}
-            {expandedZones.length > 0 && (
+      <LiveLinkProvider mode={shownMode} reducedMotion={reducedMotion}>
+        <div className="space-y-4 animate-fade-in">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
               <button
-                onClick={() => setShowZones((v) => !v)}
+                onClick={() => setExpandedCamera(null)}
+                className="btn-ghost p-2"
+                aria-label="Back to all cameras"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <div>
+                <h1 className="text-xl font-bold text-white flex items-center gap-2">
+                  <StatusDot status={isLive(cam.id) ? 'online' : 'offline'} />
+                  {cam.name}
+                </h1>
+                <p className="text-xs text-slate-400">{cam.resolution} @ {cam.fps}fps | {cam.source_type}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              {expandedProfiles.length > 0 && (
+                <select
+                  value={expandedActiveProfile?.id ?? ''}
+                  onChange={(e) => {
+                    const id = Number(e.target.value);
+                    if (id) handleProfileSwitch(cam.id, id);
+                  }}
+                  className="input-field text-xs py-1.5 px-2 w-auto"
+                  aria-label="Active detection profile"
+                >
+                  <option value="" disabled>Select profile</option>
+                  {expandedProfiles.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}{p.is_active ? ' (active)' : ''}</option>
+                  ))}
+                </select>
+              )}
+              {expandedZones.length > 0 && zonesButton('sm')}
+              <button
+                onClick={() => setShowTrace((v) => !v)}
                 className={cn(
                   'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all',
-                  showZones
+                  showTrace
+                    ? 'bg-emerald-600/15 text-emerald-400 border border-emerald-500/20'
+                    : 'btn-ghost'
+                )}
+                aria-pressed={showTrace}
+                title={showTrace ? 'Hide model trace' : 'Show model trace'}
+              >
+                <Terminal className="w-3.5 h-3.5" />
+                Model trace
+              </button>
+              <Badge variant={isLive(cam.id) ? 'live' : 'offline'}>
+                {isLive(cam.id) ? 'Live' : 'Offline'}
+              </Badge>
+            </div>
+          </div>
+
+          {expandedProfiles.length === 0 && (
+            <UnconfiguredBanner cameraId={cam.id} />
+          )}
+
+          <div className={cn('grid gap-4', showTrace && 'lg:grid-cols-[minmax(0,1fr)_380px]')}>
+            <div className="glass-card overflow-hidden self-start">
+              <AIVisionPlayer
+                key={cam.id}
+                cameraId={cam.id}
+                cameraName={cam.name}
+                zones={expandedZones}
+                mode={mode}
+                allowedModes={prefs.allowed_modes}
+                onModeChange={(next) => void prefs.setMode(next)}
+                toggles={toggles}
+                onToggle={onToggle}
+                reducedMotion={reducedMotion}
+                onStatusChange={statusSetter(cam.id)}
+              />
+            </div>
+            {showTrace && (
+              <InferenceTracePanel key={cam.id} cameraId={cam.id} className="h-[420px] lg:h-auto lg:max-h-[calc(100vh-12rem)] lg:min-h-[360px]" />
+            )}
+          </div>
+
+          {/* Camera selector strip */}
+          <div className="flex gap-2 overflow-x-auto pb-2">
+            {cameraList.map((c) => (
+              <button
+                key={c.id}
+                onClick={() => setExpandedCamera(c.id)}
+                className={cn(
+                  'flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-all whitespace-nowrap',
+                  expandedCamera === c.id
                     ? 'bg-horizon-600/15 text-horizon-400 border border-horizon-500/20'
                     : 'btn-ghost'
                 )}
-                title={showZones ? 'Hide zone overlay' : 'Show zone overlay'}
               >
-                <Layers className="w-3.5 h-3.5" />
-                Zones
+                <StatusDot status={c.id === cam.id && isLive(c.id) ? 'online' : 'offline'} />
+                {c.name}
               </button>
-            )}
-            <button
-              onClick={() => setShowTrace((v) => !v)}
-              className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all',
-                showTrace
-                  ? 'bg-emerald-600/15 text-emerald-400 border border-emerald-500/20'
-                  : 'btn-ghost'
-              )}
-              aria-pressed={showTrace}
-              title={showTrace ? 'Hide model trace' : 'Show model trace'}
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              Model trace
-            </button>
-            <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
-              {!streamErrors[cam.id] ? 'Live' : 'Offline'}
-            </Badge>
+            ))}
           </div>
         </div>
-
-        {expandedProfiles.length === 0 && (
-          <UnconfiguredBanner cameraId={cam.id} />
-        )}
-
-        <div className={cn('grid gap-4', showTrace && 'lg:grid-cols-[minmax(0,1fr)_380px]')}>
-          <div className="glass-card overflow-hidden self-start">
-            <ExpandedFeed
-              cam={cam}
-              streamErrors={streamErrors}
-              setStreamErrors={setStreamErrors}
-              zones={expandedZones}
-              showZones={showZones}
-            />
-          </div>
-          {showTrace && (
-            <InferenceTracePanel key={cam.id} cameraId={cam.id} className="h-[420px] lg:h-auto lg:max-h-[calc(100vh-12rem)] lg:min-h-[360px]" />
-          )}
-        </div>
-
-        {/* Camera selector strip */}
-        <div className="flex gap-2 overflow-x-auto pb-2">
-          {cameraList.map((c) => (
-            <button
-              key={c.id}
-              onClick={() => setExpandedCamera(c.id)}
-              className={cn(
-                'flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-all whitespace-nowrap',
-                expandedCamera === c.id
-                  ? 'bg-horizon-600/15 text-horizon-400 border border-horizon-500/20'
-                  : 'btn-ghost'
-              )}
-            >
-              <StatusDot status={!streamErrors[c.id] ? 'online' : 'offline'} />
-              {c.name}
-            </button>
-          ))}
-        </div>
-      </div>
+      </LiveLinkProvider>
     );
   }
 
@@ -225,19 +269,7 @@ export default function LiveView() {
             {cameraList.length} camera{cameraList.length !== 1 ? 's' : ''} configured
           </p>
         </div>
-        <button
-          onClick={() => setShowZones((v) => !v)}
-          className={cn(
-            'flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all',
-            showZones
-              ? 'bg-horizon-600/15 text-horizon-400 border border-horizon-500/20'
-              : 'btn-ghost'
-          )}
-          title={showZones ? 'Hide zone overlays' : 'Show zone overlays'}
-        >
-          <Layers className="w-4 h-4" />
-          Zones
-        </button>
+        {zonesButton('md')}
       </div>
 
       {cameraList.length === 0 ? (
@@ -265,28 +297,46 @@ export default function LiveView() {
                 key={cam.id}
                 className="glass-card-hover overflow-hidden group"
               >
-                <CameraTileFeed
-                  cam={cam}
-                  streamErrors={streamErrors}
-                  setStreamErrors={setStreamErrors}
-                  zones={camZones}
-                  activeProfile={activeProf}
-                  showZones={showZones}
-                  onExpand={() => handleExpand(cam.id)}
-                />
+                <div className="relative">
+                  <AIVisionPlayer
+                    cameraId={cam.id}
+                    cameraName={cam.name}
+                    zones={camZones}
+                    mode={mode}
+                    allowedModes={prefs.allowed_modes}
+                    toggles={toggles}
+                    onToggle={onToggle}
+                    reducedMotion={reducedMotion}
+                    compact
+                    onStatusChange={statusSetter(cam.id)}
+                  />
+                  {activeProf && (
+                    <span className="absolute bottom-3 left-3 bg-blue-600 text-white text-xs px-2 py-0.5 rounded-full">
+                      {activeProf.name}
+                    </span>
+                  )}
+                  <button
+                    onClick={() => handleExpand(cam.id)}
+                    className="absolute top-3 right-3 z-20 p-1.5 rounded-lg bg-black/50 backdrop-blur-sm text-white
+                               opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity hover:bg-black/70"
+                    aria-label={`Expand ${cam.name}`}
+                  >
+                    <Maximize2 className="w-4 h-4" />
+                  </button>
+                </div>
                 {camProfiles.length === 0 && (
                   <UnconfiguredBanner cameraId={cam.id} />
                 )}
                 <div className="px-4 py-3 flex items-center justify-between">
                   <div className="flex items-center gap-2 min-w-0">
-                    <StatusDot status={!streamErrors[cam.id] ? 'online' : 'offline'} />
+                    <StatusDot status={isLive(cam.id) ? 'online' : 'offline'} />
                     <div className="min-w-0">
                       <span className="text-sm font-medium text-slate-200 block truncate">{cam.name}</span>
                       <span className="text-xs text-slate-500">{cam.resolution} @ {cam.fps}fps</span>
                     </div>
                   </div>
-                  <Badge variant={!streamErrors[cam.id] ? 'live' : 'offline'}>
-                    {!streamErrors[cam.id] ? 'Live' : 'Offline'}
+                  <Badge variant={isLive(cam.id) ? 'live' : 'offline'}>
+                    {isLive(cam.id) ? 'Live' : 'Offline'}
                   </Badge>
                 </div>
               </div>
@@ -311,137 +361,6 @@ function UnconfiguredBanner({ cameraId }: { cameraId: number }) {
       >
         Set up now &rarr;
       </Link>
-    </div>
-  );
-}
-
-// ── Camera tile feed with zone overlay + profile badge ──────────────────────
-
-function CameraTileFeed({
-  cam, streamErrors, setStreamErrors, zones, activeProfile, showZones, onExpand,
-}: {
-  cam: Camera;
-  streamErrors: Record<number, boolean>;
-  setStreamErrors: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
-  zones: Zone[];
-  activeProfile: CameraProfile | null;
-  showZones: boolean;
-  onExpand: () => void;
-}) {
-  const streamTicket = useStreamTicket(cam.id);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [dims, setDims] = useState({ w: 0, h: 0 });
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(([entry]) => {
-      setDims({ w: entry.contentRect.width, h: entry.contentRect.height });
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  return (
-    <div ref={containerRef} className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
-      {streamErrors[cam.id] ? (
-        <div className="text-center">
-          <Video className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-          <p className="text-slate-500 text-sm">Stream unavailable</p>
-          <p className="text-slate-600 text-xs mt-1">Pipeline may not be running</p>
-          <button
-            className="btn-ghost text-xs mt-2"
-            onClick={() => setStreamErrors((prev) => ({ ...prev, [cam.id]: false }))}
-          >
-            Retry
-          </button>
-        </div>
-      ) : (
-        <WebRTCPlayer
-          cameraId={cam.id}
-          ticket={streamTicket}
-          fallbackUrl={getStreamUrl(cam.id, streamTicket)}
-          alt={`${cam.name} live feed`}
-          className="w-full h-full object-contain"
-          onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
-          onLoaded={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
-        />
-      )}
-      {/* Zone overlay (off by default) */}
-      {showZones && zones.length > 0 && dims.w > 0 && dims.h > 0 && (
-        <ZoneOverlay zones={zones} containerWidth={dims.w} containerHeight={dims.h} />
-      )}
-      {/* Profile badge */}
-      {activeProfile && (
-        <span className="absolute top-3 left-3 bg-blue-600 text-white text-xs px-2 py-0.5 rounded-full">
-          {activeProfile.name}
-        </span>
-      )}
-      {/* Expand button overlay */}
-      <button
-        onClick={onExpand}
-        className="absolute top-3 right-3 p-1.5 rounded-lg bg-black/50 backdrop-blur-sm text-white
-                   opacity-0 group-hover:opacity-100 transition-opacity hover:bg-black/70"
-      >
-        <Maximize2 className="w-4 h-4" />
-      </button>
-    </div>
-  );
-}
-
-// ── Expanded feed with zone overlay ─────────────────────────────────────────
-
-function ExpandedFeed({
-  cam, streamErrors, setStreamErrors, zones, showZones,
-}: {
-  cam: Camera;
-  streamErrors: Record<number, boolean>;
-  setStreamErrors: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
-  zones: Zone[];
-  showZones: boolean;
-}) {
-  const streamTicket = useStreamTicket(cam.id);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [dims, setDims] = useState({ w: 0, h: 0 });
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(([entry]) => {
-      setDims({ w: entry.contentRect.width, h: entry.contentRect.height });
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  return (
-    <div ref={containerRef} className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
-      {streamErrors[cam.id] ? (
-        <div className="text-center">
-          <Video className="w-12 h-12 text-slate-600 mx-auto mb-3" />
-          <p className="text-slate-400">Stream unavailable</p>
-          <p className="text-slate-500 text-sm mt-1">Pipeline may not be running</p>
-          <button
-            className="btn-ghost text-xs mt-3"
-            onClick={() => setStreamErrors((prev) => ({ ...prev, [cam.id]: false }))}
-          >
-            Retry
-          </button>
-        </div>
-      ) : (
-        <WebRTCPlayer
-          cameraId={cam.id}
-          ticket={streamTicket}
-          fallbackUrl={getStreamUrl(cam.id, streamTicket)}
-          alt={`${cam.name} live feed`}
-          className="w-full h-full object-contain"
-          onError={() => setStreamErrors(prev => ({ ...prev, [cam.id]: true }))}
-          onLoaded={() => setStreamErrors(prev => ({ ...prev, [cam.id]: false }))}
-        />
-      )}
-      {showZones && zones.length > 0 && dims.w > 0 && dims.h > 0 && (
-        <ZoneOverlay zones={zones} containerWidth={dims.w} containerHeight={dims.h} />
-      )}
     </div>
   );
 }

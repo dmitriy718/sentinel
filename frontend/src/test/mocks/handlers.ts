@@ -228,6 +228,24 @@ export const handlers = [
     return HttpResponse.json({ ticket: 'mock-ticket', expires_in: 300 })
   }),
 
+  // AI Vision live view
+  http.get('/api/live/preferences', () => {
+    return HttpResponse.json({ mode: 'guard', allowed_modes: ['guard', 'analyst', 'cinematic'], role: 'owner', names_visible: true })
+  }),
+  http.put('/api/live/preferences', async ({ request }) => {
+    const body = (await request.json()) as { mode: string }
+    return HttpResponse.json({ mode: body.mode, allowed_modes: ['guard', 'analyst', 'cinematic'], role: 'owner', names_visible: true })
+  }),
+  http.get('/api/inference/trace/:cameraId', ({ params }) => {
+    return HttpResponse.json({
+      camera_id: Number(params.cameraId),
+      entries: [],
+      cursor: null,
+      inference: { state: 'running', device: 'GPU' },
+      models: [{ stage: 'detect', name: 'yolov8s', available: true }],
+    })
+  }),
+
   // Schedules
   http.get('/api/schedules', () => {
     return HttpResponse.json([

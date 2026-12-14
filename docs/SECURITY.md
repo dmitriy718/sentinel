@@ -28,6 +28,16 @@ separate explicit privilege, not inferred from an ordinary tenant role.
 Never publish clips as unprotected static files. Browser streams use short-lived,
 purpose-bound tickets.
 
+The AI Vision live view (`/ws/live/{camera_id}`) uses single-use `live`
+tickets that are refused while Redis is down, accepts only same-origin or
+allowlisted browser Origins, re-validates the user, role, token version,
+session and camera tenant every 60 s and immediately after sign-out, password,
+role or deactivation changes, enforces per-camera, per-process and per-user
+caps, ends at access-token expiry (12 h maximum), and audits connect and
+disconnect. Live frames are held only in the non-persistent `redis-transient`
+instance. Face packets carry identity ids only; names are added per socket for
+owner/admin sessions in Analyst mode.
+
 ## Network sources and outbound integrations
 
 Camera URLs and webhook targets are untrusted input. Keep SSRF validation,

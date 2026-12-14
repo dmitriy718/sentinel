@@ -78,11 +78,15 @@ export const monitorKnowledgeArticles: KnowledgeArticle[] = [
   {
     id: 'live-view',
     category: 'monitor',
-    title: 'Live View & Profile Switching',
+    title: 'Live View, AI Vision Overlay & Profile Switching',
     description:
-      'Monitor current camera feeds, expand a scene, inspect geometry, and switch the active detection profile safely.',
-    readTime: 9,
-    keywords: ['live view', 'stream', 'expand', 'zone overlay', 'profile switch', 'retry'],
+      'Monitor smooth live video with the AI Vision overlay, read what each mark means, expand a scene, and switch the active detection profile safely.',
+    readTime: 12,
+    keywords: [
+      'live view', 'stream', 'expand', 'zone overlay', 'profile switch', 'retry', 'ai vision', 'overlay',
+      'guard mode', 'analyst mode', 'cinematic mode', 'predicted box', 'ai paused', 'heading', 'heartbeat',
+      'now watching', 'timeline', 'detector score',
+    ],
     sections: [
       {
         id: 'grid',
@@ -96,10 +100,58 @@ export const monitorKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'bullets',
             items: [
-              'Live means the browser received current image data through a short-lived, purpose-bound stream ticket.',
-              'Offline or Stream unavailable means the current browser stream failed; use Retry once, then check commissioning rather than repeatedly refreshing.',
+              'Live means the browser is receiving video over a single-use live ticket and a secure WebSocket.',
+              'Offline, Reconnecting or Live view unavailable means the live connection dropped; it reconnects on its own. If it stays offline, check commissioning rather than repeatedly refreshing.',
+              'Viewer limit reached means this camera already has the maximum number of live viewers (four by default) or you have six live views open; close another view and it reconnects shortly.',
               'A camera can stream normally while alerts remain inactive because no profile or zone has been configured.',
               'Closing the browser view does not stop the inference service or disable the camera.',
+            ],
+          },
+        ],
+      },
+      {
+        id: 'ai-vision',
+        title: 'Reading the AI Vision overlay',
+        blocks: [
+          {
+            type: 'paragraph',
+            text:
+              'Video plays at the camera’s own frame rate. The detector runs slower, so every mark on the overlay is tied to the exact frame it describes and is moved smoothly between detector passes. Every mark comes from a real model output; nothing is decoration.',
+          },
+          {
+            type: 'table',
+            columns: ['Mark', 'What it means'],
+            rows: [
+              ['Corner brackets with a label (PERSON #3)', 'An object the detector found and the tracker is following. The number is the track id; the same color is used for that track in the model trace.'],
+              ['Dashed corners', 'Predicted position: the latest detector pass has not confirmed the object yet. The box disappears if no confirmation arrives within about 300 ms (longer when the detector is running slowly).'],
+              ['Segmented bar (Analyst mode)', 'Detector score (uncalibrated). More lit segments mean a higher score; it is not a probability and is never shown as a percentage.'],
+              ['Dwell time (0:14)', 'How long the object has been tracked.'],
+              ['Fading trail', 'Where the object’s centre has been over the last three seconds.'],
+              ['Small chevron labelled heading', 'The direction the object is currently moving, from its recent motion. It is not a prediction of what a person will do and is hidden in Guard mode.'],
+              ['Soft outline that slowly brightens', 'An object the system is paying attention to, for example because it is inside a zone.'],
+              ['Glowing zone with a dotted tether', 'A tracked object is inside that zone.'],
+              ['Ring around the head and identity card', 'Face results at sites where face identity is enabled: Known or New for most users, names only for owners and administrators in Analyst mode. Cards show the match strength in words (strong, possible, weak), how many recent samples agree (2/3 agree), and “auto-enrolled · unverified” until a person is linked to a signed release.'],
+              ['Red banner, outline or ring', 'An alert. Critical alerts in Analyst and Cinematic modes show one expanding ring and an edge pulse; Guard mode shows the banner and a steady red outline only. Repeated or flood-collapsed alerts never animate.'],
+              ['AI PAUSED – video only', 'Video is still live but the detector has stopped reporting (for example during a restart or thermal pause). Marks stop moving and the overlay greys out until detections resume.'],
+            ],
+          },
+          {
+            type: 'table',
+            columns: ['Mode', 'Use it for'],
+            rows: [
+              ['Guard (default)', 'Long shifts: boxes, zones, alerts and identity cards, with calm, steady visuals.'],
+              ['Analyst (owners and administrators)', 'Investigating: adds trails, heading, detector scores, dwell and names where permitted.'],
+              ['Cinematic', 'Wall displays: full motion with a darker vignette; never shows names or counts.'],
+            ],
+          },
+          {
+            type: 'bullets',
+            items: [
+              'The status chip shows video fps, AI fps, GPU time per pass, and how many objects are tracked. The heartbeat dot blinks once per detector pass.',
+              'Use the Boxes, Trails, Faces, Zones and HUD switches to reduce clutter; your mode choice is saved for your account.',
+              'If your device asks for reduced motion, Live View uses Guard mode with no animations.',
+              'In the expanded view, the model trace lists what the models reported. Hover a line to highlight that object on the video, or hover an object to highlight its lines. “Now watching” summarizes the tracked objects, and the stage buttons filter the log.',
+              'The strip under the video shows the last five minutes: people in view, with red ticks for alerts and pink ticks for new enrollments.',
             ],
           },
         ],
@@ -152,7 +204,7 @@ export const monitorKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'Sentinel does not expose the clips directory as a public website. Browser previews use authenticated routes and short-lived tickets tied to a stream purpose. Do not copy a dashboard session to an untrusted computer, and sign out when a shared monitoring station is no longer supervised.',
+              'Sentinel does not expose the clips directory as a public website. Live video uses a single-use ticket tied to one camera, and the live connection is re-checked every minute: signing out, a password change, or a role change closes it. Live frames are kept only in memory and are never written to disk. Do not copy a dashboard session to an untrusted computer, and sign out when a shared monitoring station is no longer supervised.',
           },
         ],
       },

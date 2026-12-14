@@ -350,10 +350,24 @@ export interface TraceResponse {
 }
 
 export const inferenceTrace = {
-  get: (cameraId: number, after?: string | null) =>
+  get: (cameraId: number, after?: string | null, mode?: LiveMode) =>
     api.get<TraceResponse>(`/inference/trace/${cameraId}`, {
-      params: after ? { after } : undefined,
+      params: { ...(after ? { after } : {}), ...(mode ? { mode } : {}) },
     }),
+};
+
+export type LiveMode = 'guard' | 'analyst' | 'cinematic';
+
+export interface LivePreferences {
+  mode: LiveMode;
+  allowed_modes: LiveMode[];
+  role: string;
+  names_visible: boolean;
+}
+
+export const live = {
+  preferences: () => api.get<LivePreferences>('/live/preferences'),
+  setMode: (mode: LiveMode) => api.put<LivePreferences>('/live/preferences', { mode }),
 };
 
 export interface OnboardingStatus {
@@ -520,7 +534,7 @@ export interface ModelRecommendationResponse {
 }
 
 export const stream = {
-  getTicket: (cameraId: number, purpose: 'stream' | 'preview' = 'stream') =>
+  getTicket: (cameraId: number, purpose: 'stream' | 'preview' | 'live' = 'stream') =>
     api.post<{ ticket: string; expires_in: number }>(
       '/stream/ticket',
       { camera_id: cameraId, purpose },

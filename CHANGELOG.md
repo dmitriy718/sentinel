@@ -10,6 +10,29 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ### Security
 
+- AI Vision live view sockets (`/ws/live/{camera_id}`) are locked down:
+  - single-use `live` stream tickets (atomic `GETDEL`), refused while Redis is
+    down (no in-memory fallback for live); the existing memory fallback for
+    setup tickets now expires with the ticket TTL and is bounded;
+  - browser Origin must be same-origin or in `streaming.live_allowed_origins`;
+  - the ticket's user, role, token version, session and camera tenant are
+    re-checked on connect, every 60 s, and immediately after logout, password,
+    role or deactivation changes (in this or another API process);
+  - caps of 4 viewers per camera, 12 per API process and 6 sockets per user
+    (close code 4429); sessions end at access-token expiry (the browser rolls
+    over to a fresh ticket without a gap) and after 12 h at most;
+  - connect and disconnect are audited (`live.connect`, `live.disconnect`).
+- Video frames never touch the persistent main Redis. Live frames and the
+  setup still (`sentinel:frame:{camera}`) live only in the new non-persistent
+  `redis-transient` service (no AOF/RDB, LRU, password from a generated secret
+  file, read-only, all capabilities dropped, internal network).
+- Identity names never transit Redis: face packets carry only an
+  `identity_id` and the API resolves names per socket, for owner/admin
+  sessions in Analyst mode only. Every packet is rebuilt from a whitelist.
+- The WebRTC/WHEP stub was removed (`POST/DELETE /api/stream/{id}/whep`,
+  `WebRTCManager` with its synthesized SDP, `streaming.webrtc_*` settings and
+  the dashboard WHEP attempt). It never carried media.
+
 - Dependency advisories fixed:
   - PyJWT 2.13.0 → 2.15.0 (13 advisories);
   - urllib3 2.7.0 → 2.8.0;
@@ -24,6 +47,11 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ### Fixed
 
+- Live video was about 7.5 fps with 0.27 s gaps and drifting latency, because
+  frames were only published from the inference loop and cameras were read
+  once per inference cycle. Each camera now has a capture reader thread that
+  reads at source rate and keeps only the newest frame, so inference never
+  processes a stale frame and live viewers get source-rate video.
 - CI was failing on every branch:
   - the backend job could not install the CPU torch wheels (missing PyTorch index, and `--no-deps` like the image build);
   - a dashboard lint error in the alert clip preview;
@@ -32,6 +60,33 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ### Added
 
+- AI Vision live view (Live View grid and expanded view, Dashboard previews):
+  - WebSocket video at source fps (binary frames with `seq` and capture time)
+    plus one perception packet per detector pass (tracks, scores, boxes,
+    velocity, zone hits, focus, GPU time, AI fps) and alert events;
+  - a canvas overlay drawn for exactly the frame on screen, with a jitter
+    buffer (≈ p95 metadata latency, ≤ 200 ms) so boxes interpolate; dashed
+    predicted boxes, capped and decaying extrapolation, and an
+    "AI PAUSED – video only" state when detections stop;
+  - Guard (default, saved per user), Analyst (owners and administrators) and
+    Cinematic modes; lock-on reticles, trails, heading chevron, zone glow,
+    face cards ("Known"/"New", names only where permitted), critical-only
+    shockwave, HUD with video/AI fps, GPU time sparkline and AI heartbeat,
+    and a 5-minute timeline ribbon; reduced motion forces Guard with no
+    animation;
+  - adaptive quality: JPEG quality drops first (72 → 55 → 40), then fps
+    (15 → 10 → 5), from the browser's receive-rate reports;
+  - the model trace is linked with the overlay: shared track colors, hover
+    highlighting both ways, a "Now watching" strip and stage filters; alert
+    and face lines appear instantly.
+- `redis-transient` Compose service and `systemd/sentinel-redis-transient.service`
+  for native installs; `redis.transient_url`, `redis.transient_password_file`
+  and `redis.password_file` settings; `sentinel/utils/transient_redis.py`.
+- Live-plane Prometheus metrics: reader fps, reader/queue/backpressure drops,
+  encode time, viewers, relay bytes, transient Redis memory and pub/sub
+  clients.
+- `GET/PUT /api/live/preferences` (overlay mode per user) and a `mode`
+  parameter on `GET /api/inference/trace/{camera_id}`.
 - First-run camera setup wizard (`/setup`). It asks whether cameras are
   networked or plugged in, and can add cameras shared from another computer
   through the new camera bridge (`scripts/camera_bridge.py`: MediaMTX with
@@ -45,6 +100,15 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ### Changed
 
+- Live View and Dashboard previews use the AI Vision WebSocket player; boxes
+  are no longer burned into JPEGs. Setup previews (zone editor, camera setup,
+  setup wizard) keep the MJPEG/still path, now read from `redis-transient`
+  and refreshed by the capture reader (5 fps while a preview is open, 1 fps
+  otherwise).
+- `inference.capture_workers` was removed (capture now uses one reader thread
+  per licensed camera). New `streaming.live_*` settings replace the
+  `streaming.webrtc_*` and `mjpeg_fallback_enabled` keys; old keys are ignored.
+- `GET /api/stream/config` now describes the WebSocket live view and its limits.
 - Inference is GPU-only. Inference refuses to start on CPU and reports
   `gpu_unavailable` in readiness. The inference image is CUDA 13.0 (cu130) on amd64
   only (NVIDIA driver 580+).

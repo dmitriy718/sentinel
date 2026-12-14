@@ -15,9 +15,9 @@
 - **Infrastructure**: Docker Compose (6 services: `sentinel-data-init`, `sentinel-redis`, `sentinel-api`, `sentinel-worker`, `sentinel-watchdog`, `sentinel-inference`), systemd, V4L2 device isolation, Let's Encrypt / Horizon TLS.
 
 ### 0.2 Application Routing & Subsystems
-- **Core APIs**: Authentication (`/api/auth`), Cameras (`/api/cameras`), Zones (`/api/zones`), Alerts & Evidence (`/api/alerts`, `/api/alerts/media`), Incidents (`/api/incidents`), ALPR (`/api/alpr`), Search (`/api/search`), Live Streams & WebRTC (`/api/stream`), System & Health (`/api/system`, `/api/live`, `/api/ready`), Analytics & Metrics (`/api/analytics`, `/metrics`).
+- **Core APIs**: Authentication (`/api/auth`), Cameras (`/api/cameras`), Zones (`/api/zones`), Alerts & Evidence (`/api/alerts`, `/api/alerts/media`), Incidents (`/api/incidents`), ALPR (`/api/alpr`), Search (`/api/search`), Live stream tickets and AI Vision WebSocket (`/api/stream`, `/ws/live`), System & Health (`/api/system`, `/api/live`, `/api/ready`), Analytics & Metrics (`/api/analytics`, `/metrics`).
 - **Enterprise Modules**: Acoustic Threats (`acoustic.py`), Digital Twin Simulation (`twin.py`), Merkle Audit Logs (`merkle.py`), Dynamic Cellular Throttling (`throttling.py`), S3 Cloud Archiver (`archiver.py`), Zero-Trust Mesh & Node Consensus (`mesh.py`), Hardware-Optimized DeepStream Pipeline (`deepstream.py`).
-- **Web UI**: Dashboard, Live View (Interactive PTZ + WebRTC low latency), Alerts (5s hover mini-clip preview + evidence verification), Camera Setup & Discovery, Knowledge Base, Search & Forensics, ALPR Reads, Face Recognition, Hotkeys, ROI Zones, Heatmap Analytics, Incident Management, System Settings.
+- **Web UI**: Dashboard, Live View (Interactive PTZ + AI Vision WebSocket overlay), Alerts (5s hover mini-clip preview + evidence verification), Camera Setup & Discovery, Knowledge Base, Search & Forensics, ALPR Reads, Face Recognition, Hotkeys, ROI Zones, Heatmap Analytics, Incident Management, System Settings.
 
 ---
 

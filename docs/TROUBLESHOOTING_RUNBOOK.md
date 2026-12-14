@@ -53,12 +53,27 @@ container receives the intended device. Do not use permissive `chmod 777`.
 - Check inference logs for open/read retries.
 - Test a lower resolution or FPS.
 - Verify Redis is ready and has not reached its configured memory ceiling.
+- Live frames come from `redis-transient`: check `docker compose ps
+  redis-transient` (healthy) and `sentinel_transient_redis_up` on `/metrics`.
+  Detection keeps working without it, but Live View shows "Live view
+  unavailable" and setup previews stay blank.
 - For RTSP, verify DNS, route, credentials, and codec outside Sentinel without
   exposing the URL in logs.
 
 If only the browser fails, request a new preview/stream ticket and check browser
 developer tools for 401, 403, codec, or TLS errors. Media routes require a valid
 tenant-scoped authorization ticket.
+
+## Live View is choppy, stuck, or shows a message
+
+| What you see | Likely cause and action |
+|---|---|
+| "Viewer limit reached" (close 4429) | Four viewers already watch this camera, the server has twelve live views, or you have six open. Close a view; it retries in 15 s. Limits are `streaming.live_*`. |
+| "Live view unavailable" | Main Redis is down (tickets are refused for live view) or redis-transient is down. Check both services. |
+| "AI PAUSED – video only" | Video is fine but no detections arrive: inference restarting, thermal pause, or GPU unavailable. Check `/api/system/status`. |
+| Low fps on a slow link | Expected: quality drops first (72 → 55 → 40), then fps (15 → 10 → 5). Check `sentinel_live_drops_total` and the browser's network panel. |
+| Disconnects behind a proxy | The proxy must forward WebSocket upgrades on `/ws/` and the original `Host` (with port); a mismatched Origin is rejected with 4403. Add extra origins to `streaming.live_allowed_origins`. |
+| Live view closes after sign-out or a role change | Intended: sessions are re-checked every 60 s and immediately on these changes. |
 
 ## Model is missing or rejected
 

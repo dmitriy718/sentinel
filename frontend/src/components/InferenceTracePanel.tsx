@@ -1,10 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Terminal } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { inferenceTrace, type TraceEntry, type TraceResponse, type TraceStage } from '@/lib/api';
+import { trackColor } from '@/lib/live/overlayMath';
+import { LIVE_COPY, STAGE_LABELS } from '@/lib/live/copy';
+import { useLiveLink } from '@/components/live/liveLinkContext';
+import IdentityCard from '@/components/live/IdentityCard';
 
 const MAX_LINES = 400;
 const POLL_MS = 700;
+const FILTER_STAGES: TraceStage[] = ['detect', 'track', 'rule', 'face', 'alert', 'pattern'];
+/** Alert and face lines appear instantly; others type in at ~1 frame per 8 characters. */
+const INSTANT_STAGES = new Set<TraceStage>(['alert', 'face']);
+const CHARS_PER_FRAME = 8;
+const MAX_TYPE_MS = 400;
 
 const STAGE_STYLE: Record<TraceStage, string> = {
   system: 'text-slate-400',
@@ -23,16 +32,54 @@ function timeOf(ts: string | null): string {
   return `${d.toLocaleTimeString([], { hour12: false })}.${String(d.getMilliseconds()).padStart(3, '0')}`;
 }
 
+function trackOf(entry: TraceEntry): number | null {
+  const value = entry.data?.track;
+  return typeof value === 'number' && Number.isInteger(value) ? value : null;
+}
+
+/** Reveals `text` progressively; renders it whole when `animate` is false. */
+function TypedText({ text, animate }: { text: string; animate: boolean }) {
+  const [shown, setShown] = useState(animate ? 0 : text.length);
+  useEffect(() => {
+    if (!animate) return;
+    const frames = Math.ceil(text.length / CHARS_PER_FRAME);
+    const total = Math.min(MAX_TYPE_MS, frames * 16);
+    const started = performance.now();
+    let raf = 0;
+    const step = () => {
+      const progress = Math.min(1, (performance.now() - started) / Math.max(total, 1));
+      setShown(Math.ceil(progress * text.length));
+      if (progress < 1) raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [animate, text]);
+  return (
+    <>
+      <span aria-hidden={shown < text.length}>{text.slice(0, shown)}</span>
+      {shown < text.length && <span className="sr-only">{text}</span>}
+    </>
+  );
+}
+
 /**
  * Terminal-style live log of what Sentinel's models actually reported for one
  * camera: detector output, tracker changes, rule decisions and alerts. Read-only.
+ * Inside a live view it is linked with the AI Vision overlay: shared track
+ * colors, hover highlighting in both directions and a "Now watching" strip.
  */
 export default function InferenceTracePanel({ cameraId, className }: { cameraId: number; className?: string }) {
+  const link = useLiveLink();
+  const mode = link?.mode;
+  const reducedMotion = link?.reducedMotion ?? false;
   const [lines, setLines] = useState<TraceEntry[]>([]);
   const [meta, setMeta] = useState<Pick<TraceResponse, 'inference' | 'models'> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
+  const [hidden, setHidden] = useState<Set<TraceStage>>(new Set());
+  const [animated, setAnimated] = useState<Set<string>>(new Set());
   const cursorRef = useRef<string | null>(null);
+  const loadedRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
 
@@ -42,14 +89,19 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
-        const { data } = await inferenceTrace.get(cameraId, cursorRef.current);
+        const { data } = await inferenceTrace.get(cameraId, cursorRef.current, mode);
         if (!active) return;
         setError(null);
         setMeta({ inference: data.inference, models: data.models });
         if (data.entries.length > 0) {
           cursorRef.current = data.cursor;
+          if (loadedRef.current && !reducedMotion) {
+            const fresh = data.entries.filter((e) => !INSTANT_STAGES.has(e.stage)).map((e) => e.id);
+            if (fresh.length) setAnimated((prev) => new Set([...prev, ...fresh].slice(-50)));
+          }
           setLines((prev) => [...prev, ...data.entries].slice(-MAX_LINES));
         }
+        loadedRef.current = true;
       } catch {
         if (active) setError('Trace unavailable. Retrying…');
       }
@@ -60,7 +112,7 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, [cameraId, paused]);
+  }, [cameraId, paused, mode, reducedMotion]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -73,7 +125,17 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
   };
 
+  const visible = useMemo(() => lines.filter((line) => !hidden.has(line.stage)), [lines, hidden]);
   const running = meta?.inference.state === 'running';
+  const hovered = link?.hoveredTrack ?? null;
+
+  const toggleStage = (stage: TraceStage) =>
+    setHidden((prev) => {
+      const next = new Set(prev);
+      if (next.has(stage)) next.delete(stage);
+      else next.add(stage);
+      return next;
+    });
 
   return (
     <section
@@ -109,6 +171,44 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
         </div>
       )}
 
+      {link && (
+        <div className="border-b border-slate-800 px-3 py-1.5" aria-label={LIVE_COPY.nowWatching}>
+          <p className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">{LIVE_COPY.nowWatching}</p>
+          {link.watching.length === 0 ? (
+            <p className="text-slate-600">{LIVE_COPY.nothingTracked}</p>
+          ) : (
+            <ul className="flex gap-1.5 overflow-x-auto pb-1">
+              {link.watching.map((track) => (
+                <IdentityCard
+                  key={track.id}
+                  track={track}
+                  highlighted={hovered === track.id}
+                  showId={link.mode !== 'cinematic'}
+                  onHover={link.setHoveredTrack}
+                />
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-1 border-b border-slate-800 px-3 py-1.5" role="group" aria-label="Filter trace by stage">
+        {FILTER_STAGES.map((stage) => (
+          <button
+            key={stage}
+            type="button"
+            aria-pressed={!hidden.has(stage)}
+            onClick={() => toggleStage(stage)}
+            className={cn(
+              'rounded px-1.5 py-0.5 text-[10px]',
+              hidden.has(stage) ? 'text-slate-600 line-through' : cn('bg-slate-800/80', STAGE_STYLE[stage]),
+            )}
+          >
+            {STAGE_LABELS[stage]}
+          </button>
+        ))}
+      </div>
+
       <div
         ref={scrollRef}
         onScroll={onScroll}
@@ -116,19 +216,39 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
         aria-live="off"
         className="min-h-0 flex-1 overflow-y-auto px-3 py-2"
       >
-        {lines.length === 0 && (
+        {visible.length === 0 && (
           <p className="text-slate-500">
             {error ?? (running ? 'Waiting for the models to report…' : 'Waiting for inference to start…')}
           </p>
         )}
-        {lines.map((line) => (
-          <div key={line.id} className="whitespace-pre-wrap break-words">
-            <span className="text-slate-600">{timeOf(line.ts)} </span>
-            <span className="text-slate-500">[{line.stage.padEnd(6, ' ')}] </span>
-            <span className={STAGE_STYLE[line.stage] ?? 'text-slate-300'}>{line.message}</span>
-          </div>
-        ))}
-        {error && lines.length > 0 && <p className="text-amber-400">{error}</p>}
+        {visible.map((line) => {
+          const track = trackOf(line);
+          const highlighted = track !== null && hovered === track;
+          return (
+            <div
+              key={line.id}
+              className={cn('whitespace-pre-wrap break-words rounded-sm', highlighted && 'bg-white/10')}
+              data-track={track ?? undefined}
+              onMouseEnter={track !== null && link ? () => link.setHoveredTrack(track) : undefined}
+              onMouseLeave={track !== null && link ? () => link.setHoveredTrack(null) : undefined}
+            >
+              <span className="text-slate-600">{timeOf(line.ts)} </span>
+              {track !== null && (
+                <span
+                  className="mr-1 inline-block h-2 w-2 rounded-sm align-middle"
+                  style={{ backgroundColor: trackColor(track) }}
+                  aria-label={`track ${track}`}
+                  role="img"
+                />
+              )}
+              <span className="text-slate-500">[{line.stage.padEnd(6, ' ')}] </span>
+              <span className={STAGE_STYLE[line.stage] ?? 'text-slate-300'}>
+                <TypedText text={line.message} animate={animated.has(line.id)} />
+              </span>
+            </div>
+          );
+        })}
+        {error && visible.length > 0 && <p className="text-amber-400">{error}</p>}
         {!paused && <span className="inline-block h-3 w-1.5 animate-pulse bg-emerald-400/80 align-middle" />}
       </div>
     </section>
