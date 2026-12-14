@@ -138,15 +138,28 @@ def ensure_mediamtx() -> Path:
     return binary
 
 
+def _supports_mjpeg(device: str, ffmpeg: str) -> bool:
+    """MJPEG keeps several USB cameras within one hub's bandwidth."""
+    try:
+        listing = subprocess.run(
+            [ffmpeg, "-hide_banner", "-f", "v4l2", "-list_formats", "compressed", "-i", device],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception:
+        return False
+    return "mjpeg" in (listing.stdout + listing.stderr).lower()
+
+
 def _ffmpeg_command(camera: Camera, path: str, state: dict, width: int, height: int, fps: int) -> str:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise SystemExit("ffmpeg is required (for example: sudo apt install ffmpeg)")
     target = f"rtsp://publisher:{state['publish_password']}@127.0.0.1:{RTSP_PORT}/{path}"
+    input_format = "-input_format mjpeg " if _supports_mjpeg(camera.device, ffmpeg) else ""
     return (
-        f"{ffmpeg} -hide_banner -loglevel warning -f v4l2 -framerate {fps} "
+        f"{ffmpeg} -hide_banner -loglevel error -f v4l2 {input_format}-framerate {fps} "
         f"-video_size {width}x{height} -i {camera.device} -c:v libx264 -preset veryfast "
-        f"-tune zerolatency -pix_fmt yuv420p -g {fps * 2} -b:v 2500k -f rtsp {target}"
+        f"-tune zerolatency -pix_fmt yuv420p -g {fps * 2} -b:v 2500k -f rtsp -rtsp_transport tcp -pkt_size 1400 {target}"
     )
 
 

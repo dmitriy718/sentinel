@@ -246,3 +246,29 @@ async def test_bridge_script_download(authed_client):
     res = await authed_client.get("/api/camera-bridge/script")
     assert res.status_code == 200
     assert b"Sentinel Camera Bridge" in res.content
+
+
+def _load_bridge_script():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "camera_bridge.py"
+    spec = importlib.util.spec_from_file_location("camera_bridge_script", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("mjpeg", [True, False])
+def test_bridge_ffmpeg_command_uses_tcp_small_packets_and_mjpeg(monkeypatch, mjpeg):
+    bridge = _load_bridge_script()
+    monkeypatch.setattr(bridge.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(bridge, "_supports_mjpeg", lambda _dev, _ff: mjpeg)
+    camera = bridge.Camera(device="/dev/video0", name="Test Cam", bus="usb-1")
+    cmd = bridge._ffmpeg_command(camera, "cam1", {"publish_password": _BRIDGE_PW}, 1280, 720, 15)
+    assert "-rtsp_transport tcp" in cmd
+    assert "-pkt_size 1400" in cmd
+    assert "-loglevel error" in cmd
+    assert ("-input_format mjpeg" in cmd) is mjpeg
+    assert cmd.endswith(f"rtsp://publisher:{_BRIDGE_PW}@127.0.0.1:8554/cam1")
