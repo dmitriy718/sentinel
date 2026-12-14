@@ -1,5 +1,6 @@
-# Portable inference runtime for x86_64 workstations and CPU ARM64 systems.
-# Jetson deployments should use Dockerfile.jetson through the supplied override.
+# GPU inference runtime for x86_64 hosts with an NVIDIA GPU (CUDA 13.0 wheels,
+# Turing through Blackwell / RTX 50-series; NVIDIA driver 580 or newer). Sentinel never runs inference on
+# the CPU, so there is no CPU variant. Jetson uses Dockerfile.jetson.
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS dependencies
 
 ARG TARGETARCH
@@ -10,16 +11,17 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONUNBUFFERED=1
 
 RUN python -m venv /opt/sentinel/venv
-COPY requirements-inference-amd64.lock requirements-inference-arm64.lock /tmp/
+COPY requirements-inference-amd64.lock /tmp/
 RUN /opt/sentinel/venv/bin/pip install --upgrade pip \
     && case "$TARGETARCH" in \
          amd64) lock=/tmp/requirements-inference-amd64.lock ;; \
-         arm64) lock=/tmp/requirements-inference-arm64.lock ;; \
+         arm64) echo "Generic ARM64 has no supported GPU inference path; use Dockerfile.jetson." >&2; exit 2 ;; \
          *) echo "Unsupported inference architecture: $TARGETARCH" >&2; exit 2 ;; \
        esac \
     && /opt/sentinel/venv/bin/pip install \
-       --extra-index-url https://download.pytorch.org/whl/cpu \
-       --no-deps --require-hashes -r "$lock"
+       --extra-index-url https://download.pytorch.org/whl/cu130 \
+       --no-deps --require-hashes -r "$lock" \
+    && /opt/sentinel/venv/bin/python -c "import torch; assert torch.version.cuda, 'CUDA PyTorch required'; print('torch', torch.__version__, 'CUDA', torch.version.cuda)"
 
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
 

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sentinel.config import load_config
 from sentinel.inference.capture import open_video_capture
 from sentinel.inference.engine import ModelManager
+from sentinel.inference.gpu import GPUUnavailableError, publish_status, require_gpu
 from sentinel.inference.pipeline import DetectionPipeline
 from sentinel.license import validate_license
 from sentinel.models.base import get_engine
@@ -139,6 +140,13 @@ class SharedInferenceRuntime:
         self.last_reconcile = 0.0
         self._cycle = 0
         self._throttle_level: str | None = None
+        self.gpu = None
+        self._status_at = 0.0
+        import redis as redis_sync
+
+        self._status_redis = redis_sync.Redis.from_url(
+            self.config.redis.url, socket_connect_timeout=2, socket_timeout=2
+        )
         # Reuse one loop and engine for periodic reconciliation. Creating an
         # asyncio loop every five seconds can close it before aiosqlite worker
         # callbacks settle, producing tracebacks and unbounded edge-device logs.
@@ -163,12 +171,36 @@ class SharedInferenceRuntime:
             self.config.inference.precision,
         )
         self.model = YOLO(str(artifact), task="detect")
-        self.use_half = (
-            artifact.suffix == ".pt"
-            and self.config.inference.precision == "fp16"
-            and DetectionPipeline._cuda_available()
+        # A GPU is guaranteed here (wait_for_gpu ran first); never CPU.
+        self.use_half = artifact.suffix == ".pt" and self.config.inference.precision == "fp16"
+        logger.info(
+            "Loaded one shared verified model on GPU %s (%s): %s",
+            self.gpu.device_index, self.gpu.name, artifact,
         )
-        logger.info("Loaded one shared verified model: %s", artifact)
+
+    def wait_for_gpu(self) -> bool:
+        """Block until a usable CUDA GPU is proven. Inference never runs on CPU."""
+        while self.running:
+            try:
+                self.gpu = require_gpu(0)
+            except GPUUnavailableError as exc:
+                logger.critical("Inference stopped: %s. Sentinel never runs inference on CPU.", exc)
+                publish_status(self._status_redis, "gpu_unavailable", reason=str(exc))
+                for _ in range(60):
+                    if not self.running:
+                        return False
+                    if _ % 10 == 0:
+                        publish_status(self._status_redis, "gpu_unavailable", reason=str(exc))
+                    time.sleep(1)
+                continue
+            logger.info(
+                "GPU ready: %s (compute %s, %d MB, torch %s, CUDA %s)",
+                self.gpu.name, self.gpu.compute_capability, self.gpu.total_memory_mb,
+                self.gpu.torch_version, self.gpu.cuda_version,
+            )
+            publish_status(self._status_redis, "running", gpu=self.gpu)
+            return True
+        return False
 
     def _reconcile(self) -> None:
         definitions = self._db_loop.run_until_complete(
@@ -254,9 +286,14 @@ class SharedInferenceRuntime:
         return frame
 
     def run(self) -> None:
+        if not self.wait_for_gpu():
+            return
         try:
             while self.running:
                 now = time.monotonic()
+                if now - self._status_at >= 10:
+                    self._status_at = now
+                    publish_status(self._status_redis, "running", gpu=self.gpu)
                 if now - self.last_reconcile >= 5:
                     self._reconcile()
                     self.last_reconcile = now
@@ -347,6 +384,7 @@ class SharedInferenceRuntime:
                         conf=self.config.inference.confidence_threshold,
                         imgsz=self.config.inference.input_size,
                         quantize=16 if self.use_half else None,
+                        device=self.gpu.device_index,
                     )
                     for (camera_id, frame), result in zip(
                         chunk,

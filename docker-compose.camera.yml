@@ -1,4 +1,6 @@
-# Optional least-privilege Linux V4L2 camera access.
+# Cameras plugged directly into the Sentinel host (USB/V4L2).
+# Networked cameras (IP cameras, or USB cameras on another computer shared with
+# scripts/camera_bridge.py) need no overlay.
 #
 # Set SENTINEL_VIDEO_DEVICE for a different node. For multiple cameras, copy
 # the device entry once per node in a site-local override file.

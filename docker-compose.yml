@@ -187,9 +187,6 @@ services:
       - 'c 507:* rmw'
       - 'c 508:* rmw'
       - 'c 509:* rmw'
-    devices:
-      - /dev/video0:/dev/video0
-      - /dev/video1:/dev/video1
     volumes:
       - sentinel-data:/mnt/sentinel-data
       - ./config:/opt/sentinel/config:ro

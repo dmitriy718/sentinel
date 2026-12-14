@@ -308,6 +308,42 @@ export const cameras = {
     api.get<CameraCommissioning>(`/cameras/${cameraId}/commissioning`),
 };
 
+export interface BridgeStream {
+  path: string;
+  ready: boolean;
+  tracks: string[];
+}
+
+export interface BridgeCredentials {
+  host: string;
+  username: string;
+  password: string;
+}
+
+export const cameraBridge = {
+  scriptUrl: '/api/camera-bridge/script',
+  discover: (creds: BridgeCredentials) =>
+    api.post<{ host: string; address: string; streams: BridgeStream[] }>('/camera-bridge/discover', creds),
+  add: (creds: BridgeCredentials, cameras: Array<{ path: string; name: string }>) =>
+    api.post<{ created: Array<{ id: number; name: string; path: string }> }>('/camera-bridge/add', {
+      ...creds,
+      cameras,
+    }),
+};
+
+export interface OnboardingStatus {
+  is_completed: boolean;
+  current_step: number;
+  completed_steps: number[];
+  step_data: Record<string, unknown>;
+}
+
+export const onboarding = {
+  status: () => api.get<OnboardingStatus>('/onboarding/status'),
+  saveStep: (step: number, data: Record<string, unknown>) => api.post(`/onboarding/step/${step}`, { data }),
+  complete: () => api.post('/onboarding/complete'),
+};
+
 export const alerts = {
   list: (params?: {
     camera_id?: number;

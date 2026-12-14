@@ -14,6 +14,7 @@ const Search = lazy(() => import('./pages/Search'));
 const Parking = lazy(() => import('./pages/Parking'));
 const Analytics = lazy(() => import('./pages/Analytics'));
 const Settings = lazy(() => import('./pages/Settings'));
+const SetupWizard = lazy(() => import('./pages/SetupWizard'));
 const ROI = lazy(() => import('./pages/ROI'));
 const Schedules = lazy(() => import('./pages/Schedules'));
 const Digest = lazy(() => import('./pages/Digest'));
@@ -68,6 +69,7 @@ export default function App() {
                 <Route path="/faces" element={<CapabilityRoute capability="face_recognition"><FaceRecognition /></CapabilityRoute>} />
                 <Route path="/hotkeys" element={<Hotkeys />} />
                 <Route path="/settings" element={<Settings />} />
+                <Route path="/setup" element={<SetupWizard />} />
                 <Route path="/knowledge-base" element={<KnowledgeBase />} />
                 <Route path="/roi" element={<ROI />} />
                 <Route path="/cameras/:id/setup" element={<CameraSetup />} />

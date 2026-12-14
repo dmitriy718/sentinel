@@ -1,4 +1,4 @@
-import { Outlet, Navigate } from 'react-router-dom';
+import { Outlet, Navigate, useLocation } from 'react-router-dom';
 import { useEffect, useState } from 'react';
 import { LogOut } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -8,12 +8,14 @@ import MobileNav from './MobileNav';
 import HotkeyToast from './HotkeyToast';
 import { FootageChangeNotifier } from './FootageChangeNotifier';
 import { useHotkeyListener } from '@/hooks/useHotkeys';
-import { auth } from '@/lib/api';
+import { auth, cameras as camerasApi, onboarding } from '@/lib/api';
 
 export default function Layout() {
   const [authState, setAuthState] = useState<'checking' | 'authenticated' | 'password-change' | 'anonymous'>('checking');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const { notifications, dismissNotification } = useHotkeyListener();
+  const location = useLocation();
+  const [needsSetup, setNeedsSetup] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -21,6 +23,19 @@ export default function Layout() {
       .then(({ data }) => {
         if (active) {
           setAuthState(data.password_change_required ? 'password-change' : 'authenticated');
+        }
+        // First run: owners and admins of a tenant with no cameras get the
+        // setup wizard until it is completed or dismissed for this session.
+        if (
+          !data.password_change_required
+          && (data.role === 'owner' || data.role === 'admin')
+          && !sessionStorage.getItem('sentinel-setup-dismissed')
+        ) {
+          Promise.all([onboarding.status(), camerasApi.list()])
+            .then(([status, cams]) => {
+              if (active && !status.data.is_completed && cams.data.length === 0) setNeedsSetup(true);
+            })
+            .catch(() => {});
         }
       })
       .catch(() => {
@@ -52,6 +67,9 @@ export default function Layout() {
   }
   if (authState === 'password-change') {
     return <Navigate to="/change-password" replace />;
+  }
+  if (needsSetup && location.pathname !== '/setup') {
+    return <Navigate to="/setup" replace />;
   }
 
   return (

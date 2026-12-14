@@ -35,6 +35,8 @@ from sentinel.api.deps import (
 )
 from sentinel.config import load_config
 from sentinel.capabilities import capability_manifest, model_is_provisioned
+from sentinel.inference.gpu import STATUS_KEY as INFERENCE_STATUS_KEY
+from sentinel.inference.gpu import read_status as read_inference_status
 from sentinel.inference.recommendation import (
     DETECTOR_CATALOG,
     probe_hardware,
@@ -873,8 +875,10 @@ async def get_readiness_center(
     )
     redis_ok = False
     online = 0
+    inference_status = None
     try:
         redis_ok = bool(await client.ping())
+        inference_status = read_inference_status(await client.get(INFERENCE_STATUS_KEY))
         if cameras:
             values = await client.mget(
                 [f"sentinel:heartbeat:{camera.id}" for camera in cameras]
@@ -918,6 +922,7 @@ async def get_readiness_center(
                 else "Run scripts/download_models.py"
             ),
         },
+        _gpu_check(inference_status),
         {
             "key": "cameras",
             "ready": bool(cameras) and online == len(cameras),
@@ -945,6 +950,31 @@ async def get_readiness_center(
         "resource_mode": config.inference.resource_mode,
         "checks": checks,
         "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _gpu_check(status: dict | None) -> dict:
+    """Inference only ever runs on a GPU; surface whether it has one."""
+    if status and status.get("state") == "running" and status.get("gpu"):
+        gpu = status["gpu"]
+        return {
+            "key": "gpu",
+            "ready": True,
+            "detail": f"{gpu['name']} (CUDA {gpu.get('cuda_version') or '?'})",
+            "action": None,
+        }
+    if status and status.get("state") == "gpu_unavailable":
+        return {
+            "key": "gpu",
+            "ready": False,
+            "detail": status.get("reason") or "No usable GPU",
+            "action": "Inference is stopped. Install an NVIDIA GPU with drivers and the NVIDIA container runtime.",
+        }
+    return {
+        "key": "gpu",
+        "ready": False,
+        "detail": "Inference service is not reporting",
+        "action": "Start the inference service on a host with an NVIDIA GPU",
     }
 
 

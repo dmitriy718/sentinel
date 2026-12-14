@@ -506,6 +506,14 @@ class _ReadyRedis:
     async def ping(self):
         return True
 
+    async def get(self, key):
+        if key == "sentinel:inference:status":
+            return (
+                '{"state": "running", "gpu": {"name": "NVIDIA RTX Test", '
+                '"cuda_version": "12.8"}}'
+            )
+        return None
+
     async def mget(self, _keys):
         return [b"ready"]
 

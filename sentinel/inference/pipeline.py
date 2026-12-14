@@ -199,6 +199,11 @@ class DetectionPipeline:
     def _load_model(self):
         from ultralytics import YOLO
 
+        from sentinel.inference.gpu import require_gpu
+
+        # Inference never runs on CPU: this raises GPUUnavailableError instead.
+        self._gpu = require_gpu(0)
+
         model_path = self.model_manager.resolve_runtime_model(
             self._model_name,
             self.config.inference.precision,
@@ -212,7 +217,6 @@ class DetectionPipeline:
         self._use_half = (
             model_path.suffix == ".pt"
             and self.config.inference.precision == "fp16"
-            and self._cuda_available()
         )
 
     @staticmethod
@@ -275,6 +279,7 @@ class DetectionPipeline:
                     conf=self.config.inference.confidence_threshold,
                     imgsz=self.config.inference.input_size,
                     quantize=16 if self._use_half else None,
+                    device=self._gpu.device_index,
                 )
 
                 if results:
