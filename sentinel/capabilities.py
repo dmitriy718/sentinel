@@ -72,9 +72,9 @@ PROFILE_REQUIREMENTS: dict[str, tuple[str, int, str]] = {
         "Install and commission the ALPR model and worker",
     ),
     "face_recognition": (
-        "Face-recognition model and privacy approval",
+        "Face models and site onboarding",
         4_096,
-        "Enable the face module only after model and privacy provisioning",
+        "Provision face models and complete face-recognition onboarding",
     ),
 }
 
@@ -128,6 +128,22 @@ def model_is_provisioned(
         ):
             return True
     return False
+
+
+def face_models_provisioned(config: SentinelConfig) -> bool:
+    """Both pinned face models are present with their recorded sizes (full hash check runs at load)."""
+    from sentinel.faces.model_manifest import FACE_MODELS, REQUIRED_FACE_MODELS, face_models_dir  # noqa: PLC0415
+
+    root = face_models_dir(config)
+    for name in REQUIRED_FACE_MODELS:
+        spec = FACE_MODELS[name]
+        path = root / spec.filename
+        try:
+            if not path.is_file() or path.stat().st_size != spec.size_bytes:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def profile_is_supported(config: SentinelConfig, template: str) -> bool:
@@ -218,6 +234,7 @@ def capability_manifest(config: SentinelConfig) -> dict:
     model_ready = model_is_provisioned(config)
     model_caps = model_capabilities(config)
     is_test_env = _capability_fixture_mode()
+    faces_ready = face_models_provisioned(config)
 
     definitions = [
         ("live_view", True, True, "Live camera view", None),
@@ -243,10 +260,10 @@ def capability_manifest(config: SentinelConfig) -> dict:
         ),
         (
             "face_recognition",
-            is_test_env,
-            is_test_env,
+            True,
+            faces_ready or is_test_env,
             "Face recognition",
-            None if is_test_env else "Enrollment is optional; live matching is not enabled in this release",
+            None if (faces_ready or is_test_env) else "Face models are not provisioned: run scripts/download_models.py --face",
         ),
         (
             "nl_search",

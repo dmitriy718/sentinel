@@ -26,7 +26,12 @@ from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
-from sentinel.models.face import FaceRecognitionLog, KnownFace
+from sentinel.models.face import (
+    FaceRecognitionLog,
+    FaceSuppressionTemplate,
+    KnownFace,
+    KnownFaceSample,
+)
 from sentinel.models.frame_embedding import FrameEmbedding
 from sentinel.models.heatmap import HeatmapData
 from sentinel.models.hotkey import HotkeyBinding
@@ -87,6 +92,10 @@ async def wipe_tenant_footage(
             delete(FaceRecognitionLog).where(
                 FaceRecognitionLog.tenant_id == tenant_id
             )
+        )
+        await session.execute(delete(KnownFaceSample).where(KnownFaceSample.tenant_id == tenant_id))
+        await session.execute(
+            delete(FaceSuppressionTemplate).where(FaceSuppressionTemplate.tenant_id == tenant_id)
         )
         await session.execute(delete(KnownFace).where(KnownFace.tenant_id == tenant_id))
         await session.execute(

@@ -1,0 +1,362 @@
+"""Worker-side persistence of face events (the only writer of face data).
+
+Every event from the faces service is verified (HMAC, freshness, replay) and
+re-validated against the database at persist time: the camera still belongs to
+the tenant, its compliance gate is still open, automatic enrollment is still
+allowed, the identity is still active. Names are created and kept only here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.faces import crypto, messages
+from sentinel.faces.gallery import (
+    EMBEDDING_MODEL,
+    active_identity_filter,
+    bump_gallery_version,
+    embedding_from_bytes,
+    encrypt_embedding,
+    load_gallery,
+)
+from sentinel.faces.gates import load_camera_context
+from sentinel.faces.matching import MAX_SAMPLES_PER_IDENTITY, worker_enroll_decision
+from sentinel.faces.media import write_media
+from sentinel.models.face import FaceRecognitionLog, FaceRelease, FaceSettings, KnownFace, KnownFaceSample
+
+logger = logging.getLogger("sentinel.faces.persist")
+
+EVENT_TYPES = frozenset({"recognized", "grow_sample", "enroll_new"})
+SIGHTING_DEDUP = timedelta(minutes=10)
+PROVISIONAL_TTL = timedelta(days=7)
+LINKED_UNSEEN_TTL = timedelta(days=90)
+LINKED_HARD_MAX = timedelta(days=3 * 365)
+SIGHTINGS_TTL = timedelta(days=30)
+_VISITOR = re.compile(r"^Visitor (\d+)$")
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _naive(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+
+
+def linked_expiry(face: KnownFace, release: FaceRelease | None, now: datetime) -> datetime:
+    """Earliest of: release end, 90 days unseen, 3 years after linking."""
+    candidates = [(_naive(face.last_seen_at) or now) + LINKED_UNSEEN_TTL]
+    if face.linked_at is not None:
+        candidates.append(_naive(face.linked_at) + LINKED_HARD_MAX)
+    if release is not None:
+        candidates.append(_naive(release.term_end))
+    return min(candidates)
+
+
+@dataclass
+class PersistOutcome:
+    status: str  # persisted | skipped | rejected
+    detail: str = ""
+    gallery_changed: bool = False
+
+
+class FaceEventPersister:
+    def __init__(self, *, faces_dir: str, faces_enabled: bool, redis_client=None, trace_factory=None) -> None:
+        self.faces_dir = faces_dir
+        self.faces_enabled = faces_enabled
+        self.redis = redis_client
+        self.trace_factory = trace_factory
+
+    def _trace(self, camera_id: int, text: str, **data) -> None:
+        if self.trace_factory is None:
+            return
+        try:
+            self.trace_factory(camera_id).emit("face", text, **data)
+        except Exception:
+            pass
+
+    async def open(self, fields: dict) -> messages.Envelope:
+        env = messages.open_envelope(messages.EVENT_PURPOSE, fields, allowed_types=EVENT_TYPES)
+        if self.redis is not None:
+            key = f"sentinel:faces:seen:{messages.EVENT_PURPOSE}:{env.msg_id}"
+            if not await self.redis.set(key, "1", nx=True, ex=messages.REPLAY_TTL_SECONDS):
+                raise messages.MessageRejected("replayed message")
+        return env
+
+    async def persist(self, session: AsyncSession, env: messages.Envelope) -> PersistOutcome:
+        ctx = await load_camera_context(session, env.camera_id, faces_enabled=self.faces_enabled)
+        if ctx is None:
+            return PersistOutcome("rejected", "unknown camera")
+        if not ctx.gate.open:
+            return PersistOutcome("rejected", "face recognition is off for this camera")
+        if env.type == "recognized":
+            return await self._recognized(session, env, ctx.tenant_id)
+        if env.type == "grow_sample":
+            return await self._grow(session, env, ctx.tenant_id)
+        if not ctx.auto_enroll:
+            return PersistOutcome("rejected", f"auto-enrollment not allowed: {ctx.auto_enroll_reason}")
+        return await self._enroll(session, env, ctx.tenant_id)
+
+    async def _active_face(self, session, tenant_id: int, face_id) -> KnownFace | None:
+        try:
+            face_id = int(face_id)
+        except (TypeError, ValueError):
+            return None
+        return (
+            await session.execute(
+                select(KnownFace).where(
+                    KnownFace.id == face_id, KnownFace.tenant_id == tenant_id, *active_identity_filter(utcnow())
+                )
+            )
+        ).scalar_one_or_none()
+
+    async def _log_sighting(self, session, env, tenant_id: int, face: KnownFace, similarity: float, band: str | None,
+                            thumb_sealed: str | None, blob_kind: str) -> bool:
+        now = utcnow()
+        face.last_seen_at = now
+        face.sighting_count = int(face.sighting_count or 0) + 1
+        if not face.provisional and face.release_id:
+            release = await session.get(FaceRelease, face.release_id)
+            face.expires_at = linked_expiry(face, release, now)
+        recent = (
+            await session.execute(
+                select(FaceRecognitionLog.id).where(
+                    FaceRecognitionLog.tenant_id == tenant_id,
+                    FaceRecognitionLog.known_face_id == face.id,
+                    FaceRecognitionLog.camera_id == env.camera_id,
+                    FaceRecognitionLog.created_at >= now - SIGHTING_DEDUP,
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if recent is not None:
+            return False
+        ref, digest = None, None
+        if thumb_sealed:
+            jpeg = messages.open_blob(env.camera_id, env.msg_id, env.ts, blob_kind, thumb_sealed)
+            ref = f"log:{env.camera_id}:{env.msg_id}"
+            write_media(self.faces_dir, tenant_id, "log", ref, jpeg)
+            digest = hashlib.sha256(jpeg).hexdigest()
+        session.add(FaceRecognitionLog(
+            tenant_id=tenant_id, camera_id=env.camera_id, known_face_id=face.id,
+            confidence=float(similarity), similarity_band=band, is_recognized=True,
+            source_event_id=env.msg_id, thumbnail_path=ref, crop_sha256=digest, created_at=now,
+        ))
+        return True
+
+    async def _recognized(self, session, env, tenant_id: int) -> PersistOutcome:
+        face = await self._active_face(session, tenant_id, env.payload.get("identity_id"))
+        if face is None:
+            return PersistOutcome("rejected", "identity is not active")
+        logged = await self._log_sighting(
+            session, env, tenant_id, face, float(env.payload.get("similarity", 0)),
+            env.payload.get("band"), env.payload.get("thumb"), "recognized",
+        )
+        return PersistOutcome("persisted", "sighting logged" if logged else "sighting deduplicated")
+
+    async def _add_samples(self, session, tenant_id: int, face: KnownFace, items) -> int:
+        existing = (
+            await session.execute(
+                select(func.count(KnownFaceSample.id)).where(
+                    KnownFaceSample.known_face_id == face.id, KnownFaceSample.status == "ready"
+                )
+            )
+        ).scalar_one()
+        added = 0
+        for vec, quality in items:
+            if existing + added >= MAX_SAMPLES_PER_IDENTITY:
+                break
+            sample = KnownFaceSample(
+                known_face_id=face.id, tenant_id=tenant_id, status="pending",
+                embedding_model=EMBEDDING_MODEL, quality=quality,
+            )
+            session.add(sample)
+            await session.flush()
+            sample.encrypted_embedding = encrypt_embedding(tenant_id, face.id, sample.id, vec)
+            sample.status = "ready"
+            sample.processed_at = utcnow()
+            added += 1
+        return added
+
+    async def _grow(self, session, env, tenant_id: int) -> PersistOutcome:
+        face = await self._active_face(session, tenant_id, env.payload.get("identity_id"))
+        if face is None:
+            return PersistOutcome("rejected", "identity is not active")
+        vec = embedding_from_bytes(
+            messages.open_blob(env.camera_id, env.msg_id, env.ts, "grow_sample", env.payload["embedding"])
+        )
+        added = await self._add_samples(session, tenant_id, face, [(vec, env.payload.get("quality") or {})])
+        return PersistOutcome("persisted" if added else "skipped", "sample added" if added else "sample cap reached",
+                              gallery_changed=bool(added))
+
+    async def _next_visitor_number(self, session, tenant_id: int) -> int:
+        names = (
+            await session.execute(select(KnownFace.name).where(KnownFace.tenant_id == tenant_id))
+        ).scalars()
+        numbers = [int(m.group(1)) for n in names if (m := _VISITOR.match(n or ""))]
+        return max(numbers, default=0) + 1
+
+    async def _enroll(self, session, env, tenant_id: int) -> PersistOutcome:
+        payload = env.payload
+        enroll_key = str(payload.get("enroll_key", ""))[:96]
+        if not enroll_key:
+            return PersistOutcome("rejected", "missing enrollment key")
+        duplicate = (
+            await session.execute(
+                select(KnownFace.id).where(KnownFace.tenant_id == tenant_id, KnownFace.enroll_key == enroll_key)
+            )
+        ).scalar_one_or_none()
+        if duplicate is not None:
+            return PersistOutcome("skipped", "already enrolled (idempotent)")
+        settings = await session.get(FaceSettings, tenant_id)
+        now = utcnow()
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today = (
+            await session.execute(
+                select(func.count(KnownFace.id)).where(
+                    KnownFace.tenant_id == tenant_id,
+                    KnownFace.source == "auto_consented",
+                    KnownFace.source_camera_id == env.camera_id,
+                    KnownFace.created_at >= day_start,
+                )
+            )
+        ).scalar_one()
+        cap = int(settings.auto_enroll_daily_cap or 50) if settings else 50
+        if today >= cap:
+            if settings is not None:
+                settings.auto_enroll_paused_until = day_start + timedelta(days=1)
+            self._trace(env.camera_id, "identity: automatic enrollment paused for today (daily cap reached); "
+                        "the owner has been notified")
+            return PersistOutcome("rejected", "daily auto-enroll cap reached; paused")
+        samples = payload.get("samples") or []
+        if len(samples) < 3:
+            return PersistOutcome("rejected", "not enough samples")
+        vectors = []
+        for i, item in enumerate(samples[:5]):
+            raw = messages.open_blob(env.camera_id, env.msg_id, env.ts, f"enroll_new:{i}", item["embedding"])
+            vectors.append((embedding_from_bytes(raw), item.get("quality") or {}))
+        gallery = await load_gallery(session, tenant_id)
+        decision, identity_id, top1 = worker_enroll_decision(gallery, [v for v, _ in vectors])
+        track = payload.get("track")
+        if decision == "suppressed":
+            return PersistOutcome("skipped", "matches a do-not-re-enroll template")
+        if decision == "discard":
+            self._trace(env.camera_id, f"identity: enrollment for track #{track} discarded (similar to an existing "
+                        f"identity, similarity {top1:.2f}, but not enough to attach)", track=track)
+            return PersistOutcome("skipped", "ambiguous; discarded")
+        if decision == "attach":
+            face = await self._active_face(session, tenant_id, identity_id)
+            if face is None:
+                return PersistOutcome("skipped", "attach target inactive")
+            added = await self._add_samples(session, tenant_id, face, vectors)
+            return PersistOutcome("persisted", f"attached {added} sample(s) to identity {face.id}",
+                                  gallery_changed=bool(added))
+        number = await self._next_visitor_number(session, tenant_id)
+        face = KnownFace(
+            tenant_id=tenant_id, name=f"Visitor {number}", label="visitor", provisional=True,
+            source="auto_consented", consent_basis="consent", consent_method="site_release",
+            consent_recorded_at=now, enrollment_status="ready", is_active=True,
+            first_enrolled_at=now, last_seen_at=now, sighting_count=0, expires_at=now + PROVISIONAL_TTL,
+            review_due_at=now + PROVISIONAL_TTL, enroll_key=enroll_key, source_camera_id=env.camera_id,
+            created_at=now,
+        )
+        session.add(face)
+        await session.flush()
+        await self._add_samples(session, tenant_id, face, vectors[:3])
+        if payload.get("thumb"):
+            jpeg = messages.open_blob(env.camera_id, env.msg_id, env.ts, "enroll_new:thumb", payload["thumb"])
+            ref = f"enroll:{face.id}:thumb"
+            write_media(self.faces_dir, tenant_id, "enroll", ref, jpeg)
+            face.thumbnail_path = ref
+        face.sighting_count = 1
+        session.add(FaceRecognitionLog(
+            tenant_id=tenant_id, camera_id=env.camera_id, known_face_id=face.id, confidence=1.0,
+            similarity_band=None, is_recognized=True, source_event_id=env.msg_id,
+            thumbnail_path=face.thumbnail_path, created_at=now,
+        ))
+        from sentinel.security.merkle_audit import global_merkle_engine  # noqa: PLC0415
+
+        await global_merkle_engine.append_block(
+            session, tenant_id=tenant_id, action="face.auto_enrolled",
+            payload={"subject_ref": crypto.subject_ref(tenant_id, face.id), "camera_id": env.camera_id,
+                     "provisional": True},
+            actor_id=None, commit=False,
+        )
+        self._trace(env.camera_id, f"identity: track #{track} stored as provisional {{identity}} "
+                    "(auto-enrolled, unverified; expires in 7 days unless linked to a signed release)",
+                    track=track, identity_id=face.id, st="enrolled")
+        return PersistOutcome("persisted", f"provisional identity {face.id} created", gallery_changed=True)
+
+
+async def apply_face_retention(session: AsyncSession, faces_dir: str, *, now: datetime | None = None) -> dict:
+    """Expire identities and sightings per the reconciled retention rules; purge their images."""
+    from sentinel.faces.media import delete_media  # noqa: PLC0415
+    from sentinel.models.face import FaceSuppressionTemplate  # noqa: PLC0415
+
+    now = _naive(now) or utcnow()
+    expired = (
+        await session.execute(
+            select(KnownFace).where(KnownFace.expires_at.is_not(None), KnownFace.expires_at <= now)
+        )
+    ).scalars().all()
+    removed_faces = 0
+    for face in expired:
+        await erase_identity(session, faces_dir, face, reason="expired")
+        removed_faces += 1
+    old_logs = (
+        await session.execute(
+            select(FaceRecognitionLog).where(
+                FaceRecognitionLog.created_at < now - SIGHTINGS_TTL, FaceRecognitionLog.legal_hold.is_(False)
+            )
+        )
+    ).scalars().all()
+    for log in old_logs:
+        if log.thumbnail_path and log.thumbnail_path.startswith("log:"):
+            delete_media(faces_dir, log.tenant_id, "log", log.thumbnail_path)
+        await session.delete(log)
+    old_templates = (
+        await session.execute(select(FaceSuppressionTemplate).where(FaceSuppressionTemplate.retain_until <= now))
+    ).scalars().all()
+    for template in old_templates:
+        await session.delete(template)
+    return {"identities": removed_faces, "sightings": len(old_logs), "suppression_templates": len(old_templates)}
+
+
+async def erase_identity(session: AsyncSession, faces_dir: str, face: KnownFace, *, reason: str) -> None:
+    """Delete an identity, its samples, sightings and images (not legal-hold evidence)."""
+    from sentinel.faces.media import delete_media  # noqa: PLC0415
+    from sentinel.security.merkle_audit import global_merkle_engine  # noqa: PLC0415
+
+    tenant_id = face.tenant_id
+    logs = (
+        await session.execute(select(FaceRecognitionLog).where(FaceRecognitionLog.known_face_id == face.id))
+    ).scalars().all()
+    for log in logs:
+        if log.legal_hold:
+            log.known_face_id = None  # evidence keeps its crop; the identity link goes
+            continue
+        if log.thumbnail_path and log.thumbnail_path.startswith("log:"):
+            delete_media(faces_dir, tenant_id, "log", log.thumbnail_path)
+        await session.delete(log)
+    samples = (
+        await session.execute(select(KnownFaceSample).where(KnownFaceSample.known_face_id == face.id))
+    ).scalars().all()
+    for sample in samples:
+        await session.delete(sample)
+    if face.thumbnail_path and face.thumbnail_path.startswith("enroll:"):
+        delete_media(faces_dir, tenant_id, "enroll", face.thumbnail_path)
+    await global_merkle_engine.append_block(
+        session, tenant_id=tenant_id, action="face.erased",
+        payload={"subject_ref": crypto.subject_ref(tenant_id, face.id), "reason": reason},
+        actor_id=None, commit=False,
+    )
+    await session.delete(face)
+    await bump_gallery_version(session, tenant_id)

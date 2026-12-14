@@ -32,17 +32,53 @@ def generic_identity_label(status: str) -> str | None:
     return None
 
 
-async def resolve_identity_names(tenant_id: int, ids: Iterable[int]) -> dict[int, str]:
-    """Return display names for ``ids`` within ``tenant_id``.
+async def resolve_identity_names(tenant_id: int, ids: Iterable[int], session=None) -> dict[int, str]:
+    """Return display names for ``ids`` within ``tenant_id`` (owner/admin displays only).
 
-    This is the single integration point for the faces service: it must only
-    return identities that belong to ``tenant_id`` and are visible to
-    owner/admin sessions. Until the faces identity store is installed there
-    are no identities, so the mapping is empty and callers fall back to the
-    name-free labels.
+    Only identities of ``tenant_id`` are returned. Provisional (auto-enrolled,
+    unverified) identities are labelled as such. Uses ``session`` when given,
+    otherwise a short-lived session on the configured database.
     """
-    del tenant_id, ids
+    wanted = {int(i) for i in ids}
+    if not wanted:
+        return {}
+    from sqlalchemy import select  # noqa: PLC0415
+
+    from sentinel.models.face import KnownFace  # noqa: PLC0415
+
+    async def query(db) -> dict[int, str]:
+        rows = (
+            await db.execute(
+                select(KnownFace.id, KnownFace.name, KnownFace.provisional).where(
+                    KnownFace.tenant_id == tenant_id, KnownFace.id.in_(wanted)
+                )
+            )
+        ).all()
+        return {
+            face_id: (f"{name} (auto-enrolled, unverified)" if provisional else name)
+            for face_id, name, provisional in rows
+        }
+
+    if session is not None:
+        return await query(session)
+    from sentinel.models.base import get_session  # noqa: PLC0415
+
+    async for db in get_session(_engine()):
+        return await query(db)
     return {}
+
+
+_ENGINE = None
+
+
+def _engine():
+    global _ENGINE
+    if _ENGINE is None:
+        from sentinel.config import load_config  # noqa: PLC0415
+        from sentinel.models.base import get_engine  # noqa: PLC0415
+
+        _ENGINE = get_engine(load_config().database.url)
+    return _ENGINE
 
 
 IDENTITY_PLACEHOLDER = "{identity}"
@@ -54,6 +90,7 @@ async def present_trace_entries(
     tenant_id: int,
     role: str,
     mode: str,
+    session=None,
 ) -> list[dict]:
     """Apply the per-session identity policy to model-trace entries.
 
@@ -70,7 +107,7 @@ async def present_trace_entries(
         if isinstance(entry.get("data"), dict)
         and isinstance(entry["data"].get("identity_id"), int)
     }
-    names = await resolve_identity_names(tenant_id, ids) if (allowed and ids) else {}
+    names = await resolve_identity_names(tenant_id, ids, session=session) if (allowed and ids) else {}
     for entry in entries:
         data = entry.get("data")
         if not isinstance(data, dict):

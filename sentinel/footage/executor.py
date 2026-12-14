@@ -28,10 +28,9 @@ from sentinel.footage.changes import (
     EXPIRED,
     FAILED,
     PENDING,
-    approval_user_ids,
     evaluate_quorum,
 )
-from sentinel.footage.policy import active_owner_ids, as_utc, utcnow
+from sentinel.footage.policy import as_utc, utcnow
 from sentinel.models.base import get_session
 from sentinel.models.footage_change import FootageChangeRequest
 from sentinel.security.merkle_audit import global_merkle_engine
@@ -79,10 +78,12 @@ async def _expire_pending(session: AsyncSession, now: datetime) -> None:
 
 
 async def _quorum_problem(session: AsyncSession, request: FootageChangeRequest) -> str | None:
-    owners = await active_owner_ids(session, request.tenant_id)
-    approvers = set(await approval_user_ids(session, request.id))
+    from sentinel.footage.changes import quorum_inputs  # noqa: PLC0415
+
+    owners, approvers, admins, reconfirmed = await quorum_inputs(session, request)
     quorum = evaluate_quorum(
-        request.action, request.params, owners, approvers, request.required_approvals
+        request.action, request.params, owners, approvers, request.required_approvals,
+        admins=admins, reconfirmed=reconfirmed,
     )
     if not quorum.reached:
         return (

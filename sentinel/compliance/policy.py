@@ -25,9 +25,17 @@ Sentinel face recognition — operator acknowledgement (version 2026-12-14)
 4. Human review. A match is a "possible match" until a person verifies it. No
    automated adverse action is taken on a match.
 5. Retention. Face templates are encrypted on this device, never leave it, and are
-   deleted on withdrawal, erasure, or expiry. Match logs follow the configured
-   retention.
-6. Rights. People can request access to, or erasure of, their data; requests are
+   deleted on withdrawal, erasure, or expiry. Sightings are kept for 30 days.
+6. Automatic enrollment (consented sites only). Where every person who can appear
+   on a camera has signed a written release that discloses it, Sentinel may store a
+   new face automatically as a provisional identity. Provisional identities are
+   deleted after 7 days unless linked to a signed release. Linked identities are
+   deleted at the earliest of: the release end date, withdrawal, 90 days without
+   being seen, or 3 years after linking.
+7. Do-not-re-enroll. A person may ask not to be enrolled again. Sentinel then keeps
+   only a nameless encrypted template, under a written release for that purpose,
+   for the release term or at most 3 years.
+8. Rights. People can request access to, or erasure of, their data; requests are
    answered within the legal deadline.
 """
 

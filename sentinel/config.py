@@ -73,6 +73,9 @@ class RedisConfig(BaseModel):
         )
         return self
 
+    def __repr__(self) -> str:  # never leak passwords in logs or tracebacks
+        return "RedisConfig(url=<redacted>, transient_url=<redacted>)"
+
 
 class StorageConfig(BaseModel):
     clips_dir: str = "/mnt/sentinel-data/clips"

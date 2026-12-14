@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.compliance.gate import (
+    AUDIENCE_CONSENTED_POPULATION,
     ONBOARDING_NOT_STARTED,
     CameraGateInput,
     GateDecision,
@@ -79,3 +83,69 @@ async def load_camera_gates(
             gate_input_for(camera, settings.get(camera.tenant_id), site, faces_enabled=faces_enabled)
         )
     return decisions
+
+
+# ── automatic enrollment (identify-and-store at consented sites) ─────────
+
+AUTO_ENROLL_ATTESTATION_VERSION = "2026-12-14"
+AUTO_ENROLL_ATTESTATION_TEXT = (
+    "I attest that: (1) every person who can appear on the cameras set to "
+    "'consented population' has signed a written biometric release that discloses "
+    "automatic enrollment, its purpose, and its retention term; (2) those cameras "
+    "do not view any public area, window, or door, or that area is privacy-masked; "
+    "and (3) every minor who can appear has a verified parental release."
+)
+AUTO_ENROLL_COUNTRIES = frozenset({"US"})
+
+
+@dataclass(frozen=True)
+class CameraFaceContext:
+    camera_id: int
+    tenant_id: int
+    gate: GateDecision
+    auto_enroll: bool
+    auto_enroll_reason: str
+
+
+def auto_enroll_decision(
+    camera: Camera,
+    settings: FaceSettings | None,
+    site: Site | None,
+    gate: GateDecision,
+    *,
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    now = now or datetime.now(timezone.utc)
+    if not gate.open:
+        return False, "face recognition is off for this camera"
+    if camera.audience != AUDIENCE_CONSENTED_POPULATION:
+        return False, "automatic enrollment only runs on consented-population cameras"
+    if settings is None or not settings.auto_enroll_consented:
+        return False, "automatic enrollment is not enabled"
+    if settings.auto_enroll_attestation_version != AUTO_ENROLL_ATTESTATION_VERSION:
+        return False, "the automatic-enrollment attestation must be renewed"
+    if site is None or (site.country or "").upper() not in AUTO_ENROLL_COUNTRIES:
+        return False, "automatic enrollment is only available at US sites"
+    paused = settings.auto_enroll_paused_until
+    if paused is not None:
+        paused_aware = paused if paused.tzinfo else paused.replace(tzinfo=timezone.utc)
+        if paused_aware > now:
+            return False, "automatic enrollment is paused (daily cap reached)"
+    return True, "automatic enrollment is on"
+
+
+async def load_camera_context(
+    session: AsyncSession, camera_id: int, *, faces_enabled: bool
+) -> CameraFaceContext | None:
+    camera = (
+        await session.execute(select(Camera).where(Camera.id == camera_id, Camera.deleted_at.is_(None)))
+    ).scalar_one_or_none()
+    if camera is None:
+        return None
+    settings = await session.get(FaceSettings, camera.tenant_id)
+    site = await session.get(Site, camera.site_id) if camera.site_id else None
+    if site is not None and site.tenant_id != camera.tenant_id:
+        site = None
+    gate = evaluate_camera_gate(gate_input_for(camera, settings, site, faces_enabled=faces_enabled))
+    allowed, reason = auto_enroll_decision(camera, settings, site, gate)
+    return CameraFaceContext(camera.id, camera.tenant_id, gate, allowed, reason)

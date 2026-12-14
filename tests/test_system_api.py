@@ -512,6 +512,14 @@ class _ReadyRedis:
                 '{"state": "running", "gpu": {"name": "NVIDIA RTX Test", '
                 '"cuda_version": "12.8"}}'
             )
+        if key == "sentinel:faces:heartbeat":
+            import json as _json
+
+            from sentinel.faces import messages
+
+            return _json.dumps(messages.build_envelope(
+                messages.HEARTBEAT_PURPOSE, "heartbeat", 0, {"state": "ready", "models_verified": True}
+            ))
         return None
 
     async def mget(self, _keys):
@@ -621,3 +629,19 @@ def test_production_disables_interactive_api_schema():
         check=True,
     )
     assert result.stdout.strip() == "None None None"
+
+
+@pytest.mark.asyncio
+async def test_readiness_flags_missing_faces_service(authed_client, monkeypatch):
+    from sentinel.api import system as system_module
+
+    class _NoFaces(_ReadyRedis):
+        async def get(self, key):
+            if key == "sentinel:faces:heartbeat":
+                return None
+            return await super().get(key)
+
+    monkeypatch.setattr(system_module.redis_async, "from_url", lambda *_a, **_k: _NoFaces())
+    checks = (await authed_client.get("/api/system/readiness")).json()["checks"]
+    faces = next(c for c in checks if c["key"] == "faces")
+    assert faces["ready"] is False and "faces service" in faces["action"]

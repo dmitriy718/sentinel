@@ -16,23 +16,19 @@ x-core-service: &core-service
     - video
   tmpfs:
     - /tmp:size=64m,noexec,nosuid
+  # Application code comes from the image. USB cameras are passed in only by
+  # docker-compose.camera.yml; Jetson host paths only by docker-compose.jetson.yml.
   networks:
-    - default
+    - backend
     - transient
-  device_cgroup_rules:
-    - 'c 81:* rmw'
   volumes:
     - sentinel-data:/mnt/sentinel-data
     - ./config:/opt/sentinel/config:ro
-    - ./sentinel:/opt/sentinel/sentinel:ro
-    - ./scripts:/opt/sentinel/scripts:ro
-    - /dev:/dev
-    - /sys/firmware/devicetree/base:/sys/firmware/devicetree/base:ro
-    - /etc/nv_tegra_release:/etc/nv_tegra_release:ro
   environment: &core-environment
     SENTINEL_CONFIG_PATH: /opt/sentinel/config/sentinel.yaml
     SENTINEL_DATABASE_URL: sqlite+aiosqlite:////mnt/sentinel-data/analytics/sentinel.db
     SENTINEL_REDIS_URL: redis://redis:6379/0
+    SENTINEL_REDIS__PASSWORD_FILE: /mnt/sentinel-data/redis-secrets/redis.password
     SENTINEL_REDIS__TRANSIENT_URL: redis://redis-transient:6379/0
     SENTINEL_REDIS__TRANSIENT_PASSWORD_FILE: /mnt/sentinel-data/redis-secrets/redis-transient.password
     SENTINEL_SECURITY__SECRET_DIR: /mnt/sentinel-data/secrets
@@ -99,24 +95,31 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    command:
-      - redis-server
-      - --bind
-      - 0.0.0.0
-      - --maxmemory
-      - 192mb
-      - --maxmemory-policy
-      - noeviction
-      - --appendonly
-      - "yes"
-      - --appendfsync
-      - everysec
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+    networks:
+      - backend
+    # The password comes from a generated secret file, never the environment.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        exec redis-server --bind 0.0.0.0 --maxmemory 192mb
+        --maxmemory-policy noeviction --appendonly yes --appendfsync everysec
+        --requirepass "$$(cat /run/redis-secrets/redis.password)"
     tmpfs:
       - /tmp:size=16m,noexec,nosuid
     volumes:
       - redis-data:/data
+      - type: volume
+        source: sentinel-data
+        target: /run/redis-secrets
+        read_only: true
+        volume:
+          subpath: redis-secrets
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/redis-secrets/redis.password)\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -200,11 +203,10 @@ services:
         volume:
           subpath: timelapses
       - ./config:/opt/sentinel/config:ro
-      - ./sentinel:/opt/sentinel/sentinel:ro
-      - ./scripts:/opt/sentinel/scripts:ro
-      - /dev:/dev
-      - /sys/firmware/devicetree/base:/sys/firmware/devicetree/base:ro
-      - /etc/nv_tegra_release:/etc/nv_tegra_release:ro
+    networks:
+      - backend
+      - frontend
+      - transient
     environment:
       <<: *core-environment
     command: ["python", "scripts/start_api.py"]
@@ -236,32 +238,14 @@ services:
       - ALL
     group_add:
       - video
-    networks:
-      - default
-      - transient
     tmpfs:
       - /tmp:size=256m,nosuid
-    device_cgroup_rules:
-      - 'c 81:* rmw'
-      - 'c 195:* rmw'
-      - 'c 10:* rmw'
-      - 'c 490:* rmw'
-      - 'c 495:* rmw'
-      - 'c 496:* rmw'
-      - 'c 498:* rmw'
-      - 'c 499:* rmw'
-      - 'c 502:* rmw'
-      - 'c 504:* rmw'
-      - 'c 507:* rmw'
-      - 'c 508:* rmw'
-      - 'c 509:* rmw'
+    networks:
+      - backend
+      - transient
     volumes:
       - sentinel-data:/mnt/sentinel-data
       - ./config:/opt/sentinel/config:ro
-      - ./sentinel:/opt/sentinel/sentinel:ro
-      - ./scripts:/opt/sentinel/scripts:ro
-      - /sys/firmware/devicetree/base:/sys/firmware/devicetree/base:ro
-      - /etc/nv_tegra_release:/etc/nv_tegra_release:ro
     environment:
       <<: *core-environment
       CUDA_VISIBLE_DEVICES: "0"
@@ -270,6 +254,40 @@ services:
       PYTORCH_CUDA_ALLOC_CONF: "garbage_collection_threshold:0.8,max_split_size_mb:64"
     command: ["python", "scripts/run_all_pipelines.py"]
     mem_limit: 3g
+
+  faces:
+    # GPU identity matching (SFace on ONNX Runtime CUDA). Never runs on CPU.
+    image: sentinel-inference:2.4.0
+    restart: unless-stopped
+    runtime: nvidia
+    init: true
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=64m,nosuid
+    networks:
+      - backend
+      - transient
+    volumes:
+      - sentinel-data:/mnt/sentinel-data
+      - ./config:/opt/sentinel/config:ro
+    environment:
+      <<: *core-environment
+      CUDA_VISIBLE_DEVICES: "0"
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    command: ["python", "scripts/run_faces_service.py"]
+    healthcheck:
+      disable: true
+    mem_limit: 1g
 
   worker:
     <<: *core-service
@@ -318,6 +336,9 @@ services:
       - /tmp:size=16m,noexec,nosuid
     ports:
       - "8443:8443"
+    # nginx can reach the API only; it has no route to Redis (network split).
+    networks:
+      - frontend
     volumes:
       - ./nginx/sentinel.conf:/etc/nginx/conf.d/default.conf:ro
       - ./nginx/ssl:/etc/nginx/ssl:ro
@@ -330,8 +351,12 @@ services:
     mem_limit: 96m
 
 networks:
-  default: {}
-  # Frame traffic stays on an internal network with no route outside the host.
+  # nginx joins only "frontend"; Redis only "backend"; the API bridges both.
+  # "backend" is not internal: inference must reach networked cameras and the
+  # worker must deliver notifications. Frame and crop traffic stays on the
+  # internal "transient" network with no route outside the host.
+  frontend:
+  backend:
   transient:
     internal: true
 

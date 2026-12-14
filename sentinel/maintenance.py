@@ -35,8 +35,64 @@ from sentinel.watchdog.recovery import cleanup_old_clips
 logger = logging.getLogger("sentinel.maintenance")
 
 
+VACUUM_FLAG = "vacuum_after_012"
+
+
+def _sqlite_path(database_url: str) -> Path | None:
+    prefix = "sqlite+aiosqlite:///"
+    if not database_url.startswith(prefix):
+        return None
+    raw = database_url[len(prefix):]
+    return Path(raw) if raw and raw != ":memory:" else None
+
+
+async def pending_vacuum(engine: AsyncEngine) -> bool:
+    from sqlalchemy import text  # noqa: PLC0415
+
+    async with engine.connect() as connection:
+        try:
+            row = await connection.execute(
+                text("SELECT 1 FROM maintenance_flags WHERE key = :key"), {"key": VACUUM_FLAG}
+            )
+        except Exception:
+            return False
+        return row.first() is not None
+
+
+async def vacuum_if_pending(engine: AsyncEngine, config: SentinelConfig) -> str:
+    """Run the deferred post-migration VACUUM (spec section E) when there is room.
+
+    Returns "done", "not_pending", or "insufficient_space".
+    """
+    import shutil  # noqa: PLC0415
+
+    if not await pending_vacuum(engine):
+        return "not_pending"
+    path = _sqlite_path(config.database.url)
+    if path is not None and path.exists():
+        size = path.stat().st_size
+        if shutil.disk_usage(path.parent).free < 2 * size:
+            logger.warning("Deferred VACUUM postponed: less than 2x the database size is free")
+            return "insufficient_space"
+    if path is None:
+        return "not_pending"  # VACUUM only applies to the on-disk SQLite appliance database
+    import aiosqlite  # noqa: PLC0415
+
+    async with aiosqlite.connect(path, timeout=30) as db:
+        for statement in ("PRAGMA secure_delete=ON", "VACUUM", "PRAGMA wal_checkpoint(TRUNCATE)"):
+            cursor = await db.execute(statement)
+            await cursor.fetchall()
+            await cursor.close()
+        cursor = await db.execute("DELETE FROM maintenance_flags WHERE key = ?", (VACUUM_FLAG,))
+        await cursor.close()
+        await db.commit()
+    logger.info("Deferred post-migration VACUUM completed")
+    return "done"
+
+
 @dataclass
 class MaintenanceState:
+    vacuum_at: float = 0.0
     schedules_at: float = 0.0
     heatmaps_at: float = 0.0
     retention_at: float = 0.0
@@ -205,6 +261,9 @@ async def run_due_maintenance(
 ) -> None:
     """Run due work without adding another resident Python service."""
     now = time.monotonic()
+    if now - state.vacuum_at >= 60 * 60:
+        state.vacuum_at = now
+        await vacuum_if_pending(engine, config)
     if now - state.schedules_at >= 60:
         state.schedules_at = now
         await check_schedules(engine, config)

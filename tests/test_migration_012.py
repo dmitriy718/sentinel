@@ -84,12 +84,21 @@ async def test_migration_012_is_additive_blanks_embeddings_and_marks_legacy(tmp_
             log_cols = {r[1] for r in (await c.exec_driver_sql("PRAGMA table_info(face_recognition_log)"))}
             assert {"similarity_band", "verify_outcome", "legal_hold", "source_event_id"} <= log_cols
 
+        from sentinel.config import load_config
+        from sentinel.maintenance import pending_vacuum, vacuum_if_pending
+
+        assert await pending_vacuum(engine) is True
+        config = load_config()
+        config.database.url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+        assert await vacuum_if_pending(engine, config) == "done"
+        assert await pending_vacuum(engine) is False
         await engine.dispose()
-        # secure_delete zeroed the freed pages: no plaintext embedding bytes remain on disk.
+        # After the deferred VACUUM no plaintext embedding bytes remain anywhere on disk.
         assert MARKER[:32] not in _disk_bytes(db_path)
 
         engine = get_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
         assert await run_migrations(engine) == []  # idempotent
+        assert await vacuum_if_pending(engine, config) == "not_pending"
     finally:
         await engine.dispose()
 

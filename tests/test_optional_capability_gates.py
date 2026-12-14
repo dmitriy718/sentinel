@@ -8,7 +8,6 @@ import pytest
     "path",
     [
         "/api/alpr/reads",
-        "/api/faces/status",
         "/api/parking/status",
     ],
 )
@@ -33,3 +32,17 @@ def test_deployed_environments_never_fake_optional_capabilities(monkeypatch, env
     ready = {c["key"]: c["ready"] for c in manifest["capabilities"]}
     assert ready["alpr"] is False and ready["parking"] is False
     assert "pytest" in sys.modules  # fixture mode would need SENTINEL_ENV=test
+
+
+@pytest.mark.asyncio
+async def test_face_status_always_reports_readiness_instead_of_failing(authed_client, monkeypatch, tmp_path):
+    """Face recognition is a front-line feature: status explains what is missing."""
+    import sentinel.api.faces as faces_api
+    from sentinel.config import load_config
+
+    monkeypatch.delenv("SENTINEL_ENV", raising=False)
+    config = load_config()
+    config.storage.models_dir = str(tmp_path)
+    monkeypatch.setattr(faces_api, "load_config", lambda: config)
+    body = (await authed_client.get("/api/faces/status")).json()
+    assert body["models_ready"] is False and body["ready"] is False

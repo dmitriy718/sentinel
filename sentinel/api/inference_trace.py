@@ -61,7 +61,7 @@ async def get_inference_trace(
         client.close()
 
     entries = await present_trace_entries(
-        entries, tenant_id=user.tenant_id, role=user.role, mode=mode
+        entries, tenant_id=user.tenant_id, role=user.role, mode=mode, session=session
     )
     gpu = (status or {}).get("gpu") or {}
     return {

@@ -179,7 +179,75 @@ async def _coverage(
     return await apply_coverage_change(session, request)
 
 
+async def _enable_auto_enroll(
+    session: AsyncSession, request: FootageChangeRequest, _config: SentinelConfig
+) -> dict[str, Any]:
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    from sentinel.models.face import FaceSettings  # noqa: PLC0415
+
+    settings = await session.get(FaceSettings, request.tenant_id)
+    if settings is None:
+        settings = FaceSettings(tenant_id=request.tenant_id)
+        session.add(settings)
+    settings.auto_enroll_consented = True
+    settings.auto_enroll_attestation_version = request.params["attestation_version"]
+    settings.auto_enroll_daily_cap = int(request.params.get("daily_cap", 50))
+    settings.auto_enroll_enabled_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    settings.auto_enroll_paused_until = None
+    await log_audit(
+        session, request.tenant_id, None,
+        action="faces.auto_enroll_enabled", resource_type="face_settings",
+        details={"change_request_id": request.id, "attestation_version": request.params["attestation_version"]},
+    )
+    return {"response": {"auto_enroll_consented": True}, "status_code": 200}
+
+
+async def _tenant_camera(session: AsyncSession, request: FootageChangeRequest) -> Camera:
+    camera = (
+        await session.execute(
+            select(Camera).where(
+                Camera.id == request.params["camera_id"],
+                Camera.tenant_id == request.tenant_id,
+                Camera.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if camera is None:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    return camera
+
+
+async def _set_camera_audience(
+    session: AsyncSession, request: FootageChangeRequest, _config: SentinelConfig
+) -> dict[str, Any]:
+    camera = await _tenant_camera(session, request)
+    camera.audience = request.params["audience"]
+    await log_audit(
+        session, request.tenant_id, None,
+        action="faces.camera_audience_changed", resource_type="camera", resource_id=str(camera.id),
+        details={"change_request_id": request.id, "audience": camera.audience},
+    )
+    return {"response": {"camera_id": camera.id, "audience": camera.audience}, "status_code": 200}
+
+
+async def _enable_camera_faces(
+    session: AsyncSession, request: FootageChangeRequest, _config: SentinelConfig
+) -> dict[str, Any]:
+    camera = await _tenant_camera(session, request)
+    camera.face_recognition_enabled = True
+    await log_audit(
+        session, request.tenant_id, None,
+        action="faces.camera_enabled", resource_type="camera", resource_id=str(camera.id),
+        details={"change_request_id": request.id},
+    )
+    return {"response": {"camera_id": camera.id, "face_recognition_enabled": True}, "status_code": 200}
+
+
 HANDLERS: dict[str, Handler] = {
+    "faces.auto_enroll.enable": _enable_auto_enroll,
+    "faces.camera.audience": _set_camera_audience,
+    "faces.camera.enable": _enable_camera_faces,
     "owner.promote": _promote_owner,
     "owner.remove": _remove_owner,
     "detect_all.disable": _disable_detect_all,

@@ -233,11 +233,14 @@ class SharedInferenceRuntime:
             return
         from sentinel.faces.model_manifest import face_models_dir
 
+        from sentinel.utils.transient_redis import get_transient_redis
+
         self.face_stage = LiveFaceStage.from_models_dir(
             str(face_models_dir(self.config)),
             live_fps=faces.live_fps,
             max_people=faces.max_people_per_frame,
             device_id=self.gpu.device_index if self.gpu else 0,
+            transient=get_transient_redis(socket_timeout=0.5),
         )
         if self.face_stage.available:
             logger.info("Live face detection ready on GPU %s", self._device_label)

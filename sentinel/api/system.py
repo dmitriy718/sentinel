@@ -876,9 +876,13 @@ async def get_readiness_center(
     redis_ok = False
     online = 0
     inference_status = None
+    faces_beat = None
     try:
         redis_ok = bool(await client.ping())
         inference_status = read_inference_status(await client.get(INFERENCE_STATUS_KEY))
+        from sentinel.faces.service import HEARTBEAT_KEY, read_heartbeat
+
+        faces_beat = read_heartbeat(await client.get(HEARTBEAT_KEY))
         if cameras:
             values = await client.mget(
                 [f"sentinel:heartbeat:{camera.id}" for camera in cameras]
@@ -895,11 +899,18 @@ async def get_readiness_center(
     while not probe_path.exists() and probe_path != probe_path.parent:
         probe_path = probe_path.parent
     disk = await asyncio.to_thread(psutil.disk_usage, str(probe_path))
+    from sentinel.maintenance import pending_vacuum
+
+    vacuum_pending = await pending_vacuum(session.bind) if session.bind is not None else False
     checks = [
         {
             "key": "database",
             "ready": True,
-            "detail": "Database query completed",
+            "detail": (
+                "Database query completed · pending vacuum (post-upgrade maintenance runs automatically)"
+                if vacuum_pending
+                else "Database query completed"
+            ),
             "action": None,
         },
         {
@@ -923,6 +934,7 @@ async def get_readiness_center(
             ),
         },
         _gpu_check(inference_status),
+        _faces_check(faces_beat, config.faces.enabled),
         {
             "key": "cameras",
             "ready": bool(cameras) and online == len(cameras),
@@ -950,6 +962,25 @@ async def get_readiness_center(
         "resource_mode": config.inference.resource_mode,
         "checks": checks,
         "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _faces_check(beat: dict | None, enabled: bool) -> dict:
+    """Face recognition is a front-line feature: its GPU service must report in."""
+    if not enabled:
+        return {
+            "key": "faces",
+            "ready": True,
+            "detail": "Face recognition is switched off (faces.enabled=false)",
+            "action": None,
+        }
+    if beat and beat.get("state") == "ready":
+        return {"key": "faces", "ready": True, "detail": "Faces service running on the GPU", "action": None}
+    return {
+        "key": "faces",
+        "ready": False,
+        "detail": "Faces service is not reporting",
+        "action": "Start the faces service on a host with an NVIDIA GPU and provision face models",
     }
 
 

@@ -14,8 +14,10 @@ from sentinel.models.camera import Camera
 from sentinel.models.face import (
     FaceComplianceRecord,
     FaceRecognitionLog,
+    FaceRelease,
     FaceSettings,
     FaceSubjectRequest,
+    FaceSuppressionTemplate,
     KnownFace,
     KnownFaceSample,
     Site,
@@ -489,8 +491,27 @@ async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
     inside a transaction, so it is left to a maintenance job.
     """
     await connection.exec_driver_sql("PRAGMA secure_delete=ON")
-    for model in (Site, FaceSettings, KnownFaceSample, FaceComplianceRecord, FaceSubjectRequest):
+    await connection.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS maintenance_flags ("
+        "key VARCHAR(64) PRIMARY KEY, created_at DATETIME NOT NULL)"
+    )
+    # VACUUM cannot run inside this transaction; the worker runs it afterwards
+    # (with a free-space check) so overwritten embedding pages are rewritten.
+    await connection.execute(
+        text("INSERT OR IGNORE INTO maintenance_flags(key, created_at) VALUES ('vacuum_after_012', :now)"),
+        {"now": _migration_timestamp()},
+    )
+    for model in (
+        Site,
+        FaceSettings,
+        FaceRelease,
+        KnownFaceSample,
+        FaceComplianceRecord,
+        FaceSubjectRequest,
+        FaceSuppressionTemplate,
+    ):
         await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+    await _add_missing_columns(connection, FaceSettings)
     if "cameras" in tables:
         await _add_missing_columns(connection, Camera)
     if "face_recognition_log" in tables:
@@ -499,6 +520,10 @@ async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
         await connection.run_sync(lambda sync: KnownFace.__table__.create(sync, checkfirst=True))
         return
     added = await _add_missing_columns(connection, KnownFace)
+    await connection.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_known_faces_enroll_key "
+        "ON known_faces(tenant_id, enroll_key)"
+    )
     if "legacy_unverified" in added:
         expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
         await connection.execute(

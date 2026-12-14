@@ -96,6 +96,48 @@ class ActionSpec:
     # Database-only changes are applied by the API as soon as they are
     # approved; footage file changes always run in the worker.
     inline: bool = False
+    # Privacy-expanding face changes: with one owner, an admin must approve, or
+    # the owner re-confirms after a 24-hour cooling-off period.
+    privacy_sensitive: bool = False
+
+
+PRIVACY_COOLING_OFF = timedelta(hours=24)
+CONFIRMED = "confirmed"
+
+
+def _auto_enroll_params(params: dict[str, Any]) -> dict[str, Any]:
+    from sentinel.faces.gates import AUTO_ENROLL_ATTESTATION_VERSION  # noqa: PLC0415
+
+    if params.get("attestation_version") != AUTO_ENROLL_ATTESTATION_VERSION:
+        raise ValueError("The current automatic-enrollment attestation must be accepted")
+    if params.get("attested") is not True:
+        raise ValueError("The attestation must be confirmed")
+    cap = params.get("daily_cap", 50)
+    if not isinstance(cap, int) or isinstance(cap, bool) or not 1 <= cap <= 500:
+        raise ValueError("daily_cap must be between 1 and 500")
+    return {"attestation_version": AUTO_ENROLL_ATTESTATION_VERSION, "attested": True, "daily_cap": cap}
+
+
+def _camera_id(params: dict[str, Any]) -> int:
+    camera_id = params.get("camera_id")
+    if not isinstance(camera_id, int) or isinstance(camera_id, bool) or camera_id <= 0:
+        raise ValueError("camera_id must be a positive integer")
+    return camera_id
+
+
+# Audiences that can widen what face recognition may do at a camera.
+WIDENING_AUDIENCES = frozenset({"consented_population", "employee_only"})
+
+
+def _camera_audience_params(params: dict[str, Any]) -> dict[str, Any]:
+    audience = params.get("audience")
+    if audience not in WIDENING_AUDIENCES:
+        raise ValueError("Only consented_population or employee_only need approval")
+    return {"camera_id": _camera_id(params), "audience": audience}
+
+
+def _camera_params(params: dict[str, Any]) -> dict[str, Any]:
+    return {"camera_id": _camera_id(params)}
 
 
 ACTIONS: dict[str, ActionSpec] = {
@@ -123,6 +165,18 @@ ACTIONS: dict[str, ActionSpec] = {
     "camera.delete": ActionSpec("Remove a camera", _coverage_params, inline=True),
     "motion.update_config": ActionSpec("Change a camera's frame sampling", _coverage_params, inline=True),
     "hotkey.trigger": ActionSpec("Switch a camera profile with a hotkey", _coverage_params, inline=True),
+    "faces.auto_enroll.enable": ActionSpec(
+        "Turn on automatic face enrollment at consented cameras",
+        _auto_enroll_params, inline=True, privacy_sensitive=True,
+    ),
+    "faces.camera.audience": ActionSpec(
+        "Reclassify who a camera sees (consented population or employees only)",
+        _camera_audience_params, inline=True, privacy_sensitive=True,
+    ),
+    "faces.camera.enable": ActionSpec(
+        "Turn face recognition back on for a camera",
+        _camera_params, inline=True, privacy_sensitive=True,
+    ),
 }
 
 
@@ -139,6 +193,9 @@ def evaluate_quorum(
     owners: set[int],
     approvers: set[int],
     snapshot_required: int = 1,
+    *,
+    admins: set[int] | frozenset[int] = frozenset(),
+    reconfirmed: bool = False,
 ) -> Quorum:
     """Decide whether current owners' approvals are enough, and the delay.
 
@@ -147,6 +204,12 @@ def evaluate_quorum(
     once; without it the other owners must agree and it waits 7 days, during
     which any owner (including the one being removed) can stop it.
     """
+    spec = ACTIONS.get(action)
+    if spec is not None and spec.privacy_sensitive and len(owners) <= 1:
+        # A single owner cannot expand biometric processing alone: an admin
+        # approves, or the owner re-confirms after the cooling-off period.
+        valid = approvers & (owners | set(admins))
+        return Quorum(len(valid) >= 2 or (reconfirmed and bool(approvers & owners)), 2, timedelta(0))
     valid = approvers & owners
     if action == "owner.remove":
         target = params.get("user_id")
@@ -192,6 +255,30 @@ async def approval_user_ids(session: AsyncSession, request_id: int) -> list[int]
     return list(result.scalars().all())
 
 
+async def active_admin_ids(session: AsyncSession, tenant_id: int) -> set[int]:
+    result = await session.execute(
+        select(User.id).where(User.tenant_id == tenant_id, User.role == "admin", User.is_active.is_(True))
+    )
+    return set(result.scalars().all())
+
+
+async def quorum_inputs(session: AsyncSession, request: FootageChangeRequest) -> tuple[set[int], set[int], set[int], bool]:
+    """(owners, approvers, admins, reconfirmed) for a request."""
+    owners = await active_owner_ids(session, request.tenant_id)
+    rows = (
+        await session.execute(
+            select(FootageChangeApproval.user_id, FootageChangeApproval.decision).where(
+                FootageChangeApproval.request_id == request.id,
+                FootageChangeApproval.decision.in_(("approve", CONFIRMED)),
+            )
+        )
+    ).all()
+    approvers = {user_id for user_id, _ in rows}
+    reconfirmed = any(decision == CONFIRMED for _, decision in rows)
+    admins = await active_admin_ids(session, request.tenant_id) if ACTIONS.get(request.action, ActionSpec("", _no_params)).privacy_sensitive else set()
+    return owners, approvers, admins, reconfirmed
+
+
 async def _expire_if_due(
     session: AsyncSession, request: FootageChangeRequest, now: datetime
 ) -> bool:
@@ -221,20 +308,45 @@ async def _get_tenant_request(
 async def _record_approval(
     session: AsyncSession, request: FootageChangeRequest, user: User, now: datetime
 ) -> None:
-    if user.id in await approval_user_ids(session, request.id):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="You have already approved this change; a different owner must approve it",
+    spec = ACTIONS[request.action]
+    existing = await session.scalar(
+        select(FootageChangeApproval).where(
+            FootageChangeApproval.request_id == request.id,
+            FootageChangeApproval.user_id == user.id,
+            FootageChangeApproval.decision == "approve",
         )
-    session.add(FootageChangeApproval(request_id=request.id, user_id=user.id, decision="approve"))
+    )
+    if existing is not None:
+        owners_now = await active_owner_ids(session, request.tenant_id)
+        first = as_utc(existing.created_at)
+        if (
+            spec.privacy_sensitive
+            and len(owners_now) <= 1
+            and user.id in owners_now
+            and first is not None
+            and now - first >= PRIVACY_COOLING_OFF
+        ):
+            existing.decision = CONFIRMED  # re-confirmation after the cooling-off period
+        elif spec.privacy_sensitive and len(owners_now) <= 1 and user.id in owners_now:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An admin must approve this, or confirm it again after the 24-hour cooling-off period",
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You have already approved this change; a different owner must approve it",
+            )
+    else:
+        session.add(FootageChangeApproval(request_id=request.id, user_id=user.id, decision="approve"))
     await session.flush()
-    owners = await active_owner_ids(session, request.tenant_id)
-    approvers = set(await approval_user_ids(session, request.id))
+    owners, approvers, admins, reconfirmed = await quorum_inputs(session, request)
     quorum = evaluate_quorum(
-        request.action, request.params, owners, approvers, request.required_approvals
+        request.action, request.params, owners, approvers, request.required_approvals,
+        admins=admins, reconfirmed=reconfirmed,
     )
     await _chain(
-        session, request, "footage.change_approved", user.id, approvals=len(approvers & owners)
+        session, request, "footage.change_approved", user.id, approvals=len(approvers & (owners | admins))
     )
     if quorum.reached:
         # Compare-and-set so two owners approving at once cannot both act on
@@ -350,9 +462,11 @@ async def create_change_request(
 async def approve_change_request(
     session: AsyncSession, user: User, request_id: int, *, now: datetime | None = None
 ) -> FootageChangeRequest:
-    require_footage_owner(user)
     now = now or utcnow()
     request = await _get_tenant_request(session, user, request_id)
+    spec = ACTIONS.get(request.action)
+    if not (spec is not None and spec.privacy_sensitive and user.role == "admin" and user.is_active):
+        require_footage_owner(user)  # admins may only second privacy-sensitive face changes
     if await _expire_if_due(session, request, now):
         await session.commit()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Change request has expired")
@@ -435,7 +549,12 @@ async def change_request_response(
     body = {
         "status": "pending_approval" if request.status == PENDING else request.status,
         "detail": (
-            "Awaiting approval from another owner"
+            (
+                "Awaiting approval: a second owner, or for a single owner an admin "
+                "(or your own re-confirmation after 24 hours)"
+                if ACTIONS.get(request.action) is not None and ACTIONS[request.action].privacy_sensitive
+                else "Awaiting approval from another owner"
+            )
             if request.status == PENDING
             else "Approved; Sentinel will apply this change"
         ),

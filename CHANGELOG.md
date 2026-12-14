@@ -113,7 +113,7 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
   `gpu_unavailable` in readiness. The inference image is CUDA 13.0 (cu130) on amd64
   only (NVIDIA driver 580+).
 
-### Face recognition (in progress, PR #3)
+### Face recognition (PR #3)
 
 - On by default (`faces.enabled: true` is the kill switch). Live faces are
   processed only for cameras whose compliance gate is open: onboarding
@@ -121,18 +121,58 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
   and camera audience that allow it. Otherwise the model trace says why it is off
   and what unlocks it.
 - GPU-only face engine: YuNet detection and SFace embedding on ONNX Runtime's
-  CUDA execution provider, with no CPU fallback (`onnxruntime-gpu==1.32.0`, CUDA 13, in the
-  inference lock).
-- Live face stage in inference: looks for a face in tracked people's head
-  regions on the GPU and applies the live quality gate (score, eye distance, pose,
-  sharpness). Results go to the live model trace. No templates are computed or
-  stored there; identity matching ships with the faces service.
-- Migration 012 (additive): face settings, sites, enrollment samples, compliance
-  records, and subject requests; camera `site_id`, `audience`, and
-  `face_recognition_enabled`. Legacy plaintext embeddings are overwritten under
-  `secure_delete`, and legacy identities are marked `legacy_unverified` (legacy
-  watchlist rows expire in 30 days). **Back up before upgrading:** 2.4.0 cannot
-  read the migrated face tables.
+  CUDA execution provider, with no CPU fallback (`onnxruntime-gpu==1.32.0`, CUDA
+  13).
+- New `faces` service (GPU) for identity matching:
+  - Crops arrive encrypted over the non-persistent `redis-transient`.
+  - Bands: recognized at 0.42 or above with a 0.05 identity margin, and 2 of 3
+    frames must agree; uncertain from 0.30 to 0.42; new person below 0.30.
+  - Events to the worker are signed and replay-protected. Names never travel
+    over Redis.
+- Identify and store at consented sites (automatic enrollment):
+  - Only on cameras classified "consented population", at US sites, after an
+    owner attestation approved under dual control. With a single owner, an admin
+    approves, or the owner re-confirms after 24 hours.
+  - New faces need 3 sharp, frontal samples at least 1 second apart.
+  - New identities are provisional ("auto-enrolled · unverified") and expire
+    after 7 days unless linked to a signed release on the roster.
+  - Linked identities expire at the earliest of: release end, withdrawal, 90
+    days unseen, or 3 years. Sightings are kept 30 days.
+  - Per-camera daily cap (default 50).
+  - Server-side dedup and an idempotent enrollment key.
+  - Optional nameless do-not-re-enroll template, kept only under a written
+    release.
+- Face API rewritten: onboarding, site, policy acknowledgement, per-camera
+  audience and enable, automatic enrollment, release roster (stores a hash of the
+  signed document, not the document), identities (link, rename, merge, erase),
+  and owner-only sightings.
+  - Names and face images are visible to owners and admins only.
+  - Every read of identities, images, or sightings is audited.
+  - The legacy InsightFace upload API is removed.
+- The live model trace shows identity names to owners and admins; everyone else
+  sees "a known person".
+- Readiness reports the faces service, and "pending vacuum" until the
+  post-upgrade VACUUM has run.
+- Migration 012 (additive):
+  - New tables: face settings, sites, enrollment samples, release roster,
+    suppression templates, compliance records, subject requests.
+  - Cameras gain `site_id`, `audience`, and `face_recognition_enabled`.
+  - Legacy plaintext embeddings are overwritten under `secure_delete`, and a
+    deferred VACUUM rewrites the file.
+  - Legacy identities become `legacy_unverified`; legacy watchlist rows expire
+    in 30 days.
+  - **Back up before upgrading:** 2.4.0 cannot read the migrated face tables.
+
+### Security
+
+- The tenant data export is owner-only. It was previously available to any
+  signed-in user, including viewers.
+- Redis now requires a password (generated secret files, never environment
+  variables). nginx can no longer reach Redis (network split).
+- Production Compose no longer bind-mounts the host's `sentinel/` and `scripts/`
+  over the image, or the host's entire `/dev` into every service. Jetson-only
+  host paths moved to `docker-compose.jetson.yml`; they previously broke
+  `docker compose up` on x86 servers.
 
 ---
 

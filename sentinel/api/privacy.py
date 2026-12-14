@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,7 +17,15 @@ from sentinel.models.audit import AuditLog
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
-from sentinel.models.face import FaceRecognitionLog, KnownFace
+from sentinel.models.face import (
+    FaceRecognitionLog,
+    FaceRelease,
+    FaceSettings,
+    FaceSuppressionTemplate,
+    KnownFace,
+    KnownFaceSample,
+    Site,
+)
 from sentinel.models.frame_embedding import FrameEmbedding
 from sentinel.models.heatmap import HeatmapData
 from sentinel.models.hotkey import HotkeyBinding
@@ -38,7 +46,13 @@ async def export_my_data(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Stream a comprehensive tenant export with bounded server memory."""
+    """Stream a comprehensive tenant export with bounded server memory.
+
+    Tenant-wide data (every user, the audit log, biometric records) is exported
+    to owners only.
+    """
+    if user.role != "owner" or not user.is_active:
+        raise HTTPException(status_code=403, detail="Only tenant owners can export tenant data")
     tenant_id = user.tenant_id
     queries = {
         "tenant": select(Tenant).where(Tenant.id == tenant_id),
@@ -80,6 +94,13 @@ async def export_my_data(
             FaceRecognitionLog.tenant_id == tenant_id
         ),
         "known_faces": select(KnownFace).where(KnownFace.tenant_id == tenant_id),
+        "known_face_samples": select(KnownFaceSample).where(KnownFaceSample.tenant_id == tenant_id),
+        "face_releases": select(FaceRelease).where(FaceRelease.tenant_id == tenant_id),
+        "face_suppression_templates": select(FaceSuppressionTemplate).where(
+            FaceSuppressionTemplate.tenant_id == tenant_id
+        ),
+        "face_settings": select(FaceSettings).where(FaceSettings.tenant_id == tenant_id),
+        "sites": select(Site).where(Site.tenant_id == tenant_id),
         "frame_embeddings": select(FrameEmbedding).where(
             FrameEmbedding.tenant_id == tenant_id
         ),

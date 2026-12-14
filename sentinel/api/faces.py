@@ -1,460 +1,785 @@
-"""Face recognition API — manage known faces, search recognition logs."""
+"""Face recognition API: onboarding, release roster, identities, sightings.
+
+Privacy rules (panel-approved):
+
+* Names, thumbnails and identity lists are visible to owners and admins only.
+  Sightings (where and when someone was seen) are owner-only. Every such read
+  is audited.
+* Expanding biometric processing (a camera re-enabled or reclassified to a
+  consented/employee audience, or automatic enrollment turned on) goes through
+  dual control: a second owner, or for a single owner an admin approval or a
+  24-hour cooling-off and re-confirmation. Turning things off is immediate.
+* Automatically enrolled identities are *provisional*: not renamable and
+  expiring after 7 days until linked to a signed release on the roster.
+* The API never decrypts embeddings except to derive a consented
+  do-not-re-enroll template at erasure time; it decrypts face images only to
+  serve them to authorised users.
+"""
 
 from __future__ import annotations
 
-import asyncio
-import base64
-import binascii
-import logging
-import os
-import uuid
+import re
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import (
-    get_current_user,
-    get_db_session,
-    require_ready_capability,
-    require_write_access,
-)
+from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.capabilities import face_models_provisioned
+from sentinel.compliance.gate import AUDIENCES, ONBOARDING_ACTIVE, evaluate_camera_gate
+from sentinel.compliance.jurisdictions import normalize_country
+from sentinel.compliance.policy import BIOMETRIC_POLICY_TEXT, BIOMETRIC_POLICY_VERSION, current_policy_hash
 from sentinel.config import load_config
-from sentinel.models.face import FaceRecognitionLog, KnownFace
-from sentinel.models.user import User
-
-face_recognition_capability = require_ready_capability("face_recognition")
-
-logger = logging.getLogger("sentinel.api.faces")
-
-router = APIRouter(
-    prefix="/api/faces",
-    tags=["faces"],
-    dependencies=[Depends(face_recognition_capability)],
+from sentinel.faces import crypto
+from sentinel.faces.gallery import (
+    EMBEDDING_DIM,
+    EMBEDDING_MODEL,
+    bump_gallery_version,
+    decrypt_embedding,
+    encrypt_embedding,
+    encrypt_suppression,
+    gallery_version_key,
 )
+from sentinel.faces.gates import (
+    AUTO_ENROLL_ATTESTATION_TEXT,
+    AUTO_ENROLL_ATTESTATION_VERSION,
+    auto_enroll_decision,
+    gate_input_for,
+)
+from sentinel.faces.matching import MAX_SAMPLES_PER_IDENTITY, RECOGNIZED, l2n
+from sentinel.faces.media import FaceMediaError, delete_media, read_media
+from sentinel.faces.persist import erase_identity, linked_expiry, utcnow
+from sentinel.footage.changes import (
+    ACTIONS,
+    OPEN_STATUSES,
+    WIDENING_AUDIENCES,
+    change_request_response,
+    create_change_request,
+    serialize_change_request,
+)
+from sentinel.footage.inline import run_inline_if_ready
+from sentinel.models.camera import Camera
+from sentinel.models.face import (
+    FaceRecognitionLog,
+    FaceRelease,
+    FaceSettings,
+    FaceSuppressionTemplate,
+    KnownFace,
+    KnownFaceSample,
+    Site,
+)
+from sentinel.models.footage_change import FootageChangeRequest
+from sentinel.models.user import User
+from sentinel.security.merkle_audit import global_merkle_engine
+from sentinel.utils.audit import log_audit
+
+router = APIRouter(prefix="/api/faces", tags=["faces"])
+
+WATCHLIST_THRESHOLD = 0.50
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+FACE_ACTIONS = tuple(a for a in ACTIONS if a.startswith("faces."))
 
 
-# --- Schemas ---
-
-class KnownFaceCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-    label: str = "employee"  # employee, vip, banned, visitor
-    image_b64: str = Field(min_length=4, max_length=7_100_000)
-    alert_on_sight: bool = False
-    notes: str | None = Field(default=None, max_length=1000)
+# ── helpers ─────────────────────────────────────────────────────────────
 
 
-class KnownFaceUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=100)
-    label: str | None = None
-    alert_on_sight: bool | None = None
-    notes: str | None = Field(default=None, max_length=1000)
-    is_active: bool | None = None
+def _owner(user: User) -> User:
+    if user.role != "owner" or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant owners can do this")
+    return user
 
 
-class KnownFaceResponse(BaseModel):
-    id: int
-    name: str
-    label: str
-    thumbnail_path: str | None
-    alert_on_sight: bool
-    notes: str | None
-    is_active: bool
-    created_at: str
-    updated_at: str
-
-    model_config = ConfigDict(from_attributes=True)
+def _owner_or_admin(user: User) -> User:
+    if user.role not in {"owner", "admin"} or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Owner or admin access required")
+    return user
 
 
-class FaceLogResponse(BaseModel):
-    id: int
-    camera_id: int
-    known_face_id: int | None
-    matched_name: str | None
-    matched_label: str | None
-    confidence: float
-    thumbnail_path: str | None
-    is_recognized: bool
-    created_at: str
-
-    model_config = ConfigDict(from_attributes=True)
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
 
 
-class FaceStatsResponse(BaseModel):
-    total_known_faces: int
-    active_faces: int
-    banned_faces: int
-    detections_today: int
-    recognized_today: int
-    unknown_today: int
+def _naive(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
 
 
-VALID_LABELS = {"employee", "vip", "banned", "visitor", "unknown"}
-
-
-# --- Known Faces CRUD ---
-
-@router.post("/known", response_model=KnownFaceResponse, status_code=status.HTTP_201_CREATED)
-async def create_known_face(
-    body: KnownFaceCreate,
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Register a new face in the recognition database."""
-    require_write_access(user)
-
-    if body.label not in VALID_LABELS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Label must be one of: {', '.join(sorted(VALID_LABELS))}",
-        )
-
-    encoded = body.image_b64
-    if encoded.startswith("data:"):
-        try:
-            header, encoded = encoded.split(",", 1)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="Invalid image data URI") from exc
-        if not header.startswith("data:image/") or ";base64" not in header:
-            raise HTTPException(status_code=400, detail="Only base64 image data is accepted")
-    try:
-        image_bytes = base64.b64decode(encoded, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="Invalid base64 image data") from exc
-    if len(image_bytes) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Enrollment photo must be 5 MB or smaller")
-
-    from sentinel.services.face_recognition import (
-        FaceEnrollmentError,
-        FaceModelUnavailable,
-        enroll_face_image,
-    )
-
-    config = load_config()
-    try:
-        embedding_bytes, thumbnail_bytes = await asyncio.to_thread(
-            enroll_face_image, image_bytes, config
-        )
-    except FaceModelUnavailable as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except FaceEnrollmentError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    face = KnownFace(
-        tenant_id=user.tenant_id,
-        name=body.name.strip(),
-        label=body.label,
-        embedding=embedding_bytes,
-        alert_on_sight=body.alert_on_sight,
-        notes=body.notes.strip() if body.notes else None,
-    )
-    session.add(face)
-    thumbnail_path: Path | None = None
-    try:
+async def _settings(session: AsyncSession, tenant_id: int, *, create: bool = False) -> FaceSettings | None:
+    settings = await session.get(FaceSettings, tenant_id)
+    if settings is None and create:
+        settings = FaceSettings(tenant_id=tenant_id)
+        session.add(settings)
         await session.flush()
-        # Enrollment images are not footage. They live outside clip storage,
-        # which is read-only to the API process.
-        thumbnail_dir = _faces_root(config.storage.clips_dir) / str(user.tenant_id)
-        thumbnail_dir.mkdir(parents=True, exist_ok=True)
-        thumbnail_path = thumbnail_dir / f"{face.id}_{uuid.uuid4().hex}.jpg"
-        temp_path = thumbnail_path.with_suffix(".tmp")
-        await asyncio.to_thread(temp_path.write_bytes, thumbnail_bytes)
-        await asyncio.to_thread(os.replace, temp_path, thumbnail_path)
-        face.thumbnail_path = str(thumbnail_path)
-        await session.commit()
-        await session.refresh(face)
+    return settings
+
+
+async def _tenant_site(session: AsyncSession, tenant_id: int) -> Site | None:
+    return (
+        await session.execute(select(Site).where(Site.tenant_id == tenant_id).order_by(Site.id))
+    ).scalars().first()
+
+
+async def _chain(session: AsyncSession, tenant_id: int, action: str, actor_id: int, **payload) -> None:
+    await global_merkle_engine.append_block(
+        session, tenant_id=tenant_id, action=action, payload=payload, actor_id=actor_id, commit=False
+    )
+
+
+async def _sync_gallery(session: AsyncSession, tenant_id: int) -> None:
+    """Commit, then tell the faces service the gallery changed."""
+    version = await bump_gallery_version(session, tenant_id)
+    await session.commit()
+    try:
+        import redis.asyncio as redis_async  # noqa: PLC0415
+
+        client = redis_async.Redis.from_url(load_config().redis.url, socket_timeout=2, socket_connect_timeout=2)
+        try:
+            await client.set(gallery_version_key(tenant_id), version)
+        finally:
+            await client.aclose()
     except Exception:
-        await session.rollback()
-        if thumbnail_path is not None:
-            thumbnail_path.unlink(missing_ok=True)
-        raise
-    return _face_to_response(face)
+        pass  # the faces service also reads the DB version on its next poll
 
 
-@router.get("/known", response_model=list[KnownFaceResponse])
-async def list_known_faces(
-    label: str | None = Query(None),
-    active_only: bool = Query(True),
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """List registered faces."""
-    query = select(KnownFace).where(KnownFace.tenant_id == user.tenant_id)
-    if label is not None:
-        query = query.where(KnownFace.label == label)
-    if active_only:
-        query = query.where(KnownFace.is_active.is_(True))
-    query = query.order_by(KnownFace.name)
+# ── status ──────────────────────────────────────────────────────────────
 
-    result = await session.execute(query)
-    return [_face_to_response(f) for f in result.scalars().all()]
-
-
-@router.get("/known/{face_id}", response_model=KnownFaceResponse)
-async def get_known_face(
-    face_id: int,
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-):
-    face = await _get_face(face_id, user.tenant_id, session)
-    return _face_to_response(face)
-
-
-@router.patch("/known/{face_id}", response_model=KnownFaceResponse)
-async def update_known_face(
-    face_id: int,
-    body: KnownFaceUpdate,
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-):
-    require_write_access(user)
-    face = await _get_face(face_id, user.tenant_id, session)
-
-    if body.name is not None:
-        face.name = body.name.strip()
-    if body.label is not None:
-        if body.label not in VALID_LABELS:
-            raise HTTPException(status_code=400, detail=f"Invalid label: {body.label}")
-        face.label = body.label
-    if body.alert_on_sight is not None:
-        face.alert_on_sight = body.alert_on_sight
-    if body.notes is not None:
-        face.notes = body.notes
-    if body.is_active is not None:
-        face.is_active = body.is_active
-
-    await session.commit()
-    await session.refresh(face)
-    return _face_to_response(face)
-
-
-@router.delete("/known/{face_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_known_face(
-    face_id: int,
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-):
-    require_write_access(user)
-    face = await _get_face(face_id, user.tenant_id, session)
-    thumbnail_path = face.thumbnail_path
-    await session.delete(face)
-    await session.commit()
-    if thumbnail_path:
-        await asyncio.to_thread(_delete_managed_thumbnail, thumbnail_path)
-
-
-@router.get("/media/{record_type}/{record_id}", response_class=FileResponse)
-async def get_face_media(
-    record_type: str,
-    record_id: int,
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Serve biometric thumbnails only after tenant authorization."""
-    if record_type == "known":
-        record = await _get_face(record_id, user.tenant_id, session)
-    elif record_type == "log":
-        result = await session.execute(
-            select(FaceRecognitionLog).where(
-                FaceRecognitionLog.id == record_id,
-                FaceRecognitionLog.tenant_id == user.tenant_id,
-            )
-        )
-        record = result.scalar_one_or_none()
-        if record is None:
-            raise HTTPException(status_code=404, detail="Face event not found")
-    else:
-        raise HTTPException(status_code=404, detail="Face media not found")
-
-    selected = record.thumbnail_path
-    if not selected:
-        raise HTTPException(status_code=404, detail="Face thumbnail not found")
-    clips_dir = load_config().storage.clips_dir
-    roots = (Path(clips_dir).resolve(), _faces_root(clips_dir))
-    resolved = Path(selected).resolve()
-    if not any(resolved.is_relative_to(root) for root in roots) or not resolved.is_file():
-        raise HTTPException(status_code=404, detail="Face thumbnail not found")
-    return FileResponse(resolved, media_type="image/jpeg")
-
-
-# --- Recognition Log ---
-
-@router.get("/log", response_model=list[FaceLogResponse])
-async def list_recognition_log(
-    camera_id: int | None = Query(None),
-    recognized_only: bool = Query(False),
-    name: str | None = Query(None),
-    hours: int = Query(24, ge=1, le=168),
-    limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """List face recognition events."""
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-    query = select(FaceRecognitionLog).where(
-        FaceRecognitionLog.tenant_id == user.tenant_id,
-        FaceRecognitionLog.created_at >= cutoff,
-    )
-
-    if camera_id is not None:
-        query = query.where(FaceRecognitionLog.camera_id == camera_id)
-    if recognized_only:
-        query = query.where(FaceRecognitionLog.is_recognized.is_(True))
-    if name is not None:
-        query = query.where(FaceRecognitionLog.matched_name.contains(name))
-
-    query = query.order_by(FaceRecognitionLog.created_at.desc()).limit(limit).offset(offset)
-    result = await session.execute(query)
-
-    return [_log_to_response(log) for log in result.scalars().all()]
-
-
-# --- Stats ---
-
-@router.get("/stats", response_model=FaceStatsResponse)
-async def get_face_stats(
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Get facial recognition statistics."""
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-
-    # Known faces counts
-    total_result = await session.execute(
-        select(func.count(KnownFace.id)).where(KnownFace.tenant_id == user.tenant_id)
-    )
-    active_result = await session.execute(
-        select(func.count(KnownFace.id)).where(
-            KnownFace.tenant_id == user.tenant_id,
-            KnownFace.is_active.is_(True),
-        )
-    )
-    banned_result = await session.execute(
-        select(func.count(KnownFace.id)).where(
-            KnownFace.tenant_id == user.tenant_id,
-            KnownFace.label == "banned",
-            KnownFace.is_active.is_(True),
-        )
-    )
-
-    # Today's detections
-    detections_result = await session.execute(
-        select(func.count(FaceRecognitionLog.id)).where(
-            FaceRecognitionLog.tenant_id == user.tenant_id,
-            FaceRecognitionLog.created_at >= today_start,
-        )
-    )
-    recognized_result = await session.execute(
-        select(func.count(FaceRecognitionLog.id)).where(
-            FaceRecognitionLog.tenant_id == user.tenant_id,
-            FaceRecognitionLog.created_at >= today_start,
-            FaceRecognitionLog.is_recognized.is_(True),
-        )
-    )
-    unknown_result = await session.execute(
-        select(func.count(FaceRecognitionLog.id)).where(
-            FaceRecognitionLog.tenant_id == user.tenant_id,
-            FaceRecognitionLog.created_at >= today_start,
-            FaceRecognitionLog.is_recognized.is_(False),
-        )
-    )
-
-    return FaceStatsResponse(
-        total_known_faces=total_result.scalar() or 0,
-        active_faces=active_result.scalar() or 0,
-        banned_faces=banned_result.scalar() or 0,
-        detections_today=detections_result.scalar() or 0,
-        recognized_today=recognized_result.scalar() or 0,
-        unknown_today=unknown_result.scalar() or 0,
-    )
-
-
-# --- Status ---
 
 @router.get("/status")
-async def face_recognition_status(
-    user: User = Depends(get_current_user),
-):
-    """Check if facial recognition is available."""
-    from sentinel.services.face_recognition import model_status
+async def face_status(user: User = Depends(get_current_user), session: AsyncSession = Depends(get_db_session)):
+    """Readiness of face recognition for this tenant (no personal data)."""
+    import redis.asyncio as redis_async  # noqa: PLC0415
 
-    current = model_status(load_config())
+    from sentinel.faces.service import HEARTBEAT_KEY, read_heartbeat  # noqa: PLC0415
+
+    config = load_config()
+    beat = None
+    client = redis_async.Redis.from_url(config.redis.url, socket_timeout=2, socket_connect_timeout=2)
+    try:
+        beat = read_heartbeat(await client.get(HEARTBEAT_KEY))
+    except Exception:
+        beat = None
+    finally:
+        await client.aclose()
+    settings = await _settings(session, user.tenant_id)
+    models_ready = face_models_provisioned(config)
     return {
-        **current,
-        "embedding_dim": 512,
-        "match_threshold": 0.6,
+        "enabled": config.faces.enabled,
+        "models_ready": models_ready,
+        "service": (beat or {}).get("state", "not_reporting"),
+        "ready": bool(config.faces.enabled and models_ready and beat and beat.get("state") == "ready"),
+        "embedding_model": EMBEDDING_MODEL,
+        "embedding_dim": EMBEDDING_DIM,
+        "thresholds": {
+            "recognized": RECOGNIZED,
+            "watchlist": WATCHLIST_THRESHOLD,
+            "source": "unmeasured",
+            "note": "Similarity is not a probability.",
+        },
+        "onboarding_state": settings.onboarding_state if settings else "not_started",
+        "auto_enroll": bool(settings and settings.auto_enroll_consented),
     }
 
 
-# --- Helpers ---
+# ── onboarding ──────────────────────────────────────────────────────────
 
-async def _get_face(
-    face_id: int, tenant_id: int, session: AsyncSession
-) -> KnownFace:
-    result = await session.execute(
-        select(KnownFace).where(
-            KnownFace.id == face_id,
-            KnownFace.tenant_id == tenant_id,
+
+class SiteBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    country: str = Field(min_length=2, max_length=2)
+    region: str | None = Field(default=None, max_length=8)
+    city: str | None = Field(default=None, max_length=64)
+    site_type: str = Field(default="other", max_length=24)
+
+
+class AcknowledgeBody(BaseModel):
+    policy_hash: str = Field(min_length=64, max_length=64)
+
+
+@router.get("/onboarding")
+async def get_onboarding(user: User = Depends(get_current_user), session: AsyncSession = Depends(get_db_session)):
+    _owner_or_admin(user)
+    config = load_config()
+    settings = await _settings(session, user.tenant_id)
+    site = await _tenant_site(session, user.tenant_id)
+    cameras = (
+        await session.execute(
+            select(Camera).where(Camera.tenant_id == user.tenant_id, Camera.deleted_at.is_(None)).order_by(Camera.id)
         )
+    ).scalars().all()
+    camera_rows = []
+    for camera in cameras:
+        cam_site = site if site is not None and camera.site_id == site.id else None
+        gate = evaluate_camera_gate(gate_input_for(camera, settings, cam_site, faces_enabled=config.faces.enabled))
+        allowed, reason = auto_enroll_decision(camera, settings, cam_site, gate)
+        camera_rows.append({
+            "id": camera.id,
+            "name": camera.name,
+            "audience": camera.audience,
+            "face_recognition_enabled": bool(camera.face_recognition_enabled),
+            "gate": {"open": gate.open, "reason": gate.reason_text, "hint": gate.unlock_hint},
+            "auto_enroll": {"active": allowed, "reason": reason},
+        })
+    pending = (
+        await session.execute(
+            select(FootageChangeRequest).where(
+                FootageChangeRequest.tenant_id == user.tenant_id,
+                FootageChangeRequest.action.in_(FACE_ACTIONS),
+                FootageChangeRequest.status.in_(OPEN_STATUSES),
+            )
+        )
+    ).scalars().all()
+    return {
+        "onboarding_state": settings.onboarding_state if settings else "not_started",
+        "policy": {
+            "version": BIOMETRIC_POLICY_VERSION,
+            "text": BIOMETRIC_POLICY_TEXT,
+            "hash": current_policy_hash(),
+            "acknowledged": bool(settings and settings.acknowledged_policy_hash == current_policy_hash()),
+            "acknowledged_at": _iso(settings.acknowledged_at) if settings else None,
+        },
+        "site": (
+            {"id": site.id, "name": site.name, "country": site.country, "region": site.region,
+             "city": site.city, "site_type": site.site_type}
+            if site else None
+        ),
+        "cameras": camera_rows,
+        "auto_enroll": {
+            "enabled": bool(settings and settings.auto_enroll_consented),
+            "attestation_version": AUTO_ENROLL_ATTESTATION_VERSION,
+            "attestation_text": AUTO_ENROLL_ATTESTATION_TEXT,
+            "daily_cap": settings.auto_enroll_daily_cap if settings else 50,
+            "paused_until": _iso(settings.auto_enroll_paused_until) if settings else None,
+        },
+        "last_erasure_at": _iso(settings.last_erasure_at) if settings else None,
+        "pending_requests": [await serialize_change_request(session, r) for r in pending],
+    }
+
+
+@router.put("/onboarding/site")
+async def set_site(body: SiteBody, user: User = Depends(get_current_user),
+                   session: AsyncSession = Depends(get_db_session)):
+    _owner(user)
+    country = normalize_country(body.country)
+    site = await _tenant_site(session, user.tenant_id)
+    if site is None:
+        site = Site(tenant_id=user.tenant_id, name=body.name.strip(), country=country)
+        session.add(site)
+    site.name, site.country = body.name.strip(), country
+    site.region = (body.region or "").strip().upper() or None
+    site.city = (body.city or "").strip() or None
+    site.site_type = body.site_type
+    await session.flush()
+    cameras = (
+        await session.execute(select(Camera).where(Camera.tenant_id == user.tenant_id, Camera.deleted_at.is_(None)))
+    ).scalars().all()
+    for camera in cameras:
+        camera.site_id = site.id
+    await log_audit(session, user.tenant_id, user.id, "faces.site_set", "site", str(site.id),
+                    {"country": site.country, "region": site.region})
+    await _chain(session, user.tenant_id, "faces.site_set", user.id, site_id=site.id, country=site.country,
+                 region=site.region)
+    await session.commit()
+    return {"id": site.id, "country": site.country, "region": site.region, "city": site.city}
+
+
+@router.post("/onboarding/acknowledge")
+async def acknowledge_policy(body: AcknowledgeBody, user: User = Depends(get_current_user),
+                             session: AsyncSession = Depends(get_db_session)):
+    _owner(user)
+    if body.policy_hash != current_policy_hash():
+        raise HTTPException(status_code=409, detail="The biometric policy changed; review the current text")
+    settings = await _settings(session, user.tenant_id, create=True)
+    settings.acknowledged_policy_hash = body.policy_hash
+    settings.acknowledged_by = user.id
+    settings.acknowledged_at = utcnow()
+    settings.onboarding_state = ONBOARDING_ACTIVE
+    await log_audit(session, user.tenant_id, user.id, "faces.policy_acknowledged", "face_settings", None,
+                    {"policy_version": BIOMETRIC_POLICY_VERSION})
+    await _chain(session, user.tenant_id, "faces.policy_acknowledged", user.id, policy_hash=body.policy_hash)
+    await session.commit()
+    return {"onboarding_state": settings.onboarding_state}
+
+
+# ── cameras ─────────────────────────────────────────────────────────────
+
+
+class CameraFaceBody(BaseModel):
+    audience: str | None = None
+    face_recognition_enabled: bool | None = None
+
+    @field_validator("audience")
+    @classmethod
+    def _known(cls, value):
+        if value is not None and value not in AUDIENCES:
+            raise ValueError("unknown audience")
+        return value
+
+
+@router.patch("/cameras/{camera_id}")
+async def update_camera_faces(camera_id: int, body: CameraFaceBody, user: User = Depends(get_current_user),
+                              session: AsyncSession = Depends(get_db_session)):
+    """Restricting changes apply now; widening ones become dual-control requests."""
+    _owner(user)
+    camera = (
+        await session.execute(
+            select(Camera).where(Camera.id == camera_id, Camera.tenant_id == user.tenant_id,
+                                 Camera.deleted_at.is_(None))
+        )
+    ).scalar_one_or_none()
+    if camera is None:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    requests = []
+    if body.face_recognition_enabled is False:
+        camera.face_recognition_enabled = False
+        await log_audit(session, user.tenant_id, user.id, "faces.camera_disabled", "camera", str(camera.id), {})
+    elif body.face_recognition_enabled is True and not camera.face_recognition_enabled:
+        requests.append(await create_change_request(session, user, "faces.camera.enable", {"camera_id": camera.id}))
+    if body.audience is not None and body.audience != camera.audience:
+        if body.audience in WIDENING_AUDIENCES:
+            requests.append(await create_change_request(
+                session, user, "faces.camera.audience", {"camera_id": camera.id, "audience": body.audience}
+            ))
+        else:
+            camera.audience = body.audience
+            await log_audit(session, user.tenant_id, user.id, "faces.camera_audience_changed", "camera",
+                            str(camera.id), {"audience": body.audience})
+    await session.commit()
+    applied = [await run_inline_if_ready(session, r) for r in requests]
+    await session.commit()
+    await session.refresh(camera)
+    return {
+        "camera_id": camera.id,
+        "audience": camera.audience,
+        "face_recognition_enabled": bool(camera.face_recognition_enabled),
+        "pending_requests": [
+            await serialize_change_request(session, r) for r, done in zip(requests, applied, strict=True) if not done
+        ],
+    }
+
+
+# ── automatic enrollment ────────────────────────────────────────────────
+
+
+class AutoEnrollBody(BaseModel):
+    attested: bool
+    attestation_version: str
+    daily_cap: int = Field(default=50, ge=1, le=500)
+
+
+@router.post("/auto-enroll", status_code=202)
+async def request_auto_enroll(body: AutoEnrollBody, user: User = Depends(get_current_user),
+                              session: AsyncSession = Depends(get_db_session)):
+    _owner(user)
+    site = await _tenant_site(session, user.tenant_id)
+    if site is None or site.country != "US":
+        raise HTTPException(status_code=409, detail="Automatic enrollment is only available at US sites")
+    request = await create_change_request(
+        session, user, "faces.auto_enroll.enable",
+        {"attestation_version": body.attestation_version, "attested": body.attested, "daily_cap": body.daily_cap},
     )
-    face = result.scalar_one_or_none()
-    if face is None:
-        raise HTTPException(status_code=404, detail="Face not found")
-    return face
+    await session.commit()
+    await run_inline_if_ready(session, request)
+    await session.commit()
+    return await change_request_response(session, request)
 
 
-def _face_to_response(face: KnownFace) -> dict:
+@router.delete("/auto-enroll")
+async def disable_auto_enroll(user: User = Depends(get_current_user),
+                              session: AsyncSession = Depends(get_db_session)):
+    _owner_or_admin(user)  # restricting: immediate, any owner or admin
+    settings = await _settings(session, user.tenant_id, create=True)
+    settings.auto_enroll_consented = False
+    await log_audit(session, user.tenant_id, user.id, "faces.auto_enroll_disabled", "face_settings", None, {})
+    await _chain(session, user.tenant_id, "faces.auto_enroll_disabled", user.id)
+    await session.commit()
+    return {"auto_enroll_consented": False}
+
+
+# ── release roster ──────────────────────────────────────────────────────
+
+
+class ReleaseBody(BaseModel):
+    signer_name: str = Field(min_length=1, max_length=100)
+    signed_at: datetime
+    term_end: datetime
+    release_doc_sha256: str
+    covers_auto_enrollment: bool = True
+    covers_suppression: bool = False
+    is_minor: bool = False
+    parental_release: bool = False
+
+    @field_validator("release_doc_sha256")
+    @classmethod
+    def _sha(cls, value: str) -> str:
+        value = value.lower().strip()
+        if not _SHA256.match(value):
+            raise ValueError("release_doc_sha256 must be the SHA-256 hex digest of the signed release")
+        return value
+
+
+def _release_out(r: FaceRelease) -> dict:
+    return {
+        "id": r.id, "signer_name": r.signer_name, "signed_at": _iso(r.signed_at), "term_end": _iso(r.term_end),
+        "release_doc_sha256": r.release_doc_sha256, "covers_auto_enrollment": r.covers_auto_enrollment,
+        "covers_suppression": r.covers_suppression, "is_minor": r.is_minor, "parental_release": r.parental_release,
+        "revoked_at": _iso(r.revoked_at),
+    }
+
+
+@router.post("/releases", status_code=201)
+async def add_release(body: ReleaseBody, user: User = Depends(get_current_user),
+                      session: AsyncSession = Depends(get_db_session)):
+    _owner_or_admin(user)
+    signed, term_end = _naive(body.signed_at), _naive(body.term_end)
+    if term_end <= signed:
+        raise HTTPException(status_code=422, detail="The release must end after it was signed")
+    if term_end > signed + timedelta(days=3 * 366):
+        raise HTTPException(status_code=422, detail="Release terms longer than 3 years are not accepted")
+    if body.is_minor and not body.parental_release:
+        raise HTTPException(status_code=422, detail="A minor needs a verified parental release")
+    release = FaceRelease(
+        tenant_id=user.tenant_id, signer_name=body.signer_name.strip(), signed_at=signed, term_end=term_end,
+        release_doc_sha256=body.release_doc_sha256, covers_auto_enrollment=body.covers_auto_enrollment,
+        covers_suppression=body.covers_suppression, is_minor=body.is_minor,
+        parental_release=body.parental_release, created_by=user.id,
+    )
+    session.add(release)
+    await session.flush()
+    await _chain(session, user.tenant_id, "faces.release_added", user.id, release_id=release.id,
+                 release_doc_sha256=release.release_doc_sha256)
+    await session.commit()
+    return _release_out(release)
+
+
+@router.get("/releases")
+async def list_releases(user: User = Depends(get_current_user), session: AsyncSession = Depends(get_db_session)):
+    _owner_or_admin(user)
+    rows = (
+        await session.execute(
+            select(FaceRelease).where(FaceRelease.tenant_id == user.tenant_id).order_by(FaceRelease.id)
+        )
+    ).scalars().all()
+    return [_release_out(r) for r in rows]
+
+
+@router.post("/releases/{release_id}/revoke")
+async def revoke_release(release_id: int, user: User = Depends(get_current_user),
+                         session: AsyncSession = Depends(get_db_session)):
+    """Consent withdrawal: immediate. Linked identities and their data are erased."""
+    _owner_or_admin(user)
+    release = (
+        await session.execute(
+            select(FaceRelease).where(FaceRelease.id == release_id, FaceRelease.tenant_id == user.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if release is None:
+        raise HTTPException(status_code=404, detail="Release not found")
+    release.revoked_at = utcnow()
+    faces = (
+        await session.execute(
+            select(KnownFace).where(KnownFace.tenant_id == user.tenant_id, KnownFace.release_id == release.id)
+        )
+    ).scalars().all()
+    faces_dir = load_config().storage.faces_dir
+    for face in faces:
+        await erase_identity(session, faces_dir, face, reason="consent_withdrawn")
+    templates = (
+        await session.execute(select(FaceSuppressionTemplate).where(FaceSuppressionTemplate.release_id == release.id))
+    ).scalars().all()
+    for template in templates:
+        await session.delete(template)
+    settings = await _settings(session, user.tenant_id, create=True)
+    if faces:
+        settings.last_erasure_at = utcnow()
+    await _chain(session, user.tenant_id, "faces.release_revoked", user.id, release_id=release.id,
+                 identities_erased=len(faces))
+    await _sync_gallery(session, user.tenant_id)
+    return {"revoked": True, "identities_erased": len(faces)}
+
+
+# ── identities ──────────────────────────────────────────────────────────
+
+
+def _identity_out(face: KnownFace, *, owner: bool) -> dict:
     return {
         "id": face.id,
         "name": face.name,
         "label": face.label,
-        "thumbnail_path": (
-            f"/api/faces/media/known/{face.id}" if face.thumbnail_path else None
-        ),
-        "alert_on_sight": face.alert_on_sight,
-        "notes": face.notes,
-        "is_active": face.is_active,
-        "created_at": face.created_at.isoformat() if face.created_at else "",
-        "updated_at": face.updated_at.isoformat() if face.updated_at else "",
+        "provisional": bool(face.provisional),
+        "status": "auto-enrolled · unverified" if face.provisional else "linked to a signed release",
+        "release_id": face.release_id,
+        "source": face.source,
+        "first_enrolled_at": _iso(face.first_enrolled_at or face.created_at),
+        "last_seen_at": _iso(face.last_seen_at) if owner else None,
+        "sighting_count": int(face.sighting_count or 0) if owner else None,
+        "expires_at": _iso(face.expires_at),
+        "has_thumbnail": bool(face.thumbnail_path),
     }
 
 
-def _log_to_response(log: FaceRecognitionLog) -> dict:
-    return {
-        "id": log.id,
-        "camera_id": log.camera_id,
-        "known_face_id": log.known_face_id,
-        "matched_name": log.matched_name,
-        "matched_label": log.matched_label,
-        "confidence": log.confidence,
-        "thumbnail_path": (
-            f"/api/faces/media/log/{log.id}" if log.thumbnail_path else None
-        ),
-        "is_recognized": log.is_recognized,
-        "created_at": log.created_at.isoformat() if log.created_at else "",
-    }
+async def _tenant_face(session: AsyncSession, user: User, face_id: int) -> KnownFace:
+    face = (
+        await session.execute(select(KnownFace).where(KnownFace.id == face_id, KnownFace.tenant_id == user.tenant_id))
+    ).scalar_one_or_none()
+    if face is None:
+        raise HTTPException(status_code=404, detail="Identity not found")
+    return face
 
 
-def _faces_root(clips_dir: str) -> Path:
-    """Face enrollment storage, a sibling of clip storage (not footage)."""
-    return Path(clips_dir).resolve().parent / "faces"
+@router.get("/identities")
+async def list_identities(
+    status_filter: str | None = Query(None, alias="status", pattern="^(provisional|linked)$"),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    _owner_or_admin(user)
+    query = select(KnownFace).where(KnownFace.tenant_id == user.tenant_id, KnownFace.legacy_unverified.is_(False))
+    if status_filter == "provisional":
+        query = query.where(KnownFace.provisional.is_(True))
+    elif status_filter == "linked":
+        query = query.where(KnownFace.provisional.is_(False))
+    faces = (await session.execute(query.order_by(KnownFace.id.desc()))).scalars().all()
+    await log_audit(session, user.tenant_id, user.id, "faces.identities_viewed", "known_face", None,
+                    {"count": len(faces)})
+    await session.commit()
+    owner = user.role == "owner"
+    return [_identity_out(f, owner=owner) for f in faces]
 
 
-def _delete_managed_thumbnail(selected: str) -> None:
-    clips_dir = load_config().storage.clips_dir
-    resolved = Path(selected).resolve()
-    if resolved.is_relative_to(_faces_root(clips_dir)):
-        resolved.unlink(missing_ok=True)
-        return
-    # Legacy enrollment images under clip storage. The API cannot write clip
-    # storage in hardened deployments; leave the file rather than fail.
-    if resolved.is_relative_to(Path(clips_dir).resolve()) and "faces" in resolved.parts:
-        try:
-            resolved.unlink(missing_ok=True)
-        except OSError:
-            logger.warning("Legacy face thumbnail left in read-only clip storage")
+@router.get("/identities/{face_id}/thumbnail")
+async def identity_thumbnail(face_id: int, user: User = Depends(get_current_user),
+                             session: AsyncSession = Depends(get_db_session)):
+    _owner_or_admin(user)
+    face = await _tenant_face(session, user, face_id)
+    if not face.thumbnail_path or not face.thumbnail_path.startswith("enroll:"):
+        raise HTTPException(status_code=404, detail="No image for this identity")
+    try:
+        data = read_media(load_config().storage.faces_dir, user.tenant_id, "enroll", face.thumbnail_path)
+    except FaceMediaError as exc:
+        raise HTTPException(status_code=404, detail="Image unavailable") from exc
+    await log_audit(session, user.tenant_id, user.id, "faces.thumbnail_viewed", "known_face", str(face.id), {})
+    await session.commit()
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+class LinkBody(BaseModel):
+    release_id: int
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+@router.post("/identities/{face_id}/link")
+async def link_identity(face_id: int, body: LinkBody, user: User = Depends(get_current_user),
+                        session: AsyncSession = Depends(get_db_session)):
+    _owner_or_admin(user)
+    face = await _tenant_face(session, user, face_id)
+    release = (
+        await session.execute(
+            select(FaceRelease).where(FaceRelease.id == body.release_id, FaceRelease.tenant_id == user.tenant_id)
+        )
+    ).scalar_one_or_none()
+    now = utcnow()
+    if release is None or release.revoked_at is not None or _naive(release.term_end) <= now:
+        raise HTTPException(status_code=409, detail="Link to a current, unrevoked signed release")
+    if not release.covers_auto_enrollment:
+        raise HTTPException(status_code=409, detail="This release does not cover automatic enrollment")
+    face.provisional = False
+    face.release_id = release.id
+    face.release_doc_sha256 = release.release_doc_sha256
+    face.linked_at = now
+    face.name = (body.name or release.signer_name).strip()
+    face.is_minor = release.is_minor
+    face.parental_consent = release.parental_release
+    face.reviewed_by = user.id
+    face.expires_at = linked_expiry(face, release, now)
+    await _chain(session, user.tenant_id, "faces.identity_linked", user.id,
+                 subject_ref=crypto.subject_ref(user.tenant_id, face.id), release_id=release.id)
+    await _sync_gallery(session, user.tenant_id)
+    return _identity_out(face, owner=user.role == "owner")
+
+
+class RenameBody(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
+@router.patch("/identities/{face_id}")
+async def rename_identity(face_id: int, body: RenameBody, user: User = Depends(get_current_user),
+                          session: AsyncSession = Depends(get_db_session)):
+    _owner_or_admin(user)
+    face = await _tenant_face(session, user, face_id)
+    if face.provisional:
+        raise HTTPException(status_code=409, detail="Link this identity to a signed release before naming it")
+    face.name = body.name.strip()
+    await _chain(session, user.tenant_id, "faces.identity_renamed", user.id,
+                 subject_ref=crypto.subject_ref(user.tenant_id, face.id))
+    await session.commit()
+    return _identity_out(face, owner=user.role == "owner")
+
+
+class MergeBody(BaseModel):
+    keep_id: int
+    merge_id: int
+
+
+@router.post("/identities/merge")
+async def merge_identities(body: MergeBody, user: User = Depends(get_current_user),
+                           session: AsyncSession = Depends(get_db_session)):
+    """Fold a duplicate identity into another (samples up to 5, sightings kept)."""
+    _owner_or_admin(user)
+    if body.keep_id == body.merge_id:
+        raise HTTPException(status_code=422, detail="Choose two different identities")
+    keep = await _tenant_face(session, user, body.keep_id)
+    other = await _tenant_face(session, user, body.merge_id)
+    keep_count = (
+        await session.execute(
+            select(func.count(KnownFaceSample.id)).where(KnownFaceSample.known_face_id == keep.id)
+        )
+    ).scalar_one()
+    moved = 0
+    for sample in (
+        await session.execute(select(KnownFaceSample).where(KnownFaceSample.known_face_id == other.id))
+    ).scalars().all():
+        if keep_count + moved >= MAX_SAMPLES_PER_IDENTITY or sample.encrypted_embedding is None:
+            await session.delete(sample)
+            continue
+        vec = decrypt_embedding(user.tenant_id, other.id, sample.id, sample.encrypted_embedding,
+                                sample.embedding_model or EMBEDDING_MODEL)
+        sample.known_face_id = keep.id
+        sample.encrypted_embedding = encrypt_embedding(user.tenant_id, keep.id, sample.id, vec)  # re-bind AAD
+        moved += 1
+    logs = (
+        await session.execute(select(FaceRecognitionLog).where(FaceRecognitionLog.known_face_id == other.id))
+    ).scalars().all()
+    for log in logs:
+        log.known_face_id = keep.id
+    keep.sighting_count = int(keep.sighting_count or 0) + int(other.sighting_count or 0)
+    if other.thumbnail_path and other.thumbnail_path.startswith("enroll:"):
+        delete_media(load_config().storage.faces_dir, user.tenant_id, "enroll", other.thumbnail_path)
+    await _chain(session, user.tenant_id, "faces.identities_merged", user.id,
+                 keep_ref=crypto.subject_ref(user.tenant_id, keep.id),
+                 merged_ref=crypto.subject_ref(user.tenant_id, other.id))
+    await session.delete(other)
+    await _sync_gallery(session, user.tenant_id)
+    return {"kept": keep.id, "samples_moved": moved, "sightings_moved": len(logs)}
+
+
+@router.delete("/identities/{face_id}")
+async def erase_identity_endpoint(
+    face_id: int,
+    suppress_release_id: int | None = Query(None),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Erase an identity and its images. Optionally keep a nameless do-not-re-enroll template."""
+    _owner_or_admin(user)
+    face = await _tenant_face(session, user, face_id)
+    template_kept = False
+    if suppress_release_id is not None:
+        release = (
+            await session.execute(
+                select(FaceRelease).where(FaceRelease.id == suppress_release_id,
+                                          FaceRelease.tenant_id == user.tenant_id)
+            )
+        ).scalar_one_or_none()
+        now = utcnow()
+        if (
+            release is None
+            or release.revoked_at is not None
+            or not release.covers_suppression
+            or _naive(release.term_end) <= now
+        ):
+            raise HTTPException(status_code=409, detail="A do-not-re-enroll template needs a written release for it")
+        vectors = [
+            decrypt_embedding(user.tenant_id, face.id, s.id, s.encrypted_embedding,
+                              s.embedding_model or EMBEDDING_MODEL)
+            for s in (
+                await session.execute(
+                    select(KnownFaceSample).where(KnownFaceSample.known_face_id == face.id,
+                                                  KnownFaceSample.encrypted_embedding.is_not(None))
+                )
+            ).scalars().all()
+        ]
+        if vectors:
+            import numpy as np  # noqa: PLC0415
+
+            template = FaceSuppressionTemplate(
+                tenant_id=user.tenant_id, release_id=release.id, encrypted_embedding=b"",
+                embedding_model=EMBEDDING_MODEL,
+                retain_until=min(_naive(release.term_end), now + timedelta(days=3 * 365)),
+            )
+            session.add(template)
+            await session.flush()
+            template.encrypted_embedding = encrypt_suppression(
+                user.tenant_id, template.id, l2n(np.mean(vectors, axis=0))
+            )
+            template_kept = True
+    await erase_identity(session, load_config().storage.faces_dir, face, reason="erased_by_user")
+    settings = await _settings(session, user.tenant_id, create=True)
+    settings.last_erasure_at = utcnow()
+    await _sync_gallery(session, user.tenant_id)
+    return {"erased": True, "suppression_template": template_kept}
+
+
+# ── sightings (owner only) ──────────────────────────────────────────────
+
+
+@router.get("/sightings")
+async def list_sightings(
+    identity_id: int | None = Query(None),
+    camera_id: int | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    _owner(user)
+    query = (
+        select(FaceRecognitionLog, KnownFace.provisional)
+        .join(KnownFace, KnownFace.id == FaceRecognitionLog.known_face_id)
+        .where(FaceRecognitionLog.tenant_id == user.tenant_id)
+    )
+    if identity_id is not None:
+        query = query.where(FaceRecognitionLog.known_face_id == identity_id)
+    if camera_id is not None:
+        query = query.where(FaceRecognitionLog.camera_id == camera_id)
+    rows = (await session.execute(query.order_by(FaceRecognitionLog.created_at.desc()).limit(limit))).all()
+    await log_audit(session, user.tenant_id, user.id, "faces.sightings_viewed", "face_log", None,
+                    {"identity_id": identity_id, "camera_id": camera_id, "count": len(rows)})
+    await session.commit()
+    return [
+        {
+            "id": log.id, "identity_id": log.known_face_id, "camera_id": log.camera_id,
+            "seen_at": _iso(log.created_at), "band": log.similarity_band, "provisional": bool(provisional),
+            "has_thumbnail": bool(log.thumbnail_path),
+        }
+        for log, provisional in rows
+    ]
+
+
+@router.get("/sightings/{log_id}/thumbnail")
+async def sighting_thumbnail(log_id: int, user: User = Depends(get_current_user),
+                             session: AsyncSession = Depends(get_db_session)):
+    _owner(user)
+    log = (
+        await session.execute(
+            select(FaceRecognitionLog).where(FaceRecognitionLog.id == log_id,
+                                             FaceRecognitionLog.tenant_id == user.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if log is None or not log.thumbnail_path:
+        raise HTTPException(status_code=404, detail="No image for this sighting")
+    kind = "log" if log.thumbnail_path.startswith("log:") else "enroll"
+    try:
+        data = read_media(load_config().storage.faces_dir, user.tenant_id, kind, log.thumbnail_path)
+    except FaceMediaError as exc:
+        raise HTTPException(status_code=404, detail="Image unavailable") from exc
+    await log_audit(session, user.tenant_id, user.id, "faces.sighting_thumbnail_viewed", "face_log",
+                    str(log.id), {})
+    await session.commit()
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+# Names for overlays and the model trace: sentinel.services.live_identity.resolve_identity_names

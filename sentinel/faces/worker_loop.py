@@ -1,0 +1,102 @@
+"""Worker task: consume signed face events and apply face retention."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import socket
+
+from sentinel.faces import messages
+from sentinel.faces.gallery import gallery_version_key
+from sentinel.faces.persist import FaceEventPersister, apply_face_retention
+from sentinel.faces.service import EVENTS_STREAM
+from sentinel.models.base import get_session
+
+logger = logging.getLogger("sentinel.faces.worker")
+
+GROUP = "face-persist"
+RETENTION_EVERY_S = 600.0
+RECLAIM_IDLE_MS = 60_000
+
+
+async def handle_face_event(persister: FaceEventPersister, engine, redis_client, entry_id, fields) -> str:
+    try:
+        env = await persister.open(fields)
+    except messages.MessageRejected as exc:
+        logger.warning("Rejected face event %s: %s", entry_id, exc)
+        outcome = "rejected"
+    else:
+        outcome = "failed"
+        try:
+            async for session in get_session(engine):
+                result = await persister.persist(session, env)
+                version = None
+                if result.gallery_changed:
+                    from sentinel.faces.gallery import bump_gallery_version  # noqa: PLC0415
+                    from sentinel.faces.gates import load_camera_context  # noqa: PLC0415
+
+                    ctx = await load_camera_context(session, env.camera_id, faces_enabled=persister.faces_enabled)
+                    if ctx is not None:
+                        version = (ctx.tenant_id, await bump_gallery_version(session, ctx.tenant_id))
+                await session.commit()
+                if version is not None:
+                    await redis_client.set(gallery_version_key(version[0]), version[1])
+                outcome = result.status
+                if result.status != "persisted":
+                    logger.info("Face event %s %s: %s", env.type, result.status, result.detail)
+        except Exception:
+            logger.exception("Face event %s could not be persisted; it will be retried", entry_id)
+            return "failed"  # not acknowledged: reclaimed and retried
+    await redis_client.xack(EVENTS_STREAM, GROUP, entry_id)
+    await redis_client.xdel(EVENTS_STREAM, entry_id)  # biometric payloads never linger after ack
+    return outcome
+
+
+async def run_face_event_loop(engine, redis_client, config) -> None:
+    from sentinel.inference.trace import InferenceTrace  # noqa: PLC0415
+
+    import redis as sync_redis  # noqa: PLC0415
+
+    trace_redis = sync_redis.Redis.from_url(config.redis.url, socket_timeout=2)
+    persister = FaceEventPersister(
+        faces_dir=config.storage.faces_dir,
+        faces_enabled=config.faces.enabled,
+        redis_client=redis_client,
+        trace_factory=lambda cam: InferenceTrace(trace_redis, cam),
+    )
+    consumer = f"{socket.gethostname()}-{os.getpid()}"
+    try:
+        await redis_client.xgroup_create(EVENTS_STREAM, GROUP, id="0", mkstream=True)
+    except Exception as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+    loop = asyncio.get_running_loop()
+    last_retention = 0.0
+    last_reclaim = 0.0
+    while True:
+        try:
+            batch = await redis_client.xreadgroup(GROUP, consumer, {EVENTS_STREAM: ">"}, count=16, block=1000)
+            for _stream, entries in batch or []:
+                for entry_id, fields in entries:
+                    await handle_face_event(persister, engine, redis_client, entry_id, fields)
+            now = loop.time()
+            if now - last_reclaim >= 30:
+                last_reclaim = now
+                claimed = await redis_client.xautoclaim(
+                    EVENTS_STREAM, GROUP, consumer, min_idle_time=RECLAIM_IDLE_MS, start_id="0-0", count=16
+                )
+                for entry_id, fields in claimed[1]:
+                    await handle_face_event(persister, engine, redis_client, entry_id, fields)
+            if now - last_retention >= RETENTION_EVERY_S:
+                last_retention = now
+                async for session in get_session(engine):
+                    removed = await apply_face_retention(session, config.storage.faces_dir)
+                    await session.commit()
+                    if any(removed.values()):
+                        logger.info("Face retention applied: %s", removed)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Face event loop error; retrying in 2 s")
+            await asyncio.sleep(2)

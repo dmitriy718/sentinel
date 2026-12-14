@@ -40,6 +40,10 @@ class KnownFace(Base):
     """An enrolled person. Embeddings live in ``KnownFaceSample``."""
 
     __tablename__ = "known_faces"
+    __table_args__ = (
+        # Idempotency for automatic enrollment: (camera, track, first sample ts).
+        Index("uq_known_faces_enroll_key", "tenant_id", "enroll_key", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("tenants.id"), nullable=False)
@@ -73,6 +77,19 @@ class KnownFace(Base):
     legacy_unverified: Mapped[bool] = mapped_column(Boolean, default=False)
     is_minor: Mapped[bool] = mapped_column(Boolean, default=False)
     parental_consent: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # Automatic enrollment on consented-population cameras. A provisional
+    # identity is unverified until an owner/admin links it to a signed release.
+    provisional: Mapped[bool] = mapped_column(Boolean, default=False)
+    release_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("face_releases.id", ondelete="SET NULL"), nullable=True
+    )
+    linked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    first_enrolled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    sighting_count: Mapped[int] = mapped_column(Integer, default=0)
+    enroll_key: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    source_camera_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     @property
     def is_watchlist(self) -> bool:
@@ -154,6 +171,14 @@ class FaceSettings(Base):
     gallery_cap: Mapped[int] = mapped_column(Integer, default=500)
     watchlist_cap: Mapped[int] = mapped_column(Integer, default=100)
     attestations: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Identify-and-store at consented sites (dual control to enable, immediate off).
+    auto_enroll_consented: Mapped[bool] = mapped_column(Boolean, default=False)
+    auto_enroll_attestation_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    auto_enroll_enabled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    auto_enroll_daily_cap: Mapped[int] = mapped_column(Integer, default=50)
+    auto_enroll_paused_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Shown on the People page: a recently erased person may reappear as provisional.
+    last_erasure_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     contact_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
@@ -211,3 +236,40 @@ class FaceSubjectRequest(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class FaceRelease(Base):
+    """A signed biometric release on the site roster (no image, no template)."""
+
+    __tablename__ = "face_releases"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("tenants.id"), nullable=False, index=True)
+    signer_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    signed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    term_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    release_doc_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    release_doc_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    covers_auto_enrollment: Mapped[bool] = mapped_column(Boolean, default=True)
+    covers_suppression: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_minor: Mapped[bool] = mapped_column(Boolean, default=False)
+    parental_release: Mapped[bool] = mapped_column(Boolean, default=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class FaceSuppressionTemplate(Base):
+    """Nameless "do not re-enroll" template, kept only under a written release."""
+
+    __tablename__ = "face_suppression_templates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("tenants.id"), nullable=False, index=True)
+    release_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("face_releases.id", ondelete="CASCADE"), nullable=False
+    )
+    encrypted_embedding: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    embedding_model: Mapped[str] = mapped_column(String(32), nullable=False)
+    retain_until: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

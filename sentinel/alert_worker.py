@@ -796,6 +796,8 @@ async def run_alert_worker() -> None:
     consumer = f"{socket.gethostname()}-{os.getpid()}"
     maintenance_state = MaintenanceState()
     delivery_task: asyncio.Task | None = None
+    face_task: asyncio.Task | None = None
+    face_redis = None
     try:
         try:
             await redis_client.xgroup_create(
@@ -815,6 +817,15 @@ async def run_alert_worker() -> None:
         delivery_task = asyncio.create_task(
             _delivery_loop(engine),
             name="sentinel-outbound-delivery",
+        )
+        from sentinel.faces.worker_loop import run_face_event_loop
+
+        face_redis = async_redis.Redis.from_url(
+            config.redis.url, socket_connect_timeout=5, socket_timeout=10, health_check_interval=30
+        )
+        face_task = asyncio.create_task(
+            run_face_event_loop(engine, face_redis, config),
+            name="sentinel-face-events",
         )
         last_reclaim_at = 0.0
 
@@ -864,9 +875,12 @@ async def run_alert_worker() -> None:
             except Exception:
                 logger.exception("Scheduled maintenance task failed")
     finally:
-        if delivery_task is not None:
-            delivery_task.cancel()
-            await asyncio.gather(delivery_task, return_exceptions=True)
+        for task in (delivery_task, face_task):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        if face_redis is not None:
+            await face_redis.aclose()
         await redis_client.aclose()
         await engine.dispose()
 

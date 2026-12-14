@@ -1,0 +1,221 @@
+"""Identity matching and automatic-enrollment decisions (pure, no I/O).
+
+Bands (panel-approved; similarity is cosine on L2-normalised SFace embeddings,
+an uncalibrated score, never shown as a percentage):
+
+* ``>= RECOGNIZED`` with identity margin ``>= MARGIN``: a candidate match.
+  A track is *recognised* once 2 of its last 3 decisions agree.
+* ``UNCERTAIN_FLOOR <= top-1 < RECOGNIZED`` (or margin too small): uncertain,
+  so the person is neither recognised nor enrolled.
+* ``< UNCERTAIN_FLOOR`` (= the novelty threshold): a new person. Only on
+  consented cameras with auto-enrollment on does this start sample collection.
+
+Automatic enrollment needs 3 samples, each at least 1 s apart, all passing the
+stricter auto-enroll quality gate, agreeing with each other (pairwise cosine at
+least ``PAIRWISE_MIN``), collected without a box jump or overlap on the track,
+and not matching a suppression template.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+import numpy as np
+
+RECOGNIZED = 0.42
+MARGIN = 0.05
+UNCERTAIN_FLOOR = 0.30
+GROWTH_MIN = 0.55
+GROWTH_POSE_DELTA_DEG = 10.0
+MAX_SAMPLES_PER_IDENTITY = 5
+SUPPRESSION_MATCH = 0.42
+PAIRWISE_MIN = 0.50
+ENROLL_SAMPLES = 3
+ENROLL_SAMPLE_SPACING_S = 1.0
+AUTO_ENROLL_MIN_IOD = 40.0
+AUTO_ENROLL_MAX_YAW = 15.0
+AUTO_ENROLL_MIN_SHARPNESS = 60.0
+AUTO_ENROLL_MIN_SCORE = 0.90
+PROVISIONAL_CAP = 256
+PROVISIONAL_TTL_S = 120.0
+STRONG_ABOVE = 0.55
+
+
+def l2n(vec: np.ndarray) -> np.ndarray:
+    v = np.asarray(vec, dtype=np.float32).reshape(-1)
+    n = float(np.linalg.norm(v))
+    return v / n if n > 0 else v
+
+
+def band_for(similarity: float) -> str:
+    if similarity >= STRONG_ABOVE:
+        return "strong"
+    if similarity >= RECOGNIZED:
+        return "possible"
+    return "weak"
+
+
+@dataclass
+class Identity:
+    identity_id: int
+    samples: list[np.ndarray]
+    sample_yaws: list[float] = field(default_factory=list)
+    provisional: bool = False
+
+
+@dataclass(frozen=True)
+class MatchResult:
+    identity_id: int | None
+    top1: float
+    top2: float
+    kind: str  # "candidate" | "uncertain" | "novel"
+
+    @property
+    def margin(self) -> float:
+        return self.top1 - self.top2
+
+
+class Gallery:
+    """One tenant's enrolled identities and suppression templates (in memory only)."""
+
+    def __init__(self, identities: list[Identity], suppression: list[np.ndarray], version: int) -> None:
+        self.identities = {i.identity_id: i for i in identities}
+        self.suppression = [l2n(t) for t in suppression]
+        self.version = version
+
+    def match(self, emb: np.ndarray) -> MatchResult:
+        emb = l2n(emb)
+        scores = []
+        for ident in self.identities.values():
+            if ident.samples:
+                scores.append((max(float(np.dot(emb, s)) for s in ident.samples), ident.identity_id))
+        scores.sort(reverse=True)
+        top1, best = scores[0] if scores else (-1.0, None)
+        top2 = scores[1][0] if len(scores) > 1 else -1.0
+        if top1 >= RECOGNIZED and top1 - top2 >= MARGIN:
+            return MatchResult(best, top1, top2, "candidate")
+        if top1 >= UNCERTAIN_FLOOR:
+            return MatchResult(None, top1, top2, "uncertain")
+        return MatchResult(None, top1, top2, "novel")
+
+    def is_suppressed(self, emb: np.ndarray) -> bool:
+        emb = l2n(emb)
+        return any(float(np.dot(emb, t)) >= SUPPRESSION_MATCH for t in self.suppression)
+
+    def growth_allowed(self, identity_id: int, similarity: float, margin: float, yaw: float) -> bool:
+        ident = self.identities.get(identity_id)
+        if ident is None or len(ident.samples) >= MAX_SAMPLES_PER_IDENTITY:
+            return False
+        if similarity < GROWTH_MIN or margin < MARGIN:
+            return False
+        return all(abs(yaw - y) > GROWTH_POSE_DELTA_DEG for y in ident.sample_yaws) if ident.sample_yaws else True
+
+
+def passes_auto_enroll_gate(quality: dict) -> bool:
+    return (
+        float(quality.get("iod_px", 0)) >= AUTO_ENROLL_MIN_IOD
+        and abs(float(quality.get("yaw", 90))) <= AUTO_ENROLL_MAX_YAW
+        and float(quality.get("sharpness", 0)) >= AUTO_ENROLL_MIN_SHARPNESS
+        and float(quality.get("score", 0)) >= AUTO_ENROLL_MIN_SCORE
+    )
+
+
+@dataclass
+class Sample:
+    embedding: np.ndarray
+    quality: dict
+    ts: float
+    thumb: bytes
+
+
+class TrackState:
+    """Per (camera, track) decisions and enrollment samples."""
+
+    def __init__(self) -> None:
+        self.decisions: deque[int | None] = deque(maxlen=3)
+        self.collected: list[Sample] = []
+        self.first_ts: float | None = None
+        self.enrolled = False
+        self.last_seen = time.monotonic()
+        self.last_recognized: tuple[int, float] | None = None
+
+    def record(self, identity_id: int | None) -> int | None:
+        """Add a decision; return the identity once 2 of the last 3 agree."""
+        self.decisions.append(identity_id)
+        if identity_id is None:
+            return None
+        return identity_id if sum(1 for d in self.decisions if d == identity_id) >= 2 else None
+
+    def abort_collection(self) -> None:
+        self.collected.clear()
+        self.first_ts = None
+
+    def offer_sample(self, sample: Sample) -> bool:
+        """Keep a sample for enrollment if spaced and consistent; True when ready."""
+        if self.collected and sample.ts - self.collected[-1].ts < ENROLL_SAMPLE_SPACING_S:
+            return False
+        for other in self.collected:
+            if float(np.dot(l2n(sample.embedding), l2n(other.embedding))) < PAIRWISE_MIN:
+                self.abort_collection()  # inconsistent: probably a different person / track switch
+                self.collected.append(sample)
+                self.first_ts = sample.ts
+                return False
+        if not self.collected:
+            self.first_ts = sample.ts
+        self.collected.append(sample)
+        return len(self.collected) >= ENROLL_SAMPLES
+
+
+class ProvisionalMap:
+    """Identities announced for enrollment but not yet in the reloaded gallery."""
+
+    def __init__(self, cap: int = PROVISIONAL_CAP, ttl: float = PROVISIONAL_TTL_S, clock=time.monotonic) -> None:
+        self._items: dict[str, tuple[np.ndarray, float]] = {}
+        self._cap, self._ttl, self._clock = cap, ttl, clock
+
+    def _prune(self) -> None:
+        now = self._clock()
+        for key in [k for k, (_, t) in self._items.items() if now - t > self._ttl]:
+            del self._items[key]
+        while len(self._items) > self._cap:
+            del self._items[min(self._items, key=lambda k: self._items[k][1])]
+
+    def add(self, key: str, emb: np.ndarray) -> None:
+        self._items[key] = (l2n(emb), self._clock())
+        self._prune()
+
+    def matches(self, emb: np.ndarray, threshold: float = RECOGNIZED) -> str | None:
+        self._prune()
+        emb = l2n(emb)
+        for key, (vec, _) in self._items.items():
+            if float(np.dot(emb, vec)) >= threshold:
+                return key
+        return None
+
+    def __len__(self) -> int:
+        self._prune()
+        return len(self._items)
+
+
+def worker_enroll_decision(gallery: Gallery, embeddings: list[np.ndarray]) -> tuple[str, int | None, float]:
+    """Server-side dedup at persist time (panel round 2, binding).
+
+    Returns ("create" | "attach" | "discard" | "suppressed", identity_id, top1).
+    """
+    mean = l2n(np.mean([l2n(e) for e in embeddings], axis=0))
+    if any(gallery.is_suppressed(e) for e in embeddings) or gallery.is_suppressed(mean):
+        return "suppressed", None, 0.0
+    scores = []
+    for ident in gallery.identities.values():
+        if ident.samples:
+            scores.append((max(float(np.dot(mean, s)) for s in ident.samples), ident.identity_id))
+    scores.sort(reverse=True)
+    top1, best = scores[0] if scores else (-1.0, None)
+    top2 = scores[1][0] if len(scores) > 1 else -1.0
+    if top1 < UNCERTAIN_FLOOR:
+        return "create", None, top1
+    if top1 >= GROWTH_MIN and top1 - top2 >= MARGIN:
+        return "attach", best, top1
+    return "discard", best, top1

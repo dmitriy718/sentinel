@@ -3,8 +3,9 @@
 This is the *crop producer* half of the face pipeline (spec section A): for each
 camera whose compliance gate is open it looks for a face in the head region of
 tracked people, runs YuNet on the GPU, and scores the face against the live
-quality gate. It never computes, stores, or transmits identity templates; identity
-matching belongs to the faces service. Every decision is written to the camera's
+quality gate. Quality-passing faces of unresolved tracks are sent, encrypted, over
+``redis-transient`` to the faces service, which does identity matching. This
+stage never computes or stores identity templates. Every decision is written to the camera's
 live model trace so operators can see exactly why a face was or was not used.
 
 GPU only: if the CUDA session cannot be created the stage reports itself as not
@@ -29,6 +30,13 @@ FACE_STATUS_KEY = "sentinel:faces:live:status"
 FACE_STATUS_TTL_SECONDS = 30
 GATE_REMINDER_SECONDS = 60.0
 NO_FACE_REPEAT_SECONDS = 8.0
+QUALITY_LINE_REPEAT_SECONDS = 3.0
+OVERLAP_IOU = 0.2
+CROP_TRACK_INTERVAL_SECONDS = 0.5
+CROPS_PER_CAMERA_PER_SECOND = 6
+CROPS_STREAM = "sentinel:faces:crops"
+CROPS_STREAM_MAXLEN = 256
+THUMB_MAX_SIDE = 160
 
 
 @dataclass(frozen=True)
@@ -72,8 +80,16 @@ class LiveFaceStage:
         live_fps: float = 2.0,
         max_people: int = 4,
         clock: Callable[[], float] = time.monotonic,
+        transient=None,
     ) -> None:
         self.detector = detector
+        # redis-transient client for crops; None means crops are not sent.
+        self._transient = transient
+        self._last_box: dict[tuple[int, int], PersonBox] = {}
+        self._last_crop: dict[tuple[int, int], float] = {}
+        self._camera_crops: dict[int, list[float]] = {}
+        self.sent_crops = 0
+        self.dropped_crops = 0
         self.unavailable_reason = unavailable_reason if detector is None else None
         self._interval = 1.0 / max(live_fps, 0.1)
         self._max_people = max(1, max_people)
@@ -84,7 +100,9 @@ class LiveFaceStage:
         self._no_face: dict[tuple[int, int | None], float] = {}
 
     @classmethod
-    def from_models_dir(cls, models_dir: str, *, live_fps: float, max_people: int, device_id: int = 0):
+    def from_models_dir(
+        cls, models_dir: str, *, live_fps: float, max_people: int, device_id: int = 0, transient=None
+    ):
         """Build the GPU detector, or a stage that explains why it is not running."""
         try:
             from sentinel.faces.engine import FaceDetector, create_cuda_session  # noqa: PLC0415
@@ -94,11 +112,11 @@ class LiveFaceStage:
             detector = FaceDetector(
                 path, session_factory=lambda p: create_cuda_session(p, device_id=device_id)
             )
-            return cls(detector=detector, live_fps=live_fps, max_people=max_people)
+            return cls(detector=detector, live_fps=live_fps, max_people=max_people, transient=transient)
         except Exception as exc:  # missing models, no onnxruntime-gpu, no CUDA
             reason = str(exc).splitlines()[0][:240] or exc.__class__.__name__
             logger.warning("Live face stage not running: %s", reason)
-            return cls(unavailable_reason=reason, live_fps=live_fps, max_people=max_people)
+            return cls(unavailable_reason=reason, live_fps=live_fps, max_people=max_people, transient=transient)
 
     @property
     def available(self) -> bool:
@@ -113,6 +131,8 @@ class LiveFaceStage:
             "reason": self.unavailable_reason,
             "model": "YuNet 2026may (face detection)" if self.available else None,
             "open_cameras": sorted(c for c, d in self._gates.items() if d.open),
+            "crops_sent": self.sent_crops,
+            "crops_dropped": self.dropped_crops,
         }
         try:
             redis_client.set(FACE_STATUS_KEY, json.dumps(payload), ex=FACE_STATUS_TTL_SECONDS)
@@ -141,10 +161,7 @@ class LiveFaceStage:
         elif not self.available:
             text = f"face: gate open, but face detection is not running on this device: {self.unavailable_reason}"
         else:
-            text = (
-                "face: compliance gate open: looking for faces on the GPU "
-                "(identity matching runs in the faces service)"
-            )
+            text = "face: compliance gate open: looking for faces on the GPU"
         now = self._clock()
         last = self._gate_announced.get(camera_id)
         if not force and last and last[1] == text and now - last[0] < GATE_REMINDER_SECONDS:
@@ -172,11 +189,23 @@ class LiveFaceStage:
         from sentinel.faces.engine import align_face, assess_quality  # noqa: PLC0415
 
         height, width = frame.shape[:2]
-        for person in sorted(people, key=lambda p: p.area, reverse=True)[: self._max_people]:
+        ranked = sorted(people, key=lambda p: p.area, reverse=True)[: self._max_people]
+        for person in ranked:
             who = f"track #{person.track_id}" if person.track_id is not None else "person"
             region = head_region(person, width, height)
             if region is None:
                 continue
+            overlapping = any(
+                other is not person and box_iou(person, other) > OVERLAP_IOU for other in people
+            )
+            jumped = self._box_jumped(camera_id, person)
+            if (
+                person.track_id is not None
+                and not overlapping
+                and not jumped
+                and self._is_resolved(camera_id, person.track_id)
+            ):
+                continue  # identity already known for this track; re-verified by the faces service
             x1, y1, x2, y2 = region
             crop = np.ascontiguousarray(frame[y1:y2, x1:x2])
             started = time.perf_counter()
@@ -186,31 +215,38 @@ class LiveFaceStage:
                 trace.emit_throttled("face-error", 30.0, "face", f"face: detector error: {exc}"[:300])
                 continue
             ms = (time.perf_counter() - started) * 1000
-            if not faces:
+            best, why = pick_face_for_person(faces, person, region)
+            if best is None:
                 key = (camera_id, person.track_id)
                 if now - self._no_face.get(key, float("-inf")) >= NO_FACE_REPEAT_SECONDS:
                     self._no_face[key] = now
                     if len(self._no_face) > 2048:
                         self._no_face.clear()
-                    trace.emit(
-                        "face",
-                        f"face: {who}: no face visible in the head region "
-                        f"(turned away, covered, or too small) · {ms:.1f} ms GPU",
-                        track=person.track_id,
-                    )
+                    trace.emit("face", f"face: {who}: {why} · {ms:.1f} ms GPU", track=person.track_id)
                 continue
-            best = max(faces, key=lambda f: f.score)
             try:
                 aligned = align_face(crop, best.landmarks)
             except ValueError:
                 continue
             q = assess_quality(best, aligned)
+            sent = False
+            if q.passed_live and person.track_id is not None and self._crop_allowed(camera_id, person.track_id, now):
+                sent = self._send_crop(
+                    camera_id, person, region, best, aligned, crop, q,
+                    overlapping=overlapping, jumped=jumped,
+                )
             if q.passed_live:
-                verdict = "passes the live quality gate → eligible for identity matching"
+                verdict = (
+                    "passes the live quality gate → sent for identity matching"
+                    if sent
+                    else "passes the live quality gate"
+                )
             else:
                 live_reasons = [r.split(":", 1)[1] for r in q.reasons if r.startswith("live:")]
                 verdict = "fails the live quality gate (" + ", ".join(live_reasons) + ")"
-            trace.emit(
+            trace.emit_throttled(
+                f"face-q:{camera_id}:{person.track_id}:{q.passed_live}:{sent}",
+                QUALITY_LINE_REPEAT_SECONDS,
                 "face",
                 f"face: {who}: face {q.score:.2f} · eye distance {q.iod_px:.0f} px · "
                 f"yaw {q.yaw_deg:+.0f}° · sharpness {q.sharpness:.0f} · {verdict} · {ms:.1f} ms GPU",
@@ -221,3 +257,149 @@ class LiveFaceStage:
                 sharpness=round(q.sharpness, 1),
                 passed_live=q.passed_live,
             )
+
+    # ── crop transport ──────────────────────────────────────────────────
+
+    def _box_jumped(self, camera_id: int, person: PersonBox) -> bool:
+        if person.track_id is None:
+            return False
+        key = (camera_id, person.track_id)
+        previous = self._last_box.get(key)
+        self._last_box[key] = person
+        if len(self._last_box) > 4096:
+            self._last_box.clear()
+        if previous is None:
+            return False
+        pw = max(previous.x2 - previous.x1, 1.0)
+        ph = max(previous.y2 - previous.y1, 1.0)
+        dx = abs((person.x1 + person.x2) - (previous.x1 + previous.x2)) / 2
+        dy = abs((person.y1 + person.y2) - (previous.y1 + previous.y2)) / 2
+        size = (person.x2 - person.x1) * (person.y2 - person.y1) / (pw * ph)
+        return dx > 0.5 * pw or dy > 0.5 * ph or not (0.6 <= size <= 1.67)
+
+    def _is_resolved(self, camera_id: int, track_id: int) -> bool:
+        if self._transient is None:
+            return False
+        try:
+            return bool(self._transient.exists(resolved_key(camera_id, track_id)))
+        except Exception:
+            return False
+
+    def _crop_allowed(self, camera_id: int, track_id: int, now: float) -> bool:
+        if self._transient is None:
+            return False
+        key = (camera_id, track_id)
+        if now - self._last_crop.get(key, float("-inf")) < CROP_TRACK_INTERVAL_SECONDS:
+            return False
+        window = [t for t in self._camera_crops.get(camera_id, []) if now - t < 1.0]
+        if len(window) >= CROPS_PER_CAMERA_PER_SECOND:
+            self._camera_crops[camera_id] = window
+            self.dropped_crops += 1
+            return False
+        window.append(now)
+        self._camera_crops[camera_id] = window
+        self._last_crop[key] = now
+        if len(self._last_crop) > 4096:
+            self._last_crop.clear()
+        return True
+
+    def _send_crop(self, camera_id, person, region, face, aligned, crop, q, *, overlapping, jumped) -> bool:
+        """Encrypt the aligned face + a small head thumbnail and queue them for matching."""
+        import base64  # noqa: PLC0415
+        import json  # noqa: PLC0415
+
+        import cv2  # noqa: PLC0415
+
+        from sentinel.faces.messages import new_msg_id, seal_crop  # noqa: PLC0415
+
+        ok_a, aligned_jpg = cv2.imencode(".jpg", aligned, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        thumb = crop
+        h, w = thumb.shape[:2]
+        if max(h, w) > THUMB_MAX_SIDE:
+            scale = THUMB_MAX_SIDE / max(h, w)
+            thumb = cv2.resize(thumb, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+        ok_t, thumb_jpg = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not (ok_a and ok_t):
+            return False
+        rx1, ry1, _rx2, _ry2 = region
+        fx, fy, fw, fh = face.box
+        pw = max(person.x2 - person.x1, 1.0)
+        ph = max(person.y2 - person.y1, 1.0)
+        payload = {
+            "aligned": base64.b64encode(aligned_jpg.tobytes()).decode("ascii"),
+            "thumb": base64.b64encode(thumb_jpg.tobytes()).decode("ascii"),
+            "quality": {
+                "score": round(q.score, 4), "iod_px": round(q.iod_px, 2), "sharpness": round(q.sharpness, 2),
+                "yaw": round(q.yaw_deg, 2), "roll": round(q.roll_deg, 2), "pitch": round(q.pitch_proxy, 3),
+                "passed_enrollment": q.passed_enrollment,
+            },
+            "person_box": [round(person.x1, 1), round(person.y1, 1), round(person.x2, 1), round(person.y2, 1)],
+            # Face box relative to the person box (fractions), so overlays move it with the track.
+            "fb": [
+                round((rx1 + fx - person.x1) / pw, 4), round((ry1 + fy - person.y1) / ph, 4),
+                round(fw / pw, 4), round(fh / ph, 4),
+            ],
+            "overlapping": overlapping,
+            "box_jump": jumped,
+        }
+        capture_ts = time.time()
+        msg_id = new_msg_id()
+        blob = seal_crop(camera_id, person.track_id, capture_ts, msg_id, json.dumps(payload).encode())
+        try:
+            self._transient.xadd(
+                CROPS_STREAM,
+                {
+                    "msg_id": msg_id,
+                    "camera_id": str(camera_id),
+                    "track": str(person.track_id),
+                    "ts": f"{capture_ts:.6f}",
+                    "blob": blob,
+                },
+                maxlen=CROPS_STREAM_MAXLEN,
+                approximate=True,
+            )
+        except Exception:
+            self.dropped_crops += 1
+            return False
+        self.sent_crops += 1
+        return True
+
+
+def box_iou(a: PersonBox, b: PersonBox) -> float:
+    ix = max(0.0, min(a.x2, b.x2) - max(a.x1, b.x1))
+    iy = max(0.0, min(a.y2, b.y2) - max(a.y1, b.y1))
+    inter = ix * iy
+    union = a.area + b.area - inter
+    return inter / union if union > 0 else 0.0
+
+
+def pick_face_for_person(faces, person: PersonBox, region) -> tuple[object | None, str]:
+    """Attribute a detected face to this person, or explain why none is used.
+
+    The face centre must lie inside the person box horizontally and in its top
+    40%; the one closest to the expected head point wins. If two candidates
+    score within 0.1 of each other the crop is ambiguous and skipped.
+    """
+    if not faces:
+        return None, "no face visible in the head region (turned away, covered, or too small)"
+    rx1, ry1, _rx2, _ry2 = region
+    ph = person.y2 - person.y1
+    head_x = (person.x1 + person.x2) / 2
+    head_y = person.y1 + 0.12 * ph
+    candidates = []
+    for face in faces:
+        fx, fy, fw, fh = face.box
+        cx, cy = rx1 + fx + fw / 2, ry1 + fy + fh / 2
+        if person.x1 <= cx <= person.x2 and person.y1 - 0.05 * ph <= cy <= person.y1 + 0.40 * ph:
+            candidates.append((face, (cx - head_x) ** 2 + (cy - head_y) ** 2))
+    if not candidates:
+        return None, "a face was found but it belongs to someone else"
+    if len(candidates) > 1:
+        scores = sorted((f.score for f, _ in candidates), reverse=True)
+        if scores[0] - scores[1] < 0.1:
+            return None, "two faces in this person's head region; skipped as ambiguous"
+    return min(candidates, key=lambda item: item[1])[0], ""
+
+
+def resolved_key(camera_id: int, track_id: int) -> str:
+    return f"sentinel:faces:resolved:{int(camera_id)}:{int(track_id)}"
