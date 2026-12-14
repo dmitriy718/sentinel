@@ -1,10 +1,19 @@
-"""MJPEG live stream endpoint — reads frames published by the inference pipeline.
+"""Stream tickets, setup previews, and still snapshots.
 
 Uses short-lived stream tickets instead of JWT tokens in URLs to prevent
 credential leakage via server logs, browser history, and Referer headers.
 
-Also provides a camera preview endpoint for zone setup when the full
-inference pipeline is not yet running.
+Purposes:
+
+* ``live`` — the AI Vision WebSocket (``/ws/live/{camera_id}``). Single use
+  (atomic ``GETDEL``) and only ever stored in Redis: when Redis is down, live
+  tickets are refused rather than kept in process memory.
+* ``stream`` / ``preview`` — setup MJPEG previews and still snapshots used by
+  the zone editor and setup wizard. When Redis is unavailable these fall back
+  to a bounded in-memory store whose entries expire after the same TTL.
+
+Frames are read from the non-persistent ``redis-transient`` instance; the
+capture reader in the inference service keeps the still fresh.
 """
 
 from __future__ import annotations
@@ -13,8 +22,10 @@ import asyncio
 import json
 import logging
 import secrets
+import threading
+import time
 from collections.abc import AsyncGenerator
-from typing import Literal
+from typing import Any, Literal
 
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -27,29 +38,180 @@ from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.config import load_config
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.utils.transient_redis import (
+    get_transient_redis_async,
+    legacy_frame_demand_key,
+    legacy_frame_key,
+)
 
 router = APIRouter(prefix="/api/stream", tags=["stream"])
 logger = logging.getLogger(__name__)
 
-_TICKET_TTL = 60  # seconds
-_TICKET_PREFIX = "sentinel:stream_ticket:"
+TICKET_TTL = 60  # seconds
+TICKET_PREFIX = "sentinel:stream_ticket:"
+_LOCAL_TICKET_LIMIT = 1024
+_MJPEG_POLL_S = 0.05
+_MJPEG_KEEPALIVE_S = 2.0
+_PREVIEW_DEMAND_TTL = 5
+
+TicketPurpose = Literal["stream", "preview", "live"]
+
+
+class TicketError(Exception):
+    """A ticket could not be issued or redeemed."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class _LocalTicketStore:
+    """Bounded, expiring fallback for ``stream``/``preview`` tickets only."""
+
+    def __init__(self, limit: int = _LOCAL_TICKET_LIMIT) -> None:
+        self._limit = limit
+        self._entries: dict[str, tuple[str, float]] = {}
+        self._lock = threading.Lock()
+
+    def _purge(self, now: float) -> None:
+        for key in [k for k, (_v, exp) in self._entries.items() if exp <= now]:
+            del self._entries[key]
+        while len(self._entries) >= self._limit:
+            oldest = min(self._entries, key=lambda k: self._entries[k][1])
+            del self._entries[oldest]
+
+    def put(self, key: str, value: str, ttl: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._purge(now)
+            self._entries[key] = (value, now + ttl)
+
+    def get(self, key: str) -> str | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            value, expires_at = entry
+            if expires_at <= now:
+                del self._entries[key]
+                return None
+            return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+local_tickets = _LocalTicketStore()
+
+
+def ticket_redis() -> redis_lib.Redis:
+    """Main Redis client for ticket storage (short timeouts)."""
+    config = load_config()
+    return redis_lib.Redis.from_url(
+        config.redis.url, socket_connect_timeout=2, socket_timeout=2
+    )
+
+
+def issue_ticket(payload: dict[str, Any]) -> str:
+    """Store a new ticket and return its value."""
+    purpose = payload["purpose"]
+    ticket = secrets.token_urlsafe(32)
+    key = f"{TICKET_PREFIX}{ticket}"
+    value = json.dumps(payload, separators=(",", ":"))
+    client = None
+    try:
+        client = ticket_redis()
+        client.set(key, value, ex=TICKET_TTL)
+    except redis_lib.RedisError as exc:
+        if purpose == "live":
+            raise TicketError(
+                503, "Live view is unavailable while the runtime broker is down"
+            ) from exc
+        logger.warning(
+            "Redis unavailable for stream ticket storage; using expiring memory fallback"
+        )
+        local_tickets.put(key, value, TICKET_TTL)
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return ticket
+
+
+def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[str, Any]:
+    """Validate a ticket for ``camera_id``/``purpose`` and return its payload.
+
+    Live tickets are consumed atomically (``GETDEL``) on first presentation,
+    whatever the outcome, and are never looked up in the memory fallback.
+    """
+    key = f"{TICKET_PREFIX}{ticket}"
+    raw: bytes | str | None = None
+    client = None
+    try:
+        client = ticket_redis()
+        raw = client.getdel(key) if purpose == "live" else client.get(key)
+    except redis_lib.RedisError as exc:
+        if purpose == "live":
+            raise TicketError(503, "Live view is unavailable while the runtime broker is down") from exc
+        raw = None
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    if not raw and purpose != "live":
+        raw = local_tickets.get(key)
+    if not raw:
+        raise TicketError(401, "Invalid or expired stream ticket")
+    try:
+        payload = json.loads(raw)
+        ticket_camera = int(payload["camera_id"])
+        ticket_purpose = payload.get("purpose", "stream")
+        int(payload["tenant_id"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise TicketError(401, "Invalid stream ticket") from exc
+    if ticket_camera != camera_id:
+        raise TicketError(403, "Ticket is for another camera")
+    if ticket_purpose != purpose:
+        raise TicketError(403, "Ticket is for another stream purpose")
+    return payload
+
+
+def _consume_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> int:
+    """HTTP wrapper: return the ticket's tenant or raise ``HTTPException``."""
+    try:
+        return int(redeem_ticket(ticket, camera_id, purpose)["tenant_id"])
+    except TicketError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
 
 class StreamTicketRequest(BaseModel):
     camera_id: int
-    purpose: Literal["stream", "preview"] = "stream"
+    purpose: TicketPurpose = "stream"
 
 
 @router.post("/ticket")
 async def create_stream_ticket(
     body: StreamTicketRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Create a short-lived, single-use stream ticket.
+    """Create a short-lived stream ticket bound to one camera and purpose.
 
-    The ticket is stored in Redis with a 60-second TTL. Use it in
-    <img src="/api/stream/{camera_id}?ticket=TICKET"> instead of
-    putting the JWT in the URL.
+    ``live`` tickets are single use and also record the caller's role, token
+    version, session and access-token expiry so the live socket can be
+    re-validated and closed when any of them change.
     """
     camera_result = await session.execute(
         select(Camera.id).where(
@@ -61,71 +223,44 @@ async def create_stream_ticket(
     if camera_result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Camera not found")
 
-    config = load_config()
-    ticket = secrets.token_urlsafe(32)
-    value = json.dumps(
-        {
-            "user_id": user.id,
-            "tenant_id": user.tenant_id,
-            "camera_id": body.camera_id,
-            "purpose": body.purpose,
-        }
-    )
-    _local_tickets: dict[str, str] = getattr(router, "_local_tickets", {})
-    setattr(router, "_local_tickets", _local_tickets)
-
+    payload: dict[str, Any] = {
+        "user_id": user.id,
+        "tenant_id": user.tenant_id,
+        "camera_id": body.camera_id,
+        "purpose": body.purpose,
+    }
+    if body.purpose == "live":
+        claims = getattr(request.state, "token_payload", None) or {}
+        payload.update(
+            {
+                "role": user.role,
+                "token_version": user.token_version,
+                "sid": claims.get("sid"),
+                "exp": claims.get("exp"),
+                "issued_at": time.time(),
+            }
+        )
     try:
-        r = redis_lib.Redis.from_url(config.redis.url)
-        r.set(f"{_TICKET_PREFIX}{ticket}", value, ex=_TICKET_TTL)
-        r.close()
-    except Exception as exc:
-        logger.warning("Redis unavailable for stream ticket storage, using memory fallback: %s", exc)
-        _local_tickets[f"{_TICKET_PREFIX}{ticket}"] = value
-
-    return {"ticket": ticket, "expires_in": _TICKET_TTL}
+        ticket = await asyncio.to_thread(issue_ticket, payload)
+    except TicketError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return {"ticket": ticket, "expires_in": TICKET_TTL}
 
 
 @router.get("/config")
 async def get_stream_config(
     user: User = Depends(get_current_user),
 ):
-    """Return streaming protocol capabilities and STUN configuration."""
-    config = load_config()
+    """Describe the live-view transport and limits for the dashboard."""
+    streaming = load_config().streaming
     return {
-        "webrtc_enabled": config.streaming.webrtc_enabled,
-        "stun_server": config.streaming.webrtc_stun_server,
-        "mjpeg_fallback_enabled": config.streaming.mjpeg_fallback_enabled,
+        "live_transport": "websocket",
+        "live_path": "/ws/live/{camera_id}",
+        "max_viewers_per_camera": streaming.live_max_viewers_per_camera,
+        "max_sockets_per_user": streaming.live_max_sockets_per_user,
+        "max_fps": streaming.live_max_fps,
+        "session_max_hours": streaming.live_session_max_hours,
     }
-
-
-def _consume_ticket(
-    r: redis_lib.Redis,
-    ticket: str,
-    camera_id: int,
-    purpose: str,
-) -> int:
-    _local_tickets: dict[str, str] = getattr(router, "_local_tickets", {})
-    ticket_data = None
-    try:
-        ticket_data = r.get(f"{_TICKET_PREFIX}{ticket}")
-    except Exception:
-        pass
-    if not ticket_data:
-        ticket_data = _local_tickets.get(f"{_TICKET_PREFIX}{ticket}")
-    if not ticket_data:
-        raise HTTPException(status_code=401, detail="Invalid or expired stream ticket")
-    try:
-        payload = json.loads(ticket_data)
-        if int(payload["camera_id"]) != camera_id:
-            raise HTTPException(status_code=403, detail="Ticket is for another camera")
-        if payload.get("purpose", "stream") != purpose:
-            raise HTTPException(
-                status_code=403,
-                detail="Ticket is for another stream purpose",
-            )
-        return int(payload["tenant_id"])
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=401, detail="Invalid stream ticket") from exc
 
 
 async def _get_owned_camera(
@@ -146,39 +281,78 @@ async def _get_owned_camera(
     return camera
 
 
-async def _mjpeg_generator(camera_id: int) -> AsyncGenerator[bytes, None]:
-    """Yield MJPEG frames from Redis, published by the detection pipeline."""
-    config = load_config()
-    r = redis_lib.Redis.from_url(config.redis.url)
-    key = f"sentinel:frame:{camera_id}"
+def _media_type(frame: bytes) -> str:
+    return "image/svg+xml" if frame.lstrip().startswith(b"<svg") else "image/jpeg"
 
+
+async def _latest_still(camera_id: int) -> bytes | None:
+    client = get_transient_redis_async()
+    try:
+        return await client.get(legacy_frame_key(camera_id))
+    except redis_lib.RedisError:
+        return None
+    finally:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+
+async def _mjpeg_generator(camera_id: int) -> AsyncGenerator[bytes, None]:
+    """Yield MJPEG parts from the still refreshed by the capture reader.
+
+    While the stream is open it keeps a demand key alive so the reader
+    refreshes the still at 5 fps instead of its idle 1 fps.
+    """
+    client = get_transient_redis_async()
+    key = legacy_frame_key(camera_id)
+    demand_key = legacy_frame_demand_key(camera_id)
+    last_frame: bytes | None = None
+    last_sent = 0.0
+    last_demand = 0.0
     try:
         while True:
+            now = time.monotonic()
             try:
-                frame_data = await asyncio.to_thread(r.get, key)
-            except Exception:
+                if now - last_demand >= 2.0:
+                    await client.set(demand_key, b"1", ex=_PREVIEW_DEMAND_TTL)
+                    last_demand = now
+                frame_data = await client.get(key)
+            except redis_lib.RedisError:
                 await asyncio.sleep(0.5)
                 continue
-            if frame_data:
-                content_type = (
-                    b"image/svg+xml"
-                    if frame_data.lstrip().startswith(b"<svg")
-                    else b"image/jpeg"
-                )
+            if frame_data and (
+                frame_data != last_frame or now - last_sent >= _MJPEG_KEEPALIVE_S
+            ):
+                last_frame = frame_data
+                last_sent = now
                 yield (
                     b"--frame\r\n"
-                    b"Content-Type: " + content_type + b"\r\n\r\n"
+                    b"Content-Type: " + _media_type(frame_data).encode() + b"\r\n\r\n"
                     + frame_data
                     + b"\r\n"
                 )
-            await asyncio.sleep(0.066)
+            await asyncio.sleep(_MJPEG_POLL_S)
     except (asyncio.CancelledError, GeneratorExit):
         pass
     finally:
         try:
-            r.close()
+            await client.aclose()
         except Exception:
             pass
+
+
+async def _require_still(camera_id: int) -> bytes:
+    frame = await _latest_still(camera_id)
+    if not frame:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Camera capture is not ready. Check inference readiness and "
+                "camera device permissions."
+            ),
+        )
+    return frame
 
 
 @router.get("/{camera_id}")
@@ -187,33 +361,10 @@ async def stream_camera(
     ticket: str = Query(..., min_length=32, max_length=200),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Stream live MJPEG from a camera.
-
-    Accepts either a stream ticket (preferred) or a JWT token (deprecated).
-    Tickets are single-use and expire in 60 seconds.
-    """
-    config = load_config()
-    r = redis_lib.Redis.from_url(config.redis.url)
-
-    try:
-        tenant_id = _consume_ticket(r, ticket, camera_id, "stream")
-        await _get_owned_camera(session, camera_id, tenant_id)
-        try:
-            has_frame = r.exists(f"sentinel:frame:{camera_id}")
-        except Exception:
-            has_frame = False
-
-        if not has_frame:
-            raise HTTPException(
-                status_code=503,
-                detail="Camera stream not available. Is the pipeline running?",
-            )
-    finally:
-        try:
-            r.close()
-        except Exception:
-            pass
-
+    """Setup MJPEG stream of raw frames (zone editor and camera setup)."""
+    tenant_id = await asyncio.to_thread(_consume_ticket, ticket, camera_id, "stream")
+    await _get_owned_camera(session, camera_id, tenant_id)
+    await _require_still(camera_id)
     return StreamingResponse(
         _mjpeg_generator(camera_id),
         media_type="multipart/x-mixed-replace; boundary=frame",
@@ -226,39 +377,11 @@ async def preview_camera(
     ticket: str = Query(..., min_length=32, max_length=200),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Return the latest frame from the inference capture boundary."""
-    config = load_config()
-    r = redis_lib.Redis.from_url(config.redis.url)
-
-    try:
-        tenant_id = _consume_ticket(r, ticket, camera_id, "preview")
-        await _get_owned_camera(session, camera_id, tenant_id)
-        frame_bytes = None
-        try:
-            frame_bytes = await asyncio.to_thread(
-                r.get, f"sentinel:frame:{camera_id}"
-            )
-        except Exception:
-            pass
-    finally:
-        try:
-            r.close()
-        except Exception:
-            pass
-    if not frame_bytes:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Camera capture is not ready. Check inference readiness and "
-                "camera device permissions."
-            ),
-        )
-    media_type = (
-        "image/svg+xml"
-        if frame_bytes.lstrip().startswith(b"<svg")
-        else "image/jpeg"
-    )
-    return Response(content=frame_bytes, media_type=media_type)
+    """Return the latest still frame from the capture reader."""
+    tenant_id = await asyncio.to_thread(_consume_ticket, ticket, camera_id, "preview")
+    await _get_owned_camera(session, camera_id, tenant_id)
+    frame_bytes = await _require_still(camera_id)
+    return Response(content=frame_bytes, media_type=_media_type(frame_bytes))
 
 
 @router.get("/{camera_id}/preview/stream")
@@ -267,83 +390,11 @@ async def preview_stream(
     ticket: str = Query(..., min_length=32, max_length=200),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Stream setup frames published by the inference capture boundary."""
-    config = load_config()
-    r = redis_lib.Redis.from_url(config.redis.url)
-
-    tenant_id = _consume_ticket(r, ticket, camera_id, "preview")
+    """Stream setup frames published by the capture reader."""
+    tenant_id = await asyncio.to_thread(_consume_ticket, ticket, camera_id, "preview")
     await _get_owned_camera(session, camera_id, tenant_id)
-    available = await asyncio.to_thread(
-        r.exists, f"sentinel:frame:{camera_id}"
-    )
-    r.close()
-    if not available:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Camera capture is not ready. Check inference readiness and "
-                "camera device permissions."
-            ),
-        )
-
+    await _require_still(camera_id)
     return StreamingResponse(
         _mjpeg_generator(camera_id),
         media_type="multipart/x-mixed-replace; boundary=frame",
     )
-
-
-@router.post("/{camera_id}/whep")
-async def whep_endpoint(
-    camera_id: int,
-    request: Request,
-    ticket: str = Query(..., min_length=32, max_length=200),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """WHEP (WebRTC HTTP Egress Protocol) endpoint for sub-200ms glass-to-glass live view."""
-    config = load_config()
-    if not config.streaming.webrtc_enabled:
-        raise HTTPException(status_code=501, detail="WebRTC streaming is disabled in configuration")
-
-    r = redis_lib.Redis.from_url(config.redis.url)
-    try:
-        tenant_id = _consume_ticket(r, ticket, camera_id, "stream")
-    finally:
-        r.close()
-
-    camera = await _get_owned_camera(session, camera_id, tenant_id)
-    sdp_offer = (await request.body()).decode("utf-8")
-    if not sdp_offer.strip():
-        raise HTTPException(status_code=400, detail="SDP offer body cannot be empty")
-
-    from sentinel.services.webrtc import WebRTCManager
-
-    manager = WebRTCManager(config)
-    session_id, sdp_answer = await manager.negotiate_whep(
-        camera_id=camera_id,
-        tenant_id=tenant_id,
-        sdp_offer=sdp_offer,
-        stream_name=f"camera_{camera.id}",
-    )
-
-    return Response(
-        content=sdp_answer,
-        status_code=201,
-        media_type="application/sdp",
-        headers={
-            "Location": f"/api/stream/{camera_id}/whep/{session_id}",
-            "Access-Control-Expose-Headers": "Location",
-        },
-    )
-
-
-@router.delete("/{camera_id}/whep/{session_id}")
-async def close_whep_session(
-    camera_id: int,
-    session_id: str,
-):
-    """Close and tear down an active WebRTC WHEP session."""
-    from sentinel.services.webrtc import WebRTCManager
-
-    manager = WebRTCManager()
-    manager.close_session(session_id)
-    return Response(status_code=204)

@@ -36,6 +36,7 @@ from sentinel.api.ha_bridge import router as ha_bridge_router
 from sentinel.api.heatmap import router as heatmap_router
 from sentinel.api.hotkeys import router as hotkeys_router
 from sentinel.api.incidents import router as incidents_router
+from sentinel.api.live import router as live_router
 from sentinel.api.mesh import router as mesh_router
 from sentinel.api.metrics import router as metrics_router
 from sentinel.api.motion_proposal import router as motion_proposal_router
@@ -70,6 +71,7 @@ from sentinel.middleware.error_handler import GlobalErrorHandler
 from sentinel.middleware.request_id import RequestIDMiddleware
 from sentinel.middleware.rate_limit import RateLimitMiddleware
 from sentinel.middleware.security_headers import SecurityHeadersMiddleware
+from sentinel.services import session_revocation
 from sentinel.migrations import run_migrations
 from sentinel.models.base import Base, get_engine
 import sentinel.models  # noqa: F401 -- registers all tables with Base.metadata
@@ -196,8 +198,8 @@ tags_metadata = [
     {
         "name": "stream",
         "description": (
-            "Live streaming. Access real-time camera feeds with AI overlay "
-            "annotations via WebSocket and MJPEG streams."
+            "Live streaming. Tickets for the AI Vision WebSocket live view "
+            "(/ws/live/{camera_id}) and MJPEG setup previews."
         ),
     },
     {
@@ -276,6 +278,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await engine.dispose()
         app.state.engine = None
 
+
+# Close live sockets promptly on logout, password and role changes.
+session_revocation.install()
 
 app = FastAPI(
     title="Sentinel by Horizon",
@@ -380,6 +385,7 @@ app.include_router(ha_bridge_router)
 app.include_router(heatmap_router)
 app.include_router(hotkeys_router)
 app.include_router(incidents_router)
+app.include_router(live_router)
 app.include_router(mesh_router)
 app.include_router(metrics_router)
 app.include_router(motion_proposal_router)

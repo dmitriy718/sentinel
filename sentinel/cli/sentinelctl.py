@@ -28,7 +28,7 @@ def cmd_version(args: argparse.Namespace) -> int:
     print("\nCapability Matrix:")
     print("  [✓] NVIDIA DeepStream Zero-Copy NVMM Pipeline")
     print("  [✓] Automated TensorRT FP16/INT8 Compilation Engine")
-    print("  [✓] Native WebRTC Live View (WHEP & go2rtc)")
+    print("  [✓] AI Vision Live View (WebSocket video + synced perception overlay)")
     print("  [✓] Active Learning False-Positive Continuous Training")
     print("  [✓] Natural Language Video Search (SigLIP / MobileCLIP)")
     print("  [✓] Multi-Camera Global Re-Identification (Re-ID)")

@@ -210,6 +210,9 @@ async def get_authenticated_user(
                 detail="Token session has been revoked",
             )
 
+    # Live-view tickets bind the socket to this token's version, session and
+    # expiry, so keep the validated claims for the request.
+    request.state.token_payload = payload
     return user
 
 

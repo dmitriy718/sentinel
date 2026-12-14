@@ -1,7 +1,7 @@
 [Unit]
 Description=Sentinel AI API Server
-After=network.target redis-server.service
-Wants=redis-server.service
+After=network.target redis-server.service sentinel-redis-transient.service
+Wants=redis-server.service sentinel-redis-transient.service
 
 [Service]
 Type=simple

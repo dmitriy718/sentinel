@@ -1,0 +1,36 @@
+[Unit]
+Description=Sentinel AI transient Redis (live video frames, never persisted)
+After=network.target
+Before=sentinel-api.service sentinel-inference.service
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+RuntimeDirectory=sentinel-redis-transient
+RuntimeDirectoryMode=0700
+# Generate the password once; keep it out of the command line by writing it to
+# a private runtime config file that redis-server reads at start.
+ExecStartPre=/bin/sh -c 'umask 077; d=/mnt/sentinel-data/redis-secrets; mkdir -p "$d"; f="$d/redis-transient.password"; [ -s "$f" ] || /opt/sentinel/venv/bin/python -c "import secrets,sys; sys.stdout.write(secrets.token_urlsafe(32))" > "$f"; chmod 0400 "$f"'
+ExecStart=/bin/sh -c 'umask 077; printf "requirepass %%s\\n" "$(cat /mnt/sentinel-data/redis-secrets/redis-transient.password)" > "$RUNTIME_DIRECTORY/redis.conf"; exec /usr/bin/redis-server "$RUNTIME_DIRECTORY/redis.conf" --bind 127.0.0.1 --port 6380 --appendonly no --save "" --dir "$RUNTIME_DIRECTORY" --maxmemory 64mb --maxmemory-policy allkeys-lru --client-output-buffer-limit "pubsub 8mb 2mb 10"'
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/mnt/sentinel-data/redis-secrets
+MemoryMax=96M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

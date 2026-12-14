@@ -35,6 +35,11 @@ from sentinel.utils.camera_source import (
     reveal_camera_uri,
 )
 from sentinel.utils.network import UnsafeURL, redact_url_credentials, validate_rtsp_url
+from sentinel.utils.transient_redis import (
+    get_transient_redis_async,
+    legacy_frame_key,
+    live_demand_key,
+)
 
 router = APIRouter(prefix="/api/cameras", tags=["cameras"])
 
@@ -433,17 +438,19 @@ async def commission_camera(
     frame = False
     try:
         redis_ok = bool(await client.ping())
-        heartbeat, frame = [
-            bool(value)
-            for value in await client.mget(
-                f"sentinel:heartbeat:{camera_id}",
-                f"sentinel:frame:{camera_id}",
-            )
-        ]
+        heartbeat = bool(await client.get(f"sentinel:heartbeat:{camera_id}"))
     except Exception:
         pass
     finally:
         await client.aclose()
+    # Live frames are only ever held by the non-persistent redis-transient.
+    transient = get_transient_redis_async()
+    try:
+        frame = bool(await transient.exists(legacy_frame_key(camera_id)))
+    except Exception:
+        frame = False
+    finally:
+        await transient.aclose()
     checks = [
         CommissioningCheck(
             key="source",
@@ -529,10 +536,20 @@ async def delete_camera(
         r = redis_async.from_url(config.redis.url)
         await r.delete(
             f"sentinel:camera_tenant:{camera_id}",
-            f"sentinel:frame:{camera_id}",
             f"sentinel:heartbeat:{camera_id}",
             f"sentinel:preview:{camera_id}",
         )
         await r.aclose()
     except Exception:
         logger.warning("Failed to clean up Redis keys for camera %d", camera_id)
+    try:
+        transient = get_transient_redis_async()
+        try:
+            await transient.delete(
+                legacy_frame_key(camera_id),
+                *(live_demand_key(camera_id, level) for level in (0, 1, 2)),
+            )
+        finally:
+            await transient.aclose()
+    except Exception:
+        logger.warning("Failed to clean up live frames for camera %d", camera_id)

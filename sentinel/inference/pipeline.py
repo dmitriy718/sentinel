@@ -30,15 +30,20 @@ import redis
 
 from sentinel.alert_engine import AlertEngine
 from sentinel.config import SentinelConfig
-from sentinel.inference.capture import open_video_capture
 from sentinel.inference.counter import PeopleCounter
 from sentinel.inference.engine import ModelManager
+from sentinel.inference.live import (
+    LiveOutput,
+    TrackKinematics,
+    TrackView,
+    build_alert_event,
+    build_perception_packet,
+)
 from sentinel.inference.recorder import ClipRecorder
 from sentinel.inference.trace import InferenceTrace
 from sentinel.inference.tracker import CentroidTracker
 from sentinel.inference.zones import point_in_polygon
 from sentinel.services.heatmap import record_detection
-from sentinel.utils.network import redact_url_credentials
 
 logger = logging.getLogger("sentinel.inference.pipeline")
 
@@ -123,6 +128,15 @@ class DetectionPipeline:
         self._min_person_area = 0.01  # 1% of frame
         # Human-readable record of what the models actually output (no pixels).
         self.trace = InferenceTrace(self.redis_client, camera_id)
+        # AI Vision live view: perception packets go to redis-transient (set
+        # by the runtime; None disables live publishing).
+        self.live: LiveOutput | None = None
+        self._kinematics = TrackKinematics()
+        self._local_seq = 0
+        self._frame_seq: int | None = None
+        self._frame_ts: float = 0.0
+        self._last_infer_at: float | None = None
+        self._ai_fps = 0.0
 
     @staticmethod
     def _boxes_overlap(
@@ -231,53 +245,54 @@ class DetectionPipeline:
         except ImportError:
             return False
 
-    def _open_camera(self) -> cv2.VideoCapture:
-        cap = open_video_capture(self.source_uri, self.source_type)
-
-        if not cap.isOpened():
-            cap.release()
-            raise RuntimeError(
-                f"Cannot open camera: {redact_url_credentials(self.source_uri)}"
-            )
-        return cap
-
     def run(self) -> None:
-        """Run the detection loop (blocking)."""
+        """Run the detection loop for this camera alone (blocking).
+
+        A :class:`CaptureReader` thread reads the camera continuously and
+        keeps only the newest frame, so inference never processes a stale
+        frame and live viewers get source-rate video.
+        """
+        from sentinel.inference.live import (
+            CaptureReader,
+            EncodeBudget,
+            LiveDemand,
+            LiveOutput,
+            LiveSettings,
+            TransientPublisher,
+        )
+        from sentinel.utils.transient_redis import get_transient_redis
+
         self.running = True
-        cap: cv2.VideoCapture | None = None
-        reconnect_delay = 1.0
+        settings = LiveSettings.from_config(self.config)
+        factory = lambda: get_transient_redis(self.config)  # noqa: E731
+        demand = LiveDemand(factory)
+        publisher = TransientPublisher(factory)
+        self.live = LiveOutput(publisher, demand)
+        demand.register(self.camera_id)
+        demand.start()
+        reader = CaptureReader(
+            self.camera_id,
+            self.source_uri,
+            self.source_type,
+            settings=settings,
+            demand=demand,
+            budget=EncodeBudget(settings.encode_budget_fps),
+            publisher=publisher,
+        )
+        reader.start()
+        last_seq = 0
 
         try:
             self._load_model()
             logger.info("Pipeline started for camera %s", self.camera_id)
             while self.running:
-                if cap is None:
-                    try:
-                        cap = self._open_camera()
-                        reconnect_delay = 1.0
-                        logger.info("Camera %s connected", self.camera_id)
-                    except RuntimeError as exc:
-                        logger.warning(
-                            "Camera %s unavailable (%s); retrying in %.0fs",
-                            self.camera_id,
-                            exc,
-                            reconnect_delay,
-                        )
-                        self._interruptible_wait(reconnect_delay)
-                        reconnect_delay = min(reconnect_delay * 2, 30.0)
-                        continue
-
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    logger.warning(
-                        "Camera %s frame read failed; reconnecting", self.camera_id
-                    )
-                    cap.release()
-                    cap = None
+                captured = reader.take_new(last_seq)
+                if captured is None:
+                    self._interruptible_wait(0.005)
                     continue
-
+                last_seq = captured.seq
                 results = self._model(
-                    frame,
+                    captured.frame,
                     verbose=False,
                     conf=self.config.inference.confidence_threshold,
                     imgsz=self.config.inference.input_size,
@@ -286,14 +301,20 @@ class DetectionPipeline:
                 )
 
                 if results:
-                    self.process_result(frame, results[0])
+                    self.process_result(
+                        captured.frame,
+                        results[0],
+                        seq=captured.seq,
+                        capture_ts=captured.ts,
+                    )
 
         except Exception:
             logger.exception("Pipeline failed for camera %s", self.camera_id)
             raise
         finally:
-            if cap is not None:
-                cap.release()
+            reader.stop()
+            reader.join(timeout=10)
+            demand.stop()
             self.recorder.shutdown(wait=True)
             try:
                 self.redis_client.close()
@@ -317,17 +338,84 @@ class DetectionPipeline:
         *,
         infer_ms: float | None = None,
         device: str = "GPU",
+        seq: int | None = None,
+        capture_ts: float | None = None,
     ) -> None:
-        """Process one externally or locally inferred frame for this camera."""
+        """Process one externally or locally inferred frame for this camera.
+
+        ``seq``/``capture_ts`` identify the captured frame so live perception
+        packets reference exactly the video frame they describe.
+        """
+        if seq is None:
+            self._local_seq += 1
+            seq = self._local_seq
+        self._frame_seq = int(seq)
+        self._frame_ts = float(capture_ts) if capture_ts is not None else time.time()
+        now = time.monotonic()
+        if self._last_infer_at is not None:
+            interval = now - self._last_infer_at
+            if interval > 0:
+                instant = 1.0 / interval
+                self._ai_fps = instant if self._ai_fps == 0 else self._ai_fps * 0.8 + instant * 0.2
+        self._last_infer_at = now
         self._trace_detections(result, infer_ms=infer_ms, device=device)
         self.recorder.feed_frame(frame)
         h, w = frame.shape[:2]
         self._update_screen_boxes(result, w, h)
-        self._process_detections(frame, result)
         self._track_and_count(frame, result)
-        self._publish_frame(self._draw_detections(frame, result))
+        self._process_detections(frame, result)
+        self._publish_perception(w, h, infer_ms)
         self._publish_people_count()
         self._heartbeat()
+
+    def _publish_perception(self, width: int, height: int, infer_ms: float | None) -> None:
+        """Publish the live perception packet for the current frame (if watched)."""
+        current = self.tracker.current()
+        now = time.monotonic()
+        views = []
+        for track in current:
+            x1, y1, x2, y2 = track.bbox
+            vx, vy = self._kinematics.update(
+                track.track_id, (x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, self._frame_ts
+            )
+            views.append(
+                TrackView(
+                    track_id=track.track_id,
+                    class_name=track.class_name,
+                    score=track.confidence,
+                    box=(x1, y1, x2, y2),
+                    age_s=max(0.0, now - track.created_at),
+                    velocity=(vx, vy),
+                )
+            )
+        self._kinematics.prune(self.tracker.tracks.keys())
+        if self.live is None or not self.live.watched(self.camera_id):
+            return
+        packet = build_perception_packet(
+            seq=self._frame_seq or 0,
+            ts=self._frame_ts,
+            width=width,
+            height=height,
+            infer_ms=infer_ms,
+            ai_fps=self._ai_fps,
+            tracks=views,
+            zones=self.zones,
+        )
+        self.live.publish_packet(self.camera_id, packet)
+
+    def _track_for_bbox(self, bbox: dict, class_name: str) -> int | None:
+        """Return the id of the current track that best matches an alert box."""
+        from sentinel.inference.tracker import _iou
+
+        box = (bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"])
+        best_id, best_iou = None, 0.3
+        for track in self.tracker.current():
+            if track.class_name != class_name:
+                continue
+            overlap = _iou(track.bbox, box)
+            if overlap > best_iou:
+                best_id, best_iou = track.track_id, overlap
+        return best_id
 
     def _trace_detections(self, result, *, infer_ms: float | None, device: str) -> None:
         detections: list[tuple[str, float]] = []
@@ -351,22 +439,6 @@ class DetectionPipeline:
         self.recorder.shutdown(wait=True)
         self.redis_client.close()
 
-    def _publish_frame(self, frame: np.ndarray) -> None:
-        """Encode frame as JPEG and publish to Redis for live view streaming."""
-        now = time.monotonic()
-        if now - getattr(self, "_last_frame_publish", 0.0) < 0.066:
-            return
-        self._last_frame_publish = now
-        try:
-            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
-            self.redis_client.set(
-                f"sentinel:frame:{self.camera_id}",
-                buf.tobytes(),
-                ex=5,  # expire after 5 seconds if pipeline stops
-            )
-        except Exception:
-            pass  # non-critical — don't crash pipeline for stream failure
-
     def _heartbeat(self) -> None:
         """Mark camera as online in Redis (every 10 seconds)."""
         now = time.monotonic()
@@ -380,36 +452,6 @@ class DetectionPipeline:
             self._drain_alert_spool()
         except Exception:
             pass
-
-    def _draw_detections(self, frame: np.ndarray, result) -> np.ndarray:
-        """Draw bounding boxes and labels on frame for live view."""
-        annotated = frame.copy()
-        if result.boxes is None or len(result.boxes) == 0:
-            return annotated
-
-        for box in result.boxes:
-            cls_id = int(box.cls[0])
-            conf = float(box.conf[0])
-            x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-            class_name = result.names.get(cls_id, "unknown")
-
-            # Color by class
-            color = (0, 255, 0)  # green default
-            if class_name == "person":
-                color = (0, 200, 255)  # orange
-            elif class_name in ("knife", "gun"):
-                color = (0, 0, 255)  # red
-            elif class_name in ("car", "truck", "bus"):
-                color = (255, 200, 0)  # cyan
-
-            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-            label = f"{class_name} {conf:.0%}"
-            (w, h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-            cv2.rectangle(annotated, (x1, y1 - h - 6), (x1 + w, y1), color, -1)
-            cv2.putText(annotated, label, (x1, y1 - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
-
-        return annotated
 
     def _process_detections(self, frame: np.ndarray, result) -> None:
         if result.boxes is None or len(result.boxes) == 0:
@@ -732,7 +774,27 @@ class DetectionPipeline:
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
+        track_id = self._track_for_bbox(bbox, class_name)
         payload = json.dumps(alert_data)
+        if self.live is not None:
+            zone_name = next(
+                (z.get("name") for z in self.zones if z.get("id") == zone_id and zone_id is not None),
+                None,
+            )
+            self.live.publish_packet(
+                self.camera_id,
+                build_alert_event(
+                    seq=self._frame_seq,
+                    ts=self._frame_ts or time.time(),
+                    track_id=track_id,
+                    alert_type=alert_type,
+                    severity=severity,
+                    zone_name=zone_name,
+                    event_id=source_event_id,
+                    flood=alert_type == "multiple_incidents",
+                ),
+                force=True,
+            )
         try:
             self.redis_client.xadd("sentinel:alerts", {"payload": payload})
         except Exception:
@@ -753,7 +815,7 @@ class DetectionPipeline:
             "alert",
             f"ALERT {alert_type} ({severity}): {class_name} {confidence:.2f}{zone_label}"
             + (" · recording clip" if clip_path else " · clip saving off"),
-            alert_type=alert_type, severity=severity, event=source_event_id,
+            alert_type=alert_type, severity=severity, event=source_event_id, track=track_id,
         )
         logger.info(
             "Alert: %s (%s) on camera %s, class=%s, conf=%.2f",

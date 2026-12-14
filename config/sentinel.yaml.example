@@ -13,6 +13,13 @@ server:
 
 redis:
   url: "redis://127.0.0.1:6379/0"
+  # Non-persistent Redis for live video frames (never written to disk).
+  # Docker Compose runs it as the redis-transient service; native installs use
+  # systemd/sentinel-redis-transient.service on 127.0.0.1:6380.
+  transient_url: "redis://127.0.0.1:6380/0"
+  # Files holding the Redis passwords (read once at start; never logged).
+  password_file: null
+  transient_password_file: "/mnt/sentinel-data/redis-secrets/redis-transient.password"
 
 storage:
   clips_dir: "/mnt/sentinel-data/clips"
@@ -37,14 +44,28 @@ inference:
   # Balanced is the recommended default; Detail maximizes sampling when the
   # measured thermal and memory headroom supports it.
   resource_mode: "balanced"
-  # Concurrent capture reads prevent one slow network camera from stalling all
-  # other feeds. Four is a balanced default for an 8 GB Orin Nano.
-  capture_workers: 4
   # Optional biometric processing is disabled until its model is explicitly
   # provisioned. This prevents surprise downloads and memory pressure on edge hardware.
   face_recognition_enabled: false
   face_model: "buffalo_s"
   face_detection_size: 320
+
+# AI Vision live view. Each camera has one capture reader thread in the
+# inference service; it JPEG-encodes raw frames only while someone is watching.
+streaming:
+  live_max_viewers_per_camera: 4
+  live_max_viewers_per_process: 12
+  live_max_sockets_per_user: 6
+  live_session_max_hours: 12
+  live_revalidate_seconds: 60
+  # Additional browser origins allowed to open live sockets (same-origin is
+  # always allowed), e.g. ["https://sentinel.example.local:8443"].
+  live_allowed_origins: []
+  live_max_fps: 15
+  live_max_side: 1280
+  live_jpeg_quality: 72
+  # Total live JPEG encodes per second across all cameras; fps degrades evenly.
+  live_encode_budget_fps: 60
 
 security:
   jwt_algorithm: "HS256"

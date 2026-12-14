@@ -86,19 +86,35 @@ async def test_camera_commissioning_uses_runtime_status(
     camera_id = create.json()["id"]
 
     class ReadyRedis:
+        def __init__(self):
+            self.keys: list[str] = []
+
         async def ping(self):
             return True
 
-        async def mget(self, *_keys):
-            return [b"heartbeat", b"jpeg"]
+        async def get(self, key):
+            self.keys.append(key)
+            return b"heartbeat"
 
         async def aclose(self):
             return None
 
+    class TransientRedis:
+        async def exists(self, key):
+            return 1 if key == f"sentinel:frame:{camera_id}" else 0
+
+        async def aclose(self):
+            return None
+
+    main = ReadyRedis()
     monkeypatch.setattr(
         cameras_module.redis_async,
         "from_url",
-        lambda *_args, **_kwargs: ReadyRedis(),
+        lambda *_args, **_kwargs: main,
+    )
+    # Live stills only ever live in the non-persistent redis-transient.
+    monkeypatch.setattr(
+        cameras_module, "get_transient_redis_async", lambda *_a, **_k: TransientRedis()
     )
     response = await authed_client.get(
         f"/api/cameras/{camera_id}/commissioning"
@@ -107,6 +123,7 @@ async def test_camera_commissioning_uses_runtime_status(
     assert response.status_code == 200
     assert response.json()["status"] == "ready"
     assert all(check["passed"] for check in response.json()["checks"])
+    assert main.keys == [f"sentinel:heartbeat:{camera_id}"]
 
 
 @pytest.mark.asyncio

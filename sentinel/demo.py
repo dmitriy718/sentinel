@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import redis as redis_lib
 
 from sentinel.config import load_config
+from sentinel.utils.transient_redis import get_transient_redis, legacy_frame_key
 
 logger = logging.getLogger("sentinel.demo")
 
@@ -202,9 +203,16 @@ class DemoMode:
 <text x="320" y="42" text-anchor="middle" fill="#64748b" font-family="monospace" font-size="16">{ts} UTC</text>
 <text x="48" y="430" fill="#34d399" font-family="sans-serif" font-size="20">Inside: {inside}</text>
 </svg>""".encode("utf-8")
-        self._redis.set(
-            f"sentinel:frame:{self.camera_id}", frame, ex=5
-        )
+        try:
+            client = get_transient_redis()
+            try:
+                client.set(legacy_frame_key(self.camera_id), frame, ex=5)
+            finally:
+                client.close()
+        except redis_lib.RedisError:
+            # Frames live only in redis-transient; without it the demo still
+            # produces its events, just no simulated still.
+            pass
 
 
 # Singleton

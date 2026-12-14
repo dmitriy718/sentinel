@@ -25,7 +25,7 @@ async def test_full_connectivity_matrix(authed_client):
     r = await authed_client.get("/api/system/status")
     assert r.status_code == 200
 
-    # --- Feature 2: WebRTC & Live MJPEG Streaming ---
+    # --- Feature 2: AI Vision live view tickets & setup MJPEG previews ---
     r = await authed_client.get("/api/stream/config")
     assert r.status_code == 200
     r = await authed_client.post("/api/stream/ticket", json={"camera_id": cam_id, "purpose": "stream"})

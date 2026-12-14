@@ -1,0 +1,717 @@
+"""AI Vision live relay: one transient subscription per camera, fanned out.
+
+Each API process keeps one ``redis-transient`` pub/sub subscription per
+viewed camera and fans frames and packets out to its sockets in-process.
+
+Per socket:
+
+* a video queue of at most 2 frames (drop-oldest: under backpressure video
+  frames are dropped, never metadata);
+* a metadata queue capped at 64 packets (drop-oldest);
+* one sender task; every send has a 2 s timeout and a timeout closes the
+  socket.
+
+Metadata is rebuilt from a whitelist per packet type. Identity names are
+added only for owner/admin sockets in Analyst mode via
+:func:`sentinel.services.live_identity.resolve_identity_names`; everyone else
+gets "Known"/"New". Upstream fields that are not whitelisted (including any
+``name``) are always dropped, so names can never leak through Redis.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit
+
+import redis as redis_lib
+import redis.asyncio  # noqa: F401  (redis_lib.asyncio)
+
+from sentinel.metrics.exporter import global_metrics_registry
+from sentinel.services import session_revocation
+from sentinel.services.live_identity import (
+    FACE_BANDS,
+    FACE_STATUSES,
+    generic_identity_label,
+    names_allowed,
+    resolve_identity_names,
+)
+from sentinel.utils.transient_redis import (
+    get_transient_redis_async,
+    live_demand_key,
+    live_meta_channel,
+    live_video_channel,
+)
+
+logger = logging.getLogger("sentinel.live")
+
+# WebSocket close codes (application range).
+CLOSE_SESSION_ENDED = 4000  # max duration or token expiry: reconnect with a new ticket
+CLOSE_UNAUTHORIZED = 4401  # ticket invalid, user revoked/changed
+CLOSE_FORBIDDEN = 4403  # origin, tenant or purpose rejected
+CLOSE_NOT_FOUND = 4404  # camera missing or deleted
+CLOSE_SEND_TIMEOUT = 4408
+CLOSE_LIMIT = 4429  # viewer/socket caps
+CLOSE_UNAVAILABLE = 4503  # runtime broker down
+
+VIDEO_QUEUE_FRAMES = 2
+META_QUEUE_PACKETS = 64
+SEND_TIMEOUT_S = 2.0
+DEMAND_REFRESH_S = 2.0
+DEMAND_TTL_S = 5
+HEARTBEAT_S = 20.0
+MAX_UPSTREAM_META_BYTES = 16 * 1024
+MAX_UPSTREAM_FRAME_BYTES = 4 * 1024 * 1024
+MODES = ("guard", "analyst", "cinematic")
+
+# Adaptive quality ladder: (JPEG quality level, fps cap). Quality drops first
+# (72 -> 55 -> 40), then fps (15 -> 10 -> 5).
+QUALITY_STEPS: tuple[tuple[int, float], ...] = ((0, 15.0), (1, 15.0), (2, 15.0), (2, 10.0), (2, 5.0))
+UPGRADE_AFTER_GOOD_WINDOWS = 3
+
+
+def allowed_modes(role: str) -> tuple[str, ...]:
+    return MODES if role in {"owner", "admin"} else ("guard", "cinematic")
+
+
+def coerce_mode(role: str, mode: str | None) -> str:
+    return mode if mode in allowed_modes(role) else "guard"
+
+
+def origin_allowed(origin: str | None, host: str | None, allowed: list[str]) -> bool:
+    """Same-origin or explicitly allowlisted browser origin."""
+    if not origin:
+        return False
+    parts = urlsplit(origin)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        return False
+    normalized = f"{parts.scheme}://{parts.netloc}".lower()
+    if normalized in {entry.rstrip("/").lower() for entry in allowed}:
+        return True
+    return bool(host) and parts.netloc.lower() == str(host).lower()
+
+
+def next_quality_step(
+    step: int,
+    *,
+    offered: int,
+    dropped: int,
+    client_rx_fps: float | None,
+    sent_fps: float,
+    good_windows: int,
+) -> tuple[int, int]:
+    """Return ``(step, good_windows)`` after one 2 s report window.
+
+    Degrade when the socket dropped frames under backpressure or the browser
+    received clearly fewer frames than were sent; upgrade after several
+    consecutive clean windows.
+    """
+    congested = (offered > 0 and dropped / offered > 0.1) or (
+        client_rx_fps is not None and sent_fps >= 2 and client_rx_fps < 0.75 * sent_fps
+    )
+    if congested:
+        return min(step + 1, len(QUALITY_STEPS) - 1), 0
+    good_windows += 1
+    if step > 0 and good_windows >= UPGRADE_AFTER_GOOD_WINDOWS:
+        return step - 1, 0
+    return step, good_windows
+
+
+def _num(value: Any, *, digits: int = 3) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return round(float(value), digits)
+
+
+def _int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _num_list(value: Any, length: int) -> list[float] | None:
+    if not isinstance(value, list) or len(value) != length:
+        return None
+    out = [_num(v, digits=4) for v in value]
+    return None if any(v is None for v in out) else out  # type: ignore[return-value]
+
+
+def _sanitize_objs(objs: Any) -> list[dict]:
+    clean = []
+    if not isinstance(objs, list):
+        return clean
+    for obj in objs[:64]:
+        if not isinstance(obj, dict) or _int(obj.get("id")) is None:
+            continue
+        box = _num_list(obj.get("b"), 4)
+        if box is None:
+            continue
+        clean.append(
+            {
+                "id": obj["id"],
+                "c": str(obj.get("c", "object"))[:24],
+                "p": _num(obj.get("p"), digits=2) or 0.0,
+                "b": box,
+                "age": _num(obj.get("age"), digits=1) or 0.0,
+                "v": _num_list(obj.get("v"), 2) or [0.0, 0.0],
+            }
+        )
+    return clean
+
+
+def sanitize_packet(
+    packet: dict,
+    *,
+    role: str,
+    mode: str,
+    names: dict[int, str] | None = None,
+) -> dict | None:
+    """Rebuild ``packet`` from the whitelist for one audience; None drops it."""
+    kind = packet.get("t")
+    if kind == "p":
+        zones = []
+        for zone in packet.get("zones") or []:
+            if isinstance(zone, dict) and _int(zone.get("id")) is not None:
+                hits = [i for i in zone.get("hit") or [] if _int(i) is not None]
+                zones.append({"id": zone["id"], "hit": hits[:64]})
+        return {
+            "t": "p",
+            "seq": _int(packet.get("seq")),
+            "ts": _num(packet.get("ts")),
+            "w": _int(packet.get("w")),
+            "h": _int(packet.get("h")),
+            "ms": _num(packet.get("ms"), digits=1),
+            "fps": _num(packet.get("fps"), digits=1),
+            "objs": _sanitize_objs(packet.get("objs")),
+            "zones": zones[:64],
+            "focus": [i for i in packet.get("focus") or [] if _int(i) is not None][:64],
+        }
+    if kind == "f":
+        status = packet.get("st")
+        if status not in FACE_STATUSES:
+            return None
+        band = packet.get("band")
+        out: dict[str, Any] = {
+            "t": "f",
+            "seq": _int(packet.get("seq")),
+            "ts": _num(packet.get("ts")),
+            "id": _int(packet.get("id")),
+            "st": status,
+            "band": band if band in FACE_BANDS else None,
+            "fb": _num_list(packet.get("fb"), 4),
+            "q": _num(packet.get("q"), digits=2),
+            "n": str(packet.get("n"))[:8] if isinstance(packet.get("n"), str) else None,
+            "provisional": bool(packet.get("provisional", False)),
+        }
+        label = generic_identity_label(status)
+        identity_id = _int(packet.get("identity_id"))
+        if names_allowed(role, mode) and identity_id is not None:
+            out["identity_id"] = identity_id
+            out["label"] = (names or {}).get(identity_id) or label
+        else:
+            out["label"] = label
+        return out
+    if kind == "e":
+        event_kind = packet.get("kind")
+        if event_kind == "alert":
+            severity = packet.get("sev")
+            return {
+                "t": "e",
+                "kind": "alert",
+                "seq": _int(packet.get("seq")),
+                "ts": _num(packet.get("ts")),
+                "id": _int(packet.get("id")),
+                "sev": severity if severity in {"critical", "high", "medium", "low", "info"} else "medium",
+                "type": str(packet.get("type", "alert"))[:40],
+                "text": str(packet.get("text", ""))[:160],
+                "event": str(packet.get("event", ""))[:64],
+                "flood": bool(packet.get("flood", False)),
+            }
+        if event_kind == "enroll":
+            identity_id = _int(packet.get("identity_id"))
+            out = {
+                "t": "e",
+                "kind": "enroll",
+                "seq": _int(packet.get("seq")),
+                "ts": _num(packet.get("ts")),
+                "id": _int(packet.get("id")),
+                "text": "New person enrolled (auto-enrolled · unverified)",
+            }
+            if names_allowed(role, mode) and identity_id is not None:
+                out["identity_id"] = identity_id
+                name = (names or {}).get(identity_id)
+                if name:
+                    out["text"] = f"New person enrolled → {name} (auto-enrolled · unverified)"
+            return out
+        return None
+    if kind == "s":
+        out = {"t": "s"}
+        if packet.get("faces") in {"ok", "stale"}:
+            out["faces"] = packet["faces"]
+        for key in ("faces_known", "faces_new"):
+            value = _int(packet.get(key))
+            if value is not None and mode != "cinematic":
+                out[key] = value
+        return out if len(out) > 1 else None
+    return None
+
+
+def packet_identity_ids(packet: dict) -> list[int]:
+    identity_id = _int(packet.get("identity_id"))
+    return [identity_id] if identity_id is not None else []
+
+
+@dataclass(eq=False)
+class LiveViewer:
+    """One live socket's queues, policy and counters."""
+
+    websocket: Any
+    user_id: int
+    tenant_id: int
+    camera_id: int
+    role: str
+    mode: str = "guard"
+    deadline: float = 0.0
+    expiring: bool = False
+    step: int = 0
+    good_windows: int = 0
+    video: deque = field(default_factory=lambda: deque(maxlen=VIDEO_QUEUE_FRAMES))
+    meta: deque = field(default_factory=lambda: deque(maxlen=META_QUEUE_PACKETS))
+    wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    recheck: asyncio.Event = field(default_factory=asyncio.Event)
+    closed: asyncio.Event = field(default_factory=asyncio.Event)
+    close_code: int | None = None
+    close_reason: str = ""
+    last_video_at: float = float("-inf")
+    connected_at: float = field(default_factory=time.monotonic)
+    offered: int = 0
+    sent_frames: int = 0
+    dropped_video: int = 0
+    dropped_meta: int = 0
+    bytes_sent: int = 0
+    window_offered: int = 0
+    window_dropped: int = 0
+    window_sent: int = 0
+    window_started: float = field(default_factory=time.monotonic)
+
+    @property
+    def level(self) -> int:
+        return QUALITY_STEPS[self.step][0]
+
+    @property
+    def fps_cap(self) -> float:
+        return QUALITY_STEPS[self.step][1]
+
+    @property
+    def names(self) -> bool:
+        return names_allowed(self.role, self.mode)
+
+    def offer_video(self, data: bytes, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        if now - self.last_video_at < (1.0 / self.fps_cap) * 0.9:
+            return
+        self.last_video_at = now
+        self.offered += 1
+        self.window_offered += 1
+        if len(self.video) == self.video.maxlen:
+            self.dropped_video += 1
+            self.window_dropped += 1
+            global_metrics_registry.increment_counter(
+                "sentinel_live_drops_total", labels={"kind": "video", "reason": "backpressure"}
+            )
+        self.video.append(data)
+        self.wakeup.set()
+
+    def offer_meta(self, text: str) -> None:
+        if len(self.meta) == self.meta.maxlen:
+            self.dropped_meta += 1
+            global_metrics_registry.increment_counter(
+                "sentinel_live_drops_total", labels={"kind": "meta", "reason": "queue"}
+            )
+        self.meta.append(text)
+        self.wakeup.set()
+
+    def send_json(self, payload: dict) -> None:
+        self.offer_meta(json.dumps(payload, separators=(",", ":")))
+
+    def request_close(self, code: int, reason: str) -> None:
+        if self.close_code is None:
+            self.close_code = code
+            self.close_reason = reason[:120]
+        self.closed.set()
+        self.wakeup.set()
+
+    async def run_sender(self) -> None:
+        """Send queued metadata first, then the newest video frame."""
+        while not self.closed.is_set():
+            await self.wakeup.wait()
+            self.wakeup.clear()
+            try:
+                while self.meta and not self.closed.is_set():
+                    text = self.meta.popleft()
+                    await asyncio.wait_for(self.websocket.send_text(text), SEND_TIMEOUT_S)
+                    self.bytes_sent += len(text)
+                    global_metrics_registry.increment_counter(
+                        "sentinel_live_relay_bytes_total", float(len(text)), labels={"kind": "meta"}
+                    )
+                if self.video and not self.closed.is_set():
+                    frame = self.video.popleft()
+                    await asyncio.wait_for(self.websocket.send_bytes(frame), SEND_TIMEOUT_S)
+                    self.sent_frames += 1
+                    self.window_sent += 1
+                    self.bytes_sent += len(frame)
+                    global_metrics_registry.increment_counter(
+                        "sentinel_live_relay_bytes_total", float(len(frame)), labels={"kind": "video"}
+                    )
+            except asyncio.TimeoutError:
+                self.request_close(CLOSE_SEND_TIMEOUT, "Send timed out")
+                return
+            except Exception:
+                self.request_close(1006, "Connection lost")
+                return
+            if self.meta or self.video:
+                self.wakeup.set()
+
+    def report_receive_rate(self, client_rx_fps: float | None, now: float | None = None) -> bool:
+        """Apply one adaptive-quality window; returns True when the step changed."""
+        now = time.monotonic() if now is None else now
+        elapsed = max(now - self.window_started, 0.5)
+        sent_fps = self.window_sent / elapsed
+        previous = self.step
+        self.step, self.good_windows = next_quality_step(
+            self.step,
+            offered=self.window_offered,
+            dropped=self.window_dropped,
+            client_rx_fps=client_rx_fps,
+            sent_fps=sent_fps,
+            good_windows=self.good_windows,
+        )
+        self.window_offered = self.window_dropped = self.window_sent = 0
+        self.window_started = now
+        return self.step != previous
+
+
+class LimitExceeded(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class LiveLimits:
+    per_camera: int
+    per_process: int
+    per_user: int
+
+
+class CameraChannel:
+    """One transient subscription for one camera, fanned out to viewers."""
+
+    def __init__(self, hub: LiveHub, camera_id: int, tenant_id: int) -> None:
+        self.hub = hub
+        self.camera_id = camera_id
+        self.tenant_id = tenant_id
+        self.viewers: set[LiveViewer] = set()
+        self._levels_changed = asyncio.Event()
+        self._tasks: list[asyncio.Task] = []
+        self.relay_up = False
+
+    def needed_levels(self) -> set[int]:
+        return {viewer.level for viewer in self.viewers}
+
+    def levels_changed(self) -> None:
+        self._levels_changed.set()
+
+    def start(self) -> None:
+        if not self._tasks:
+            self._tasks = [
+                asyncio.create_task(self._listen(), name=f"live-listen-{self.camera_id}"),
+                asyncio.create_task(self._refresh_demand(), name=f"live-demand-{self.camera_id}"),
+            ]
+
+    async def stop(self) -> None:
+        tasks, self._tasks = self._tasks, []
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    def _broadcast_status(self, relay: str) -> None:
+        for viewer in list(self.viewers):
+            viewer.send_json({"t": "s", "relay": relay})
+
+    async def _refresh_demand(self) -> None:
+        client = None
+        while self.viewers:
+            try:
+                if client is None:
+                    client = self.hub.client_factory()
+                pipe = client.pipeline(transaction=False)
+                for level in self.needed_levels():
+                    pipe.set(live_demand_key(self.camera_id, level), b"1", ex=DEMAND_TTL_S)
+                await pipe.execute()
+            except (redis_lib.RedisError, OSError):
+                if client is not None:
+                    await _close_quietly(client)
+                client = None
+            try:
+                await asyncio.wait_for(self._levels_changed.wait(), DEMAND_REFRESH_S)
+                self._levels_changed.clear()
+            except asyncio.TimeoutError:
+                pass
+        if client is not None:
+            await _close_quietly(client)
+
+    async def _listen(self) -> None:
+        backoff = 0.5
+        meta_channel = live_meta_channel(self.camera_id).encode()
+        while self.viewers:
+            client = self.hub.client_factory(socket_timeout=None)
+            pubsub = client.pubsub(ignore_subscribe_messages=True)
+            subscribed: set[bytes] = set()
+            try:
+                while self.viewers:
+                    wanted = {meta_channel} | {
+                        live_video_channel(self.camera_id, level).encode()
+                        for level in self.needed_levels()
+                    }
+                    if wanted != subscribed:
+                        added, removed = wanted - subscribed, subscribed - wanted
+                        if added:
+                            await pubsub.subscribe(*added)
+                        if removed:
+                            await pubsub.unsubscribe(*removed)
+                        subscribed = wanted
+                        if not self.relay_up:
+                            self.relay_up = True
+                            self._broadcast_status("up")
+                        backoff = 0.5
+                    message = await pubsub.get_message(timeout=0.5)
+                    if message is None or message.get("type") != "message":
+                        continue
+                    await self.dispatch(message["channel"], message["data"])
+            except asyncio.CancelledError:
+                raise
+            except (redis_lib.RedisError, OSError) as exc:
+                logger.debug("Live relay for camera %s lost redis-transient: %s", self.camera_id, exc)
+                if self.relay_up:
+                    self.relay_up = False
+                    self._broadcast_status("down")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 5.0)
+            finally:
+                try:
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+                await _close_quietly(client)
+
+    async def dispatch(self, channel: bytes | str, data: bytes | str) -> None:
+        if isinstance(channel, str):
+            channel = channel.encode()
+        if isinstance(data, str):
+            data = data.encode()
+        meta_channel = live_meta_channel(self.camera_id).encode()
+        if channel == meta_channel:
+            await self._dispatch_meta(data)
+            return
+        for level in (0, 1, 2):
+            if channel == live_video_channel(self.camera_id, level).encode():
+                if len(data) > MAX_UPSTREAM_FRAME_BYTES:
+                    return
+                for viewer in list(self.viewers):
+                    if viewer.level == level:
+                        viewer.offer_video(data)
+                return
+
+    async def _dispatch_meta(self, data: bytes) -> None:
+        if len(data) > MAX_UPSTREAM_META_BYTES:
+            return
+        try:
+            packet = json.loads(data)
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(packet, dict):
+            return
+        names: dict[int, str] = {}
+        ids = packet_identity_ids(packet)
+        if ids and any(viewer.names for viewer in self.viewers):
+            try:
+                names = await resolve_identity_names(self.tenant_id, ids)
+            except Exception:
+                logger.warning("Identity name resolution failed; showing generic labels")
+                names = {}
+        cache: dict[tuple[str, str], str | None] = {}
+        for viewer in list(self.viewers):
+            audience = (viewer.role if viewer.names else "restricted", viewer.mode)
+            if audience not in cache:
+                clean = sanitize_packet(packet, role=viewer.role, mode=viewer.mode, names=names)
+                cache[audience] = None if clean is None else json.dumps(clean, separators=(",", ":"))
+            text = cache[audience]
+            if text is not None:
+                viewer.offer_meta(text)
+
+
+def _main_redis_async():
+    from sentinel.config import load_config
+
+    return redis_lib.asyncio.Redis.from_url(
+        load_config().redis.url, socket_connect_timeout=1, socket_timeout=None
+    )
+
+
+async def _close_quietly(client) -> None:
+    try:
+        await client.aclose()
+    except Exception:
+        pass
+
+
+class LiveHub:
+    """Process-wide registry of live sockets and camera subscriptions."""
+
+    def __init__(
+        self,
+        client_factory: Callable[..., Any] | None = None,
+        main_client_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.client_factory = client_factory or get_transient_redis_async
+        self.main_client_factory = main_client_factory or _main_redis_async
+        self.channels: dict[int, CameraChannel] = {}
+        self.viewers: set[LiveViewer] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._unsubscribe: Callable[[], None] | None = None
+        self._revocation_task: asyncio.Task | None = None
+
+    def _bind_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._loop = loop
+            if self._unsubscribe is not None:
+                self._unsubscribe()
+            self._unsubscribe = session_revocation.subscribe(self._on_revocation_threadsafe)
+        if self._revocation_task is None or self._revocation_task.done():
+            self._revocation_task = asyncio.create_task(
+                self._listen_remote_revocations(), name="live-revocations"
+            )
+
+    async def _listen_remote_revocations(self) -> None:
+        """Re-check sockets when another API process reports a revocation."""
+        backoff = 1.0
+        while self.viewers:
+            client = self.main_client_factory()
+            pubsub = client.pubsub(ignore_subscribe_messages=True)
+            try:
+                await pubsub.subscribe(session_revocation.REVOCATION_CHANNEL)
+                backoff = 1.0
+                while self.viewers:
+                    message = await pubsub.get_message(timeout=1.0)
+                    if message and message.get("type") == "message":
+                        self.wake_users(session_revocation.parse_remote(message["data"]))
+            except asyncio.CancelledError:
+                raise
+            except (redis_lib.RedisError, OSError):
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+            finally:
+                try:
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+                await _close_quietly(client)
+
+    def _on_revocation_threadsafe(self, user_ids: set[int]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self.wake_users(user_ids)
+        else:
+            loop.call_soon_threadsafe(self.wake_users, user_ids)
+
+    def wake_users(self, user_ids: set[int]) -> None:
+        """Trigger an immediate re-validation of these users' sockets."""
+        for viewer in list(self.viewers):
+            if viewer.user_id in user_ids:
+                viewer.recheck.set()
+
+    def _counted(self, viewers) -> int:
+        return sum(1 for viewer in viewers if not viewer.expiring)
+
+    def admit(self, viewer: LiveViewer, limits: LiveLimits) -> None:
+        """Register ``viewer`` or raise :class:`LimitExceeded` (no awaits: atomic)."""
+        self._bind_loop()
+        if self._counted(self.viewers) >= limits.per_process:
+            raise LimitExceeded("This server is at its live viewer limit")
+        channel = self.channels.get(viewer.camera_id)
+        if channel is not None and self._counted(channel.viewers) >= limits.per_camera:
+            raise LimitExceeded("This camera is at its live viewer limit")
+        if self._counted(v for v in self.viewers if v.user_id == viewer.user_id) >= limits.per_user:
+            raise LimitExceeded("You have too many live views open")
+        if channel is None:
+            channel = CameraChannel(self, viewer.camera_id, viewer.tenant_id)
+            self.channels[viewer.camera_id] = channel
+        channel.viewers.add(viewer)
+        self.viewers.add(viewer)
+        channel.start()
+        channel.levels_changed()
+        self._update_gauges()
+
+    async def release(self, viewer: LiveViewer) -> None:
+        self.viewers.discard(viewer)
+        channel = self.channels.get(viewer.camera_id)
+        if channel is not None:
+            channel.viewers.discard(viewer)
+            if not channel.viewers:
+                del self.channels[viewer.camera_id]
+                await channel.stop()
+            else:
+                channel.levels_changed()
+        if not self.viewers:
+            if self._unsubscribe is not None:
+                self._unsubscribe()
+                self._unsubscribe = None
+            self._loop = None
+            task, self._revocation_task = self._revocation_task, None
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._update_gauges()
+
+    def quality_changed(self, viewer: LiveViewer) -> None:
+        channel = self.channels.get(viewer.camera_id)
+        if channel is not None:
+            channel.levels_changed()
+
+    def _update_gauges(self) -> None:
+        global_metrics_registry.set_gauge("sentinel_live_viewers", float(len(self.viewers)))
+        global_metrics_registry.set_gauge("sentinel_live_cameras_relayed", float(len(self.channels)))
+
+
+hub = LiveHub()
+
+
+def reset_hub(
+    client_factory: Callable[..., Any] | None = None,
+    main_client_factory: Callable[[], Any] | None = None,
+) -> LiveHub:
+    """Replace the process hub (tests)."""
+    global hub
+    hub = LiveHub(client_factory, main_client_factory)
+    return hub

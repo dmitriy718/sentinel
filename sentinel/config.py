@@ -27,8 +27,51 @@ class ServerConfig(BaseModel):
     workers: int = 1
 
 
+def _url_with_password(url: str, password_file: str | None) -> str:
+    """Return ``url`` with the password read from ``password_file`` injected.
+
+    The file is read once at configuration load. Unreadable or empty files
+    leave the URL unchanged so optional services degrade instead of failing
+    startup. The password is never logged.
+    """
+    if not password_file:
+        return url
+    try:
+        password = Path(password_file).read_text(encoding="utf-8").strip()
+    except OSError:
+        return url
+    if not password:
+        return url
+    from urllib.parse import quote, urlsplit, urlunsplit
+
+    parts = urlsplit(url)
+    if parts.scheme not in {"redis", "rediss"} or not parts.hostname:
+        return url
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    user = quote(parts.username, safe="") if parts.username else ""
+    netloc = f"{user}:{quote(password, safe='')}@{host}"
+    if parts.port:
+        netloc += f":{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
 class RedisConfig(BaseModel):
     url: str = "redis://127.0.0.1:6379/0"
+    # Non-persistent instance for live video frames and other transient,
+    # high-churn data. Frames never go to the persistent main Redis.
+    transient_url: str = "redis://127.0.0.1:6380/0"
+    password_file: str | None = None
+    transient_password_file: str | None = None
+
+    @model_validator(mode="after")
+    def _inject_passwords(self) -> "RedisConfig":
+        self.url = _url_with_password(self.url, self.password_file)
+        self.transient_url = _url_with_password(
+            self.transient_url, self.transient_password_file
+        )
+        return self
 
 
 class StorageConfig(BaseModel):
@@ -52,7 +95,6 @@ class InferenceConfig(BaseModel):
     confidence_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     input_size: int = Field(default=640, ge=160, le=1280, multiple_of=32)
     batch_size: int = Field(default=1, ge=1, le=8)
-    capture_workers: int = Field(default=4, ge=1, le=16)
     resource_mode: Literal["efficiency", "balanced", "detail"] = "balanced"
     face_recognition_enabled: bool = False
     face_model: Literal["buffalo_s"] = "buffalo_s"
@@ -77,10 +119,23 @@ class RemoteConfig(BaseModel):
 
 
 class StreamingConfig(BaseModel):
-    webrtc_enabled: bool = True
-    webrtc_gateway_url: str = "http://127.0.0.1:1984"
-    webrtc_stun_server: str = "stun:stun.l.google.com:19302"
-    mjpeg_fallback_enabled: bool = True
+    """AI Vision live view (WebSocket relay of raw frames plus perception packets)."""
+
+    live_max_viewers_per_camera: int = Field(default=4, ge=1, le=64)
+    live_max_viewers_per_process: int = Field(default=12, ge=1, le=256)
+    live_max_sockets_per_user: int = Field(default=6, ge=1, le=64)
+    # Hard cap for one live socket; the access-token expiry closes it sooner
+    # and the browser rolls over to a fresh ticket without a visible gap.
+    live_session_max_hours: float = Field(default=12.0, gt=0, le=12.0)
+    live_revalidate_seconds: int = Field(default=60, ge=5, le=60)
+    # Extra browser origins allowed to open live sockets. Same-origin
+    # requests (Origin host equals the Host header) are always allowed.
+    live_allowed_origins: list[str] = Field(default_factory=list)
+    # Capture-reader encode settings (inference process).
+    live_max_fps: int = Field(default=15, ge=1, le=30)
+    live_max_side: int = Field(default=1280, ge=320, le=1920)
+    live_jpeg_quality: int = Field(default=72, ge=30, le=95)
+    live_encode_budget_fps: int = Field(default=60, ge=1, le=480)
 
 
 class SentinelConfig(BaseSettings):

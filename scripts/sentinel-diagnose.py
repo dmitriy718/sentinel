@@ -103,18 +103,23 @@ def main():
 
     # Check if pipeline is publishing frames
     try:
-        import redis
-        r = redis.Redis()
-        keys = r.keys("sentinel:frame:*")
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from sentinel.utils.transient_redis import get_transient_redis
+
+        r = get_transient_redis()
+        keys = [
+            key for key in r.scan_iter(match="sentinel:frame:*", count=100)
+            if not key.endswith(b":demand")
+        ]
         if keys:
             for key in keys:
                 cam_id = key.decode().split(":")[-1]
                 ttl = r.ttl(key)
-                print(ok(f"Camera {cam_id}: streaming (TTL={ttl}s)"))
+                print(ok(f"Camera {cam_id}: capture reader publishing (TTL={ttl}s)"))
         else:
-            print(warn("No camera streams active in Redis"))
+            print(warn("No camera stills in redis-transient (is inference running?)"))
     except Exception:
-        print(warn("Cannot check Redis for camera streams"))
+        print(warn("Cannot reach redis-transient to check camera streams"))
 
     # --- Memory ---
     print(section("Memory"))

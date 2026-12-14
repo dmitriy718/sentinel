@@ -8,7 +8,6 @@ import os
 import signal
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,9 +17,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from sentinel.config import load_config
-from sentinel.inference.capture import open_video_capture
 from sentinel.inference.engine import ModelManager
 from sentinel.inference.gpu import GPUUnavailableError, publish_status, require_gpu
+from sentinel.inference.live import (
+    CaptureReader,
+    EncodeBudget,
+    LiveDemand,
+    LiveOutput,
+    LiveSettings,
+    TransientPublisher,
+)
 from sentinel.inference.pipeline import DetectionPipeline
 from sentinel.license import validate_license
 from sentinel.models.base import get_engine
@@ -29,7 +35,7 @@ from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.zone import Zone
 from sentinel.utils.camera_source import reveal_camera_uri
 from sentinel.utils.logging import setup_logging
-from sentinel.utils.network import redact_url_credentials
+from sentinel.utils.transient_redis import get_transient_redis
 
 logger = logging.getLogger("sentinel.inference.runtime")
 
@@ -48,9 +54,8 @@ class CameraDefinition:
 class CameraRuntime:
     definition: CameraDefinition
     pipeline: DetectionPipeline
-    capture: object | None = None
-    retry_at: float = 0.0
-    retry_delay: float = 1.0
+    reader: CaptureReader
+    last_seq: int = 0
 
 
 async def load_camera_definitions(
@@ -152,10 +157,18 @@ class SharedInferenceRuntime:
         # callbacks settle, producing tracebacks and unbounded edge-device logs.
         self._db_loop = asyncio.new_event_loop()
         self._db_engine = get_engine(self.config.database.url)
-        self.capture_executor = ThreadPoolExecutor(
-            max_workers=self.config.inference.capture_workers,
-            thread_name_prefix="camera-capture",
-        )
+        # AI Vision live view. One capture reader thread per licensed camera
+        # reads at source rate (latest-frame slot, no backlog); live JPEG
+        # encoding happens only while a viewer's demand key exists and within
+        # one global encode budget. redis-transient is optional: failures
+        # pause live encoding and never affect detection.
+        self.live_settings = LiveSettings.from_config(self.config)
+        transient_factory = lambda: get_transient_redis(self.config)  # noqa: E731
+        self.live_demand = LiveDemand(transient_factory)
+        self.live_publisher = TransientPublisher(transient_factory)
+        self.live_output = LiveOutput(self.live_publisher, self.live_demand)
+        self.encode_budget = EncodeBudget(self.live_settings.encode_budget_fps)
+        self._live_stats_at = 0.0
 
     @property
     def _device_label(self) -> str:
@@ -229,7 +242,9 @@ class SharedInferenceRuntime:
                     profile_config=definition.profile_config,
                 )
                 pipeline.running = True
-                self.cameras[camera_id] = CameraRuntime(definition, pipeline)
+                pipeline.live = self.live_output
+                reader = self._start_reader(definition)
+                self.cameras[camera_id] = CameraRuntime(definition, pipeline, reader)
                 logger.info("Registered camera %s", camera_id)
                 pipeline.trace.emit(
                     "system",
@@ -246,10 +261,9 @@ class SharedInferenceRuntime:
                 runtime.pipeline.zones = definition.zones
                 runtime.pipeline.profile_config = definition.profile_config
                 if source_changed:
-                    if runtime.capture is not None:
-                        runtime.capture.release()
-                    runtime.capture = None
-                    runtime.retry_at = 0
+                    self._stop_reader(runtime.reader)
+                    runtime.reader = self._start_reader(definition)
+                    runtime.last_seq = 0
         if definitions:
             self._ensure_model()
         if DetectionPipeline._cuda_available():
@@ -261,45 +275,58 @@ class SharedInferenceRuntime:
         import gc
         gc.collect()
 
+    def _start_reader(self, definition: CameraDefinition) -> CaptureReader:
+        self.live_demand.register(definition.camera_id)
+        reader = CaptureReader(
+            definition.camera_id,
+            definition.source_uri,
+            definition.source_type,
+            settings=self.live_settings,
+            demand=self.live_demand,
+            budget=self.encode_budget,
+            publisher=self.live_publisher,
+        )
+        if self._throttle_level == "pause":
+            reader.pause()
+        reader.start()
+        return reader
+
     @staticmethod
-    def _close_camera(runtime: CameraRuntime) -> None:
-        if runtime.capture is not None:
-            runtime.capture.release()
+    def _stop_reader(reader: CaptureReader) -> None:
+        reader.stop()
+        reader.join(timeout=10)
+        if reader.is_alive():
+            logger.warning(
+                "Camera %s capture reader did not stop within 10 s", reader.camera_id
+            )
+
+    def _close_camera(self, runtime: CameraRuntime) -> None:
+        self._stop_reader(runtime.reader)
+        self.live_demand.unregister(runtime.definition.camera_id)
         runtime.pipeline.shutdown()
 
-    def _read_frame(self, runtime: CameraRuntime):
-        now = time.monotonic()
-        if runtime.capture is None:
-            if now < runtime.retry_at:
-                return None
-            capture = open_video_capture(
-                runtime.definition.source_uri,
-                runtime.definition.source_type,
-            )
-            if not capture.isOpened():
-                capture.release()
-                runtime.retry_at = now + runtime.retry_delay
-                runtime.retry_delay = min(runtime.retry_delay * 2, 30)
-                logger.warning(
-                    "Camera %s unavailable (%s); retry in %.0fs",
-                    runtime.definition.camera_id,
-                    redact_url_credentials(runtime.definition.source_uri),
-                    runtime.retry_delay,
-                )
-                return None
-            runtime.capture = capture
-            runtime.retry_delay = 1
-        ok, frame = runtime.capture.read()
-        if not ok or frame is None:
-            runtime.capture.release()
-            runtime.capture = None
-            runtime.retry_at = now + runtime.retry_delay
-            return None
-        return frame
+    def _publish_live_stats(self, now: float) -> None:
+        """Expose per-camera reader metrics to the API's /metrics endpoint."""
+        if now - self._live_stats_at < 5:
+            return
+        self._live_stats_at = now
+        stats = {
+            "updated": time.time(),
+            "encode_budget_fps": self.live_settings.encode_budget_fps,
+            "encode_active_variants": self.encode_budget.active_variants(),
+            "demand_errors": self.live_demand.errors,
+            "publish_errors": self.live_publisher.errors,
+            "cameras": {
+                str(camera_id): runtime.reader.stats()
+                for camera_id, runtime in self.cameras.items()
+            },
+        }
+        self.live_publisher.write_stats(stats)
 
     def run(self) -> None:
         if not self.wait_for_gpu():
             return
+        self.live_demand.start()
         try:
             while self.running:
                 now = time.monotonic()
@@ -309,6 +336,7 @@ class SharedInferenceRuntime:
                 if now - self.last_reconcile >= 5:
                     self._reconcile()
                     self.last_reconcile = now
+                self._publish_live_stats(now)
                 if not self.cameras:
                     time.sleep(1.0)
                     continue
@@ -336,38 +364,16 @@ class SharedInferenceRuntime:
                     if self._throttle_level != "pause":
                         logger.warning("Inference paused for thermal safety")
                         for runtime in self.cameras.values():
-                            if runtime.capture is not None:
-                                runtime.capture.release()
-                                runtime.capture = None
+                            runtime.reader.pause()
                     self._throttle_level = level
                     time.sleep(0.5)
                     continue
+                if self._throttle_level == "pause":
+                    for runtime in self.cameras.values():
+                        runtime.reader.resume()
                 self._throttle_level = level
                 self._cycle += 1
 
-                runtime_items = list(self.cameras.items())
-                futures = [
-                    (
-                        camera_id,
-                        self.capture_executor.submit(
-                            self._read_frame,
-                            runtime,
-                        ),
-                    )
-                    for camera_id, runtime in runtime_items
-                ]
-                frames = []
-                for camera_id, future in futures:
-                    try:
-                        frame = future.result()
-                    except Exception:
-                        logger.exception(
-                            "Camera %s capture failed",
-                            camera_id,
-                        )
-                        continue
-                    if frame is not None:
-                        frames.append((camera_id, frame))
                 thermal_divisor = (
                     4
                     if self._throttle_level == "throttle"
@@ -382,6 +388,14 @@ class SharedInferenceRuntime:
                 if self._cycle % divisor:
                     time.sleep(0.03)
                     continue
+                # Take the newest frame from each reader; a camera whose reader
+                # has nothing newer than the last inferred frame is skipped, so
+                # the same or a stale frame is never inferred twice.
+                frames = []
+                for camera_id, runtime in list(self.cameras.items()):
+                    captured = runtime.reader.take_new(runtime.last_seq)
+                    if captured is not None:
+                        frames.append((camera_id, captured))
                 if not frames or self.model is None:
                     time.sleep(0.05)
                     continue
@@ -392,7 +406,7 @@ class SharedInferenceRuntime:
                     chunk = frames[offset : offset + batch_size]
                     started = time.perf_counter()
                     results = self.model(
-                        [frame for _camera_id, frame in chunk],
+                        [captured.frame for _camera_id, captured in chunk],
                         verbose=False,
                         conf=self.config.inference.confidence_threshold,
                         imgsz=self.config.inference.input_size,
@@ -400,13 +414,22 @@ class SharedInferenceRuntime:
                         device=self.gpu.device_index,
                     )
                     infer_ms = (time.perf_counter() - started) * 1000 / max(len(chunk), 1)
-                    for (camera_id, frame), result in zip(
+                    for (camera_id, captured), result in zip(
                         chunk,
                         results,
                         strict=True,
                     ):
-                        self.cameras[camera_id].pipeline.process_result(
-                            frame, result, infer_ms=infer_ms, device=self._device_label
+                        runtime = self.cameras.get(camera_id)
+                        if runtime is None:
+                            continue
+                        runtime.last_seq = captured.seq
+                        runtime.pipeline.process_result(
+                            captured.frame,
+                            result,
+                            infer_ms=infer_ms,
+                            device=self._device_label,
+                            seq=captured.seq,
+                            capture_ts=captured.ts,
                         )
 
                 # Enforce smooth frame-rate pacing to prevent 100% CPU spinning
@@ -428,7 +451,7 @@ class SharedInferenceRuntime:
             for runtime in self.cameras.values():
                 self._close_camera(runtime)
             self.cameras.clear()
-            self.capture_executor.shutdown(wait=True, cancel_futures=True)
+            self.live_demand.stop()
             self._db_loop.run_until_complete(self._db_engine.dispose())
             self._db_loop.run_until_complete(self._db_loop.shutdown_asyncgens())
             self._db_loop.close()

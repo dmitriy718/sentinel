@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Response
 from sentinel.api.deps import get_current_user
 from sentinel.metrics.exporter import global_metrics_registry
 from sentinel.models.user import User
+from sentinel.services.live_metrics import sample_live_metrics
 
 router = APIRouter(tags=["metrics"])
 
@@ -22,6 +23,7 @@ router = APIRouter(tags=["metrics"])
 )
 async def get_prometheus_metrics() -> Response:
     """Standard Prometheus scrape endpoint formatted in Prometheus text format (version 0.0.4)."""
+    await sample_live_metrics()
     text_metrics = global_metrics_registry.generate_prometheus_text()
     return Response(content=text_metrics, media_type="text/plain; version=0.0.4; charset=utf-8")
 

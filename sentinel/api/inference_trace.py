@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Literal
 
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -15,6 +16,7 @@ from sentinel.inference.gpu import STATUS_KEY, read_status
 from sentinel.inference.trace import read_trace
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.services.live_identity import present_trace_entries
 
 router = APIRouter(prefix="/api/inference", tags=["inference"])
 
@@ -26,13 +28,15 @@ async def get_inference_trace(
     camera_id: int,
     after: str | None = Query(None, pattern=_STREAM_ID),
     limit: int = Query(200, ge=1, le=500),
+    mode: Literal["guard", "analyst", "cinematic"] = Query("guard"),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Return what the models reported for this camera, newest entries after ``after``.
 
     Entries are metadata only (classes, confidences, track ids, rule outcomes);
-    they never contain pixels or biometric templates.
+    they never contain pixels or biometric templates. Identity names appear
+    only for owner/admin callers in Analyst mode; others see "Known"/"New".
     """
     owned = await session.execute(
         select(Camera.id).where(
@@ -54,6 +58,9 @@ async def get_inference_trace(
     finally:
         client.close()
 
+    entries = await present_trace_entries(
+        entries, tenant_id=user.tenant_id, role=user.role, mode=mode
+    )
     gpu = (status or {}).get("gpu") or {}
     return {
         "camera_id": camera_id,

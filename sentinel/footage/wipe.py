@@ -211,6 +211,34 @@ def _remove_live_tenant_media(clips_dir: str, tenant_id: int) -> None:
             shutil.rmtree(path)
 
 
+async def _clear_transient_camera_keys(camera_ids: list[int]) -> None:
+    """Remove live stills and demand keys from redis-transient (best effort)."""
+    if not camera_ids:
+        return
+    from sentinel.utils.transient_redis import (
+        get_transient_redis_async,
+        legacy_frame_demand_key,
+        legacy_frame_key,
+        live_demand_key,
+    )
+
+    client = get_transient_redis_async()
+    try:
+        keys = []
+        for camera_id in camera_ids:
+            keys.append(legacy_frame_key(camera_id))
+            keys.append(legacy_frame_demand_key(camera_id))
+            keys.extend(live_demand_key(camera_id, level) for level in (0, 1, 2))
+        await client.delete(*keys)
+    except Exception:
+        logger.warning("Could not clear live frames from redis-transient during wipe")
+    finally:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+
 async def _purge_tenant_redis(
     redis_url: str, tenant_id: int, camera_ids: list[int]
 ) -> None:
@@ -229,13 +257,13 @@ async def _purge_tenant_redis(
             keys.update(
                 {
                     f"sentinel:camera_tenant:{camera_id}",
-                    f"sentinel:frame:{camera_id}",
                     f"sentinel:heartbeat:{camera_id}",
                     f"sentinel:preview:{camera_id}",
                 }
             )
         if keys:
             await client.delete(*keys)
+        await _clear_transient_camera_keys(camera_ids)
 
         # Remove queued events belonging to the tenant. Chunked reads avoid
         # loading a long-lived appliance stream into RAM.

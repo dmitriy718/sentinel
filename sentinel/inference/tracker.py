@@ -22,6 +22,8 @@ class Track:
     timestamps: list[float] = field(default_factory=list)
     last_seen: float = 0.0
     bbox: tuple[float, float, float, float] = (0, 0, 0, 0)
+    confidence: float = 0.0
+    created_at: float = field(default_factory=time.monotonic)
 
     @property
     def centroid(self) -> tuple[float, float]:
@@ -37,14 +39,24 @@ class Track:
             return self.positions[-2]
         return None
 
-    def update(self, cx: float, cy: float, bbox: tuple, class_name: str) -> None:
+    def update(
+        self,
+        cx: float,
+        cy: float,
+        bbox: tuple,
+        class_name: str,
+        confidence: float | None = None,
+        now: float | None = None,
+    ) -> None:
         """Update track with new position."""
-        now = time.monotonic()
+        now = time.monotonic() if now is None else now
         self.positions.append((cx, cy))
         self.timestamps.append(now)
         self.last_seen = now
         self.bbox = bbox
         self.class_name = class_name
+        if confidence is not None:
+            self.confidence = float(confidence)
 
         # Keep only last 60 positions to bound memory
         if len(self.positions) > 60:
@@ -82,6 +94,9 @@ class CentroidTracker:
         self._tracks: dict[int, Track] = {}
         self.max_disappeared = max_disappeared
         self.iou_threshold = iou_threshold
+        # Monotonic time of the latest update(); tracks whose last_seen equals
+        # it were matched to a detection in that frame.
+        self.last_update = 0.0
 
     @property
     def tracks(self) -> dict[int, Track]:
@@ -99,6 +114,7 @@ class CentroidTracker:
             List of active tracks after update.
         """
         now = time.monotonic()
+        self.last_update = now
 
         # Remove stale tracks
         stale = [
@@ -117,11 +133,14 @@ class CentroidTracker:
                 track = Track(
                     track_id=self._next_id,
                     class_name=det["class_name"],
+                    created_at=now,
                 )
                 track.update(
                     det["cx"], det["cy"],
                     (det["x1"], det["y1"], det["x2"], det["y2"]),
                     det["class_name"],
+                    det.get("confidence"),
+                    now,
                 )
                 self._tracks[self._next_id] = track
                 self._next_id += 1
@@ -152,6 +171,8 @@ class CentroidTracker:
                 det["cx"], det["cy"],
                 (det["x1"], det["y1"], det["x2"], det["y2"]),
                 det["class_name"],
+                det.get("confidence"),
+                now,
             )
             matched_tracks.add(tid)
             matched_dets.add(di)
@@ -162,13 +183,20 @@ class CentroidTracker:
                 track = Track(
                     track_id=self._next_id,
                     class_name=det["class_name"],
+                    created_at=now,
                 )
                 track.update(
                     det["cx"], det["cy"],
                     (det["x1"], det["y1"], det["x2"], det["y2"]),
                     det["class_name"],
+                    det.get("confidence"),
+                    now,
                 )
                 self._tracks[self._next_id] = track
                 self._next_id += 1
 
         return list(self._tracks.values())
+
+    def current(self) -> list[Track]:
+        """Tracks matched to a detection in the most recent update()."""
+        return [t for t in self._tracks.values() if t.last_seen == self.last_update]

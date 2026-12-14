@@ -16,6 +16,9 @@ x-core-service: &core-service
     - video
   tmpfs:
     - /tmp:size=64m,noexec,nosuid
+  networks:
+    - default
+    - transient
   device_cgroup_rules:
     - 'c 81:* rmw'
   volumes:
@@ -30,6 +33,8 @@ x-core-service: &core-service
     SENTINEL_CONFIG_PATH: /opt/sentinel/config/sentinel.yaml
     SENTINEL_DATABASE_URL: sqlite+aiosqlite:////mnt/sentinel-data/analytics/sentinel.db
     SENTINEL_REDIS_URL: redis://redis:6379/0
+    SENTINEL_REDIS__TRANSIENT_URL: redis://redis-transient:6379/0
+    SENTINEL_REDIS__TRANSIENT_PASSWORD_FILE: /mnt/sentinel-data/redis-secrets/redis-transient.password
     SENTINEL_SECURITY__SECRET_DIR: /mnt/sentinel-data/secrets
     SENTINEL_ENVIRONMENT: production
     PYTHONPATH: /opt/sentinel
@@ -73,6 +78,16 @@ services:
         /mnt/sentinel-data/timelapses
         /mnt/sentinel-data/faces
         /mnt/sentinel-data/false_positives
+        && install -d -o 10001 -g 999 -m 0750 /mnt/sentinel-data/redis-secrets
+        && umask 077
+        && for name in redis redis-transient; do
+        secret=/mnt/sentinel-data/redis-secrets/$$name.password;
+        if [ ! -s $$secret ]; then
+        python -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(32))' > $$secret.tmp
+        && mv $$secret.tmp $$secret;
+        fi;
+        chown 10001:999 $$secret && chmod 0440 $$secret;
+        done
 
   redis:
     image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
@@ -106,6 +121,56 @@ services:
       timeout: 3s
       retries: 5
     mem_limit: 256m
+
+  # Non-persistent Redis for live video frames: no AOF, no RDB snapshots,
+  # LRU eviction, bounded pub/sub buffers, internal network only. Nothing
+  # hard-depends on it: live view degrades and detection continues.
+  redis-transient:
+    image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
+    user: "999:999"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+    networks:
+      - transient
+    # The password is written to a private tmpfs config file instead of the
+    # command line so it never appears in the process list.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        umask 077
+        && printf 'requirepass %s\n' "$$(cat /mnt/sentinel-data/redis-secrets/redis-transient.password)"
+        > /tmp/redis-transient.conf
+        && exec redis-server /tmp/redis-transient.conf
+        --bind 0.0.0.0
+        --appendonly no
+        --save ""
+        --maxmemory 64mb
+        --maxmemory-policy allkeys-lru
+        --client-output-buffer-limit "pubsub 8mb 2mb 10"
+    tmpfs:
+      - /tmp:size=4m,noexec,nosuid
+    volumes:
+      - type: volume
+        source: sentinel-data
+        target: /mnt/sentinel-data/redis-secrets
+        read_only: true
+        volume:
+          subpath: redis-secrets
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /mnt/sentinel-data/redis-secrets/redis-transient.password)\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    mem_limit: 96m
 
   api:
     <<: *core-service
@@ -171,6 +236,9 @@ services:
       - ALL
     group_add:
       - video
+    networks:
+      - default
+      - transient
     tmpfs:
       - /tmp:size=256m,nosuid
     device_cgroup_rules:
@@ -260,6 +328,12 @@ services:
       timeout: 5s
       retries: 5
     mem_limit: 96m
+
+networks:
+  default: {}
+  # Frame traffic stays on an internal network with no route outside the host.
+  transient:
+    internal: true
 
 volumes:
   redis-data:
