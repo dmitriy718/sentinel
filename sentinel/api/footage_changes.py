@@ -47,6 +47,7 @@ async def list_footage_changes(
     owners = await active_owner_ids(session, user.tenant_id)
     return {
         "can_approve": is_footage_owner(user),
+        "current_user_id": user.id,
         "owner_count": len(owners),
         "approvals_required": approvals_required(len(owners)),
         "requests": [

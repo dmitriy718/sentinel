@@ -895,6 +895,7 @@ export interface FootageChangeRequest {
 
 export interface FootageChangeList {
   can_approve: boolean;
+  current_user_id?: number;
   owner_count: number;
   approvals_required: number;
   requests: FootageChangeRequest[];

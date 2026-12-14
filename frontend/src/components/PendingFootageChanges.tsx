@@ -129,7 +129,7 @@ export function PendingFootageChanges({ refreshKey = 0 }: { refreshKey?: number 
               {change.failure_reason && <p className="text-xs text-red-400 mt-1">{change.failure_reason}</p>}
               {data.can_approve && isOpen && (
                 <div className="flex gap-2 mt-2">
-                  {change.status === 'pending' && (
+                  {change.status === 'pending' && !change.approved_by.includes(data.current_user_id ?? -1) && (
                     <button
                       type="button"
                       className="btn-primary text-xs py-1.5 flex items-center gap-1"
