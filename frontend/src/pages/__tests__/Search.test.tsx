@@ -38,8 +38,9 @@ describe('Smart Search filters', () => {
       expect(filtered).toBeDefined();
       expect(filtered?.searchParams.get('camera_id')).toBe('1');
       expect(filtered?.searchParams.get('min_confidence')).toBe('0.5');
-      expect(filtered?.searchParams.get('date_from')).toContain('2026-07-01');
-      expect(filtered?.searchParams.get('date_to')).toContain('2026-07-21');
+      // Day boundaries are the user's local midnight / end of day, sent as UTC.
+      expect(filtered?.searchParams.get('date_from')).toBe(new Date(2026, 6, 1, 0, 0, 0, 0).toISOString());
+      expect(filtered?.searchParams.get('date_to')).toBe(new Date(2026, 6, 20, 23, 59, 59, 999).toISOString());
     });
   });
 });
