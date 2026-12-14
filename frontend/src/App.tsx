@@ -22,7 +22,7 @@ const Heatmap = lazy(() => import('./pages/Heatmap'));
 const Incidents = lazy(() => import('./pages/Incidents'));
 const ALPR = lazy(() => import('./pages/ALPR'));
 const NLSearch = lazy(() => import('./pages/NLSearch'));
-const FaceRecognition = lazy(() => import('./pages/FaceRecognition'));
+const People = lazy(() => import('./pages/People'));
 const Hotkeys = lazy(() => import('./pages/Hotkeys'));
 const CameraSetup = lazy(() => import('./pages/CameraSetup'));
 const ProfileManager = lazy(() => import('./pages/ProfileManager'));
@@ -66,7 +66,7 @@ export default function App() {
                 <Route path="/incidents" element={<Incidents />} />
                 <Route path="/schedules" element={<Schedules />} />
                 <Route path="/alpr" element={<CapabilityRoute capability="alpr"><ALPR /></CapabilityRoute>} />
-                <Route path="/faces" element={<CapabilityRoute capability="face_recognition"><FaceRecognition /></CapabilityRoute>} />
+                <Route path="/faces" element={<People />} />
                 <Route path="/hotkeys" element={<Hotkeys />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/setup" element={<SetupWizard />} />

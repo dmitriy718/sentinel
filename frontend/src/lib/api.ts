@@ -856,64 +856,163 @@ export const nlSearch = {
     api.get<NLSearchResponse>('/nl-search', { params: { q, ...params } }),
 };
 
-// --- Face Recognition ---
+// --- Face Recognition (People) ---
 
-export interface KnownFace {
+export type FaceAudience = 'public_facing' | 'employee_only' | 'consented_population' | 'residential_private';
+export type FaceOnboardingState = 'not_started' | 'awaiting_confirmation' | 'active';
+
+export interface FaceStatus {
+  enabled: boolean;
+  models_ready: boolean;
+  service: string;
+  ready: boolean;
+  embedding_model: string;
+  embedding_dim: number;
+  thresholds: { recognized: number; watchlist: number; source: string; note: string };
+  onboarding_state: FaceOnboardingState | string;
+  auto_enroll: boolean;
+}
+
+export interface FaceSite {
   id: number;
   name: string;
-  label: string;
-  thumbnail_path: string | null;
-  alert_on_sight: boolean;
-  notes: string | null;
-  is_active: boolean;
-  created_at: string;
-  updated_at: string;
+  country: string;
+  region: string | null;
+  city: string | null;
+  site_type: string;
 }
 
-export interface FaceLog {
+export interface FaceCamera {
   id: number;
-  camera_id: number;
-  known_face_id: number | null;
-  matched_name: string | null;
-  matched_label: string | null;
-  confidence: number;
-  thumbnail_path: string | null;
-  is_recognized: boolean;
-  created_at: string;
+  name: string;
+  audience: FaceAudience | string | null;
+  face_recognition_enabled: boolean;
+  gate: { open: boolean; reason: string | null; hint: string | null };
+  auto_enroll: { active: boolean; reason: string | null };
 }
 
-export interface FaceStats {
-  total_known_faces: number;
-  active_faces: number;
-  banned_faces: number;
-  detections_today: number;
-  recognized_today: number;
-  unknown_today: number;
+export interface FaceOnboarding {
+  onboarding_state: FaceOnboardingState | string;
+  policy: {
+    version: string;
+    text: string;
+    hash: string;
+    acknowledged: boolean;
+    acknowledged_at: string | null;
+  };
+  site: FaceSite | null;
+  cameras: FaceCamera[];
+  auto_enroll: {
+    enabled: boolean;
+    attestation_version: string;
+    attestation_text: string;
+    daily_cap: number;
+    paused_until: string | null;
+  };
+  last_erasure_at: string | null;
+  pending_requests: FootageChangeRequest[];
+}
+
+export interface FaceSiteInput {
+  name: string;
+  country: string;
+  region?: string | null;
+  city?: string | null;
+  site_type: string;
+}
+
+export interface FaceCameraUpdate {
+  camera_id: number;
+  audience: string | null;
+  face_recognition_enabled: boolean;
+  pending_requests: FootageChangeRequest[];
+}
+
+export interface FaceRelease {
+  id: number;
+  signer_name: string;
+  signed_at: string;
+  term_end: string;
+  release_doc_sha256: string;
+  covers_auto_enrollment: boolean;
+  covers_suppression: boolean;
+  is_minor: boolean;
+  parental_release: boolean;
+  revoked_at: string | null;
+}
+
+export interface FaceReleaseInput {
+  signer_name: string;
+  signed_at: string;
+  term_end: string;
+  release_doc_sha256: string;
+  covers_auto_enrollment: boolean;
+  covers_suppression: boolean;
+  is_minor: boolean;
+  parental_release: boolean;
+}
+
+export interface FaceIdentity {
+  id: number;
+  name: string;
+  label: string | null;
+  provisional: boolean;
+  status: string;
+  release_id: number | null;
+  source: string | null;
+  first_enrolled_at: string | null;
+  last_seen_at: string | null;
+  sighting_count: number | null;
+  expires_at: string | null;
+  has_thumbnail: boolean;
+}
+
+export interface FaceSighting {
+  id: number;
+  identity_id: number | null;
+  camera_id: number;
+  seen_at: string | null;
+  band: string | null;
+  provisional: boolean;
+  has_thumbnail: boolean;
 }
 
 export const faces = {
-  listKnown: (params?: { label?: string; active_only?: boolean }) =>
-    api.get<KnownFace[]>('/faces/known', { params }),
-  createKnown: (data: {
-    name: string;
-    label: string;
-    image_b64: string;
-    alert_on_sight: boolean;
-    notes?: string;
-  }) => api.post<KnownFace>('/faces/known', data),
-  getKnown: (id: number) => api.get<KnownFace>(`/faces/known/${id}`),
-  updateKnown: (id: number, data: Partial<KnownFace>) =>
-    api.patch<KnownFace>(`/faces/known/${id}`, data),
-  deleteKnown: (id: number) => api.delete(`/faces/known/${id}`),
-  log: (params?: { camera_id?: number; recognized_only?: boolean; name?: string; hours?: number }) =>
-    api.get<FaceLog[]>('/faces/log', { params }),
-  stats: () => api.get<FaceStats>('/faces/stats'),
-  status: () => api.get<{
-    available: boolean;
-    enabled: boolean;
-    model: string;
-    reason: string | null;
-  }>('/faces/status'),
+  status: () => api.get<FaceStatus>('/faces/status'),
+  onboarding: () => api.get<FaceOnboarding>('/faces/onboarding'),
+  setSite: (data: FaceSiteInput) => api.put<{ id: number; country: string; region: string | null; city: string | null }>(
+    '/faces/onboarding/site', data,
+  ),
+  acknowledge: (policyHash: string) =>
+    api.post<{ onboarding_state: string }>('/faces/onboarding/acknowledge', { policy_hash: policyHash }),
+  updateCamera: (id: number, data: { audience?: FaceAudience; face_recognition_enabled?: boolean }) =>
+    api.patch<FaceCameraUpdate>(`/faces/cameras/${id}`, data),
+  requestAutoEnroll: (data: { attested: true; attestation_version: string; daily_cap: number }) =>
+    api.post<FootageChangeAccepted>('/faces/auto-enroll', data),
+  disableAutoEnroll: () => api.delete<{ auto_enroll_consented: boolean }>('/faces/auto-enroll'),
+  listReleases: () => api.get<FaceRelease[]>('/faces/releases'),
+  addRelease: (data: FaceReleaseInput) => api.post<FaceRelease>('/faces/releases', data),
+  revokeRelease: (id: number) =>
+    api.post<{ revoked: boolean; identities_erased: number }>(`/faces/releases/${id}/revoke`),
+  listIdentities: (status?: 'provisional' | 'linked') =>
+    api.get<FaceIdentity[]>('/faces/identities', { params: status ? { status } : undefined }),
+  identityThumbnailPath: (id: number) => `/faces/identities/${id}/thumbnail`,
+  linkIdentity: (id: number, data: { release_id: number; name?: string }) =>
+    api.post<FaceIdentity>(`/faces/identities/${id}/link`, data),
+  renameIdentity: (id: number, name: string) => api.patch<FaceIdentity>(`/faces/identities/${id}`, { name }),
+  mergeIdentities: (keepId: number, mergeId: number) =>
+    api.post<{ kept: number; samples_moved: number; sightings_moved: number }>(
+      '/faces/identities/merge', { keep_id: keepId, merge_id: mergeId },
+    ),
+  eraseIdentity: (id: number, suppressReleaseId?: number) =>
+    api.delete(`/faces/identities/${id}`, {
+      params: suppressReleaseId !== undefined ? { suppress_release_id: suppressReleaseId } : undefined,
+    }),
+  listSightings: (params?: { identity_id?: number; camera_id?: number; limit?: number }) =>
+    api.get<FaceSighting[]>('/faces/sightings', { params }),
+  sightingThumbnailPath: (id: number) => `/faces/sightings/${id}/thumbnail`,
+  /** Images need the session credentials, so they are fetched as blobs (no-store). */
+  fetchImage: (path: string) => api.get<Blob>(path, { responseType: 'blob' }),
 };
 
 // --- Hotkeys ---

@@ -421,28 +421,54 @@ export const handlers = [
     })
   }),
 
-  // Faces
-  http.get('/api/faces/known', () => {
+  // Faces (People page)
+  http.get('/api/faces/status', () => {
+    return HttpResponse.json({
+      enabled: true,
+      models_ready: true,
+      service: 'ready',
+      ready: true,
+      embedding_model: 'arcface-r100',
+      embedding_dim: 512,
+      thresholds: { recognized: 0.42, watchlist: 0.5, source: 'unmeasured', note: 'Similarity is not a probability.' },
+      onboarding_state: 'active',
+      auto_enroll: false,
+    })
+  }),
+
+  http.get('/api/faces/onboarding', () => {
+    return HttpResponse.json({
+      onboarding_state: 'active',
+      policy: {
+        version: '2026-12',
+        text: 'Biometric policy text.',
+        hash: 'a'.repeat(64),
+        acknowledged: true,
+        acknowledged_at: '2026-12-01T00:00:00Z',
+      },
+      site: { id: 1, name: 'Main store', country: 'US', region: 'TX', city: 'Austin', site_type: 'retail' },
+      cameras: [],
+      auto_enroll: {
+        enabled: false,
+        attestation_version: 'v1',
+        attestation_text: 'Attestation text.',
+        daily_cap: 50,
+        paused_until: null,
+      },
+      last_erasure_at: null,
+      pending_requests: [],
+    })
+  }),
+
+  http.get('/api/faces/releases', () => {
     return HttpResponse.json([])
   }),
 
-  http.get('/api/faces/status', () => {
-    return HttpResponse.json({
-      available: true,
-      enabled: true,
-      model: 'insightface/buffalo_s',
-      reason: null,
-    })
+  http.get('/api/faces/identities', () => {
+    return HttpResponse.json([])
   }),
 
-  http.get('/api/faces/stats', () => {
-    return HttpResponse.json({
-      total_known_faces: 0, active_faces: 0, banned_faces: 0,
-      detections_today: 0, recognized_today: 0, unknown_today: 0,
-    })
-  }),
-
-  http.get('/api/faces/log', () => {
+  http.get('/api/faces/sightings', () => {
     return HttpResponse.json([])
   }),
 

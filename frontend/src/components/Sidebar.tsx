@@ -52,7 +52,7 @@ const navSections = [
     items: [
       { path: '/parking', label: 'Parking', icon: ParkingCircle, capability: 'parking' },
       { path: '/alpr', label: 'License Plates', icon: Car, capability: 'alpr' },
-      { path: '/faces', label: 'Face Recognition', icon: UserCheck, capability: 'face_recognition' },
+      { path: '/faces', label: 'People', icon: UserCheck, capability: 'face_recognition' },
       { path: '/schedules', label: 'Schedules', icon: Clock, capability: 'schedules' },
       { path: '/hotkeys', label: 'Hotkey Profiles', icon: Keyboard },
       { path: '/roi', label: 'ROI Calculator', icon: Calculator },

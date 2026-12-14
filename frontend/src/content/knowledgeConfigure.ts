@@ -544,11 +544,11 @@ export const configureKnowledgeArticles: KnowledgeArticle[] = [
   {
     id: 'face-recognition',
     category: 'intelligence',
-    title: 'Face Recognition & Gallery Management',
+    title: 'People: Face Recognition, Releases & Identities',
     description:
-      'Understand registration, recognition logs, active/banned labels, and the controls required for biometric use.',
+      'Understand onboarding, signed releases, provisional identities, sightings, and the controls required for biometric use.',
     readTime: 12,
-    keywords: ['face recognition', 'biometric', 'known faces', 'gallery', 'banned', 'unknown'],
+    keywords: ['face recognition', 'people', 'biometric', 'release', 'roster', 'provisional', 'identities', 'sightings'],
     availability: 'Specialist biometric module and policy',
     sections: [
       {
@@ -575,20 +575,21 @@ export const configureKnowledgeArticles: KnowledgeArticle[] = [
       },
       {
         id: 'registration',
-        title: 'Register and manage a gallery entry',
+        title: 'Onboard, record releases, and manage identities',
         blocks: [
           {
             type: 'paragraph',
             text:
-              'When the module is available, Register New Face accepts a name, operational label, approved photo, optional notes, and active state. Labels such as employee, VIP, banned, and visitor are workflow categories—not facts inferred by AI. Known Faces supports filtering, activation/deactivation, and deletion under authorization.',
+              'The People page (owners and admins) walks through onboarding: an owner sets the site location, acknowledges the biometric policy, and classifies who each camera sees. Turning recognition off or narrowing a camera applies at once; turning it on, widening an audience, or enabling automatic enrollment needs a second approval—another owner, or for a single owner an admin or a re-confirmation after 24 hours.',
           },
           {
             type: 'bullets',
             items: [
-              'Use a current, consented, purpose-approved image with one clearly visible face.',
-              'Record the lawful business purpose and review/expiry date outside free-form accusatory notes.',
-              'Deactivate an entry when temporarily out of scope; delete according to the retention and revocation process.',
-              'Review the recognition log image and context before taking action.',
+              'Add each signed release to the roster. Your browser computes the document’s SHA-256 fingerprint; the file itself is not uploaded.',
+              'Automatically enrolled people appear as “auto-enrolled · unverified”, cannot be named, and are erased after 7 days unless linked to a signed release.',
+              'Revoking a release erases every identity linked to it. Erasing an identity can keep a nameless, encrypted do-not-re-enroll template only when a release covers it.',
+              'Sightings—where and when someone was seen—are visible to owners only, and every view is audited. Viewers see readiness status only.',
+              'Face recognition is for site security only—never for productivity, attendance or behavior scoring.',
             ],
           },
         ],
