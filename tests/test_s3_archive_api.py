@@ -44,5 +44,6 @@ async def test_s3_archive_api_lifecycle(authed_client):
 
     # 5. Run storage reclamation
     rec_res = await authed_client.post("/api/s3-archive/reclaim", json={"older_than_days": 30})
-    assert rec_res.status_code == 200
-    assert "reclaimed_count" in rec_res.json()
+    # Deleting local footage copies requires owner approval and runs in the worker.
+    assert rec_res.status_code == 202
+    assert rec_res.json()["change_request"]["action"] == "storage.reclaim_archived"

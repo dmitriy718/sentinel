@@ -40,7 +40,11 @@ async def test_s3_archiver_record_and_reclaim(tmp_path):
 
     async for session in get_session(db_engine):
         # Create dummy local clip
-        clip_file = tmp_path / "alert_test_001.mp4"
+        clips_dir = tmp_path / "clips"
+        (clips_dir / str(tenant.id)).mkdir(parents=True)
+        clip_file = clips_dir / str(tenant.id) / "alert_test_001.mp4"
+        outside = tmp_path / "outside.mp4"
+        outside.write_bytes(b"NOT_TENANT_FOOTAGE")
         clip_file.write_bytes(b"TEST_VIDEO_PAYLOAD_DATA" * 50)
 
         # Record clip
@@ -59,8 +63,18 @@ async def test_s3_archiver_record_and_reclaim(tmp_path):
         meta.uploaded_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)
         await session.commit()
 
-        reclaimed = await engine.reclaim_local_storage(session, tenant_id=tenant.id, older_than_days=7)
+        rogue = await engine.record_archived_clip(db=session, tenant_id=tenant.id, clip_path=outside)
+        rogue.uploaded_at = meta.uploaded_at
+        await session.commit()
+
+        reclaimed = await engine.reclaim_local_storage(
+            session, tenant_id=tenant.id, older_than_days=7, clips_dir=str(clips_dir)
+        )
+        await session.commit()
         assert "alert_test_001.mp4" in reclaimed
         assert not clip_file.exists()
+        # Paths outside the tenant's clip storage are never deleted.
+        assert "outside.mp4" not in reclaimed
+        assert outside.exists()
 
     await db_engine.dispose()

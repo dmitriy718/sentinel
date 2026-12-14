@@ -59,7 +59,8 @@ install -d -o 10001 -g 10001 -m 0750 \
   /mnt/sentinel-data/analytics /mnt/sentinel-data/clips \
   /mnt/sentinel-data/models /mnt/sentinel-data/logs \
   /mnt/sentinel-data/backups /mnt/sentinel-data/exports \
-  /mnt/sentinel-data/secrets
+  /mnt/sentinel-data/secrets /mnt/sentinel-data/timelapses \
+  /mnt/sentinel-data/faces
 install -d -m 0700 nginx/ssl
 if [[ ! -s nginx/ssl/sentinel.crt || ! -s nginx/ssl/sentinel.key ]]; then
   openssl req -x509 -nodes -days 825 -newkey rsa:3072 \

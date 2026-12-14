@@ -164,9 +164,27 @@ class S3ArchivalEngine:
         )
 
     async def reclaim_local_storage(
-        self, db: AsyncSession, tenant_id: int, older_than_days: int = 7
+        self,
+        db: AsyncSession,
+        tenant_id: int,
+        older_than_days: int = 7,
+        *,
+        clips_dir: str,
     ) -> list[str]:
-        """Mark local clips older than threshold as cloud-only and reclaim SSD storage."""
+        """Remove local copies of archived clips. Worker-only, after owner approval.
+
+        Only files inside this tenant's clip directory are touched, never
+        incident-linked or escalated evidence, and never younger than the
+        7-day retention floor. Does not commit; the caller owns the transaction.
+        """
+        from sentinel.footage.policy import RETENTION_MIN_DAYS
+        from sentinel.footage.protection import protected_evidence_paths
+
+        older_than_days = max(older_than_days, RETENTION_MIN_DAYS)
+        tenant_root = (Path(clips_dir) / str(tenant_id)).resolve()
+        protected = {
+            Path(value).resolve() for value in await protected_evidence_paths(db, tenant_id)
+        }
         cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=older_than_days)
 
         res = await db.execute(
@@ -180,18 +198,26 @@ class S3ArchivalEngine:
         reclaimed: list[str] = []
 
         for clip in clips:
-            if clip.local_path:
-                p = Path(clip.local_path)
-                if p.is_file():
-                    try:
-                        p.unlink()
-                        reclaimed.append(clip.clip_filename)
-                    except OSError as exc:
-                        logger.warning("Failed to unlink local clip %s: %s", p, exc)
+            if not clip.local_path:
+                continue
+            p = Path(clip.local_path)
+            resolved = p.resolve()
+            if p.is_symlink() or not resolved.is_relative_to(tenant_root):
+                logger.warning("Refusing to reclaim clip outside tenant storage: %s", p.name)
+                continue
+            if resolved in protected:
+                continue
+            if resolved.is_file():
+                try:
+                    resolved.unlink()
+                    reclaimed.append(clip.clip_filename)
+                except OSError as exc:
+                    logger.warning("Failed to unlink local clip %s: %s", p.name, exc)
+                    continue
             clip.is_local_available = False
             clip.local_path = None
 
-        await db.commit()
+        await db.flush()
         return reclaimed
 
 

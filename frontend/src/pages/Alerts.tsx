@@ -326,10 +326,14 @@ export default function Alerts() {
                     {receipt && (
                       <div className="mt-2">
                         <p className={cn('text-xs font-medium', receipt.verified ? 'text-emerald-400' : 'text-red-400')}>
-                          {receipt.verified ? 'Verified — evidence is unchanged' : 'Integrity mismatch detected'}
+                          {receipt.verified
+                            ? 'Verified — evidence is unchanged'
+                            : receipt.recorded_sha256
+                              ? 'Integrity mismatch detected'
+                              : 'Unverified — no hash was recorded when this clip was finalized'}
                         </p>
                         <p className="text-[10px] text-slate-600 font-mono mt-1 break-all">
-                          SHA-256 {receipt.recorded_sha256}
+                          SHA-256 {receipt.recorded_sha256 ?? receipt.observed_sha256}
                         </p>
                       </div>
                     )}

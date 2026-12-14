@@ -24,6 +24,12 @@ from sentinel.api.deps import (
     require_write_access,
 )
 from sentinel.config import load_config
+from sentinel.footage.changes import (
+    change_request_response,
+    create_change_request,
+    serialize_change_request,
+)
+from sentinel.footage.policy import RETENTION_MAX_DAYS, RETENTION_MIN_DAYS
 from sentinel.inference.recommendation import SUPPORTED_DETECTORS
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.tenant import Tenant
@@ -320,8 +326,12 @@ class SystemConfigUpdate(BaseModel):
             )
         if self.confidence_threshold is not None and not (0.05 <= self.confidence_threshold <= 0.99):
             raise ValueError("confidence_threshold must be between 0.05 and 0.99")
-        if self.retention_days is not None and not (1 <= self.retention_days <= 365):
-            raise ValueError("retention_days must be between 1 and 365")
+        if self.retention_days is not None and not (
+            RETENTION_MIN_DAYS <= self.retention_days <= RETENTION_MAX_DAYS
+        ):
+            raise ValueError(
+                f"retention_days must be between {RETENTION_MIN_DAYS} and {RETENTION_MAX_DAYS}"
+            )
         if self.timezone is not None:
             try:
                 ZoneInfo(self.timezone)
@@ -375,6 +385,8 @@ async def update_system_config(
     require_write_access(user)
     current = load_config()
     changes: dict[str, Any] = {}
+    audit_details: dict[str, Any] = {}
+    pending_change = None
     if body.retention_days is not None:
         tenant_result = await session.execute(
             select(Tenant).where(Tenant.id == user.tenant_id)
@@ -382,8 +394,22 @@ async def update_system_config(
         tenant = tenant_result.scalar_one_or_none()
         if tenant is None:
             raise HTTPException(status_code=404, detail="Tenant not found")
-        tenant.retention_days = body.retention_days
-        changes["retention_days"] = body.retention_days
+        if body.retention_days < tenant.retention_days:
+            # Shortening retention deletes footage sooner: owner dual control
+            # and a delay before it takes effect.
+            pending_change = await create_change_request(
+                session,
+                user,
+                "retention.decrease",
+                {"retention_days": body.retention_days},
+            )
+        elif body.retention_days > tenant.retention_days:
+            audit_details["retention_days"] = {
+                "from": tenant.retention_days,
+                "to": body.retention_days,
+            }
+            tenant.retention_days = body.retention_days
+            changes["retention_days"] = body.retention_days
     if body.timezone is not None:
         tenant_result = await session.execute(
             select(Tenant).where(Tenant.id == user.tenant_id)
@@ -458,16 +484,28 @@ async def update_system_config(
             user.id,
             action="settings.system_update",
             resource_type="settings",
-            details={"fields": sorted(changes)},
+            details={"fields": sorted(changes), **audit_details},
         )
+    if changes or pending_change is not None:
         await session.commit()
+    if changes:
         _send_audit_notification(user.email, "System config updated",
                                  f"Changed: {', '.join(f'{k}={v}' for k, v in changes.items())}")
-    return {
-        "status": "applied",
+    status_label = "applied"
+    if pending_change is not None:
+        status_label = (
+            "pending_approval" if pending_change.status == "pending" else "scheduled"
+        )
+    response: dict[str, Any] = {
+        "status": status_label,
         "changes": changes,
         "restart_required": bool(inference_changes),
     }
+    if pending_change is not None:
+        response["pending_change"] = await serialize_change_request(
+            session, pending_change
+        )
+    return response
 
 
 # --- Pipeline Toggles (convenience wrappers) ---
@@ -476,14 +514,30 @@ async def update_system_config(
 async def toggle_clip_saving(
     enabled: bool,
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
 ):
-    """Toggle clip saving on/off. Takes effect immediately."""
+    """Enable clip saving immediately; disabling needs owner dual control.
+
+    Turning recording off stops evidence from being captured, so it is a
+    footage change: it records a change request that Sentinel's worker
+    applies after the required owner approvals.
+    """
+    if not enabled:
+        request = await create_change_request(
+            session, user, "recording.disable_clip_saving"
+        )
+        await session.commit()
+        return await change_request_response(session, request)
     require_write_access(user)
     config = load_config()
-    await set_runtime_flag(config, user.tenant_id, "save_clips", enabled)
-    _send_audit_notification(user.email, "Clip saving toggled",
-                             f"Clip saving {'enabled' if enabled else 'disabled'}")
-    return {"clip_saving": enabled}
+    await set_runtime_flag(config, user.tenant_id, "save_clips", True)
+    await log_audit(
+        session, user.tenant_id, user.id,
+        action="settings.clip_saving_enabled", resource_type="settings",
+    )
+    await session.commit()
+    _send_audit_notification(user.email, "Clip saving toggled", "Clip saving enabled")
+    return {"clip_saving": True}
 
 
 @router.post("/toggle/detect-all")

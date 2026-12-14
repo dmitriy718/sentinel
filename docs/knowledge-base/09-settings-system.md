@@ -40,7 +40,32 @@ smoke/fire, parking, queue, checkout, or loitering modules.
   default, and Detail uses available headroom. Thermal protection can always
   reduce sampling further.
 - **Retention**: longer retention consumes more storage and must be sized using
-  actual clip creation rates.
+  actual clip creation rates. The minimum is 7 days. Lengthening retention
+  applies immediately; shortening it is a footage change (see below).
+
+## Footage changes need owner sign-off
+
+Recorded footage is evidence and is locked once Sentinel finishes processing
+it. Only tenant **owners** can change it; admins and viewers have read-only
+access, and platform administrators cannot change a tenant's footage. When a
+tenant has two or more owners, a second, different owner must approve each
+change. Requests expire after 72 hours if not approved.
+
+These actions create a request in **Settings → System → Footage Changes**
+instead of taking effect immediately:
+
+| Action | After approval |
+|---|---|
+| Shorten retention | Takes effect 7 days after approval |
+| Turn off Save Alert Clips | Applied by Sentinel within about a minute |
+| Delete all tenant data (privacy) | Footage and data removed; the audit trail is kept |
+| Delete an incident | Its clips lose retention protection |
+| Purge deleted cameras | Camera records removed |
+| Reclaim archived clip storage | Local copies older than at least 7 days removed |
+
+Any owner can stop an approved change before it is applied. Every request,
+approval, and execution is recorded in the tamper-evident audit chain.
+Incident-linked and escalated clips are never removed by automatic retention.
 
 Model and inference changes require a compatible artifact with verified
 checksum and provenance records and require inference restart. The dashboard
@@ -56,5 +81,5 @@ use and missed/false events, and retain a rollback value.
 | A model is unavailable | Ask an operator to provision and verify the artifact, checksum, and provenance. |
 | INT8 is rejected | Supply a calibrated target-specific TensorRT engine. |
 | Inference slowed | Restore the prior model/input, then inspect camera resolution, CPU/GPU, RAM, and temperature. |
-| Disk is filling | Shorten retention, review clip rate/resolution, and expand approved storage if needed. |
+| Disk is filling | Request shorter retention (owner approval), review clip rate/resolution, and expand approved storage if needed. |
 | A field is read-only | It is deployment- or license-managed; use the verified support contact in Account. |

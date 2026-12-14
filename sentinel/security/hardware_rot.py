@@ -152,7 +152,24 @@ class EvidenceSigner:
         """
         Produce a tamper-evident, signed evidence manifest for evidentiary export.
         """
-        payload_hash = hashlib.sha256(payload_bytes).hexdigest()
+        return self.create_evidence_manifest_for_digest(
+            tenant_id=tenant_id,
+            evidence_type=evidence_type,
+            payload_sha256=hashlib.sha256(payload_bytes).hexdigest(),
+            payload_size_bytes=len(payload_bytes),
+            metadata=metadata,
+        )
+
+    def create_evidence_manifest_for_digest(
+        self,
+        tenant_id: int,
+        evidence_type: str,
+        payload_sha256: str,
+        payload_size_bytes: int,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Sign a manifest for content whose digest Sentinel already verified."""
+        payload_hash = payload_sha256
         timestamp = datetime.now(timezone.utc).isoformat()
         evidence_id = f"ev_{secrets.token_hex(8)}"
 
@@ -161,7 +178,7 @@ class EvidenceSigner:
             "tenant_id": tenant_id,
             "evidence_type": evidence_type,
             "payload_sha256": payload_hash,
-            "payload_size_bytes": len(payload_bytes),
+            "payload_size_bytes": payload_size_bytes,
             "timestamp": timestamp,
             "public_key_fingerprint": self.rot.public_key_fingerprint,
             "metadata": metadata or {},

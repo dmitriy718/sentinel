@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import logging
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,8 @@ from sentinel.models.face import FaceRecognitionLog, KnownFace
 from sentinel.models.user import User
 
 face_recognition_capability = require_ready_capability("face_recognition")
+
+logger = logging.getLogger("sentinel.api.faces")
 
 router = APIRouter(
     prefix="/api/faces",
@@ -153,9 +156,9 @@ async def create_known_face(
     thumbnail_path: Path | None = None
     try:
         await session.flush()
-        thumbnail_dir = (
-            Path(config.storage.clips_dir) / str(user.tenant_id) / "faces"
-        )
+        # Enrollment images are not footage. They live outside clip storage,
+        # which is read-only to the API process.
+        thumbnail_dir = _faces_root(config.storage.clips_dir) / str(user.tenant_id)
         thumbnail_dir.mkdir(parents=True, exist_ok=True)
         thumbnail_path = thumbnail_dir / f"{face.id}_{uuid.uuid4().hex}.jpg"
         temp_path = thumbnail_path.with_suffix(".tmp")
@@ -270,9 +273,10 @@ async def get_face_media(
     selected = record.thumbnail_path
     if not selected:
         raise HTTPException(status_code=404, detail="Face thumbnail not found")
-    root = Path(load_config().storage.clips_dir).resolve()
+    clips_dir = load_config().storage.clips_dir
+    roots = (Path(clips_dir).resolve(), _faces_root(clips_dir))
     resolved = Path(selected).resolve()
-    if not resolved.is_relative_to(root) or not resolved.is_file():
+    if not any(resolved.is_relative_to(root) for root in roots) or not resolved.is_file():
         raise HTTPException(status_code=404, detail="Face thumbnail not found")
     return FileResponse(resolved, media_type="image/jpeg")
 
@@ -436,8 +440,21 @@ def _log_to_response(log: FaceRecognitionLog) -> dict:
     }
 
 
+def _faces_root(clips_dir: str) -> Path:
+    """Face enrollment storage, a sibling of clip storage (not footage)."""
+    return Path(clips_dir).resolve().parent / "faces"
+
+
 def _delete_managed_thumbnail(selected: str) -> None:
-    root = Path(load_config().storage.clips_dir).resolve()
+    clips_dir = load_config().storage.clips_dir
     resolved = Path(selected).resolve()
-    if resolved.is_relative_to(root):
+    if resolved.is_relative_to(_faces_root(clips_dir)):
         resolved.unlink(missing_ok=True)
+        return
+    # Legacy enrollment images under clip storage. The API cannot write clip
+    # storage in hardened deployments; leave the file rather than fail.
+    if resolved.is_relative_to(Path(clips_dir).resolve()) and "faces" in resolved.parts:
+        try:
+            resolved.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Legacy face thumbnail left in read-only clip storage")

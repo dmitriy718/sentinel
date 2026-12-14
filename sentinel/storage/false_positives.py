@@ -67,7 +67,10 @@ def save_false_positive(
     # Copy the thumbnail frame
     if thumbnail_path and Path(thumbnail_path).exists():
         dest_image = record_dir / "frame.jpg"
-        shutil.copy2(thumbnail_path, dest_image)
+        # Source footage is read-only (0440). Copy contents only, not the
+        # mode, so re-marking the same alert can overwrite its training copy.
+        dest_image.unlink(missing_ok=True)
+        shutil.copyfile(thumbnail_path, dest_image)
     else:
         logger.warning(f"No thumbnail for false positive alert {alert_id}")
         return None

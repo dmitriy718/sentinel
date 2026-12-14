@@ -184,6 +184,15 @@ export const handlers = [
     })
   }),
 
+  http.get('/api/footage/changes', () => {
+    return HttpResponse.json({
+      can_approve: true,
+      owner_count: 1,
+      approvals_required: 1,
+      requests: [],
+    })
+  }),
+
   http.get('/api/settings/system', () => {
     return HttpResponse.json({
       confidence_threshold: 0.5,

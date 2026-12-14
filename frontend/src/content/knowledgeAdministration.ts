@@ -355,6 +355,13 @@ export const administrationKnowledgeArticles: KnowledgeArticle[] = [
             text:
               'Keeping clips for 30 days on one device does not protect them from device failure, theft, corruption, or accidental administrative loss. Back up required evidence under an approved policy and verify restore procedures.',
           },
+          {
+            type: 'callout',
+            tone: 'info',
+            title: 'Footage is locked',
+            text:
+              'Retention is at least 7 days. Only owners can shorten it, stop clip saving, delete incidents, or delete tenant data, and with two or more owners a second owner must approve under Settings → System → Footage Changes. A shorter retention takes effect 7 days after approval. Incident-linked and escalated clips are never removed automatically.',
+          },
         ],
       },
       {

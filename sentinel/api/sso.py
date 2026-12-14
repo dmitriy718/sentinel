@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
@@ -16,10 +16,10 @@ from sentinel.api.deps import (
     create_refresh_token,
     get_current_user,
     get_db_session,
-    require_owner,
     token_digest,
 )
 from sentinel.auth.sso import OIDCClient, global_sso_manager
+from sentinel.footage.policy import require_footage_owner
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.sso import SSOProvider
 from sentinel.models.user import User
@@ -41,7 +41,13 @@ class ConfigureSSOProviderRequest(BaseModel):
     saml_entity_id: str | None = Field(None, max_length=255)
     saml_acs_url: str | None = Field(None, max_length=255)
     allowed_domains: list[str] | None = Field(None, description="Allowed email domains, e.g. ['corp.com']")
-    default_role: str = Field("viewer", description="Default role assigned on JIT provisioning")
+    default_role: Literal["viewer", "admin"] = Field(
+        "viewer",
+        description=(
+            "Default role assigned on JIT provisioning. Owners control footage "
+            "and are never provisioned through SSO."
+        ),
+    )
     jit_provisioning_enabled: bool = Field(True, description="Enable Just-In-Time user provisioning")
     is_enabled: bool = Field(True, description="Enable this SSO provider")
 
@@ -90,8 +96,12 @@ async def configure_sso_provider(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Register or update an enterprise OIDC/SAML SSO provider (admin only)."""
-    require_owner(current_user)
+    """Register or update an enterprise OIDC/SAML SSO provider (owner only).
+
+    An identity provider decides who can sign in, so only footage owners may
+    configure one. Admins and platform administrators cannot.
+    """
+    require_footage_owner(current_user)
     provider = SSOProvider(
         tenant_id=current_user.tenant_id,
         provider_type=payload.provider_type.lower(),
@@ -130,7 +140,7 @@ async def delete_sso_provider(
     current_user: User = Depends(get_current_user),
 ) -> None:
     """Delete an SSO identity provider (owner only)."""
-    require_owner(current_user)
+    require_footage_owner(current_user)
     res = await db.execute(
         select(SSOProvider).where(
             SSOProvider.id == provider_id,

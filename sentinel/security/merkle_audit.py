@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.audit_chain import MerkleAuditBlock, MerkleEpochSeal
@@ -121,9 +122,41 @@ class MerkleAuditEngine:
         action: str,
         payload: dict[str, Any],
         actor_id: int | None = None,
+        commit: bool = True,
     ) -> MerkleAuditBlock:
-        """Append a tamper-evident audit record to the persistent hash chain."""
-        # Find latest sequence and block hash
+        """Append a tamper-evident audit record to the persistent hash chain.
+
+        With ``commit=False`` the block is flushed inside the caller's
+        transaction so the audited change and its record succeed together.
+        With ``commit=True`` the session must have no other pending work: a
+        sequence collision with another process is retried with a fresh read.
+        """
+        attempts = 5 if commit else 1
+        for attempt in range(attempts):
+            block = await self._build_block(db, tenant_id, action, payload, actor_id)
+            db.add(block)
+            if not commit:
+                await db.flush()
+                return block
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                if attempt == attempts - 1:
+                    raise
+                continue
+            await db.refresh(block)
+            return block
+        raise RuntimeError("unreachable")
+
+    async def _build_block(
+        self,
+        db: AsyncSession,
+        tenant_id: int,
+        action: str,
+        payload: dict[str, Any],
+        actor_id: int | None,
+    ) -> MerkleAuditBlock:
         latest_res = await db.execute(
             select(MerkleAuditBlock)
             .where(MerkleAuditBlock.tenant_id == tenant_id)
@@ -148,7 +181,7 @@ class MerkleAuditEngine:
             payload_json=payload,
         )
 
-        block = MerkleAuditBlock(
+        return MerkleAuditBlock(
             tenant_id=tenant_id,
             sequence_number=next_seq,
             prev_hash=prev_hash,
@@ -159,10 +192,6 @@ class MerkleAuditEngine:
             timestamp_iso=now_iso,
             created_at=now_dt,
         )
-        db.add(block)
-        await db.commit()
-        await db.refresh(block)
-        return block
 
     @staticmethod
     def verify_chain_integrity(blocks: list[MerkleAuditBlock]) -> tuple[bool, int | None, str]:
@@ -174,9 +203,19 @@ class MerkleAuditEngine:
             return True, None, "Empty audit chain"
 
         sorted_blocks = sorted(blocks, key=lambda b: b.sequence_number)
-        prev_h = sorted_blocks[0].prev_hash
+        # Anchor at genesis and require 1..N so removing blocks from the start
+        # or the middle of the chain is detected, not just edited blocks.
+        prev_h = GENESIS_PREV_HASH
+        expected_seq = 1
 
         for b in sorted_blocks:
+            if b.sequence_number != expected_seq:
+                return (
+                    False,
+                    expected_seq,
+                    f"Missing audit block: expected sequence {expected_seq}, found {b.sequence_number}",
+                )
+            expected_seq += 1
             # 1. Check prev_hash link
             if b.prev_hash != prev_h:
                 return (

@@ -11,6 +11,7 @@ from sqlalchemy import select, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_platform_admin
+from sentinel.footage.policy import active_owner_ids
 from sentinel.models.alert import Alert
 from sentinel.models.audit import AuditLog
 from sentinel.models.camera import Camera
@@ -193,6 +194,15 @@ async def create_user(
     if result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Tenant not found")
 
+    # Owners control footage under dual control. A platform administrator may
+    # bootstrap a tenant's first owner but cannot add owners afterwards, which
+    # would let the platform add its own approvers.
+    if body.role == "owner" and await active_owner_ids(session, body.tenant_id):
+        raise HTTPException(
+            status_code=403,
+            detail="This tenant already has an owner; platform administrators cannot add more owners",
+        )
+
     new_user = User(
         tenant_id=body.tenant_id,
         email=body.email,
@@ -259,6 +269,17 @@ async def delete_user(
                 detail="Cannot deactivate the last active platform administrator",
             )
 
+    if target.role == "owner" and target.is_active:
+        remaining_owners = await active_owner_ids(session, target.tenant_id)
+        remaining_owners.discard(target.id)
+        if len(remaining_owners) == 1:
+            # Going from two owners to one would let a single owner change
+            # footage alone. Removing an owner is the tenant owners' decision.
+            raise HTTPException(
+                status_code=403,
+                detail="Deactivating this owner would remove two-owner approval for footage changes",
+            )
+
     target.is_active = False
     target.token_version += 1
     await session.execute(
@@ -283,7 +304,7 @@ async def delete_user(
 class ConfigPush(BaseModel):
     """Configuration update to apply to this device."""
     confidence_threshold: float | None = Field(default=None, ge=0.05, le=0.99)
-    retention_days: int | None = Field(default=None, ge=1, le=365)
+    retention_days: int | None = Field(default=None, ge=7, le=365)
 
 
 @router.post("/config/push")
@@ -328,8 +349,18 @@ async def toggle_save_clips(
     tenant_id: int | None = None,
     user: User = Depends(get_current_user),
 ):
-    """Toggle clip saving on/off. Takes effect immediately (no restart needed)."""
+    """Re-enable clip saving for a tenant.
+
+    Platform administrators cannot stop a tenant's recording: disabling clip
+    saving is a footage change reserved for that tenant's owners under dual
+    control (``POST /api/settings/toggle/clip-saving``).
+    """
     require_admin(user)
+    if not enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the tenant's owners can disable clip saving",
+        )
     from sentinel.config import load_config
 
     config = load_config()

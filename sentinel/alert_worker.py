@@ -32,6 +32,7 @@ from sentinel.license import validate_license
 from sentinel.notifications.dispatcher import NotificationDispatcher
 from sentinel.notifications.preferences import decrypt_preferences
 from sentinel.notifications.tasks import dispatch_with_tracking
+from sentinel.security.merkle_audit import global_merkle_engine
 
 logger = logging.getLogger("sentinel.alert_worker")
 
@@ -349,6 +350,8 @@ async def finalize_clip(
         )
         clip.finalized_at = datetime.now(timezone.utc)
         await session.commit()
+        if ready:
+            await _seal_clip(session, event.tenant_id, clip, (clip_path, thumbnail_path))
         return ready
     return False
 
@@ -642,6 +645,7 @@ async def reconcile_pending_clips(
     cutoff = now - timedelta(seconds=30)
     failed_cutoff = now - timedelta(minutes=2)
     updated = 0
+    to_seal: list[tuple[int, AlertClip]] = []
     async for session in get_session(engine):
         result = await session.execute(
             select(AlertClip)
@@ -667,6 +671,11 @@ async def reconcile_pending_clips(
                     path,
                 )
                 clip.finalized_at = now
+                tenant_id = await session.scalar(
+                    select(Alert.tenant_id).where(Alert.id == clip.alert_id)
+                )
+                if tenant_id is not None:
+                    to_seal.append((tenant_id, clip))
                 updated += 1
             else:
                 created_at = clip.created_at
@@ -679,7 +688,64 @@ async def reconcile_pending_clips(
                 updated += 1
         if updated:
             await session.commit()
+        for tenant_id, clip in to_seal:
+            await _seal_clip(
+                session, tenant_id, clip, (clip.file_path, clip.thumbnail_path)
+            )
     return updated
+
+
+_LOCKED_MEDIA_MODE = 0o440
+
+
+def _lock_media_files(paths: tuple[str | None, ...]) -> None:
+    """Make finalized footage read-only on disk (best effort)."""
+    for value in paths:
+        if not value:
+            continue
+        try:
+            candidate = Path(value)
+            if candidate.is_file() and not candidate.is_symlink():
+                os.chmod(candidate, _LOCKED_MEDIA_MODE)
+        except OSError:
+            logger.warning("Could not lock finalized media %s", Path(value).name)
+
+
+async def _seal_clip(
+    session,
+    tenant_id: int,
+    clip: AlertClip,
+    paths: tuple[str | None, ...],
+) -> None:
+    """Lock a finalized clip and record its hash in the tenant's audit chain.
+
+    After this point the footage is read-only: its SHA-256 is anchored in the
+    append-only chain, so any later change to the file is detectable. Runs
+    after the clip is committed; a chain failure is logged, never lost silently,
+    and does not undo finalization.
+    """
+    await asyncio.to_thread(_lock_media_files, paths)
+    try:
+        await _append_seal(session, tenant_id, clip)
+    except Exception:
+        logger.exception("Could not seal clip %s in the audit chain", clip.id)
+        await session.rollback()
+
+
+async def _append_seal(session, tenant_id: int, clip: AlertClip) -> None:
+    await global_merkle_engine.append_block(
+        session,
+        tenant_id=tenant_id,
+        action="footage.sealed",
+        payload={
+            "alert_id": clip.alert_id,
+            "clip_id": clip.id,
+            "sha256": clip.sha256,
+            "size_bytes": clip.size_bytes,
+            "file": Path(clip.file_path).name,
+        },
+        commit=True,
+    )
 
 
 def _sha256_file(path: Path) -> str:

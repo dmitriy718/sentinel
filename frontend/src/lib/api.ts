@@ -156,7 +156,7 @@ export interface EvidenceReceipt {
   alert_id: number;
   clip_id: number;
   algorithm: string;
-  recorded_sha256: string;
+  recorded_sha256: string | null;
   observed_sha256: string;
   verified: boolean;
   size_bytes: number;
@@ -862,6 +862,47 @@ export const hotkeys = {
   delete: (id: number) => api.delete(`/hotkeys/${id}`),
   trigger: (keyCombo: string) =>
     api.post<HotkeyTriggerResponse>(`/hotkeys/trigger/${keyCombo}`),
+};
+
+export type FootageChangeStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'executed' | 'failed';
+
+export interface FootageChangeRequest {
+  id: number;
+  action: string;
+  description: string;
+  params: Record<string, unknown>;
+  status: FootageChangeStatus;
+  requested_by: number;
+  required_approvals: number;
+  approved_by: number[];
+  created_at: string | null;
+  expires_at: string | null;
+  approved_at: string | null;
+  execute_after: string | null;
+  resolved_at: string | null;
+  result: Record<string, unknown> | null;
+  failure_reason: string | null;
+}
+
+export interface FootageChangeList {
+  can_approve: boolean;
+  owner_count: number;
+  approvals_required: number;
+  requests: FootageChangeRequest[];
+}
+
+/** Response returned (HTTP 202) by endpoints that now require owner sign-off. */
+export interface FootageChangeAccepted {
+  status: string;
+  detail: string;
+  change_request: FootageChangeRequest;
+}
+
+export const footage = {
+  listChanges: (status?: FootageChangeStatus) =>
+    api.get<FootageChangeList>('/footage/changes', { params: status ? { status } : undefined }),
+  approve: (id: number) => api.post<FootageChangeRequest>(`/footage/changes/${id}/approve`),
+  reject: (id: number) => api.post<FootageChangeRequest>(`/footage/changes/${id}/reject`),
 };
 
 export default api;

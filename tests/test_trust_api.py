@@ -22,16 +22,20 @@ async def test_trust_api_endpoints(authed_client):
     raw_payload = b"Secure snapshot frame at timestamp 2026-08-17T20:00:00Z"
     payload_b64 = base64.b64encode(raw_payload).decode("ascii")
 
+    # Users cannot get arbitrary bytes signed (that would forge evidence).
     sign_res = await authed_client.post(
         "/api/trust/sign",
-        json={
-            "evidence_type": "alert_snapshot",
-            "payload_base64": payload_b64,
-            "metadata": {"camera_name": "Lobby Main", "alert_id": 501},
-        },
+        json={"evidence_type": "alert_snapshot", "payload_base64": payload_b64},
     )
-    assert sign_res.status_code == 200
-    manifest = sign_res.json()
+    assert sign_res.status_code in (404, 405)
+    from sentinel.security.hardware_rot import global_evidence_signer
+
+    manifest = global_evidence_signer.create_evidence_manifest(
+        tenant_id=1,
+        evidence_type="alert_snapshot",
+        payload_bytes=raw_payload,
+        metadata={"camera_name": "Lobby Main", "alert_id": 501},
+    )
     assert manifest["version"] == "1.0"
     assert manifest["evidence"]["evidence_type"] == "alert_snapshot"
 

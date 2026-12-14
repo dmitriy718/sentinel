@@ -19,12 +19,19 @@ MAX_FRAME_PIXELS = 3840 * 2160
 MAX_TIMELAPSES_LISTED = 500
 
 
-def get_timelapse_dir(config: SentinelConfig, tenant_id: int) -> Path:
-    """Get an isolated tenant timelapse directory, creating it if needed."""
+def get_timelapse_dir(
+    config: SentinelConfig, tenant_id: int, *, create: bool = True
+) -> Path:
+    """Get an isolated tenant timelapse directory.
+
+    Read paths pass ``create=False``: timelapse storage is read-only to the
+    API process, so listing must not try to create directories.
+    """
     if tenant_id < 1:
         raise ValueError("tenant_id must be positive")
     base = Path(config.storage.clips_dir).parent / TIMELAPSE_DIR / str(tenant_id)
-    base.mkdir(parents=True, exist_ok=True)
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
     return base
 
 
@@ -91,8 +98,10 @@ def list_timelapses(
     camera_id: int | None = None,
 ) -> list[dict]:
     """List available timelapse files, optionally filtered by camera."""
-    output_dir = get_timelapse_dir(config, tenant_id)
+    output_dir = get_timelapse_dir(config, tenant_id, create=False)
     results = []
+    if not output_dir.is_dir():
+        return results
 
     for f in sorted(output_dir.glob("*.mp4"), reverse=True):
         name = f.stem

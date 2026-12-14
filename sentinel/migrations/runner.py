@@ -8,7 +8,9 @@ from datetime import datetime, timezone
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from sentinel.models.audit_chain import APPEND_ONLY_TRIGGERS, MerkleAuditBlock
 from sentinel.models.auth_session import AuthSession
+from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.incident import IncidentAlert
 from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.utils.camera_source import (
@@ -337,6 +339,87 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             )
             applied_now.append("010")
 
+        if "011" not in applied:
+            await _migrate_011_footage_integrity(connection, tables)
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "011", "applied_at": _migration_timestamp()},
+            )
+            applied_now.append("011")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
+
+
+async def _merkle_has_global_sequence_unique(connection) -> bool:
+    def check(sync) -> bool:
+        inspector = inspect(sync)
+        for index in inspector.get_indexes("merkle_audit_blocks"):
+            if index.get("unique") and index.get("column_names") == ["sequence_number"]:
+                return True
+        for constraint in inspector.get_unique_constraints("merkle_audit_blocks"):
+            if constraint.get("column_names") == ["sequence_number"]:
+                return True
+        return False
+
+    return await connection.run_sync(check)
+
+
+async def _migrate_011_footage_integrity(connection, tables: set[str]) -> None:
+    """Owner dual-control tables and an append-only, per-tenant audit chain.
+
+    The audit chain table is rebuilt only when it still carries the legacy
+    global ``UNIQUE(sequence_number)``, which broke every tenant after the
+    first. Rows are copied unchanged so existing block hashes stay valid.
+    """
+    await connection.run_sync(
+        lambda sync: FootageChangeRequest.__table__.create(sync, checkfirst=True)
+    )
+    await connection.run_sync(
+        lambda sync: FootageChangeApproval.__table__.create(sync, checkfirst=True)
+    )
+    if "alerts" in tables:
+        alert_columns = await _column_names(connection, "alerts")
+        if "evidence_protected_at" not in alert_columns:
+            await connection.exec_driver_sql(
+                "ALTER TABLE alerts ADD COLUMN evidence_protected_at DATETIME"
+            )
+        await connection.exec_driver_sql(
+            "UPDATE alerts SET evidence_protected_at = :now "
+            "WHERE status = 'escalated' AND evidence_protected_at IS NULL",
+            {"now": _migration_timestamp()},
+        )
+    if "merkle_audit_blocks" not in tables:
+        await connection.run_sync(
+            lambda sync: MerkleAuditBlock.__table__.create(sync, checkfirst=True)
+        )
+        return
+    if await _merkle_has_global_sequence_unique(connection):
+        index_names = await connection.run_sync(
+            lambda sync: [
+                index["name"]
+                for index in inspect(sync).get_indexes("merkle_audit_blocks")
+                if index.get("name")
+            ]
+        )
+        for name in index_names:
+            await connection.exec_driver_sql(f'DROP INDEX IF EXISTS "{name}"')
+        await connection.exec_driver_sql(
+            "ALTER TABLE merkle_audit_blocks RENAME TO merkle_audit_blocks_legacy_011"
+        )
+        await connection.run_sync(lambda sync: MerkleAuditBlock.__table__.create(sync))
+        columns = (
+            "id, tenant_id, sequence_number, prev_hash, block_hash, actor_id, "
+            "action, payload_json, timestamp_iso, created_at"
+        )
+        await connection.exec_driver_sql(
+            f"INSERT INTO merkle_audit_blocks ({columns}) "
+            f"SELECT {columns} FROM merkle_audit_blocks_legacy_011"
+        )
+        await connection.exec_driver_sql("DROP TABLE merkle_audit_blocks_legacy_011")
+    for trigger_sql in APPEND_ONLY_TRIGGERS:
+        await connection.exec_driver_sql(trigger_sql)

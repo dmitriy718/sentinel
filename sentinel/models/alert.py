@@ -46,6 +46,11 @@ class Alert(Base):
     bbox: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     metadata_: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="new")
+    # Set once when an alert is escalated; never cleared. Retention keeps the
+    # alert's footage even if its status is later changed.
+    evidence_protected_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, default=None
+    )
     reviewed_by: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=True
     )

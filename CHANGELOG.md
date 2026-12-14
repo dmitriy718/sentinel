@@ -8,7 +8,56 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ## [Unreleased]
 
-No unreleased changes.
+### Security
+
+- Footage is evidence and is now immutable to users. Only tenant owners can
+  change footage; admins, viewers, and platform administrators cannot. With two
+  or more owners, a second, different owner must approve every change
+  (72-hour expiry). See `docs/releases/unreleased-footage-integrity.md`.
+- Pre-roll buffers are read-only: `POST /api/preroll/cameras/{id}/push` and
+  `/clear` were removed. Pre-roll reads and telemetry are tenant-scoped.
+- `POST /api/trust/sign` (signing arbitrary bytes) was removed because it let
+  any user attach the device signature to forged footage. Use
+  `POST /api/trust/sign/alert/{alert_id}`, which signs only stored clips whose
+  on-disk hash matches the hash recorded at finalization.
+- `POST /api/audit/chain/record` was removed; only Sentinel writes the chain.
+- SSO can no longer create owners or sign in to existing owner or
+  platform-admin accounts, and only owners can configure SSO providers.
+- Platform administrators can create only a tenant's first owner and cannot
+  deactivate an owner when that would leave a single owner.
+- `GET /api/alerts/{id}/receipt` no longer writes a missing hash on read.
+- The audit chain is append-only (database triggers), per-tenant sequence
+  numbers fix a failure for every tenant after the first, and verification now
+  detects removed blocks at the start or in the middle of the chain.
+
+### Changed
+
+- These endpoints now return `202` with a change request instead of acting
+  immediately: `DELETE /api/privacy/delete-all`, `DELETE /api/incidents/{id}`,
+  `DELETE /api/cameras/purge/deleted`, `POST /api/s3-archive/reclaim`,
+  `POST /api/settings/toggle/clip-saving?enabled=false`, and shortening
+  retention via `PUT /api/settings/system` (`status: pending_approval|scheduled`).
+- New `/api/footage/changes` list/approve/reject endpoints and a Footage
+  Changes card in Settings → System.
+- Approved changes are executed by the alert worker, which re-checks approvals
+  against current owners. The API service has read-only access to clip storage
+  (`ReadOnlyPaths` in `sentinel-api.service`).
+- Privacy delete-all keeps the tenant audit log and audit chain.
+- Platform administrators can re-enable but no longer disable a tenant's clip
+  saving.
+- Face enrollment images are stored in `/mnt/sentinel-data/faces` instead of
+  clip storage.
+
+### Fixed
+
+- Retention is hardened: 7-day minimum (API and enforcement), shorter retention
+  takes effect 7 days after approval, escalated and incident-linked clips are
+  protected, symlinks and face images are never deleted, a file must be old by
+  both its timestamp and its recording-date folder, and every run is recorded
+  in the audit chain.
+- Finalized clips and thumbnails are made read-only (0440) and their SHA-256 is
+  sealed in the audit chain.
+- Archived-clip reclaim only deletes files inside the tenant's clip storage.
 
 ---
 

@@ -15,6 +15,7 @@ import {
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge, StatusDot } from '@/components/ui/Badge';
 import { useToast } from '@/components/ToastContext';
+import { PendingFootageChanges } from '@/components/PendingFootageChanges';
 import {
   cameras as camerasApi, settings, systemApi, type Camera as CameraType,
   type NotificationPrefs, type SystemConfig, type AccountInfo,
@@ -949,6 +950,7 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
   const [continuity, setContinuity] = useState<Awaited<ReturnType<typeof systemApi.continuity>>['data'] | null>(null);
   const [modelRecommendation, setModelRecommendation] = useState<ModelRecommendationResponse | null>(null);
   const [applyingRecommendation, setApplyingRecommendation] = useState(false);
+  const [footageRefresh, setFootageRefresh] = useState(0);
   const isDirty = config !== null && (
     localConfig.confidence_threshold !== config.confidence_threshold
     || localConfig.retention_days !== config.retention_days
@@ -1024,8 +1026,11 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
       if (inferenceChanged) {
         await settings.updateSystem(inferenceUpdate);
       }
+      let retentionPending = false;
       if (tenantChanged) {
-        await settings.updateSystem(tenantUpdate);
+        const { data: result } = await settings.updateSystem(tenantUpdate);
+        retentionPending = Boolean((result as { pending_change?: unknown }).pending_change);
+        if (retentionPending) setFootageRefresh((n) => n + 1);
       }
       const { data } = await settings.getSystem();
       setConfig(data);
@@ -1039,7 +1044,9 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
         timezone: data.timezone,
       });
       addToast(
-        inferenceChanged
+        retentionPending
+          ? 'Shorter retention requested. It needs owner approval and takes effect 7 days after approval.'
+          : inferenceChanged
           ? 'System settings saved; restart inference to apply AI changes'
           : tenantChanged
             ? 'System settings saved'
@@ -1098,7 +1105,13 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
     setToggleLoading(toggle);
     try {
       if (toggle === 'clip_saving') {
-        await settings.toggleClipSaving(newVal);
+        const response = await settings.toggleClipSaving(newVal);
+        if (response.status === 202) {
+          // Stopping recording is a footage change: it waits for owner sign-off.
+          setFootageRefresh((n) => n + 1);
+          addToast('Request to stop saving clips recorded; it needs owner approval', 'success');
+          return;
+        }
       } else {
         await settings.toggleDetectAll(newVal);
       }
@@ -1277,6 +1290,8 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
         </CardContent>
       </Card>
 
+      <PendingFootageChanges refreshKey={footageRefresh} />
+
       {/* AI Configuration */}
       <Card variant="glass">
         <CardHeader>
@@ -1394,13 +1409,13 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
               <input
                 id="system-retention"
                 type="number"
-                min={1}
+                min={7}
                 max={365}
                 value={localConfig.retention_days ?? 30}
                 onChange={(e) => setLocalConfig({ ...localConfig, retention_days: Number(e.target.value) })}
                 className="input-field"
               />
-              <p className="text-xs text-slate-500 mt-1">Clips older than this are automatically deleted</p>
+              <p className="text-xs text-slate-500 mt-1">Clips older than this are automatically deleted (minimum 7). Shortening it needs owner approval.</p>
             </div>
             <div>
               <label className="section-label mb-1.5 block">Storage Quota</label>

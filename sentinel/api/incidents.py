@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.footage.changes import change_request_response, create_change_request
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.api.alerts import _media_url
 from sentinel.models.alert import Alert, AlertClip
@@ -377,16 +378,23 @@ async def add_alerts_to_incident(
     return _to_response(incident, alert_ids=sorted(existing_ids))
 
 
-@router.delete("/{incident_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{incident_id}", status_code=status.HTTP_202_ACCEPTED)
 async def delete_incident(
     incident_id: int,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    require_write_access(user)
-    incident = await _get_incident(incident_id, user.tenant_id, session)
-    await session.delete(incident)
+    """Request incident deletion (owner dual control).
+
+    Deleting an incident removes its clips' protection from retention, so it is
+    a footage change executed by Sentinel's worker after owner approval.
+    """
+    await _get_incident(incident_id, user.tenant_id, session)
+    request = await create_change_request(
+        session, user, "incident.delete", {"incident_id": incident_id}
+    )
     await session.commit()
+    return await change_request_response(session, request)
 
 
 async def _get_incident(

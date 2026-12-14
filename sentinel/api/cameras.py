@@ -21,6 +21,7 @@ from pydantic import (
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.footage.changes import change_request_response, create_change_request
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.config import load_config
 from sentinel.models.camera import Camera
@@ -369,33 +370,19 @@ async def list_cameras(
     return cameras
 
 
-@router.delete("/purge/deleted", status_code=status.HTTP_200_OK)
+@router.delete("/purge/deleted", status_code=status.HTTP_202_ACCEPTED)
 async def purge_deleted_cameras(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Permanently remove all soft-deleted cameras for the tenant."""
-    require_write_access(user)
-    result = await session.execute(
-        select(Camera).where(
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.isnot(None),
-        )
-    )
-    cameras = result.scalars().all()
-    count = len(cameras)
+    """Request permanent removal of soft-deleted cameras (owner dual control).
 
-    for camera in cameras:
-        await log_audit(
-            session, user.tenant_id, user.id,
-            action="camera.purge", resource_type="camera",
-            resource_id=str(camera.id),
-            details={"name": camera.name},
-        )
-        await session.delete(camera)
-
+    Purging detaches recorded evidence from its camera, so Sentinel's worker
+    performs it only after the required owner approvals.
+    """
+    request = await create_change_request(session, user, "camera.purge_deleted")
     await session.commit()
-    return {"purged": count}
+    return await change_request_response(session, request)
 
 
 @router.get("/{camera_id}", response_model=CameraResponse)

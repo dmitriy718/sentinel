@@ -25,6 +25,16 @@ class BackupValidationError(RuntimeError):
     """Raised when a backup cannot be trusted for restoration."""
 
 
+def _folder_date(file_path: Path, root: Path) -> datetime | None:
+    """Return the ``YYYY-MM-DD`` recording-date folder for a clip, if any."""
+    for part in file_path.relative_to(root).parts[:-1]:
+        try:
+            return datetime.strptime(part, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
 def cleanup_old_clips(
     clips_dir: str,
     retention_days: int = 30,
@@ -33,28 +43,50 @@ def cleanup_old_clips(
 ) -> int:
     """Delete clips older than retention period.
 
+    Hardened against manipulation of the inputs it reads:
+    - ``retention_days`` is clamped to the 7-day evidence floor.
+    - Symlinks and non-regular files are never followed or deleted.
+    - Face enrollment images (``faces/``) are not footage and are skipped.
+    - A file is old only if both its mtime and its recording-date folder are
+      older than the cutoff, so touching mtime alone cannot expire footage.
+
     Args:
-        clips_dir: Root clips directory.
+        clips_dir: Tenant clips directory.
         retention_days: Delete clips older than this many days.
         preserve_escalated: If True, skip files in directories named 'escalated'.
+        protected_paths: Evidence paths that must never be deleted.
 
     Returns:
         Number of files deleted.
     """
+    from sentinel.footage.policy import RETENTION_MIN_DAYS
+
     clips_path = Path(clips_dir)
-    if not clips_path.exists():
+    if not clips_path.exists() or clips_path.is_symlink():
         return 0
 
+    retention_days = max(int(retention_days), RETENTION_MIN_DAYS)
     protected = {
         Path(value).resolve()
         for value in (protected_paths or set())
     }
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
     cutoff_ts = cutoff.timestamp()
+    # A recording-date folder covers a whole UTC day; only expire it once the
+    # entire day is past the cutoff.
+    cutoff_day = cutoff.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
     deleted = 0
 
     for file_path in clips_path.rglob("*"):
-        if not file_path.is_file():
+        if file_path.is_symlink() or not file_path.is_file():
+            continue
+        relative_parts = file_path.relative_to(clips_path).parts
+        if relative_parts and relative_parts[0] == "faces":
+            continue
+        if any(
+            (clips_path.joinpath(*relative_parts[: i + 1])).is_symlink()
+            for i in range(len(relative_parts) - 1)
+        ):
             continue
 
         if preserve_escalated and "escalated" in file_path.parts:
@@ -63,9 +95,13 @@ def cleanup_old_clips(
             continue
 
         try:
-            if file_path.stat().st_mtime < cutoff_ts:
-                file_path.unlink()
-                deleted += 1
+            if file_path.stat().st_mtime >= cutoff_ts:
+                continue
+            folder_day = _folder_date(file_path, clips_path)
+            if folder_day is not None and folder_day > cutoff_day:
+                continue
+            file_path.unlink()
+            deleted += 1
         except OSError as e:
             logger.warning(f"Failed to delete {file_path}: {e}")
 

@@ -68,7 +68,8 @@ ssh "$JETSON_HOST" '
     /mnt/sentinel-data/analytics /mnt/sentinel-data/clips \
     /mnt/sentinel-data/models /mnt/sentinel-data/logs \
     /mnt/sentinel-data/backups /mnt/sentinel-data/exports \
-    /mnt/sentinel-data/secrets
+    /mnt/sentinel-data/secrets /mnt/sentinel-data/timelapses \
+    /mnt/sentinel-data/faces
   install -d -m 0700 /opt/sentinel-deploy/nginx/ssl
   if [ ! -s /opt/sentinel-deploy/nginx/ssl/sentinel.crt ] ||
      [ ! -s /opt/sentinel-deploy/nginx/ssl/sentinel.key ]; then

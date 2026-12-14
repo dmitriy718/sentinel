@@ -158,9 +158,12 @@ async def test_delete_incident(authed_client):
     create = await authed_client.post("/api/incidents", json={"title": "Delete Me"})
     iid = create.json()["id"]
     resp = await authed_client.delete(f"/api/incidents/{iid}")
-    assert resp.status_code == 204
+    # Deleting an incident removes evidence protection: it becomes an owner
+    # change request executed by the worker, so the incident still exists.
+    assert resp.status_code == 202
+    assert resp.json()["change_request"]["action"] == "incident.delete"
     get_resp = await authed_client.get(f"/api/incidents/{iid}")
-    assert get_resp.status_code == 404
+    assert get_resp.status_code == 200
 
 
 @pytest.mark.asyncio

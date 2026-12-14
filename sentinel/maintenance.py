@@ -14,18 +14,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from sentinel.config import SentinelConfig
+from sentinel.footage.executor import run_due_footage_changes
+from sentinel.footage.policy import RETENTION_MIN_DAYS
+from sentinel.footage.protection import protected_evidence_paths
 from sentinel.models.base import get_session
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.camera import Camera
 from sentinel.models.heatmap import HeatmapData
 from sentinel.models.tenant import Tenant
-from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.services.heatmap import (
     GRID_COLS,
     GRID_ROWS,
     REDIS_KEY_PREFIX,
     flush_to_grid,
 )
+from sentinel.security.merkle_audit import global_merkle_engine
 from sentinel.services.scheduler import check_schedules
 from sentinel.watchdog.recovery import cleanup_old_clips
 
@@ -37,6 +40,7 @@ class MaintenanceState:
     schedules_at: float = 0.0
     heatmaps_at: float = 0.0
     retention_at: float = 0.0
+    footage_changes_at: float = 0.0
 
 
 def _restore_heatmap(
@@ -116,63 +120,81 @@ async def flush_heatmaps(
     return stored
 
 
+async def _enforce_one_tenant(session, clips_root: Path, tenant_id: int, retention_days) -> int:
+    effective_days = max(int(retention_days or 0), RETENTION_MIN_DAYS)
+    protected_paths = await protected_evidence_paths(session, tenant_id)
+    tenant_deleted = await asyncio.to_thread(
+        cleanup_old_clips,
+        str(clips_root / str(tenant_id)),
+        effective_days,
+        True,
+        protected_paths,
+    )
+    await global_merkle_engine.append_block(
+        session,
+        tenant_id=tenant_id,
+        action="retention.run",
+        payload={
+            "configured_days": retention_days,
+            "effective_days": effective_days,
+            "files_deleted": tenant_deleted,
+            "protected_files": len(protected_paths),
+        },
+        commit=True,
+    )
+    stale_result = await session.execute(
+        select(AlertClip)
+        .join(Alert, Alert.id == AlertClip.alert_id)
+        .where(
+            Alert.tenant_id == tenant_id,
+            AlertClip.recording_status == "ready",
+        )
+        .order_by(AlertClip.created_at)
+        .limit(256)
+    )
+    stale_clips = stale_result.scalars().all()
+    existence = await asyncio.to_thread(
+        lambda: [
+            Path(clip.file_path).is_file()
+            for clip in stale_clips
+        ]
+    )
+    changed = False
+    for clip, exists in zip(stale_clips, existence, strict=True):
+        if exists:
+            continue
+        clip.recording_status = "pruned"
+        clip.failure_reason = "Removed by retention policy"
+        clip.size_bytes = 0
+        changed = True
+    if changed:
+        await session.commit()
+    return tenant_deleted
+
+
 async def enforce_tenant_retention(
     engine: AsyncEngine,
     config: SentinelConfig,
 ) -> int:
-    """Apply each tenant's retention policy only within its own directory."""
+    """Apply each tenant's retention policy only within its own directory.
+
+    Hardened against manipulation: the 7-day floor is enforced here as well as
+    at the API, incident-linked and escalated evidence is never deleted, and
+    every run is recorded in the tenant's append-only hash chain.
+    """
     deleted = 0
     clips_root = Path(config.storage.clips_dir)
     async for session in get_session(engine):
         result = await session.execute(select(Tenant.id, Tenant.retention_days))
-        for tenant_id, retention_days in result:
-            evidence_result = await session.execute(
-                select(AlertClip.file_path, AlertClip.thumbnail_path)
-                .join(Alert, Alert.id == AlertClip.alert_id)
-                .join(IncidentAlert, IncidentAlert.alert_id == Alert.id)
-                .join(Incident, Incident.id == IncidentAlert.incident_id)
-                .where(Incident.tenant_id == tenant_id)
-            )
-            protected_paths = {
-                value
-                for row in evidence_result
-                for value in row
-                if value
-            }
-            deleted += await asyncio.to_thread(
-                cleanup_old_clips,
-                str(clips_root / str(tenant_id)),
-                retention_days,
-                True,
-                protected_paths,
-            )
-            stale_result = await session.execute(
-                select(AlertClip)
-                .join(Alert, Alert.id == AlertClip.alert_id)
-                .where(
-                    Alert.tenant_id == tenant_id,
-                    AlertClip.recording_status == "ready",
+        for tenant_id, retention_days in result.all():
+            try:
+                deleted += await _enforce_one_tenant(
+                    session, clips_root, tenant_id, retention_days
                 )
-                .order_by(AlertClip.created_at)
-                .limit(256)
-            )
-            stale_clips = stale_result.scalars().all()
-            existence = await asyncio.to_thread(
-                lambda: [
-                    Path(clip.file_path).is_file()
-                    for clip in stale_clips
-                ]
-            )
-            changed = False
-            for clip, exists in zip(stale_clips, existence, strict=True):
-                if exists:
-                    continue
-                clip.recording_status = "pruned"
-                clip.failure_reason = "Removed by retention policy"
-                clip.size_bytes = 0
-                changed = True
-            if changed:
-                await session.commit()
+            except Exception:
+                # One tenant's failure must not skip retention for the rest.
+                logger.exception("Retention failed for tenant %s", tenant_id)
+                await session.rollback()
     return deleted
 
 
@@ -189,6 +211,9 @@ async def run_due_maintenance(
     if now - state.heatmaps_at >= 15 * 60:
         state.heatmaps_at = now
         await flush_heatmaps(engine, config)
+    if now - state.footage_changes_at >= 60:
+        state.footage_changes_at = now
+        await run_due_footage_changes(engine, config)
     if now - state.retention_at >= 24 * 60 * 60:
         state.retention_at = now
         await enforce_tenant_retention(engine, config)

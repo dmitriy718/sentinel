@@ -8,18 +8,17 @@ from sentinel.security.sei_watermark import global_sei_watermarker
 
 @pytest.mark.asyncio
 async def test_audit_chain_api_lifecycle(authed_client):
-    # 1. Record 3 audit events
-    for i in range(3):
-        rec_res = await authed_client.post(
-            "/api/audit/chain/record",
-            json={
-                "action": f"camera.update_profile_{i}",
-                "payload": {"param": i, "status": "active"},
-            },
-        )
-        assert rec_res.status_code == 201
-        assert "sequence_number" in rec_res.json()
-        assert len(rec_res.json()["block_hash"]) == 64
+    # 1. Users cannot append arbitrary entries; only Sentinel writes the chain.
+    rec_res = await authed_client.post(
+        "/api/audit/chain/record",
+        json={"action": "camera.update_profile", "payload": {"param": 1}},
+    )
+    assert rec_res.status_code in (404, 405)
+
+    # A footage change request writes requested/approved/quorum blocks.
+    change = await authed_client.put("/api/settings/system", json={"retention_days": 10})
+    assert change.status_code == 200
+    assert change.json()["status"] == "scheduled"
 
     # 2. List audit blocks
     list_res = await authed_client.get("/api/audit/chain/blocks?limit=10")

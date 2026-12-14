@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
-from sentinel.api.deps import get_current_user
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.config import load_config
+from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.user import User
 from sentinel.security.hardware_rot import (
     global_evidence_signer,
@@ -16,12 +24,6 @@ from sentinel.security.hardware_rot import (
 )
 
 router = APIRouter(prefix="/api/trust", tags=["trust"])
-
-
-class SignEvidenceRequest(BaseModel):
-    evidence_type: str = Field("alert_snapshot", description="Type of evidence: alert_snapshot, video_clip, incident_archive")
-    payload_base64: str = Field(..., description="Base64 encoded binary evidence payload")
-    metadata: dict[str, Any] | None = Field(None, description="Optional metadata to include in signed manifest")
 
 
 class VerifyEvidenceRequest(BaseModel):
@@ -44,27 +46,56 @@ async def get_public_key() -> Response:
     return Response(content=pem_str, media_type="application/x-pem-file")
 
 
-@router.post("/sign", summary="Cryptographically sign evidence payload")
-async def sign_evidence(
-    payload: SignEvidenceRequest,
+@router.post("/sign/alert/{alert_id}", summary="Sign a stored alert clip as evidence")
+async def sign_alert_evidence(
+    alert_id: int,
+    db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Generate a signed, tamper-evident cryptographic evidence manifest."""
-    try:
-        raw_bytes = base64.b64decode(payload.payload_base64)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid base64 payload: {str(e)}",
-        )
+    """Produce a signed manifest for footage Sentinel recorded.
 
-    manifest = global_evidence_signer.create_evidence_manifest(
-        tenant_id=current_user.tenant_id,
-        evidence_type=payload.evidence_type,
-        payload_bytes=raw_bytes,
-        metadata=payload.metadata,
+    The device key signs only clips that Sentinel itself stored for the
+    caller's tenant, and only when the file on disk still matches the SHA-256
+    recorded at finalization. Arbitrary uploaded bytes are never signed, so
+    the device signature cannot be attached to forged footage.
+    """
+    result = await db.execute(
+        select(AlertClip)
+        .join(Alert, Alert.id == AlertClip.alert_id)
+        .where(
+            Alert.id == alert_id,
+            Alert.tenant_id == current_user.tenant_id,
+            AlertClip.recording_status == "ready",
+        )
     )
-    return manifest
+    clip = result.scalar_one_or_none()
+    if clip is None or not clip.sha256:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sealed evidence not found")
+    root = Path(load_config().storage.clips_dir).resolve()
+    path = Path(clip.file_path).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence file not found")
+    observed = await asyncio.to_thread(_sha256_file, path)
+    if observed != clip.sha256:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Evidence file does not match its recorded hash; refusing to sign",
+        )
+    return global_evidence_signer.create_evidence_manifest_for_digest(
+        tenant_id=current_user.tenant_id,
+        evidence_type="video_clip",
+        payload_sha256=observed,
+        payload_size_bytes=path.stat().st_size,
+        metadata={"alert_id": alert_id, "clip_id": clip.id},
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 @router.post("/verify", summary="Verify evidence manifest and signature")

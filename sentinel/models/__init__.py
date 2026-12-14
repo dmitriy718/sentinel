@@ -11,6 +11,7 @@ from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.face import FaceRecognitionLog, KnownFace
+from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.frame_embedding import FrameEmbedding
 from sentinel.models.ha_bridge import HABridgeConfig
@@ -52,6 +53,8 @@ __all__ = [
     "DeferredClipRequest",
     "FaceRecognitionLog",
     "FloorPlan",
+    "FootageChangeApproval",
+    "FootageChangeRequest",
     "FrameEmbedding",
     "GlobalTrack",
     "HABridgeConfig",

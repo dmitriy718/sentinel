@@ -59,7 +59,7 @@ class EvidenceReceipt(BaseModel):
     alert_id: int
     clip_id: int
     algorithm: str = "SHA-256"
-    recorded_sha256: str
+    recorded_sha256: str | None
     observed_sha256: str
     verified: bool
     size_bytes: int
@@ -257,15 +257,14 @@ async def get_evidence_receipt(
     if not path.is_relative_to(root) or not path.is_file():
         raise HTTPException(status_code=404, detail="Evidence file not found")
     observed = await asyncio.to_thread(_sha256_file, path)
-    if clip.sha256 is None:
-        clip.sha256 = observed
-        await session.commit()
+    # Viewing evidence never writes it. A clip without a hash recorded at
+    # finalization is reported as unverified instead of trusting today's file.
     return EvidenceReceipt(
         alert_id=alert_id,
         clip_id=clip.id,
         recorded_sha256=clip.sha256,
         observed_sha256=observed,
-        verified=clip.sha256 == observed,
+        verified=clip.sha256 is not None and clip.sha256 == observed,
         size_bytes=clip.size_bytes,
         finalized_at=(
             clip.finalized_at.isoformat() if clip.finalized_at else None
@@ -317,6 +316,8 @@ async def update_alert_status(
 
     alert.status = new_status
     alert.reviewed_by = user.id
+    if new_status == "escalated" and alert.evidence_protected_at is None:
+        alert.evidence_protected_at = datetime.now(timezone.utc)
     await log_audit(
         session, user.tenant_id, user.id,
         action="alert.acknowledge", resource_type="alert",

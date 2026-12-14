@@ -231,3 +231,35 @@ async def test_audit_log_on_user_deactivate(admin_client):
     logs = resp.json()
     assert len(logs) >= 1
     assert any(log["resource_id"] == str(user_id) for log in logs)
+
+
+async def test_platform_admin_cannot_add_second_owner(admin_client):
+    first = await admin_client.post("/api/admin/users", json={
+        "tenant_id": 1, "email": "owner1@test.com", "password": "ValidPass123!", "role": "owner",
+    })
+    assert first.status_code == 201
+    second = await admin_client.post("/api/admin/users", json={
+        "tenant_id": 1, "email": "owner2@test.com", "password": "ValidPass123!", "role": "owner",
+    })
+    assert second.status_code == 403
+    viewer = await admin_client.post("/api/admin/users", json={
+        "tenant_id": 1, "email": "viewer2@test.com", "password": "ValidPass123!", "role": "viewer",
+    })
+    assert viewer.status_code == 201
+
+
+async def test_platform_admin_cannot_collapse_dual_owner_control(admin_client):
+    from sentinel.api.deps import get_db_session
+    from sentinel.main import app
+
+    override = app.dependency_overrides[get_db_session]
+    async for session in override():
+        owners = [
+            User(tenant_id=1, email=f"own{i}@test.com", password_hash="x", role="owner")
+            for i in range(2)
+        ]
+        session.add_all(owners)
+        await session.commit()
+        owner_ids = [o.id for o in owners]
+    resp = await admin_client.delete(f"/api/admin/users/{owner_ids[0]}")
+    assert resp.status_code == 403

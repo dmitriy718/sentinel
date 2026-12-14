@@ -82,7 +82,7 @@ async def download_timelapse(
         raise HTTPException(status_code=404, detail="Timelapse not found")
 
     try:
-        root = get_timelapse_dir(config, user.tenant_id).resolve()
+        root = get_timelapse_dir(config, user.tenant_id, create=False).resolve()
         file_path = root / filename
         resolved = file_path.resolve(strict=True)
         resolved.relative_to(root)

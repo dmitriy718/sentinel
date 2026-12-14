@@ -1,4 +1,9 @@
-"""Cryptographic Merkle Audit Trail & SEI Watermarking API Router."""
+"""Cryptographic Merkle Audit Trail & SEI Watermarking API Router.
+
+The chain is written only by Sentinel (footage finalization, retention runs,
+and owner change requests). Users can read, verify, and seal it, but cannot
+append arbitrary entries.
+"""
 
 from __future__ import annotations
 
@@ -20,11 +25,6 @@ from sentinel.security.merkle_audit import (
 from sentinel.security.sei_watermark import global_sei_watermarker
 
 router = APIRouter(prefix="/api/audit/chain", tags=["audit_chain"])
-
-
-class RecordAuditEventRequest(BaseModel):
-    action: str = Field(..., max_length=100, description="Action descriptor, e.g. camera.create")
-    payload: dict[str, Any] = Field(default_factory=dict, description="Structured event payload")
 
 
 class SealEpochRequest(BaseModel):
@@ -90,29 +90,6 @@ async def list_audit_blocks(
             }
             for b in blocks
         ],
-    }
-
-
-@router.post("/record", summary="Append cryptographic audit event", status_code=status.HTTP_201_CREATED)
-async def record_audit_event(
-    payload: RecordAuditEventRequest,
-    db: AsyncSession = Depends(get_db_session),
-    current_user: User = Depends(get_current_user),
-) -> dict[str, Any]:
-    """Append a tamper-evident audit event block into the Merkle hash chain."""
-    block = await global_merkle_engine.append_block(
-        db=db,
-        tenant_id=current_user.tenant_id,
-        action=payload.action,
-        payload=payload.payload,
-        actor_id=current_user.id,
-    )
-    return {
-        "sequence_number": block.sequence_number,
-        "block_hash": block.block_hash,
-        "prev_hash": block.prev_hash,
-        "action": block.action,
-        "created_at": block.created_at.isoformat(),
     }
 
 

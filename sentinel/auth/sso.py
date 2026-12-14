@@ -233,6 +233,10 @@ class SSOManager:
             user_res = await db.execute(select(User).where(User.id == link.user_id))
             user = user_res.scalar_one_or_none()
             if user:
+                if user.role == "owner" or user.is_platform_admin:
+                    raise ValueError(
+                        "SSO cannot sign in to owner or platform administrator accounts"
+                    )
                 return user, link
 
         # 3. Check if user exists by email
@@ -244,12 +248,19 @@ class SSOManager:
         )
         user = user_res.scalar_one_or_none()
 
+        # Never let a tenant-configured identity provider take over an existing
+        # owner (or platform admin) account by asserting its email: owners
+        # control footage and must authenticate with their own credentials.
+        if user is not None and (user.role == "owner" or user.is_platform_admin):
+            raise ValueError("SSO cannot sign in to owner or platform administrator accounts")
+
         if user is None:
             if not provider.jit_provisioning_enabled:
                 raise ValueError("User not found and JIT provisioning is disabled for this SSO provider")
 
             # Validate role adheres to constraint
-            valid_role = provider.default_role if provider.default_role in {"admin", "owner", "viewer"} else "viewer"
+            # Owners are never created through SSO.
+            valid_role = provider.default_role if provider.default_role in {"admin", "viewer"} else "viewer"
 
             # JIT provision user
             random_pw = secrets.token_urlsafe(32)

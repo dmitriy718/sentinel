@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.footage.changes import change_request_response, create_change_request
 from sentinel.api.deps import get_current_user, get_db_session, require_owner
 from sentinel.models.s3_archive import ArchivedClipMetadata
 from sentinel.models.user import User
@@ -31,7 +32,7 @@ class UpdateS3ConfigRequest(BaseModel):
 
 
 class ReclaimStorageRequest(BaseModel):
-    older_than_days: int = Field(7, ge=0, le=365)
+    older_than_days: int = Field(7, ge=7, le=365)
 
 
 @router.get("/config", summary="Get S3 archival configuration")
@@ -146,18 +147,22 @@ async def get_clip_presigned_url(
     }
 
 
-@router.post("/reclaim", summary="Reclaim local storage for expired clips")
+@router.post("/reclaim", summary="Request reclaim of local storage for archived clips", status_code=202)
 async def reclaim_storage(
     payload: ReclaimStorageRequest,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Prune local files for clips that have been safely archived to S3."""
-    require_owner(current_user)
-    reclaimed = await global_s3_archiver.reclaim_local_storage(
-        db, current_user.tenant_id, older_than_days=payload.older_than_days
+    """Request removal of local copies of archived clips (owner dual control).
+
+    Sentinel's worker deletes only files inside this tenant's storage, never
+    incident-linked or escalated evidence, after the required approvals.
+    """
+    request = await create_change_request(
+        db,
+        current_user,
+        "storage.reclaim_archived",
+        {"older_than_days": payload.older_than_days},
     )
-    return {
-        "reclaimed_count": len(reclaimed),
-        "reclaimed_files": reclaimed,
-    }
+    await db.commit()
+    return await change_request_response(db, request)
