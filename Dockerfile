@@ -1,6 +1,6 @@
 # Sentinel core runtime: portable across linux/amd64 and linux/arm64.
 # GPU frameworks intentionally live in the separate inference image.
-FROM python:3.10-slim-bookworm@sha256:9643927a6fc74bd81b0f1bbb5cce3cb4a491f46b4c5dbee770f28e575f180015 AS dependencies
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS dependencies
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -13,7 +13,7 @@ RUN /opt/sentinel/venv/bin/pip install --upgrade pip \
     && /opt/sentinel/venv/bin/pip install \
        --require-hashes -r /tmp/requirements-core.lock
 
-FROM python:3.10-slim-bookworm@sha256:9643927a6fc74bd81b0f1bbb5cce3cb4a491f46b4c5dbee770f28e575f180015 AS runtime
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
 
 ENV PATH="/opt/sentinel/venv/bin:${PATH}" \
     PYTHONPATH="/opt/sentinel" \

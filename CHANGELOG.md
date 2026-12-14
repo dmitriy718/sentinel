@@ -8,7 +8,27 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ## [Unreleased]
 
-No unreleased changes.
+### Security
+
+- Dependency advisories fixed:
+  - PyJWT 2.13.0 → 2.15.0 (13 advisories);
+  - urllib3 2.7.0 → 2.8.0;
+  - Pillow 12.3.0 → 13.0.0 (12 CVEs);
+  - setuptools → 84.2.1;
+  - dashboard axios 1.18.1 → 1.22.0, react-router-dom → 7.18.7, plus vite, vitest, postcss, and typescript-eslint;
+  - marketing site react-router-dom and toolchain.
+
+  `npm audit` now reports 0 vulnerabilities in both web apps.
+- Python 3.10 reached end of life, so images, CI, and locks move to Python 3.12. The Jetson lock is now resolved for 3.12, the Python its NVIDIA base image actually ships.
+- Optional capabilities (ALPR, parking, face recognition) no longer report "ready" just because `SENTINEL_ENV` is `development`, `demo`, or `e2e`. Fixture mode exists only inside the test process.
+
+### Fixed
+
+- CI was failing on every branch:
+  - the backend job could not install the CPU torch wheels (missing PyTorch index, and `--no-deps` like the image build);
+  - a dashboard lint error in the alert clip preview;
+  - `.env.example` was excluded by `.gitignore`;
+  - the camera override duplicated the `video` group.
 
 ---
 

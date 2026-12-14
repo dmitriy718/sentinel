@@ -24,7 +24,7 @@ while thermal protection retains final control.
 
 ## Run locally on Windows
 
-Prerequisites: Python 3.10 or newer, Node.js 20 or newer, and Redis. A camera
+Prerequisites: Python 3.12 or newer, Node.js 20 or newer, and Redis. A camera
 must be allowed under Windows **Settings > Privacy & security > Camera**.
 
 ```powershell

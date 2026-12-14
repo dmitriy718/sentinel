@@ -2,7 +2,7 @@
 
 ## Supported toolchains
 
-- Python 3.10+
+- Python 3.12+
 - Node.js 20+
 - Docker Engine with BuildKit
 - Windows x86-64, Linux x86-64, and Linux ARM64

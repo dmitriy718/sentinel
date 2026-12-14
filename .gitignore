@@ -8,6 +8,7 @@ build/
 venv/
 .env
 .env.*
+!.env.example
 *.engine
 .superpowers/
 node_modules/

@@ -7,4 +7,4 @@ fakeredis==2.36.2
 black==26.5.1
 ruff==0.15.22
 pip-tools==7.6.0
-setuptools>=83.0.0,<84
+setuptools>=84.2.1

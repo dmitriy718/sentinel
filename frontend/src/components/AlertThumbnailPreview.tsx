@@ -15,7 +15,7 @@ export function AlertThumbnailPreview({
   isParentHovered = false,
 }: AlertThumbnailPreviewProps) {
   const [isSelfHovered, setIsSelfHovered] = useState(false);
-  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackStarted, setIsPlaying] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [videoError, setVideoError] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -55,13 +55,15 @@ export function AlertThumbnailPreview({
     } else {
       video.pause();
       video.currentTime = 0;
-      setIsPlaying(false);
     }
 
     return () => {
       active = false;
     };
   }, [shouldPlay, clipUrl, videoError]);
+
+  // Derived instead of reset in the effect: stopping hover hides the clip at once.
+  const isPlaying = shouldPlay && playbackStarted;
 
   return (
     <div

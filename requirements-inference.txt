@@ -11,13 +11,10 @@ PyYAML==6.0.3
 pydantic==2.13.4
 pydantic-settings==2.14.2
 
-# Python 3.10 remains required by JetPack 6.1. Newer hosts receive the newer
-# wheels; Jetson uses requirements-jetson.txt and NVIDIA's matched GPU stack.
-numpy==1.26.4; python_version < "3.11"
-numpy==2.4.4; python_version >= "3.11"
-Pillow==12.3.0
+# Python 3.12+ (images, CI, and the Jetson base image). Jetson uses
+# requirements-jetson.txt and NVIDIA's matched GPU stack.
+numpy==2.4.4
+Pillow==13.0.0
 ultralytics==8.4.102
-opencv-python==4.11.0.86; platform_system == "Windows" and python_version < "3.11"
-opencv-python==5.0.0.93; platform_system == "Windows" and python_version >= "3.11"
-opencv-python-headless==4.11.0.86; platform_system == "Linux" and python_version < "3.11"
-opencv-python-headless==5.0.0.93; platform_system == "Linux" and python_version >= "3.11"
+opencv-python==5.0.0.93; platform_system == "Windows"
+opencv-python-headless==5.0.0.93; platform_system == "Linux"

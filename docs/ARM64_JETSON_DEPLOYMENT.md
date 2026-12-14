@@ -123,7 +123,7 @@ Never copy an engine between unlike GPU/runtime profiles and assume validity.
 
 ## Dependency boundary
 
-`requirements-jetson.lock` is resolved for Python 3.10 and ARM64 manylinux
+`requirements-jetson.lock` is resolved for Python 3.12 (the Python in the `nvcr.io/nvidia/pytorch:24.12-py3-igpu` base image) and ARM64 manylinux
 wheels with hashes. It intentionally excludes Torch, TorchVision, NumPy,
 OpenCV, and the transitive PyPI CUDA/Triton packages because NVIDIA's base
 image owns those ABI-matched components. Ultralytics and its remaining

@@ -4,8 +4,7 @@
 # the device entry once per node in a site-local override file.
 services:
   api:
-    group_add:
-      - video
+    # The base file already adds the video group to every service.
     devices:
       - "${SENTINEL_VIDEO_DEVICE:-/dev/video0}:${SENTINEL_VIDEO_DEVICE:-/dev/video0}"
 

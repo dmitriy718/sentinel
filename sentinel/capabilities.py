@@ -199,13 +199,25 @@ def profile_availability(
     }
 
 
+def _capability_fixture_mode() -> bool:
+    """Report optional capabilities as ready only inside the pytest process.
+
+    Deployed runtimes must never advertise a capability that is not actually
+    provisioned. Environment flags alone (``SENTINEL_ENV=development``/``demo``)
+    used to flip ALPR, parking and faces to "ready" on real installs; they no
+    longer do.
+    """
+    import sys  # noqa: PLC0415
+
+    return "pytest" in sys.modules and (
+        os.getenv("SENTINEL_ENV") == "test" or os.getenv("TESTING") == "1"
+    )
+
+
 def capability_manifest(config: SentinelConfig) -> dict:
     model_ready = model_is_provisioned(config)
     model_caps = model_capabilities(config)
-    is_test_env = (
-        os.getenv("SENTINEL_ENV") in ("test", "e2e", "development", "demo")
-        or os.getenv("TESTING") == "1"
-    )
+    is_test_env = _capability_fixture_mode()
 
     definitions = [
         ("live_view", True, True, "Live camera view", None),
