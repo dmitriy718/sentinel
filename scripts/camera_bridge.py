@@ -157,7 +157,7 @@ def _ffmpeg_command(camera: Camera, path: str, state: dict, width: int, height: 
     target = f"rtsp://publisher:{state['publish_password']}@127.0.0.1:{RTSP_PORT}/{path}"
     input_format = "-input_format mjpeg " if _supports_mjpeg(camera.device, ffmpeg) else ""
     return (
-        f"{ffmpeg} -hide_banner -loglevel error -f v4l2 {input_format}-framerate {fps} "
+        f"{ffmpeg} -hide_banner -loglevel fatal -f v4l2 {input_format}-framerate {fps} "
         f"-video_size {width}x{height} -i {camera.device} -c:v libx264 -preset veryfast "
         f"-tune zerolatency -pix_fmt yuv420p -g {fps * 2} -b:v 2500k -f rtsp -rtsp_transport tcp -pkt_size 1400 {target}"
     )

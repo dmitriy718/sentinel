@@ -269,6 +269,6 @@ def test_bridge_ffmpeg_command_uses_tcp_small_packets_and_mjpeg(monkeypatch, mjp
     cmd = bridge._ffmpeg_command(camera, "cam1", {"publish_password": _BRIDGE_PW}, 1280, 720, 15)
     assert "-rtsp_transport tcp" in cmd
     assert "-pkt_size 1400" in cmd
-    assert "-loglevel error" in cmd
+    assert "-loglevel fatal" in cmd
     assert ("-input_format mjpeg" in cmd) is mjpeg
     assert cmd.endswith(f"rtsp://publisher:{_BRIDGE_PW}@127.0.0.1:8554/cam1")
