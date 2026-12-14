@@ -138,6 +138,20 @@ class StreamingConfig(BaseModel):
     live_encode_budget_fps: int = Field(default=60, ge=1, le=480)
 
 
+class FacesConfig(BaseModel):
+    """Face recognition is on by default; ``enabled: false`` is the kill switch.
+
+    Live faces are still only processed for cameras whose compliance gate is
+    open (onboarding acknowledged, site jurisdiction allows it).
+    """
+
+    enabled: bool = True
+    # Live head-crop face detection rate per camera (frames per second).
+    live_fps: float = 2.0
+    # At most this many people per frame are checked for a face.
+    max_people_per_frame: int = 4
+
+
 class SentinelConfig(BaseSettings):
     """Root configuration.
 
@@ -153,6 +167,7 @@ class SentinelConfig(BaseSettings):
     streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     remote: RemoteConfig = Field(default_factory=RemoteConfig)
+    faces: FacesConfig = Field(default_factory=FacesConfig)
     environment: Literal["development", "production"] = "development"
     debug: bool = False
 

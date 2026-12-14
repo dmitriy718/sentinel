@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from sentinel.models.audit_chain import APPEND_ONLY_TRIGGERS, MerkleAuditBlock
 from sentinel.models.auth_session import AuthSession
+from sentinel.models.camera import Camera
+from sentinel.models.face import (
+    FaceComplianceRecord,
+    FaceRecognitionLog,
+    FaceSettings,
+    FaceSubjectRequest,
+    KnownFace,
+    KnownFaceSample,
+    Site,
+)
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.incident import IncidentAlert
 from sentinel.models.webhook_delivery import WebhookDelivery
@@ -350,6 +360,17 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             )
             applied_now.append("011")
 
+        if "012" not in applied:
+            await _migrate_012_face_recognition(connection, tables)
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "012", "applied_at": _migration_timestamp()},
+            )
+            applied_now.append("012")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
@@ -423,3 +444,73 @@ async def _migrate_011_footage_integrity(connection, tables: set[str]) -> None:
         await connection.exec_driver_sql("DROP TABLE merkle_audit_blocks_legacy_011")
     for trigger_sql in APPEND_ONLY_TRIGGERS:
         await connection.exec_driver_sql(trigger_sql)
+
+
+def _sql_default(column) -> str | None:
+    """SQLite literal for a column's scalar Python default (ADD COLUMN needs one)."""
+    default = column.default
+    if default is None or not getattr(default, "is_scalar", False):
+        return None
+    value = default.arg
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return None
+
+
+async def _add_missing_columns(connection, model) -> list[str]:
+    """ADD COLUMN for every model column missing from the table (additive only)."""
+    table = model.__table__
+    existing = await _column_names(connection, table.name)
+    dialect = connection.dialect
+    added = []
+    for column in table.columns:
+        if column.name in existing:
+            continue
+        ddl = f"ALTER TABLE {table.name} ADD COLUMN {column.name} {column.type.compile(dialect)}"
+        literal = _sql_default(column)
+        if literal is not None:
+            ddl += f" DEFAULT {literal}"
+        await connection.exec_driver_sql(ddl)
+        added.append(column.name)
+    return added
+
+
+async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
+    """Face recognition 3.0 schema (spec section E: no table rebuild).
+
+    Inside the migration transaction: turn on ``secure_delete``, blank every
+    legacy plaintext embedding, add columns, and create the new tables. Legacy
+    identities are marked ``legacy_unverified`` and must be re-enrolled with a
+    recorded basis; legacy watchlist rows expire in 30 days. ``VACUUM`` cannot run
+    inside a transaction, so it is left to a maintenance job.
+    """
+    await connection.exec_driver_sql("PRAGMA secure_delete=ON")
+    for model in (Site, FaceSettings, KnownFaceSample, FaceComplianceRecord, FaceSubjectRequest):
+        await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+    if "cameras" in tables:
+        await _add_missing_columns(connection, Camera)
+    if "face_recognition_log" in tables:
+        await _add_missing_columns(connection, FaceRecognitionLog)
+    if "known_faces" not in tables:
+        await connection.run_sync(lambda sync: KnownFace.__table__.create(sync, checkfirst=True))
+        return
+    added = await _add_missing_columns(connection, KnownFace)
+    if "legacy_unverified" in added:
+        expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+        await connection.execute(
+            text(
+                "UPDATE known_faces SET legacy_unverified = 1, "
+                "enrollment_status = 'needs_reenrollment', "
+                "expires_at = CASE WHEN alert_on_sight = 1 THEN :expires ELSE expires_at END"
+            ),
+            {"expires": expires},
+        )
+    # Legacy 512-d InsightFace embeddings were plaintext biometric data. They are
+    # never read again; overwrite them so secure_delete zeroes the old pages.
+    await connection.exec_driver_sql(
+        "UPDATE known_faces SET embedding = x'' WHERE length(embedding) > 0"
+    )

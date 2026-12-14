@@ -18,6 +18,7 @@ from sentinel.faces.model_manifest import (
     FACE_MODELS,
     FaceModelError,
     FaceModelSpec,
+    face_models_dir,
     verify_artifact,
 )
 from sentinel.inference.engine import ModelManager
@@ -108,8 +109,7 @@ def _provision_faces_cli(face_dir: str | None) -> int:
     if face_dir:
         target = Path(face_dir)
     else:
-        configured = getattr(config.storage, "face_models_dir", None)
-        target = Path(configured) if configured else Path(config.storage.models_dir) / "face"
+        target = face_models_dir(config)
     for path in provision_face_models(target):
         print(f"Ready: {path}")
         print(f"SHA-256: {ModelManager.calculate_sha256(path)}")

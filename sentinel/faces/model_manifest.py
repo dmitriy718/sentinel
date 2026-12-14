@@ -130,3 +130,9 @@ def resolve_face_models(
         verify_artifact(spec, path)
         resolved[name] = path
     return resolved
+
+
+def face_models_dir(config) -> Path:
+    """Where face models live: ``storage.face_models_dir`` or ``<models_dir>/face``."""
+    configured = getattr(config.storage, "face_models_dir", None)
+    return Path(configured) if configured else Path(config.storage.models_dir) / "face"

@@ -18,3 +18,5 @@ Pillow==13.0.0
 ultralytics==8.4.102
 opencv-python==5.0.0.93; platform_system == "Windows"
 opencv-python-headless==5.0.0.93; platform_system == "Linux"
+# Face detection/recognition runs on the GPU only (CUDA EP, no CPU fallback).
+onnxruntime-gpu==1.32.0

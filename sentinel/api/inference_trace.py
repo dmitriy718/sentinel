@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.config import load_config
+from sentinel.faces.live import FACE_STATUS_KEY
 from sentinel.inference.gpu import STATUS_KEY, read_status
 from sentinel.inference.trace import read_trace
 from sentinel.models.camera import Camera
@@ -53,6 +54,7 @@ async def get_inference_trace(
     try:
         entries = await asyncio.to_thread(read_trace, client, camera_id, after=after, limit=limit)
         status = read_status(await asyncio.to_thread(client.get, STATUS_KEY))
+        face_status = read_status(await asyncio.to_thread(client.get, FACE_STATUS_KEY)) or {}
     except redis_lib.RedisError as exc:
         raise HTTPException(status_code=503, detail="Inference trace is unavailable") from exc
     finally:
@@ -72,7 +74,12 @@ async def get_inference_trace(
         },
         "models": [
             {"stage": "detect", "name": config.inference.model_name, "available": True},
-            {"stage": "face", "name": "face recognition", "available": False},
+            {
+                "stage": "face",
+                "name": "face detection" if face_status.get("available") else "face recognition",
+                "available": bool(face_status.get("available"))
+                and camera_id in (face_status.get("open_cameras") or []),
+            },
             {"stage": "pattern", "name": "precursor patterns", "available": False},
         ],
     }

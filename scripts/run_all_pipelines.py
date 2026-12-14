@@ -146,6 +146,7 @@ class SharedInferenceRuntime:
         self._cycle = 0
         self._throttle_level: str | None = None
         self.gpu = None
+        self.face_stage = None
         self._status_at = 0.0
         import redis as redis_sync
 
@@ -221,6 +222,53 @@ class SharedInferenceRuntime:
             return True
         return False
 
+    def _init_face_stage(self) -> None:
+        from sentinel.faces.live import LiveFaceStage
+
+        faces = self.config.faces
+        if not faces.enabled:
+            self.face_stage = LiveFaceStage(
+                unavailable_reason="face recognition kill switch is engaged (faces.enabled=false)"
+            )
+            return
+        from sentinel.faces.model_manifest import face_models_dir
+
+        self.face_stage = LiveFaceStage.from_models_dir(
+            str(face_models_dir(self.config)),
+            live_fps=faces.live_fps,
+            max_people=faces.max_people_per_frame,
+            device_id=self.gpu.device_index if self.gpu else 0,
+        )
+        if self.face_stage.available:
+            logger.info("Live face detection ready on GPU %s", self._device_label)
+
+    def _refresh_face_gates(self) -> None:
+        if self.face_stage is None or not self.cameras:
+            return
+        from sentinel.faces.gates import load_camera_gates
+        from sentinel.models.base import get_session
+
+        async def load():
+            async for session in get_session(self._db_engine):
+                return await load_camera_gates(
+                    session,
+                    faces_enabled=self.config.faces.enabled,
+                    camera_ids=set(self.cameras),
+                )
+            return {}
+
+        try:
+            decisions = self._db_loop.run_until_complete(load())
+        except Exception:
+            logger.exception("Could not evaluate face compliance gates; face stage stays closed")
+            decisions = {}
+        for camera_id, runtime in self.cameras.items():
+            decision = decisions.get(camera_id)
+            if decision is None:
+                self.face_stage.forget(camera_id)
+                continue
+            self.face_stage.set_gate(camera_id, decision, runtime.pipeline.trace)
+
     def _reconcile(self) -> None:
         definitions = self._db_loop.run_until_complete(
             load_camera_definitions(self.config, self._db_engine)
@@ -228,6 +276,8 @@ class SharedInferenceRuntime:
         for camera_id in set(self.cameras) - set(definitions):
             runtime = self.cameras.pop(camera_id)
             self._close_camera(runtime)
+            if self.face_stage is not None:
+                self.face_stage.forget(camera_id)
             logger.info("Stopped removed/disabled camera %s", camera_id)
         for camera_id, definition in definitions.items():
             runtime = self.cameras.get(camera_id)
@@ -266,6 +316,9 @@ class SharedInferenceRuntime:
                     runtime.last_seq = 0
         if definitions:
             self._ensure_model()
+        for runtime in self.cameras.values():
+            runtime.pipeline.face_stage = self.face_stage
+        self._refresh_face_gates()
         if DetectionPipeline._cuda_available():
             try:
                 import torch
@@ -327,12 +380,15 @@ class SharedInferenceRuntime:
         if not self.wait_for_gpu():
             return
         self.live_demand.start()
+        self._init_face_stage()
         try:
             while self.running:
                 now = time.monotonic()
                 if now - self._status_at >= 10:
                     self._status_at = now
                     publish_status(self._status_redis, "running", gpu=self.gpu)
+                    if self.face_stage is not None:
+                        self.face_stage.publish_status(self._status_redis)
                 if now - self.last_reconcile >= 5:
                     self._reconcile()
                     self.last_reconcile = now

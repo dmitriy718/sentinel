@@ -13,7 +13,7 @@ OpenCV is used only for image operations available in 4.6+ (``resize``,
 golden-parity tests.
 
 Active detector path: YuNet ``2026may`` (symbolic ``height``/``width`` input
-dims, verified with ORT 1.23.2) run at a fixed 160x160 letterboxed input.  The
+dims, verified with ORT 1.32.0 on CUDA 13) run at a fixed 160x160 letterboxed input.  The
 640x640 sixteen-tile mosaic fallback with ``2023mar`` described in the design is
 **not** needed and therefore not implemented.
 
@@ -99,6 +99,14 @@ def create_cuda_session(model_path: Path | str, *, device_id: int = 0) -> Sessio
             f"{CUDA_PROVIDER} is not available in this onnxruntime build "
             f"(available: {available}); install onnxruntime-gpu"
         )
+    # The CUDA/cuDNN libraries ship as nvidia-* wheels (shared with torch), not
+    # on the system loader path; load them before building a CUDA session.
+    preload = getattr(ort, "preload_dlls", None)
+    if preload is not None:
+        try:
+            preload()
+        except Exception:  # pragma: no cover - session creation reports the real error
+            pass
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1

@@ -780,3 +780,30 @@ Tags: P=privacy R2, C=CV N#, S=SRE R#, A=AppSec R#, O=SecOps.
 
 **Panel verdicts after round 3:** Privacy APPROVE · CV/ML APPROVE (with the C-N11 edit
 above) · SRE APPROVE · AppSec/QA APPROVE · SecOps/Ethics APPROVE (round 2).
+
+## J. Amendment 2026-12-14: GPU-only inference (product-owner directive)
+
+The product owner directed that **inference never runs on CPU**, for any model. This
+overrides the CPU-related parts of sections 2.1, B, and F:
+
+- **Face models run on ONNX Runtime with the CUDA execution provider only**
+  (`onnxruntime-gpu==1.32.0` for CUDA 13, `session.disable_cpu_ep_fallback=1`, provider verified
+  after session creation). If CUDA is unavailable, the face stage reports
+  "not running" with the reason. It never falls back to CPU. ORT shares the
+  `nvidia-*` CUDA/cuDNN wheels already pulled in by torch cu130 and loads them with
+  `onnxruntime.preload_dlls()`.
+- **The official inference image is CUDA 13.0 (cu130, amd64; driver 580+).** The "official CUDA image"
+  follow-up is delivered by the camera-wizard/GPU PR, which this PR builds on. Release
+  E2E evidence is "AMD64 CUDA E2E (official image)" on the product owner's RTX 5060
+  server. Jetson remains "pending target evidence" and must use its GPU.
+- **Interim placement (this PR, first slice):** the inference process hosts the
+  *crop-producer* half of the face pipeline. For cameras whose gate is open it runs
+  YuNet on the GPU on tracked people's head regions and applies the live quality gate.
+  It does **not** compute, store, or transmit identity templates. Every decision is
+  written to the camera's live model trace (metadata only). Identity matching,
+  enrollment, crop transport over `redis-transient`, and signed events stay in the
+  faces service as specified in section A. Until that service ships, the trace says
+  that matching is pending.
+- **Gate evaluation** is read-only in the inference reconcile (5 s), using the same
+  `evaluate_camera_gate` function the API will mirror to Redis. A camera with no
+  `face_settings` row, or one whose site belongs to another tenant, is closed.

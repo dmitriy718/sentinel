@@ -113,6 +113,27 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
   `gpu_unavailable` in readiness. The inference image is CUDA 13.0 (cu130) on amd64
   only (NVIDIA driver 580+).
 
+### Face recognition (in progress, PR #3)
+
+- On by default (`faces.enabled: true` is the kill switch). Live faces are
+  processed only for cameras whose compliance gate is open: onboarding
+  acknowledged against the versioned biometric policy, and a site jurisdiction
+  and camera audience that allow it. Otherwise the model trace says why it is off
+  and what unlocks it.
+- GPU-only face engine: YuNet detection and SFace embedding on ONNX Runtime's
+  CUDA execution provider, with no CPU fallback (`onnxruntime-gpu==1.32.0`, CUDA 13, in the
+  inference lock).
+- Live face stage in inference: looks for a face in tracked people's head
+  regions on the GPU and applies the live quality gate (score, eye distance, pose,
+  sharpness). Results go to the live model trace. No templates are computed or
+  stored there; identity matching ships with the faces service.
+- Migration 012 (additive): face settings, sites, enrollment samples, compliance
+  records, and subject requests; camera `site_id`, `audience`, and
+  `face_recognition_enabled`. Legacy plaintext embeddings are overwritten under
+  `secure_delete`, and legacy identities are marked `legacy_unverified` (legacy
+  watchlist rows expire in 30 days). **Back up before upgrading:** 2.4.0 cannot
+  read the migrated face tables.
+
 ---
 
 ## [2.4.0] — 2026-12-13

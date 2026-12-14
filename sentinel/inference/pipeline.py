@@ -137,6 +137,8 @@ class DetectionPipeline:
         self._frame_ts: float = 0.0
         self._last_infer_at: float | None = None
         self._ai_fps = 0.0
+        # Shared GPU face stage, attached by the inference runtime (None = off).
+        self.face_stage = None
 
     @staticmethod
     def _boxes_overlap(
@@ -359,11 +361,14 @@ class DetectionPipeline:
                 self._ai_fps = instant if self._ai_fps == 0 else self._ai_fps * 0.8 + instant * 0.2
         self._last_infer_at = now
         self._trace_detections(result, infer_ms=infer_ms, device=device)
+        frame_started = time.monotonic()
         self.recorder.feed_frame(frame)
         h, w = frame.shape[:2]
         self._update_screen_boxes(result, w, h)
         self._track_and_count(frame, result)
         self._process_detections(frame, result)
+        if self.face_stage is not None:
+            self._run_face_stage(frame, frame_started)
         self._publish_perception(w, h, infer_ms)
         self._publish_people_count()
         self._heartbeat()
@@ -416,6 +421,19 @@ class DetectionPipeline:
             if overlap > best_iou:
                 best_id, best_iou = track.track_id, overlap
         return best_id
+
+    def _run_face_stage(self, frame: np.ndarray, frame_started: float) -> None:
+        from sentinel.faces.live import PersonBox
+
+        people = [
+            PersonBox(track.track_id, *track.bbox, confidence=0.0)
+            for track in self.tracker.tracks.values()
+            if track.class_name == "person" and track.last_seen >= frame_started
+        ]
+        try:
+            self.face_stage.process(self.camera_id, self.trace, frame, people)
+        except Exception:
+            logger.exception("Face stage failed on camera %s", self.camera_id)
 
     def _trace_detections(self, result, *, infer_ms: float | None, device: str) -> None:
         detections: list[tuple[str, float]] = []
