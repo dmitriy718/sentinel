@@ -11,12 +11,17 @@ Current release: **2.4.0**
 
 | Profile | Architecture | Inference path | Intended use |
 |---|---|---|---|
-| Windows workstation | x86-64 | Native PyTorch/CUDA when available | Development and live demos |
-| Generic Linux | x86-64 or ARM64 | Locked CPU container | Portable validation and CPU sites |
+| Linux server with NVIDIA GPU | x86-64 | Locked CUDA 13 container (driver 580+) | Production and live demos |
+| Windows workstation with NVIDIA GPU | x86-64 | Native PyTorch/CUDA | Development |
 | Jetson Orin | ARM64 | JetPack 6.1 NVIDIA container | Production edge acceleration |
 
-The API and workers use an approximately 89 MB core image. The generic inference
-image is approximately 446 MB and loads one model for all enabled cameras.
+Inference never runs on the CPU. Without a usable NVIDIA GPU the inference
+service stays stopped and readiness reports `gpu_unavailable`; the dashboard,
+recorded footage, and administration keep working.
+
+The API and workers use an approximately 89 MB core image. The CUDA inference
+image is several GB (PyTorch and the CUDA runtime libraries) and loads one model
+for all enabled cameras.
 Actual camera capacity depends on source resolution, decoding cost, model,
 precision, thermal mode, and available memory; validate the intended camera mix
 on its target device. Efficiency, Balanced, and Detail modes adjust sampling

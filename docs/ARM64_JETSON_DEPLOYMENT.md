@@ -7,10 +7,9 @@ locks. The accelerated Jetson profile targets JetPack 6.1 with NVIDIA's
 `24.12-py3-igpu` PyTorch container pinned by digest. That base publishes an
 ARM64 image and supplies the CUDA-integrated Torch stack.
 
-On 2026-07-20, the generic ARM64 core and inference images were built on an
-AMD64 workstation and smoke-imported under Docker's ARM64 emulation. That
-validates architecture-specific dependency resolution and the portable CPU
-startup path, but it cannot execute or fully validate the Jetson iGPU image.
+CI builds the ARM64 core image under emulation. There is no generic ARM64
+inference image: inference is GPU-only, and on ARM64 the only supported GPU path
+is the Jetson image, which emulation cannot execute or validate.
 Complete the on-device checklist before calling a Jetson release
 production-ready.
 

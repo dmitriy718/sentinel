@@ -36,7 +36,7 @@ jobs:
       - name: Install locked runtimes and test tools
         run: |
           python -m pip install --require-hashes -r requirements-core.lock
-          python -m pip install --require-hashes --no-deps --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-inference-amd64.lock
+          python -m pip install --require-hashes --no-deps --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements-inference-amd64.lock
           python -m pip install -r requirements-dev.txt
       - name: Static validation
         run: |
@@ -132,6 +132,8 @@ jobs:
           cache-from: type=gha,scope=core-${{ matrix.suffix }}
           cache-to: type=gha,mode=max,scope=core-${{ matrix.suffix }}
       - name: Build inference image
+        # GPU-only inference: CUDA wheels exist for amd64; Jetson uses Dockerfile.jetson.
+        if: matrix.platform == 'linux/amd64'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -146,6 +148,8 @@ jobs:
           docker run --rm --read-only --tmpfs /tmp:size=64m \
             sentinel-core:ci-${{ matrix.suffix }} \
             python -c "from sentinel.version import __version__; from sentinel.main import app; print(__version__, app.title)"
+          if [ "${{ matrix.platform }}" = "linux/amd64" ]; then
           docker run --rm --read-only --tmpfs /tmp:size=64m \
             sentinel-inference:ci-${{ matrix.suffix }} \
             python -c "import torch, cv2, ultralytics; from sentinel.version import __version__; print(__version__, torch.__version__, cv2.__version__, ultralytics.__version__)"
+          fi

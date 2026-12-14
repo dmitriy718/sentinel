@@ -29,19 +29,20 @@ camera sources -> shared inference runtime -> Redis frames/events
 
 ## Architecture and packaging
 
-Core dependencies are hash-locked in `requirements-core.lock`. Inference uses
-separate universal locks:
+Core dependencies are hash-locked in `requirements-core.lock`. Inference is
+GPU-only and uses:
 
-- `requirements-inference-amd64.lock`
-- `requirements-inference-arm64.lock`
+- `requirements-inference-amd64.lock` (CUDA 13.0 PyTorch, x86-64)
+- `requirements-jetson.lock` (Jetson, on NVIDIA's CUDA PyTorch base)
 
 Linux images install headless OpenCV and omit dashboard/API-only packages from
 inference. The Jetson image uses NVIDIA's JetPack 6.1 PyTorch iGPU base, pinned
 by digest, and does not replace its CUDA-integrated Torch stack.
 
-The generic multi-architecture image is CPU-oriented. Jetson GPU acceleration
-uses `Dockerfile.jetson`; Windows CUDA demos normally use the native virtual
-environment. TensorRT engines are hardware/runtime-specific and must be
+`Dockerfile.inference` is the CUDA image for x86-64 hosts with an NVIDIA GPU
+(driver 580 or newer); it refuses to build for ARM64. Jetson uses
+`Dockerfile.jetson`. Inference verifies the GPU with a real CUDA kernel at
+startup and never falls back to the CPU. TensorRT engines are hardware/runtime-specific and must be
 generated and validated on their target Jetson.
 
 ## Configuration
@@ -122,7 +123,7 @@ deterministic policy considers:
 The policy selects model, precision, input size, and Efficiency/Balanced/Detail
 mode together. Camera-density thresholds preserve decode, tracking, recording,
 and thermal headroom instead of spending the entire device budget on one
-detector. Generic ARM CPU paths use the compact detector in FP32. Jetson 8 GB
+detector. Jetson 8 GB
 starts with Nano or Small depending on camera count.
 
 The recommendation is separate from `capabilities.py`. Detector rank may move a
