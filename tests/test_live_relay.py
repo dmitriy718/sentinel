@@ -96,7 +96,7 @@ def test_perception_packets_are_rebuilt_from_the_whitelist():
 
 @pytest.mark.asyncio
 async def test_trace_entries_hide_names_from_restricted_sessions(monkeypatch):
-    async def resolver(_tenant, ids):
+    async def resolver(_tenant, ids, session=None):
         return {i: f"Visitor {i}" for i in ids}
 
     monkeypatch.setattr("sentinel.services.live_identity.resolve_identity_names", resolver)
@@ -264,7 +264,7 @@ async def test_hub_caps_per_camera_process_and_user():
 
 @pytest.mark.asyncio
 async def test_channel_relays_meta_per_audience_and_refreshes_demand(monkeypatch):
-    async def resolver(_tenant, ids):
+    async def resolver(_tenant, ids, session=None):
         return {i: "Visitor 2" for i in ids}
 
     monkeypatch.setattr(live_relay, "resolve_identity_names", resolver)

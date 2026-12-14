@@ -20,6 +20,26 @@ RETENTION_EVERY_S = 600.0
 RECLAIM_IDLE_MS = 60_000
 
 
+def _announce_enrollment(camera_id: int, result) -> None:
+    """Neutral live-view chip for a new provisional identity (no name over Redis)."""
+    import json  # noqa: PLC0415
+    import time  # noqa: PLC0415
+
+    from sentinel.utils.transient_redis import get_transient_redis, live_meta_channel  # noqa: PLC0415
+
+    try:
+        client = get_transient_redis(socket_timeout=1)
+        try:
+            client.publish(live_meta_channel(camera_id), json.dumps({
+                "t": "e", "kind": "enroll", "seq": None, "ts": time.time(),
+                "id": result.track_id, "identity_id": result.enrolled_identity_id,
+            }))
+        finally:
+            client.close()
+    except Exception:
+        pass  # the live view is best effort
+
+
 async def handle_face_event(persister: FaceEventPersister, engine, redis_client, entry_id, fields) -> str:
     try:
         env = await persister.open(fields)
@@ -43,6 +63,8 @@ async def handle_face_event(persister: FaceEventPersister, engine, redis_client,
                 if version is not None:
                     await redis_client.set(gallery_version_key(version[0]), version[1])
                 outcome = result.status
+                if result.enrolled_identity_id is not None:
+                    _announce_enrollment(env.camera_id, result)
                 if result.status != "persisted":
                     logger.info("Face event %s %s: %s", env.type, result.status, result.detail)
         except Exception:

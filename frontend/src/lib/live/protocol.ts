@@ -63,6 +63,8 @@ export interface FacePacket {
   provisional: boolean;
   label: string | null;
   identity_id?: number;
+  /** Owner sessions only: logged sightings today (10-minute de-duplicated). */
+  seen_today?: number;
 }
 
 export interface AlertEventPacket {

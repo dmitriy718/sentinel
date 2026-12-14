@@ -32,6 +32,39 @@ def generic_identity_label(status: str) -> str | None:
     return None
 
 
+_NAME_CACHE: dict[tuple[int, int], tuple[float, str]] = {}
+_NAME_TTL_S = 10.0
+
+
+async def identity_sightings_today(tenant_id: int, ids: Iterable[int]) -> dict[int, int]:
+    """Logged sightings (10-minute de-duplicated) since local midnight UTC; owner displays only."""
+    wanted = {int(i) for i in ids}
+    if not wanted:
+        return {}
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    from sqlalchemy import func, select  # noqa: PLC0415
+
+    from sentinel.models.base import get_session  # noqa: PLC0415
+    from sentinel.models.face import FaceRecognitionLog  # noqa: PLC0415
+
+    start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    async for db in get_session(_engine()):
+        rows = (
+            await db.execute(
+                select(FaceRecognitionLog.known_face_id, func.count(FaceRecognitionLog.id))
+                .where(
+                    FaceRecognitionLog.tenant_id == tenant_id,
+                    FaceRecognitionLog.known_face_id.in_(wanted),
+                    FaceRecognitionLog.created_at >= start,
+                )
+                .group_by(FaceRecognitionLog.known_face_id)
+            )
+        ).all()
+        return {int(fid): int(n) for fid, n in rows}
+    return {}
+
+
 async def resolve_identity_names(tenant_id: int, ids: Iterable[int], session=None) -> dict[int, str]:
     """Return display names for ``ids`` within ``tenant_id`` (owner/admin displays only).
 
@@ -45,6 +78,7 @@ async def resolve_identity_names(tenant_id: int, ids: Iterable[int], session=Non
     from sqlalchemy import select  # noqa: PLC0415
 
     from sentinel.models.face import KnownFace  # noqa: PLC0415
+
 
     async def query(db) -> dict[int, str]:
         rows = (
@@ -61,11 +95,26 @@ async def resolve_identity_names(tenant_id: int, ids: Iterable[int], session=Non
 
     if session is not None:
         return await query(session)
+    import time  # noqa: PLC0415
+
+    now = time.monotonic()
+    cached = {i: _NAME_CACHE[(tenant_id, i)][1] for i in wanted
+              if (tenant_id, i) in _NAME_CACHE and now - _NAME_CACHE[(tenant_id, i)][0] < _NAME_TTL_S}
+    missing = wanted - set(cached)
+    if not missing:
+        return cached
     from sentinel.models.base import get_session  # noqa: PLC0415
 
     async for db in get_session(_engine()):
-        return await query(db)
-    return {}
+        fresh = await query(db)
+        break
+    else:
+        fresh = {}
+    if len(_NAME_CACHE) > 4096:
+        _NAME_CACHE.clear()
+    for face_id, name in fresh.items():
+        _NAME_CACHE[(tenant_id, face_id)] = (now, name)
+    return {**cached, **fresh}
 
 
 _ENGINE = None

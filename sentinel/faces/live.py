@@ -171,7 +171,16 @@ class LiveFaceStage:
 
     # ── per frame ───────────────────────────────────────────────────────
 
-    def process(self, camera_id: int, trace, frame: np.ndarray, people: Sequence[PersonBox]) -> None:
+    def process(
+        self,
+        camera_id: int,
+        trace,
+        frame: np.ndarray,
+        people: Sequence[PersonBox],
+        *,
+        seq: int | None = None,
+        capture_ts: float | None = None,
+    ) -> None:
         decision = self._gates.get(camera_id)
         if decision is None or not decision.open or not self.available:
             if people:
@@ -233,7 +242,7 @@ class LiveFaceStage:
             if q.passed_live and person.track_id is not None and self._crop_allowed(camera_id, person.track_id, now):
                 sent = self._send_crop(
                     camera_id, person, region, best, aligned, crop, q,
-                    overlapping=overlapping, jumped=jumped,
+                    overlapping=overlapping, jumped=jumped, seq=seq, capture_ts=capture_ts,
                 )
             if q.passed_live:
                 verdict = (
@@ -303,7 +312,10 @@ class LiveFaceStage:
             self._last_crop.clear()
         return True
 
-    def _send_crop(self, camera_id, person, region, face, aligned, crop, q, *, overlapping, jumped) -> bool:
+    def _send_crop(
+        self, camera_id, person, region, face, aligned, crop, q, *, overlapping, jumped,
+        seq=None, capture_ts=None,
+    ) -> bool:
         """Encrypt the aligned face + a small head thumbnail and queue them for matching."""
         import base64  # noqa: PLC0415
         import json  # noqa: PLC0415
@@ -341,8 +353,10 @@ class LiveFaceStage:
             ],
             "overlapping": overlapping,
             "box_jump": jumped,
+            # The video frame this face came from, so overlays align exactly.
+            "seq": seq,
         }
-        capture_ts = time.time()
+        capture_ts = float(capture_ts) if capture_ts is not None else time.time()
         msg_id = new_msg_id()
         blob = seal_crop(camera_id, person.track_id, capture_ts, msg_id, json.dumps(payload).encode())
         try:

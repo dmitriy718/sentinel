@@ -431,7 +431,9 @@ class DetectionPipeline:
             if track.class_name == "person" and track.last_seen >= frame_started
         ]
         try:
-            self.face_stage.process(self.camera_id, self.trace, frame, people)
+            self.face_stage.process(
+                self.camera_id, self.trace, frame, people, seq=self._frame_seq, capture_ts=self._frame_ts
+            )
         except Exception:
             logger.exception("Face stage failed on camera %s", self.camera_id)
 

@@ -259,6 +259,7 @@ export default function AIVisionPlayer({
                 face.band && face.status === 'known' ? BAND_LABELS[face.band] : null,
                 face.samples ? `${face.samples} ${LIVE_COPY.agree}` : null,
                 face.provisional ? LIVE_COPY.autoEnrolled : null,
+                effective !== 'cinematic' && face.seenToday ? `seen ${face.seenToday}× today` : null,
               ].filter(Boolean).join(' · ') || null;
             }
             return {

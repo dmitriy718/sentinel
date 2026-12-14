@@ -27,6 +27,7 @@ import numpy as np
 
 from sentinel.faces import messages
 from sentinel.faces.live import CROPS_STREAM, resolved_key
+from sentinel.utils.transient_redis import live_meta_channel
 from sentinel.faces.matching import (
     Gallery,
     ProvisionalMap,
@@ -53,8 +54,6 @@ TRACK_IDLE_S = 60.0
 RECOGNIZED_REPEAT_S = 5.0
 
 
-def live_meta_channel(camera_id: int) -> str:
-    return f"sentinel:live:{int(camera_id)}:m"
 
 
 @dataclass

@@ -40,6 +40,7 @@ from sentinel.services.live_identity import (
     FACE_STATUSES,
     generic_identity_label,
     names_allowed,
+    identity_sightings_today,
     resolve_identity_names,
 )
 from sentinel.utils.transient_redis import (
@@ -178,6 +179,7 @@ def sanitize_packet(
     role: str,
     mode: str,
     names: dict[int, str] | None = None,
+    seen: dict[int, int] | None = None,
 ) -> dict | None:
     """Rebuild ``packet`` from the whitelist for one audience; None drops it."""
     kind = packet.get("t")
@@ -221,6 +223,9 @@ def sanitize_packet(
         if names_allowed(role, mode) and identity_id is not None:
             out["identity_id"] = identity_id
             out["label"] = (names or {}).get(identity_id) or label
+            # Where and how often someone was seen is owner-only (privacy panel).
+            if role == "owner" and seen is not None and identity_id in seen:
+                out["seen_today"] = seen[identity_id]
         else:
             out["label"] = label
         return out
@@ -464,6 +469,17 @@ class CameraChannel:
             except (asyncio.CancelledError, Exception):
                 pass
 
+    async def _publish_faces_state(self) -> None:
+        """Tell viewers whether identity matching is alive for this camera (drives AI PAUSED)."""
+        state = await faces_state_for(self.camera_id)
+        if state is None:
+            return
+        now = asyncio.get_running_loop().time()
+        if state != getattr(self, "_faces_state", None) or now - getattr(self, "_faces_sent_at", 0.0) >= 10:
+            self._faces_state, self._faces_sent_at = state, now
+            for viewer in list(self.viewers):
+                viewer.send_json({"t": "s", "faces": state})
+
     def _broadcast_status(self, relay: str) -> None:
         for viewer in list(self.viewers):
             viewer.send_json({"t": "s", "relay": relay})
@@ -478,6 +494,7 @@ class CameraChannel:
                 for level in self.needed_levels():
                     pipe.set(live_demand_key(self.camera_id, level), b"1", ex=DEMAND_TTL_S)
                 await pipe.execute()
+                await self._publish_faces_state()
             except (redis_lib.RedisError, OSError):
                 if client is not None:
                     await _close_quietly(client)
@@ -569,15 +586,45 @@ class CameraChannel:
             except Exception:
                 logger.warning("Identity name resolution failed; showing generic labels")
                 names = {}
+        seen: dict[int, int] = {}
+        if ids and packet.get("t") == "f" and any(v.names and v.role == "owner" for v in self.viewers):
+            try:
+                seen = await identity_sightings_today(self.tenant_id, ids)
+            except Exception:
+                seen = {}
         cache: dict[tuple[str, str], str | None] = {}
         for viewer in list(self.viewers):
             audience = (viewer.role if viewer.names else "restricted", viewer.mode)
             if audience not in cache:
-                clean = sanitize_packet(packet, role=viewer.role, mode=viewer.mode, names=names)
+                clean = sanitize_packet(packet, role=viewer.role, mode=viewer.mode, names=names, seen=seen)
                 cache[audience] = None if clean is None else json.dumps(clean, separators=(",", ":"))
             text = cache[audience]
             if text is not None:
                 viewer.offer_meta(text)
+
+
+async def faces_state_for(camera_id: int) -> str | None:
+    """"ok"/"stale" when face recognition is open for this camera, else None."""
+    import json as _json  # noqa: PLC0415
+
+    from sentinel.faces.live import FACE_STATUS_KEY  # noqa: PLC0415
+    from sentinel.faces.service import HEARTBEAT_KEY, read_heartbeat  # noqa: PLC0415
+
+    client = _main_redis_async()
+    try:
+        raw_status, raw_beat = await client.mget([FACE_STATUS_KEY, HEARTBEAT_KEY])
+    except (redis_lib.RedisError, OSError):
+        return None
+    finally:
+        await _close_quietly(client)
+    try:
+        status = _json.loads(raw_status) if raw_status else {}
+    except ValueError:
+        status = {}
+    if camera_id not in (status.get("open_cameras") or []):
+        return None
+    beat = read_heartbeat(raw_beat)
+    return "ok" if beat and beat.get("state") == "ready" else "stale"
 
 
 def _main_redis_async():

@@ -67,6 +67,8 @@ class PersistOutcome:
     status: str  # persisted | skipped | rejected
     detail: str = ""
     gallery_changed: bool = False
+    enrolled_identity_id: int | None = None
+    track_id: int | None = None
 
 
 class FaceEventPersister:
@@ -293,7 +295,8 @@ class FaceEventPersister:
         self._trace(env.camera_id, f"identity: track #{track} stored as provisional {{identity}} "
                     "(auto-enrolled, unverified; expires in 7 days unless linked to a signed release)",
                     track=track, identity_id=face.id, st="enrolled")
-        return PersistOutcome("persisted", f"provisional identity {face.id} created", gallery_changed=True)
+        return PersistOutcome("persisted", f"provisional identity {face.id} created", gallery_changed=True,
+                              enrolled_identity_id=face.id, track_id=track if isinstance(track, int) else None)
 
 
 async def apply_face_retention(session: AsyncSession, faces_dir: str, *, now: datetime | None = None) -> dict:

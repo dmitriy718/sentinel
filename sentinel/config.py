@@ -83,6 +83,8 @@ class StorageConfig(BaseModel):
     logs_dir: str = "/mnt/sentinel-data/logs"
     backups_dir: str = "/mnt/sentinel-data/backups"
     exports_dir: str = "/mnt/sentinel-data/exports"
+    # Encrypted face thumbnails and enrollment images (never footage).
+    faces_dir: str = "/mnt/sentinel-data/faces"
     retention_days: int = 30
 
 

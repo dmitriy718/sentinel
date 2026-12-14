@@ -336,7 +336,7 @@ async def test_trace_api_applies_identity_policy(authed_client, monkeypatch):
         staticmethod(lambda *_a, **_k: fakeredis.FakeRedis(server=server)),
     )
 
-    async def resolver(_tenant, ids):
+    async def resolver(_tenant, ids, session=None):
         return {i: "Visitor 4" for i in ids}
 
     monkeypatch.setattr("sentinel.services.live_identity.resolve_identity_names", resolver)

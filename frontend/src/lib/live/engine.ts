@@ -43,6 +43,7 @@ export interface FaceInfo {
   band: FacePacket['band'];
   samples: string | null;
   provisional: boolean;
+  seenToday: number | null;
   faceBox: FacePacket['fb'];
   receivedAt: number;
 }
@@ -186,6 +187,7 @@ export class LiveEngine<I extends DrawableImage = DrawableImage> {
       band: packet.band,
       samples: packet.n,
       provisional: packet.provisional,
+      seenToday: typeof packet.seen_today === 'number' ? packet.seen_today : null,
       faceBox: packet.fb,
       receivedAt: arrival,
     });
