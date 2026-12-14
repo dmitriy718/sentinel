@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
+import os
 import sys
+import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sentinel.config import load_config
+from sentinel.faces.model_manifest import (
+    FACE_MODELS,
+    FaceModelError,
+    FaceModelSpec,
+    verify_artifact,
+)
 from sentinel.inference.engine import ModelManager
 from sentinel.inference.recommendation import (
     DETECTORS_BY_NAME,
@@ -17,6 +28,94 @@ from sentinel.inference.recommendation import (
     recommend_detector,
 )
 from sentinel.utils.config_file import update_config_file
+
+
+_FACE_DOWNLOAD_TIMEOUT_S = 30
+
+
+def _download_face_model(spec: FaceModelSpec, target_dir: Path) -> Path:
+    """Download one pinned face model atomically, verifying size and SHA-256."""
+    parsed = urlsplit(spec.url)
+    if parsed.scheme != "https" or parsed.hostname != "github.com":
+        raise ValueError("Face model URL must be an allow-listed GitHub HTTPS asset")
+    target = target_dir / spec.filename
+    staging = target_dir / f".{spec.filename}.{os.getpid()}.part"
+    request = urllib.request.Request(
+        spec.url, headers={"User-Agent": "Sentinel-model-provisioner/2.2"}
+    )
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with urllib.request.urlopen(request, timeout=_FACE_DOWNLOAD_TIMEOUT_S) as response:
+            with staging.open("xb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > spec.size_bytes:
+                        raise RuntimeError(f"{spec.name} download exceeded its pinned size")
+                    digest.update(chunk)
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+        if size != spec.size_bytes:
+            raise RuntimeError(f"{spec.name} size verification failed")
+        if not hmac.compare_digest(digest.hexdigest(), spec.sha256):
+            raise RuntimeError(f"{spec.name} checksum verification failed")
+        os.replace(staging, target)
+    finally:
+        staging.unlink(missing_ok=True)
+    return target
+
+
+def provision_face_models(
+    target_dir: Path,
+    *,
+    names: list[str] | None = None,
+    downloader=_download_face_model,
+) -> list[Path]:
+    """Provision FACE_MODELS into *target_dir* with code-pinned verification.
+
+    Existing files that match the manifest are kept; mismatching files are
+    replaced by a verified download. Provenance JSON is (re)written per artifact.
+    """
+    target_dir.mkdir(parents=True, exist_ok=True)
+    manager = ModelManager(str(target_dir))
+    paths: list[Path] = []
+    for name in names or list(FACE_MODELS):
+        spec = FACE_MODELS[name]
+        path = target_dir / spec.filename
+        acquisition = "pinned-https-asset"
+        try:
+            verify_artifact(spec, path)
+            acquisition = "pinned-https-asset-existing-verified"
+        except FaceModelError:
+            path = downloader(spec, target_dir)
+        verify_artifact(spec, path)
+        manager.write_provenance(
+            path,
+            source=spec.url,
+            acquisition=acquisition,
+            license_identifier=spec.spdx,
+        )
+        paths.append(path)
+    return paths
+
+
+def _provision_faces_cli(face_dir: str | None) -> int:
+    config = load_config()
+    if face_dir:
+        target = Path(face_dir)
+    else:
+        configured = getattr(config.storage, "face_models_dir", None)
+        target = Path(configured) if configured else Path(config.storage.models_dir) / "face"
+    for path in provision_face_models(target):
+        print(f"Ready: {path}")
+        print(f"SHA-256: {ModelManager.calculate_sha256(path)}")
+        print(f"Provenance: {ModelManager._provenance_path(path)}")
+    print("Sentinel runtime will not contact the network to load these models.")
+    return 0
 
 
 def main() -> int:
@@ -73,7 +172,22 @@ def main() -> int:
         default=2048,
         help="TensorRT builder workspace pool in MB (default: 2048).",
     )
+    parser.add_argument(
+        "--face",
+        action="store_true",
+        help="Download and verify the pinned face models (YuNet, SFace) only.",
+    )
+    parser.add_argument(
+        "--face-dir",
+        help="Target directory for --face (default: storage.face_models_dir or <models_dir>/face).",
+    )
     args = parser.parse_args()
+    if args.face_dir and not args.face:
+        parser.error("--face-dir requires --face")
+    if args.face:
+        if args.model or args.recommended or args.apply or args.trust_existing or args.build_engine:
+            parser.error("--face cannot be combined with detector options")
+        return _provision_faces_cli(args.face_dir)
     if args.recommended and args.model:
         parser.error("--recommended and --model cannot be combined")
     if args.apply and not args.recommended:

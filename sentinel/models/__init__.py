@@ -10,7 +10,15 @@ from sentinel.models.cellular import CellularModeConfig, DeferredClipRequest
 from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
-from sentinel.models.face import FaceRecognitionLog, KnownFace
+from sentinel.models.face import (
+    FaceComplianceRecord,
+    FaceRecognitionLog,
+    FaceSettings,
+    FaceSubjectRequest,
+    KnownFace,
+    KnownFaceSample,
+    Site,
+)
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.frame_embedding import FrameEmbedding
@@ -51,7 +59,12 @@ __all__ = [
     "CameraTopologyEdge",
     "CellularModeConfig",
     "DeferredClipRequest",
+    "FaceComplianceRecord",
     "FaceRecognitionLog",
+    "FaceSettings",
+    "FaceSubjectRequest",
+    "KnownFaceSample",
+    "Site",
     "FloorPlan",
     "FootageChangeApproval",
     "FootageChangeRequest",

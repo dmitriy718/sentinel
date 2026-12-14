@@ -31,3 +31,9 @@ class Camera(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
     config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    site_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("sites.id", ondelete="SET NULL"), nullable=True
+    )
+    # public_facing | employee_only | consented_population | residential_private
+    audience: Mapped[str] = mapped_column(String(24), default="public_facing")
+    face_recognition_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
