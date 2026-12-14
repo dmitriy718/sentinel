@@ -279,8 +279,10 @@ function CamerasTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
     if (!confirm(`Delete camera "${camName}"? This will also delete all its profiles, zones, and associated data. This cannot be undone.`)) return;
     setDeleteError(null);
     try {
-      await camerasApi.delete(camId);
-      addToast(`Camera "${camName}" deleted`, 'success');
+      const response = await camerasApi.delete(camId);
+      if (response.status !== 202) {
+        addToast(`Camera "${camName}" deleted`, 'success');
+      }
       fetchCameras();
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
@@ -1109,11 +1111,14 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
         if (response.status === 202) {
           // Stopping recording is a footage change: it waits for owner sign-off.
           setFootageRefresh((n) => n + 1);
-          addToast('Request to stop saving clips recorded; it needs owner approval', 'success');
           return;
         }
       } else {
-        await settings.toggleDetectAll(newVal);
+        const response = await settings.toggleDetectAll(newVal);
+        if (response.status === 202) {
+          setFootageRefresh((n) => n + 1);
+          return;
+        }
       }
       setConfig({ ...config, [toggle]: newVal });
       addToast(`${label} ${newVal ? 'enabled' : 'disabled'}`, 'success');

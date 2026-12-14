@@ -39,6 +39,7 @@ from sentinel.api.metrics import router as metrics_router
 from sentinel.api.motion_proposal import router as motion_proposal_router
 from sentinel.api.nl_search import router as nl_search_router
 from sentinel.api.onboarding import router as onboarding_router
+from sentinel.api.footage_changes import owners_router as footage_owners_router
 from sentinel.api.footage_changes import router as footage_changes_router
 from sentinel.api.onvif import router as onvif_router
 from sentinel.api.parking import router as parking_router
@@ -400,6 +401,7 @@ app.include_router(system_router)
 app.include_router(timelapse_router)
 app.include_router(trust_router)
 app.include_router(footage_changes_router)
+app.include_router(footage_owners_router)
 app.include_router(webhooks_router)
 app.include_router(zones_router)
 

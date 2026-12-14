@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.footage.coverage import gate_coverage_change
 from sentinel.api.deps import get_current_user, get_db_session, require_owner
 from sentinel.inference.motion_proposal import global_motion_proposal_engine
 from sentinel.models.camera import Camera
@@ -78,6 +79,15 @@ async def update_motion_config(
     )
     if not cam_res.scalar_one_or_none():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+
+    # Frame sampling decides which frames are analyzed; reducing it can blind
+    # a camera, so changes need owner approval.
+    gated = await gate_coverage_change(
+        db, current_user, "motion.update_config",
+        target={"camera_id": camera_id}, body=payload, summary=f"Camera {camera_id}",
+    )
+    if gated is not None:
+        return gated
 
     cfg_res = await db.execute(
         select(MotionProposalConfig).where(

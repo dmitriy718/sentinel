@@ -3,7 +3,7 @@ import { Check, Loader2, ShieldCheck, X } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { useToast } from '@/components/ToastContext';
-import { footage, type FootageChangeList, type FootageChangeRequest } from '@/lib/api';
+import { footage, type FootageChangeList, type FootageChangeRequest, type TenantUserRole } from '@/lib/api';
 
 const STATUS_VARIANT: Record<FootageChangeRequest['status'], 'medium' | 'info' | 'success' | 'critical' | 'low'> = {
   pending: 'medium',
@@ -23,6 +23,8 @@ function describeParams(change: FootageChangeRequest): string {
   if (typeof params.retention_days === 'number') return `New retention: ${params.retention_days} days`;
   if (typeof params.incident_id === 'number') return `Incident #${params.incident_id}`;
   if (typeof params.older_than_days === 'number') return `Archived clips older than ${params.older_than_days} days`;
+  if (typeof params.user_id === 'number') return `User #${params.user_id}`;
+  if (typeof params.summary === 'string' && params.summary) return params.summary;
   return '';
 }
 
@@ -34,10 +36,34 @@ export function PendingFootageChanges({ refreshKey = 0 }: { refreshKey?: number 
   const { addToast } = useToast();
   const [data, setData] = useState<FootageChangeList | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [users, setUsers] = useState<TenantUserRole[]>([]);
 
   const load = useCallback(() => {
-    footage.listChanges().then(({ data: list }) => setData(list)).catch(() => setData(null));
+    footage.listChanges().then(({ data: list }) => {
+      setData(list);
+      if (list.can_approve) {
+        footage.listUsers().then(({ data: u }) => setUsers(u.users)).catch(() => setUsers([]));
+      }
+    }).catch(() => setData(null));
   }, []);
+
+  const changeOwnership = async (target: TenantUserRole) => {
+    setBusyId(-target.id);
+    try {
+      const response = target.is_owner
+        ? await footage.removeOwner(target.id)
+        : await footage.promoteOwner(target.id);
+      if (response.status !== 202) {
+        addToast(target.is_owner ? 'Owner removed' : 'Owner added', 'success');
+      }
+      load();
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Could not change ownership', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   useEffect(() => {
     load();
@@ -49,14 +75,17 @@ export function PendingFootageChanges({ refreshKey = 0 }: { refreshKey?: number 
       const { data: updated } = decision === 'approve'
         ? await footage.approve(change.id)
         : await footage.reject(change.id);
-      addToast(
-        decision === 'approve'
-          ? updated.status === 'approved'
-            ? 'Approved — Sentinel will apply this change'
-            : 'Approval recorded; another owner must approve'
-          : 'Change stopped',
-        'success',
-      );
+      if (decision === 'reject') {
+        addToast('Change stopped', 'success');
+      } else if (updated.status === 'executed') {
+        addToast('Approved and applied', 'success');
+      } else if (updated.status === 'failed') {
+        addToast(updated.failure_reason || 'The change could not be applied', 'error');
+      } else if (updated.status === 'approved') {
+        addToast('Approved — Sentinel will apply this change', 'success');
+      } else {
+        addToast('Approval recorded; another owner must approve', 'success');
+      }
       load();
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
@@ -124,6 +153,30 @@ export function PendingFootageChanges({ refreshKey = 0 }: { refreshKey?: number 
             </div>
           );
         })}
+        {data.can_approve && users.length > 0 && (
+          <div className="pt-2 border-t border-slate-800">
+            <p className="section-label mb-2">Owners</p>
+            <p className="text-xs text-slate-500 mb-2">
+              Adding or removing an owner needs the other owners&apos; approval. Removing an owner without their
+              consent waits 7 days, and they can stop it.
+            </p>
+            {users.map((u) => (
+              <div key={u.id} className="flex items-center justify-between py-1 text-sm" data-testid="tenant-user">
+                <span className="text-slate-300">
+                  {u.email} <span className="text-xs text-slate-500">({u.role})</span>
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary text-xs py-1"
+                  disabled={busyId === -u.id || (u.is_owner && data.owner_count <= 1)}
+                  onClick={() => changeOwnership(u)}
+                >
+                  {u.is_owner ? 'Remove owner' : 'Make owner'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </CardContent>
     </Card>
   );

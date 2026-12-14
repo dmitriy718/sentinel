@@ -5,7 +5,7 @@ workstations and ARM64 NVIDIA Jetson edge devices. It provides authenticated
 camera management, live preview, shared-model inference, event clips, alerts,
 analytics, operational health, and optional notification integrations.
 
-Current release: **2.3.0**
+Current release: **2.4.0**
 
 ## Supported deployment profiles
 

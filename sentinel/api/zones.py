@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.footage.coverage import gate_coverage_change
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.constants import VALID_ZONE_TYPES
 from sentinel.models.camera import Camera
@@ -280,6 +281,22 @@ async def update_zone(
     if zone is None:
         raise HTTPException(status_code=404, detail="Zone not found")
 
+    if body.polygon is not None:
+        try:
+            _validate_polygon(body.polygon, zone.zone_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    changed = body.model_dump(exclude_unset=True)
+    broadens_only = set(changed) <= {"name", "is_enabled"} and changed.get("is_enabled", True)
+    if not broadens_only:
+        gated = await gate_coverage_change(
+            session, user, "zone.update",
+            target={"zone_id": zone_id}, body=body, summary=f"Zone {zone.name}",
+        )
+        if gated is not None:
+            return gated
+
     if body.name is not None:
         zone.name = body.name
     if body.polygon is not None:
@@ -317,5 +334,10 @@ async def delete_zone(
     if zone is None:
         raise HTTPException(status_code=404, detail="Zone not found")
 
+    gated = await gate_coverage_change(
+        session, user, "zone.delete", target={"zone_id": zone_id}, summary=f"Zone {zone.name}",
+    )
+    if gated is not None:
+        return gated
     await session.delete(zone)
     await session.commit()

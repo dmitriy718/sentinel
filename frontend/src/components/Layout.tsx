@@ -6,6 +6,7 @@ import { SentinelLogo } from '@/components/ui/Logo';
 import Sidebar from './Sidebar';
 import MobileNav from './MobileNav';
 import HotkeyToast from './HotkeyToast';
+import { FootageChangeNotifier } from './FootageChangeNotifier';
 import { useHotkeyListener } from '@/hooks/useHotkeys';
 import { auth } from '@/lib/api';
 
@@ -55,6 +56,7 @@ export default function Layout() {
 
   return (
     <div className="min-h-screen noise-bg" style={{ background: '#0c111d' }}>
+      <FootageChangeNotifier />
       {/* Mobile Top Header */}
       <header className="md:hidden sticky top-0 z-40 flex items-center justify-between px-4 py-3 bg-slate-900/90 backdrop-blur-md border-b border-slate-800/80">
         <SentinelLogo size="sm" showText={true} />

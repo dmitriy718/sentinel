@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.footage.coverage import gate_coverage_change
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.config import load_config
 from sentinel.models.camera import Camera
@@ -255,6 +256,15 @@ async def trigger_hotkey(
             status_code=409,
             detail="This profile requires a model capability that is not installed",
         )
+
+    # Switching profiles changes what the camera records: owner approval.
+    if not profile.is_active:
+        gated = await gate_coverage_change(
+            session, user, "hotkey.trigger",
+            target={"key_combo": key_combo}, summary=f"Hotkey {hotkey.name}: {profile.name}",
+        )
+        if gated is not None:
+            return gated
 
     # Deactivate all profiles for this camera, activate the target
     await session.execute(

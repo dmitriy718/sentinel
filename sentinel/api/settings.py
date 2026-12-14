@@ -29,6 +29,7 @@ from sentinel.footage.changes import (
     create_change_request,
     serialize_change_request,
 )
+from sentinel.footage.inline import respond_after_approval
 from sentinel.footage.policy import RETENTION_MAX_DAYS, RETENTION_MIN_DAYS
 from sentinel.inference.recommendation import SUPPORTED_DETECTORS
 from sentinel.models.auth_session import AuthSession
@@ -544,8 +545,13 @@ async def toggle_clip_saving(
 async def toggle_detect_all(
     enabled: bool,
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
 ):
-    """Toggle detect-all mode. Takes effect immediately."""
+    """Enable detect-all immediately; turning it off needs owner approval."""
+    if not enabled:
+        request = await create_change_request(session, user, "detect_all.disable")
+        await session.commit()
+        return await respond_after_approval(session, request)
     require_write_access(user)
     config = load_config()
     await set_runtime_flag(config, user.tenant_id, "detect_all", enabled)

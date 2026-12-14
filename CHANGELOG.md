@@ -8,12 +8,18 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ## [Unreleased]
 
+No unreleased changes.
+
+---
+
+## [2.4.0] — 2026-12-13
+
 ### Security
 
 - Footage is evidence and is now immutable to users. Only tenant owners can
   change footage; admins, viewers, and platform administrators cannot. With two
   or more owners, a second, different owner must approve every change
-  (72-hour expiry). See `docs/releases/unreleased-footage-integrity.md`.
+  (72-hour expiry). See `docs/releases/2.4.0.md`.
 - Pre-roll buffers are read-only: `POST /api/preroll/cameras/{id}/push` and
   `/clear` were removed. Pre-roll reads and telemetry are tenant-scoped.
 - `POST /api/trust/sign` (signing arbitrary bytes) was removed because it let
@@ -25,6 +31,14 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
   platform-admin accounts, and only owners can configure SSO providers.
 - Platform administrators can create only a tenant's first owner and cannot
   deactivate an owner when that would leave a single owner.
+- Changes that reduce recording coverage (zones, profiles, schedules, camera
+  removal, detect-all off, frame sampling) need owner approval.
+- Owners add and remove owners under dual control; removing an owner without
+  consent waits 7 days and can be stopped.
+- Platform administrators can no longer turn off a tenant's detect-all, and
+  demo mode only runs on virtual cameras.
+- Docker Compose mounts clip and timelapse storage read-only in the API
+  container.
 - `GET /api/alerts/{id}/receipt` no longer writes a missing hash on read.
 - The audit chain is append-only (database triggers), per-tenant sequence
   numbers fix a failure for every tenant after the first, and verification now
@@ -39,6 +53,7 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
   retention via `PUT /api/settings/system` (`status: pending_approval|scheduled`).
 - New `/api/footage/changes` list/approve/reject endpoints and a Footage
   Changes card in Settings → System.
+- API version is now 2.2.
 - Approved changes are executed by the alert worker, which re-checks approvals
   against current owners. The API service has read-only access to clip storage
   (`ReadOnlyPaths` in `sentinel-api.service`).

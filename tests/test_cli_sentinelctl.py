@@ -7,7 +7,7 @@ def test_sentinelctl_version(capsys):
     ret = main(["version"])
     assert ret == 0
     captured = capsys.readouterr()
-    assert "Sentinel AI Platform: v2.3.0" in captured.out
+    assert "Sentinel AI Platform: v2.4.0" in captured.out
     assert "NVIDIA DeepStream" in captured.out
     assert "Acoustic Anomaly Detection" in captured.out
 

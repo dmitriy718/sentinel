@@ -22,6 +22,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.footage.changes import change_request_response, create_change_request
+from sentinel.footage.coverage import gate_coverage_change
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.config import load_config
 from sentinel.models.camera import Camera
@@ -504,6 +505,14 @@ async def delete_camera(
     camera = result.scalar_one_or_none()
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
+
+    # Removing a camera stops its recording, so it needs owner approval.
+    gated = await gate_coverage_change(
+        session, user, "camera.delete", target={"camera_id": camera_id},
+        summary=f"Camera {camera.name}",
+    )
+    if gated is not None:
+        return gated
 
     camera.deleted_at = datetime.now(timezone.utc)
     await log_audit(

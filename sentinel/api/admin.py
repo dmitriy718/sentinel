@@ -15,6 +15,7 @@ from sentinel.footage.policy import active_owner_ids
 from sentinel.models.alert import Alert
 from sentinel.models.audit import AuditLog
 from sentinel.models.camera import Camera
+from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.auth_session import AuthSession
@@ -272,12 +273,15 @@ async def delete_user(
     if target.role == "owner" and target.is_active:
         remaining_owners = await active_owner_ids(session, target.tenant_id)
         remaining_owners.discard(target.id)
-        if len(remaining_owners) == 1:
+        if len(remaining_owners) <= 1:
             # Going from two owners to one would let a single owner change
             # footage alone. Removing an owner is the tenant owners' decision.
             raise HTTPException(
                 status_code=403,
-                detail="Deactivating this owner would remove two-owner approval for footage changes",
+                detail=(
+                    "Platform administrators cannot deactivate this owner: it would remove "
+                    "two-owner approval or leave the tenant without an owner"
+                ),
             )
 
     target.is_active = False
@@ -375,9 +379,14 @@ async def toggle_detect_all(
     tenant_id: int | None = None,
     user: User = Depends(get_current_user),
 ):
-    """Toggle detect-all mode. When on, alerts fire on any person/vehicle
-    detection even without zones configured."""
+    """Turn detect-all on for a tenant. Platform administrators cannot turn it
+    off: reducing what a tenant records is that tenant's owners' decision."""
     require_admin(user)
+    if not enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the tenant's owners can turn off detect-all",
+        )
     from sentinel.config import load_config
 
     config = load_config()
@@ -423,17 +432,26 @@ async def start_camera_demo(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Start an isolated simulation on an owned camera."""
+    """Start an isolated simulation on a simulated (virtual) camera.
+
+    Demo mode publishes synthetic frames and alerts. It must never run on a
+    real camera, where it would mix fabricated events with genuine footage.
+    """
     require_admin(user)
     result = await session.execute(
-        select(Camera).where(
+        select(Camera)
+        .join(VirtualStreamConfig, VirtualStreamConfig.camera_id == Camera.id)
+        .where(
             Camera.id == camera_id,
             Camera.tenant_id == user.tenant_id,
             Camera.deleted_at.is_(None),
         )
     )
     if result.scalar_one_or_none() is None:
-        raise HTTPException(status_code=404, detail="Camera not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Simulated camera not found; demo mode only runs on virtual cameras",
+        )
     from sentinel.demo import get_demo
 
     demo = get_demo(user.tenant_id, camera_id)

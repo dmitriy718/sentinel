@@ -71,4 +71,32 @@ describe('PendingFootageChanges', () => {
     expect(screen.queryByRole('button', { name: /approve/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /reject/i })).not.toBeInTheDocument()
   })
+
+  it('lets owners request adding another owner', async () => {
+    let promoted = 0
+    server.use(
+      http.get('/api/footage/changes', () =>
+        HttpResponse.json({ can_approve: true, owner_count: 1, approvals_required: 1, requests: [] }),
+      ),
+      http.get('/api/footage/owners', () =>
+        HttpResponse.json({
+          users: [
+            { id: 1, email: 'owner@test.com', role: 'owner', is_owner: true },
+            { id: 2, email: 'manager@test.com', role: 'admin', is_owner: false },
+          ],
+        }),
+      ),
+      http.post('/api/footage/owners/2/promote', () => {
+        promoted += 1
+        return HttpResponse.json({ user_id: 2, role: 'owner' })
+      }),
+    )
+    const user = userEvent.setup()
+    renderCard()
+    expect(await screen.findByText('manager@test.com')).toBeInTheDocument()
+    // The only owner cannot remove themselves.
+    expect(screen.getByRole('button', { name: /remove owner/i })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: /make owner/i }))
+    await waitFor(() => expect(promoted).toBe(1))
+  })
 })

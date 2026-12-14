@@ -70,7 +70,14 @@ export function useHotkeyListener() {
       e.stopPropagation();
 
       hotkeysApi.trigger(combo)
-        .then(({ data }) => {
+        .then((response) => {
+          if (response.status === 202) {
+            // Switching profiles needs owner approval; the global notifier
+            // explains what happens next.
+            addNotification(`${match.name}: sent for owner approval`, 'success');
+            return;
+          }
+          const { data } = response;
           addNotification(
             `${data.hotkey_name}: switched ${data.camera_name} to "${data.profile_name}"`,
             'success',

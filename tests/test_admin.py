@@ -263,3 +263,17 @@ async def test_platform_admin_cannot_collapse_dual_owner_control(admin_client):
         owner_ids = [o.id for o in owners]
     resp = await admin_client.delete(f"/api/admin/users/{owner_ids[0]}")
     assert resp.status_code == 403
+
+
+async def test_platform_admin_cannot_deactivate_the_only_owner(admin_client):
+    from sentinel.api.deps import get_db_session
+    from sentinel.main import app
+
+    override = app.dependency_overrides[get_db_session]
+    async for session in override():
+        owner = User(tenant_id=1, email="solo@test.com", password_hash="x", role="owner")
+        session.add(owner)
+        await session.commit()
+        owner_id = owner.id
+    resp = await admin_client.delete(f"/api/admin/users/{owner_id}")
+    assert resp.status_code == 403

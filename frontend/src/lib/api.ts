@@ -22,8 +22,17 @@ function processQueue(error: unknown) {
   pendingRequests = [];
 }
 
+export const FOOTAGE_CHANGE_EVENT = 'sentinel:footage-change-pending';
+
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    // Endpoints that change footage or recording coverage answer 202 with a
+    // change request when owner approval is still needed.
+    if (response.status === 202 && response.data?.change_request) {
+      window.dispatchEvent(new CustomEvent(FOOTAGE_CHANGE_EVENT, { detail: response.data }));
+    }
+    return response;
+  },
   async (error) => {
     const originalRequest = error.config;
 
@@ -903,6 +912,16 @@ export const footage = {
     api.get<FootageChangeList>('/footage/changes', { params: status ? { status } : undefined }),
   approve: (id: number) => api.post<FootageChangeRequest>(`/footage/changes/${id}/approve`),
   reject: (id: number) => api.post<FootageChangeRequest>(`/footage/changes/${id}/reject`),
+  listUsers: () => api.get<{ users: TenantUserRole[] }>('/footage/owners'),
+  promoteOwner: (userId: number) => api.post(`/footage/owners/${userId}/promote`),
+  removeOwner: (userId: number) => api.post(`/footage/owners/${userId}/remove`),
 };
+
+export interface TenantUserRole {
+  id: number;
+  email: string;
+  role: string;
+  is_owner: boolean;
+}
 
 export default api;

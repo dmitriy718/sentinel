@@ -33,7 +33,7 @@ class HomeAssistantDiscoveryBuilder:
             "name": f"Sentinel {camera_name}",
             "manufacturer": "Sentinel AI",
             "model": "Edge Vision Appliance",
-            "sw_version": "2.3.0",
+            "sw_version": "2.4.0",
         }
 
         topics: dict[str, dict[str, Any]] = {}

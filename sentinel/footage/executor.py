@@ -1,7 +1,10 @@
-"""Execute approved footage change requests. Runs only in the alert worker.
+"""Execute approved footage change requests.
 
-The API process cannot write footage storage (systemd ``ReadOnlyPaths``), so
-it only records requests and approvals. Before acting, this executor re-checks
+Footage-file actions run only in the alert worker: the API process cannot write
+footage storage (systemd ``ReadOnlyPaths`` / read-only Docker mounts). Database-
+only actions flagged ``inline`` may also run in the API right after approval;
+an atomic claim guarantees each request runs once. Replayed endpoints must
+validate everything before their single final commit. Before acting, this executor re-checks
 that enough *current* active owners approved, so a demoted or deactivated
 approver, or a newly added owner, is accounted for at execution time.
 """
@@ -11,12 +14,14 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
-from sqlalchemy import select
+from fastapi import HTTPException
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from sentinel.config import SentinelConfig
 from sentinel.footage.actions import HANDLERS
 from sentinel.footage.changes import (
+    ACTIONS,
     APPROVED,
     EXECUTED,
     EXECUTING,
@@ -24,8 +29,9 @@ from sentinel.footage.changes import (
     FAILED,
     PENDING,
     approval_user_ids,
+    evaluate_quorum,
 )
-from sentinel.footage.policy import active_owner_ids, approvals_required, as_utc, utcnow
+from sentinel.footage.policy import active_owner_ids, as_utc, utcnow
 from sentinel.models.base import get_session
 from sentinel.models.footage_change import FootageChangeRequest
 from sentinel.security.merkle_audit import global_merkle_engine
@@ -74,21 +80,34 @@ async def _expire_pending(session: AsyncSession, now: datetime) -> None:
 
 async def _quorum_problem(session: AsyncSession, request: FootageChangeRequest) -> str | None:
     owners = await active_owner_ids(session, request.tenant_id)
-    approvers = set(await approval_user_ids(session, request.id)) & owners
-    needed = max(request.required_approvals, approvals_required(len(owners)))
-    if len(approvers) < needed:
-        return f"Approval no longer valid: {len(approvers)} of {needed} current owners approved"
+    approvers = set(await approval_user_ids(session, request.id))
+    quorum = evaluate_quorum(
+        request.action, request.params, owners, approvers, request.required_approvals
+    )
+    if not quorum.reached:
+        return (
+            f"Approval no longer valid: {len(approvers & owners)} of "
+            f"{quorum.required} current owners approved"
+        )
     return None
 
 
 async def _fail(
-    session: AsyncSession, request_id: int, reason: str, now: datetime
+    session: AsyncSession,
+    request_id: int,
+    reason: str,
+    now: datetime,
+    *,
+    error_status: int | None = None,
 ) -> None:
     request = await session.get(FootageChangeRequest, request_id)
     if request is None or request.status not in (APPROVED, EXECUTING):
         return
-    if request.status == EXECUTING:
+    spec = ACTIONS.get(request.action)
+    if request.status == EXECUTING and not (spec and spec.inline):
         reason = f"Failed during execution; the change may be partially applied: {reason}"
+    if error_status is not None:
+        request.result = {"error_status": error_status}
     request.status = FAILED
     request.failure_reason = reason[:300]
     request.resolved_at = now
@@ -96,7 +115,7 @@ async def _fail(
     await session.commit()
 
 
-async def _execute_one(
+async def execute_approved_request(
     session: AsyncSession, request: FootageChangeRequest, config: SentinelConfig, now: datetime
 ) -> bool:
     request_id = request.id
@@ -112,8 +131,17 @@ async def _execute_one(
     # Mark the request as executing before any irreversible side effect. A
     # crash leaves it "executing", which is never retried automatically, so an
     # approved wipe cannot run twice.
-    request.status = EXECUTING
+    # Claim the request atomically: the API (inline) and the worker can both
+    # see it as approved, and only one of them may run it.
+    claimed = await session.execute(
+        update(FootageChangeRequest)
+        .where(FootageChangeRequest.id == request_id, FootageChangeRequest.status == APPROVED)
+        .values(status=EXECUTING)
+    )
     await session.commit()
+    if claimed.rowcount != 1:
+        return False
+    await session.refresh(request)
     try:
         result = await handler(session, request, config)
         request = await session.get(FootageChangeRequest, request_id)
@@ -121,6 +149,12 @@ async def _execute_one(
         request.result = result
         request.resolved_at = now
         await session.commit()
+    except HTTPException as exc:
+        # Validation failure while replaying an approved change (for example
+        # the zone was deleted in the meantime). Nothing was committed.
+        await session.rollback()
+        await _fail(session, request_id, str(exc.detail), now, error_status=exc.status_code)
+        return False
     except Exception as exc:
         logger.exception("Footage change %s failed", request_id)
         await session.rollback()
@@ -173,6 +207,6 @@ async def run_due_footage_changes(
             request = await session.get(FootageChangeRequest, request_id)
             if request is None or request.status != APPROVED:
                 continue
-            if await _execute_one(session, request, config, now):
+            if await execute_approved_request(session, request, config, now):
                 executed += 1
     return executed

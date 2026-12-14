@@ -63,6 +63,12 @@ instead of taking effect immediately:
 | Purge deleted cameras | Camera records removed |
 | Reclaim archived clip storage | Local copies older than at least 7 days removed |
 
+Changes that can reduce what cameras record also need owner approval:
+deleting or narrowing zones, profile and schedule changes, removing a camera,
+turning off detect-all, and frame-sampling changes. Owners add or remove other
+owners from the same card; removing an owner without their consent waits 7
+days.
+
 Any owner can stop an approved change before it is applied. Every request,
 approval, and execution is recorded in the tamper-evident audit chain.
 Incident-linked and escalated clips are never removed by automatic retention.

@@ -11,6 +11,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.footage.coverage import gate_coverage_change
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.config import load_config
 from sentinel.capabilities import profile_availability, profile_is_supported
@@ -274,6 +275,13 @@ async def apply_profile(
             detail=f"Maximum of {MAX_PROFILES_PER_CAMERA} profiles per camera reached",
         )
 
+    gated = await gate_coverage_change(
+        session, user, "profile.apply",
+        target={"camera_id": camera_id}, body=body, summary=f"Template {body.template}",
+    )
+    if gated is not None:
+        return gated
+
     active_result = await session.execute(
         select(CameraProfile).where(
             CameraProfile.camera_id == camera_id,
@@ -392,6 +400,14 @@ async def update_profile(
     require_write_access(user)
     profile = await _get_profile_for_tenant(profile_id, user.tenant_id, session)
 
+    if body.config is not None:
+        gated = await gate_coverage_change(
+            session, user, "profile.update",
+            target={"profile_id": profile_id}, body=body, summary=f"Profile {profile.name}",
+        )
+        if gated is not None:
+            return gated
+
     if body.name is not None:
         profile.name = body.name
     if body.config is not None:
@@ -418,6 +434,13 @@ async def activate_profile(
             status_code=409,
             detail="This profile requires a model capability that is not installed",
         )
+
+    gated = await gate_coverage_change(
+        session, user, "profile.activate",
+        target={"profile_id": profile_id}, summary=f"Profile {profile.name}",
+    )
+    if gated is not None:
+        return gated
 
     # Deactivate currently active profile(s) for this camera.
     # Flush deactivation BEFORE activating the new profile to avoid
@@ -505,6 +528,14 @@ async def replace_profile_zones(
         if {row[0] for row in existing_result} != set(supplied_ids):
             raise HTTPException(status_code=404, detail="Zone not found")
 
+    gated = await gate_coverage_change(
+        session, user, "profile.replace_zones",
+        target={"profile_id": profile_id}, body=body,
+        summary=f"Profile {profile.name}: {len(body)} zones",
+    )
+    if gated is not None:
+        return gated
+
     await session.execute(delete(Zone).where(Zone.profile_id == profile.id))
     replacements = [
         Zone(
@@ -561,6 +592,13 @@ async def delete_profile(
             status_code=409,
             detail="Cannot delete the last profile for a camera",
         )
+
+    gated = await gate_coverage_change(
+        session, user, "profile.delete",
+        target={"profile_id": profile_id}, summary=f"Profile {profile.name}",
+    )
+    if gated is not None:
+        return gated
 
     await session.delete(profile)
     await session.commit()

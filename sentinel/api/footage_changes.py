@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,7 +14,14 @@ from sentinel.footage.changes import (
     reject_change_request,
     serialize_change_request,
 )
-from sentinel.footage.policy import active_owner_ids, approvals_required, is_footage_owner
+from sentinel.footage.changes import create_change_request
+from sentinel.footage.inline import respond_after_approval, run_inline_if_ready
+from sentinel.footage.policy import (
+    active_owner_ids,
+    approvals_required,
+    is_footage_owner,
+    require_footage_owner,
+)
 from sentinel.models.footage_change import FootageChangeRequest
 from sentinel.models.user import User
 
@@ -57,6 +64,8 @@ async def approve_footage_change(
 ) -> dict[str, Any]:
     request = await approve_change_request(session, user, request_id)
     await session.commit()
+    # Database-only changes apply as soon as the last required owner approves.
+    await run_inline_if_ready(session, request)
     return await serialize_change_request(session, request)
 
 
@@ -69,3 +78,75 @@ async def reject_footage_change(
     request = await reject_change_request(session, user, request_id)
     await session.commit()
     return await serialize_change_request(session, request)
+
+
+owners_router = APIRouter(prefix="/api/footage/owners", tags=["footage"])
+
+
+async def _tenant_user(session: AsyncSession, tenant_id: int, user_id: int) -> User:
+    target = await session.get(User, user_id)
+    if target is None or target.tenant_id != tenant_id or not target.is_active:
+        raise HTTPException(status_code=404, detail="User not found")
+    return target
+
+
+@owners_router.get("", summary="List tenant users and their footage roles (owner)")
+async def list_tenant_users(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    require_footage_owner(user)
+    result = await session.execute(
+        select(User)
+        .where(User.tenant_id == user.tenant_id, User.is_active.is_(True))
+        .order_by(User.email)
+    )
+    return {
+        "users": [
+            {"id": u.id, "email": u.email, "role": u.role, "is_owner": u.role == "owner"}
+            for u in result.scalars().all()
+            if not u.is_platform_admin
+        ]
+    }
+
+
+@owners_router.post("/{user_id}/promote", summary="Request making a user an owner")
+async def promote_owner(
+    user_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> Response:
+    """Owners control footage, so adding one needs the existing owners' approval."""
+    require_footage_owner(user)
+    target = await _tenant_user(session, user.tenant_id, user_id)
+    if target.role == "owner":
+        raise HTTPException(status_code=409, detail="User is already an owner")
+    if target.is_platform_admin:
+        raise HTTPException(status_code=409, detail="Platform administrators cannot be owners")
+    request = await create_change_request(session, user, "owner.promote", {"user_id": user_id})
+    await session.commit()
+    return await respond_after_approval(session, request)
+
+
+@owners_router.post("/{user_id}/remove", summary="Request removing an owner")
+async def remove_owner(
+    user_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> Response:
+    """Remove an owner (they keep read-only access).
+
+    With the departing owner's consent it applies once the other required
+    owners approve. Without consent the other owners must agree and it waits
+    7 days, during which any owner, including the one being removed, can stop it.
+    """
+    require_footage_owner(user)
+    target = await _tenant_user(session, user.tenant_id, user_id)
+    if target.role != "owner":
+        raise HTTPException(status_code=409, detail="User is not an owner")
+    owners = await active_owner_ids(session, user.tenant_id)
+    if owners == {user_id}:
+        raise HTTPException(status_code=409, detail="A tenant must keep at least one owner")
+    request = await create_change_request(session, user, "owner.remove", {"user_id": user_id})
+    await session.commit()
+    return await respond_after_approval(session, request)

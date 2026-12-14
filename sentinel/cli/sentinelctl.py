@@ -16,13 +16,13 @@ import numpy as np
 def print_banner() -> None:
     print("=" * 60)
     print("  SENTINEL AI: Unified Edge Intelligence CLI (sentinelctl)")
-    print("  Version: 2.3.0-enterprise | Jetson JetPack 6.1 Ready")
+    print("  Version: 2.4.0-enterprise | Jetson JetPack 6.1 Ready")
     print("=" * 60)
 
 
 def cmd_version(args: argparse.Namespace) -> int:
     """Print version and capability matrix."""
-    print("Sentinel AI Platform: v2.3.0")
+    print("Sentinel AI Platform: v2.4.0")
     print(f"Architecture: {platform.machine()} ({platform.system()} {platform.release()})")
     print(f"Python Runtime: {sys.version.split()[0]}")
     print("\nCapability Matrix:")

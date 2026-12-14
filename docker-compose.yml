@@ -1,7 +1,7 @@
 name: sentinel
 
 x-core-service: &core-service
-  image: sentinel-core:2.3.0
+  image: sentinel-core:2.4.0
   build:
     context: .
     dockerfile: Dockerfile
@@ -39,7 +39,7 @@ x-core-service: &core-service
 
 services:
   data-init:
-    image: sentinel-core:2.3.0
+    image: sentinel-core:2.4.0
     build:
       context: .
       dockerfile: Dockerfile
@@ -70,6 +70,9 @@ services:
         /mnt/sentinel-data/backups
         /mnt/sentinel-data/exports
         /mnt/sentinel-data/secrets
+        /mnt/sentinel-data/timelapses
+        /mnt/sentinel-data/faces
+        /mnt/sentinel-data/false_positives
 
   redis:
     image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
@@ -113,6 +116,30 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:8000:8000"
+    # Footage is evidence: the API records owner-approved change requests but
+    # can never write or delete clips or timelapses. Only the worker,
+    # watchdog, and inference services mount them read-write. Requires Docker Engine 26+
+    # (volume subpath support).
+    volumes:
+      - sentinel-data:/mnt/sentinel-data
+      - type: volume
+        source: sentinel-data
+        target: /mnt/sentinel-data/clips
+        read_only: true
+        volume:
+          subpath: clips
+      - type: volume
+        source: sentinel-data
+        target: /mnt/sentinel-data/timelapses
+        read_only: true
+        volume:
+          subpath: timelapses
+      - ./config:/opt/sentinel/config:ro
+      - ./sentinel:/opt/sentinel/sentinel:ro
+      - ./scripts:/opt/sentinel/scripts:ro
+      - /dev:/dev
+      - /sys/firmware/devicetree/base:/sys/firmware/devicetree/base:ro
+      - /etc/nv_tegra_release:/etc/nv_tegra_release:ro
     environment:
       <<: *core-environment
     command: ["python", "scripts/start_api.py"]
@@ -125,7 +152,7 @@ services:
     mem_limit: 512m
 
   inference:
-    image: sentinel-inference:2.3.0
+    image: sentinel-inference:2.4.0
     build:
       context: .
       dockerfile: Dockerfile.inference

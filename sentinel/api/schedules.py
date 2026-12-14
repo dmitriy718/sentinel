@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.footage.coverage import gate_coverage_change
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
@@ -116,6 +117,13 @@ async def create_schedule(
     if prof_result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Profile not found for this camera")
 
+    gated = await gate_coverage_change(
+        session, user, "schedule.create", body=body, target={},
+        summary=f"{body.days_of_week} {body.start_time}-{body.end_time}",
+    )
+    if gated is not None:
+        return gated
+
     schedule = ProfileSchedule(
         profile_id=body.profile_id,
         camera_id=body.camera_id,
@@ -156,6 +164,20 @@ async def update_schedule(
     require_write_access(user)
     schedule = await _get_schedule(schedule_id, user.tenant_id, session)
 
+    new_start = body.start_time if body.start_time is not None else schedule.start_time
+    new_end = body.end_time if body.end_time is not None else schedule.end_time
+    if new_start == new_end:
+        raise HTTPException(
+            status_code=422,
+            detail="start_time and end_time must be different",
+        )
+    gated = await gate_coverage_change(
+        session, user, "schedule.update",
+        target={"schedule_id": schedule_id}, body=body, summary=f"Schedule {schedule_id}",
+    )
+    if gated is not None:
+        return gated
+
     if body.start_time is not None:
         schedule.start_time = body.start_time
     if body.end_time is not None:
@@ -183,6 +205,12 @@ async def delete_schedule(
 ):
     require_write_access(user)
     schedule = await _get_schedule(schedule_id, user.tenant_id, session)
+    gated = await gate_coverage_change(
+        session, user, "schedule.delete",
+        target={"schedule_id": schedule_id}, summary=f"Schedule {schedule_id}",
+    )
+    if gated is not None:
+        return gated
     await session.delete(schedule)
     await session.commit()
 
