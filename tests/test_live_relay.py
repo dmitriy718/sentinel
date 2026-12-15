@@ -132,7 +132,7 @@ def test_modes_and_origins():
 
 def test_quality_ladder_degrades_quality_then_fps_and_recovers():
     assert [step[0] for step in QUALITY_STEPS] == [0, 1, 2, 2, 2]
-    assert [step[1] for step in QUALITY_STEPS] == [15, 15, 15, 10, 5]
+    assert [step[1] for step in QUALITY_STEPS] == [0, 0, 0, 10, 5]  # 0 = every frame (no cap)
     step, good = 0, 0
     for _ in range(10):
         step, good = next_quality_step(step, offered=30, dropped=10, client_rx_fps=None, sent_fps=10, good_windows=good)
@@ -205,9 +205,10 @@ async def test_meta_queue_is_capped_drop_oldest():
 async def test_fps_cap_skips_frames_for_slow_quality_steps():
     viewer = _viewer(_SlowSocket())
     viewer.step = len(QUALITY_STEPS) - 1  # 5 fps
-    for i in range(15):
+    for i in range(150):  # 10 s of a 15 fps source
         viewer.offer_video(b"f", now=i / 15)
-    assert viewer.offered == 5
+        viewer.video.clear()
+    assert 50 <= viewer.offered <= 53  # average 5 fps plus the small jitter burst
 
 
 @pytest.mark.asyncio
@@ -222,7 +223,7 @@ async def test_slow_viewer_does_not_hold_back_a_fast_viewer(monkeypatch):
     senders = [asyncio.create_task(v.run_sender()) for v in (slow, fast)]
     channel = hub.channels[1]
     for i in range(20):
-        slow.last_video_at = fast.last_video_at = 0.0
+        slow.video_tokens = fast.video_tokens = 3.0
         await channel.dispatch(live_video_channel(1), b"frame%d" % i)
         await asyncio.sleep(0.002)
     await asyncio.sleep(0.1)
@@ -303,3 +304,27 @@ async def test_channel_drops_oversized_and_malformed_upstream_meta():
     await channel.dispatch(live_meta_channel(1), b"[1,2]")
     await channel.dispatch(live_meta_channel(1), json.dumps({"t": "p", "pad": "x" * 20000}).encode())
     assert not viewer.meta
+def test_full_quality_passes_every_frame_including_catch_up_bursts():
+    """Steps 0-2 never cap: a camera's catch-up burst after a stall must not be cut."""
+    viewer = _viewer(_SlowSocket(), user_id=9)
+    assert viewer.fps_cap == 0
+    t = 0.0
+    for i in range(150):
+        t += 0.005 if i % 15 < 4 else 0.08  # bursts of near-simultaneous frames
+        viewer.offer_video(b"f", now=t)
+        viewer.video.clear()
+    assert viewer.offered == 150
+
+
+def test_degraded_cap_absorbs_jitter_but_enforces_average():
+    import random
+
+    viewer = _viewer(_SlowSocket(), user_id=10)
+    viewer.step = len(QUALITY_STEPS) - 2  # 10 fps
+    rng = random.Random(1)
+    t = 0.0
+    for _ in range(300):  # ~10 s of a jittery 30 fps feed
+        t += rng.uniform(0.02, 0.047)
+        viewer.offer_video(b"f", now=t)
+        viewer.video.clear()
+    assert 0.9 * 10 * t <= viewer.offered <= 10 * t + 4

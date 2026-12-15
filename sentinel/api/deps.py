@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Coroutine
 
+from starlette.requests import HTTPConnection
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
@@ -83,8 +84,8 @@ def _get_engine():
     return _engine
 
 
-async def get_db_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
-    """Dependency: yields an async database session."""
+async def get_db_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, None]:
+    """Dependency: yields an async database session (HTTP requests and WebSockets)."""
     engine = getattr(request.app.state, "engine", None) or _get_engine()
     async for session in get_session(engine):
         yield session

@@ -72,7 +72,12 @@ MODES = ("guard", "analyst", "cinematic")
 
 # Adaptive quality ladder: (JPEG quality level, fps cap). Quality drops first
 # (72 -> 55 -> 40), then fps (15 -> 10 -> 5).
-QUALITY_STEPS: tuple[tuple[int, float], ...] = ((0, 15.0), (1, 15.0), (2, 15.0), (2, 10.0), (2, 5.0))
+VIDEO_BURST = 3.0
+# (encode level, fps cap). Steps 0-2 pass every captured frame (cap 0 = none): at
+# full rate congestion is handled by the bounded drop-oldest video queue, and a
+# cap would cut the catch-up bursts a camera delivers after a network stall.
+# Only the last two steps reduce the frame rate.
+QUALITY_STEPS: tuple[tuple[int, float], ...] = ((0, 0.0), (1, 0.0), (2, 0.0), (2, 10.0), (2, 5.0))
 UPGRADE_AFTER_GOOD_WINDOWS = 3
 
 
@@ -291,6 +296,9 @@ class LiveViewer:
     close_code: int | None = None
     close_reason: str = ""
     last_video_at: float = float("-inf")
+    # Token bucket for degraded fps caps: absorbs network jitter while still
+    # enforcing the average rate.
+    video_tokens: float = VIDEO_BURST
     connected_at: float = field(default_factory=time.monotonic)
     offered: int = 0
     sent_frames: int = 0
@@ -316,9 +324,20 @@ class LiveViewer:
 
     def offer_video(self, data: bytes, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
-        if now - self.last_video_at < (1.0 / self.fps_cap) * 0.9:
+        if self.fps_cap <= 0:
+            self.last_video_at = now
+            self._enqueue_video(data)
             return
+        if self.last_video_at != float("-inf"):
+            elapsed = max(0.0, now - self.last_video_at)
+            self.video_tokens = min(VIDEO_BURST, self.video_tokens + elapsed * self.fps_cap)
         self.last_video_at = now
+        if self.video_tokens < 1.0:
+            return
+        self.video_tokens -= 1.0
+        self._enqueue_video(data)
+
+    def _enqueue_video(self, data: bytes) -> None:
         self.offered += 1
         self.window_offered += 1
         if len(self.video) == self.video.maxlen:

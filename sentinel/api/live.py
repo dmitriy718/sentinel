@@ -275,7 +275,7 @@ async def _receive(websocket: WebSocket, viewer: LiveViewer) -> None:
             if viewer.report_receive_rate(rx):
                 live_relay.hub.quality_changed(viewer)
                 level, cap = QUALITY_STEPS[viewer.step]
-                viewer.send_json({"t": "q", "level": level, "fps": cap})
+                viewer.send_json({"t": "q", "level": level, "fps": cap or None})
 
 
 async def _supervise(
