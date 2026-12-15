@@ -125,7 +125,6 @@ class FaceEventPersister:
                             thumb_sealed: str | None, blob_kind: str) -> bool:
         now = utcnow()
         face.last_seen_at = now
-        face.sighting_count = int(face.sighting_count or 0) + 1
         if not face.provisional and face.release_id:
             release = await session.get(FaceRelease, face.release_id)
             face.expires_at = linked_expiry(face, release, now)
@@ -152,6 +151,9 @@ class FaceEventPersister:
             confidence=float(similarity), similarity_band=band, is_recognized=True,
             source_event_id=env.msg_id, thumbnail_path=ref, crop_sha256=digest, created_at=now,
         ))
+        # A sighting is a logged visit (at most one per camera per 10 minutes),
+        # not every recognition frame.
+        face.sighting_count = int(face.sighting_count or 0) + 1
         return True
 
     async def _recognized(self, session, env, tenant_id: int) -> PersistOutcome:

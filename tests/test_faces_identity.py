@@ -419,6 +419,8 @@ async def test_persist_recognized_logs_once_per_ten_minutes_and_retention_expire
             await session.commit()
         logs = (await session.execute(select(func.count(FaceRecognitionLog.id)))).scalar_one()
         assert logs == 1  # enrollment sighting, then deduplicated within 10 min
+        await session.refresh(face)
+        assert face.sighting_count == 1  # repeated recognitions within 10 min are one sighting
         removed = await apply_face_retention(session, str(tmp_path), now=utcnow() + timedelta(days=8))
         await session.commit()
         assert removed["identities"] == 1
