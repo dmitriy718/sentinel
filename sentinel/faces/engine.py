@@ -135,7 +135,8 @@ def create_cuda_session(
     cuda_options: dict[str, Any] = {"device_id": int(device_id), "cudnn_conv_algo_search": "HEURISTIC"}
     if provider_options:
         cuda_options.update(provider_options)
-        cuda_options["device_id"] = int(device_id)
+        if "device_id" not in provider_options:
+            cuda_options["device_id"] = int(device_id)
     providers = [(CUDA_PROVIDER, cuda_options)]
     try:
         session = ort.InferenceSession(str(model_path), options, providers=providers)
@@ -144,6 +145,23 @@ def create_cuda_session(
             f"Could not create a CUDA session for {Path(model_path).name}: {exc}"
         ) from exc
     return ensure_gpu_session(session, model_path)
+
+
+def face_ort_provider_options(
+    device_id: int = 0,
+    *,
+    gpu_mem_limit_mb: int = 384,
+    vram_ledger: Any | None = None,
+) -> dict[str, str]:
+    """Return deterministic P2 VRAM ledger ORT provider options for face models."""
+    from sentinel.gpu_runtime.vram_ledger import (  # noqa: PLC0415
+        SLOT_FACE_ORT_P2,
+        get_default_vram_ledger,
+    )
+
+    ledger = vram_ledger or get_default_vram_ledger(device_index=int(device_id))
+    effective_mb = min(int(gpu_mem_limit_mb), ledger.slot_cap_mb(SLOT_FACE_ORT_P2))
+    return ledger.ort_provider_options(SLOT_FACE_ORT_P2, limit_mb=effective_mb)
 
 
 # --------------------------------------------------------------------------
@@ -328,6 +346,9 @@ class FaceDetector:
         score_threshold: float = DEFAULT_SCORE_THRESHOLD,
         nms_threshold: float = DEFAULT_NMS_THRESHOLD,
         top_k: int = DEFAULT_TOP_K,
+        device_id: int = 0,
+        gpu_mem_limit_mb: int = 192,
+        vram_ledger: Any | None = None,
         session_factory: SessionFactory | None = None,
     ) -> None:
         if not 32 <= int(input_size) <= 1280 or int(input_size) % PAD_DIVISOR:
@@ -336,8 +357,20 @@ class FaceDetector:
         self.score_threshold = float(score_threshold)
         self.nms_threshold = float(nms_threshold)
         self.top_k = int(top_k)
-        factory = session_factory or create_cuda_session
-        self._session = ensure_gpu_session(factory(Path(model_path)), model_path)
+        self.provider_options = face_ort_provider_options(
+            device_id=device_id,
+            gpu_mem_limit_mb=gpu_mem_limit_mb,
+            vram_ledger=vram_ledger,
+        )
+        if session_factory is None:
+            raw_session = create_cuda_session(
+                Path(model_path),
+                device_id=device_id,
+                provider_options=self.provider_options,
+            )
+        else:
+            raw_session = session_factory(Path(model_path))
+        self._session = ensure_gpu_session(raw_session, model_path)
         inputs = self._session.get_inputs()
         if len(inputs) != 1:
             raise ValueError("YuNet model must have exactly one input")
@@ -471,10 +504,28 @@ class FaceEmbedder:
     """SFace embedder over a CUDA ORT session. Not thread-safe; one per thread."""
 
     def __init__(
-        self, model_path: Path | str, *, session_factory: SessionFactory | None = None
+        self,
+        model_path: Path | str,
+        *,
+        device_id: int = 0,
+        gpu_mem_limit_mb: int = 192,
+        vram_ledger: Any | None = None,
+        session_factory: SessionFactory | None = None,
     ) -> None:
-        factory = session_factory or create_cuda_session
-        self._session = ensure_gpu_session(factory(Path(model_path)), model_path)
+        self.provider_options = face_ort_provider_options(
+            device_id=device_id,
+            gpu_mem_limit_mb=gpu_mem_limit_mb,
+            vram_ledger=vram_ledger,
+        )
+        if session_factory is None:
+            raw_session = create_cuda_session(
+                Path(model_path),
+                device_id=device_id,
+                provider_options=self.provider_options,
+            )
+        else:
+            raw_session = session_factory(Path(model_path))
+        self._session = ensure_gpu_session(raw_session, model_path)
         inputs = self._session.get_inputs()
         if len(inputs) != 1:
             raise ValueError("SFace model must have exactly one input")
@@ -656,15 +707,28 @@ class FaceEngine:
         cls,
         models_dir: Path | str,
         *,
+        device_id: int = 0,
+        vram_ledger: Any | None = None,
         session_factory: SessionFactory | None = None,
         input_size: int = DEFAULT_INPUT_SIZE,
     ) -> "FaceEngine":
         paths = resolve_face_models(models_dir)
         return cls(
             FaceDetector(
-                paths[DETECTOR_MODEL], input_size=input_size, session_factory=session_factory
+                paths[DETECTOR_MODEL],
+                input_size=input_size,
+                device_id=device_id,
+                gpu_mem_limit_mb=192,
+                vram_ledger=vram_ledger,
+                session_factory=session_factory,
             ),
-            FaceEmbedder(paths[EMBEDDER_MODEL], session_factory=session_factory),
+            FaceEmbedder(
+                paths[EMBEDDER_MODEL],
+                device_id=device_id,
+                gpu_mem_limit_mb=192,
+                vram_ledger=vram_ledger,
+                session_factory=session_factory,
+            ),
         )
 
     def detect_and_embed(

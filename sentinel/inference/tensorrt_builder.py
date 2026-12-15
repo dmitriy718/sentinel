@@ -7,19 +7,24 @@ or the Ultralytics TensorRT export backend with FP16/INT8 quantization and calib
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
 import logging
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import threading
 import time
-import uuid
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Literal
+import uuid
 
 from sentinel.inference.engine import ModelManager
+from sentinel.provenance.key_vault import KeyVault, zeroize_bytearray
+from sentinel.security.hardware_rot import global_hardware_rot
 
 logger = logging.getLogger("sentinel.inference.tensorrt_builder")
 
@@ -43,6 +48,7 @@ class EngineBuildJob:
     progress: int = 0  # 0 - 100
     engine_path: str | None = None
     sha256: str | None = None
+    trt_hmac: str | None = None
     error_message: str | None = None
     logs: list[str] = field(default_factory=list)
     created_at: str = field(
@@ -52,16 +58,273 @@ class EngineBuildJob:
     build_duration_seconds: float | None = None
 
 
+class EngineTamperError(RuntimeError):
+    """Raised when a TensorRT .engine binary fails KeyVault HMAC attestation."""
+
+
+def engine_hmac_sidecar_path(engine_path: str | Path) -> Path:
+    path = Path(engine_path)
+    return path.with_suffix(f"{path.suffix}.hmac.json")
+
+
+def resolve_gpu_identifier(device_index: int = 0) -> str:
+    """Resolve hardware GPU UUID/name identifier for binding compiled TensorRT caches."""
+    override = os.environ.get("SENTINEL_TRT_GPU_ID")
+    if override:
+        return override.strip()
+    try:
+        import pynvml  # noqa: PLC0415
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
+        gpu_uuid = pynvml.nvmlDeviceGetUUID(handle)
+        if isinstance(gpu_uuid, bytes):
+            gpu_uuid = gpu_uuid.decode("utf-8", errors="ignore")
+        if gpu_uuid:
+            return str(gpu_uuid).strip()
+    except Exception:
+        pass
+    try:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available() and device_index < torch.cuda.device_count():
+            props = torch.cuda.get_device_properties(device_index)
+            uuid_attr = getattr(props, "uuid", None)
+            if uuid_attr is not None:
+                return f"GPU-{uuid_attr}"
+            return f"{props.name}-sm{props.major}{props.minor}"
+    except Exception:
+        pass
+    return "gpu-unbound-host"
+
+
+def resolve_trt_version() -> str:
+    override = os.environ.get("SENTINEL_TRT_VERSION")
+    if override:
+        return override.strip()
+    try:
+        import tensorrt as trt  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        return str(getattr(trt, "__version__", "unknown"))
+    except Exception:
+        return "trt-runtime-default"
+
+
+def compute_trt_engine_hmac(
+    vault_trt_key: bytes,
+    *,
+    onnx_sha256: str,
+    gpu_id: str,
+    trt_version: str,
+    engine_bytes: bytes | None = None,
+    engine_path: str | Path | None = None,
+) -> str:
+    """Compute ``HMAC-SHA256(vault_trt_key, onnx_sha256 || gpu_id || trt_version || engine_bytes)``."""
+    if not vault_trt_key:
+        raise ValueError("vault_trt_key cannot be empty")
+    if (engine_bytes is None) == (engine_path is None):
+        raise ValueError("Provide exactly one of engine_bytes or engine_path")
+
+    mac = hmac.new(vault_trt_key, digestmod=hashlib.sha256)
+    header = f"sentinel-trt-hmac-v1|{onnx_sha256.strip().lower()}|{gpu_id.strip()}|{trt_version.strip()}|"
+    mac.update(header.encode("utf-8"))
+    if engine_bytes is not None:
+        mac.update(engine_bytes)
+    else:
+        assert engine_path is not None
+        with Path(engine_path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                mac.update(chunk)
+    return mac.hexdigest()
+
+
+def seal_engine_hmac(
+    engine_path: str | Path,
+    *,
+    onnx_sha256: str,
+    gpu_id: str | None = None,
+    trt_version: str | None = None,
+    vault: KeyVault | None = None,
+) -> dict[str, Any]:
+    """Bind a compiled TensorRT ``.engine`` cache file to a KeyVault HMAC sidecar."""
+    target = Path(engine_path)
+    if not target.is_file():
+        raise FileNotFoundError(f"TensorRT engine not found: {target}")
+    active_vault = vault or global_hardware_rot.vault
+    resolved_gpu = gpu_id or resolve_gpu_identifier(0)
+    resolved_trt = trt_version or resolve_trt_version()
+
+    trt_key = bytearray(active_vault.derive_trt_hmac_key())
+    try:
+        tag = compute_trt_engine_hmac(
+            bytes(trt_key),
+            onnx_sha256=onnx_sha256,
+            gpu_id=resolved_gpu,
+            trt_version=resolved_trt,
+            engine_path=target,
+        )
+    finally:
+        zeroize_bytearray(trt_key)
+
+    record = {
+        "schema_version": 1,
+        "engine": target.name,
+        "onnx_sha256": onnx_sha256.strip().lower(),
+        "gpu_id": resolved_gpu,
+        "trt_version": resolved_trt,
+        "hmac_sha256": tag,
+        "sealed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    sidecar = engine_hmac_sidecar_path(target)
+    tmp = sidecar.with_suffix(f"{sidecar.suffix}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, sidecar)
+    return record
+
+
+def verify_engine_hmac(
+    engine_path: str | Path,
+    *,
+    expected_onnx_sha256: str | None = None,
+    expected_gpu_id: str | None = None,
+    expected_trt_version: str | None = None,
+    vault: KeyVault | None = None,
+) -> dict[str, Any]:
+    """Verify ``.engine`` HMAC sidecar before TensorRT deserialization; raises :class:`EngineTamperError`."""
+    target = Path(engine_path)
+    if not target.is_file():
+        raise EngineTamperError(f"TensorRT engine binary is missing: {target}")
+    sidecar = engine_hmac_sidecar_path(target)
+    if not sidecar.is_file():
+        raise EngineTamperError(f"Missing TensorRT HMAC attestation sidecar: {sidecar}")
+    if sidecar.stat().st_size > 16 * 1024:
+        raise EngineTamperError(f"Oversized TensorRT HMAC sidecar: {sidecar}")
+
+    try:
+        record = json.loads(sidecar.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise EngineTamperError(f"Corrupted TensorRT HMAC sidecar {sidecar}: {exc}") from exc
+
+    required = {"schema_version", "engine", "onnx_sha256", "gpu_id", "trt_version", "hmac_sha256"}
+    if not isinstance(record, dict) or not required.issubset(record):
+        raise EngineTamperError(f"Incomplete TensorRT HMAC sidecar: {sidecar}")
+    if record["schema_version"] != 1 or record["engine"] != target.name:
+        raise EngineTamperError(f"TensorRT HMAC sidecar name mismatch for {target.name}")
+
+    onnx_sha = str(record["onnx_sha256"]).lower()
+    gpu_id = str(record["gpu_id"])
+    trt_ver = str(record["trt_version"])
+    recorded_hmac = str(record["hmac_sha256"]).lower()
+
+    if expected_onnx_sha256 and not hmac.compare_digest(onnx_sha, expected_onnx_sha256.lower()):
+        raise EngineTamperError("TensorRT engine parent ONNX SHA-256 mismatch")
+    if expected_gpu_id and gpu_id != expected_gpu_id:
+        raise EngineTamperError(
+            f"TensorRT engine GPU UUID mismatch (expected {expected_gpu_id}, cached {gpu_id})"
+        )
+    if expected_trt_version and trt_ver != expected_trt_version:
+        raise EngineTamperError(
+            f"TensorRT version mismatch (expected {expected_trt_version}, cached {trt_ver})"
+        )
+
+    active_vault = vault or global_hardware_rot.vault
+    trt_key = bytearray(active_vault.derive_trt_hmac_key())
+    try:
+        actual_hmac = compute_trt_engine_hmac(
+            bytes(trt_key),
+            onnx_sha256=onnx_sha,
+            gpu_id=gpu_id,
+            trt_version=trt_ver,
+            engine_path=target,
+        )
+    finally:
+        zeroize_bytearray(trt_key)
+
+    if not hmac.compare_digest(recorded_hmac, actual_hmac):
+        raise EngineTamperError(
+            f"Refusing to deserialize tampered TensorRT engine binary: {target}"
+        )
+    return record
+
+
+def load_verified_engine_bytes(
+    engine_path: str | Path,
+    *,
+    expected_onnx_sha256: str | None = None,
+    expected_gpu_id: str | None = None,
+    expected_trt_version: str | None = None,
+    vault: KeyVault | None = None,
+) -> bytes:
+    """Verify KeyVault HMAC over ``.engine`` and return safe bytes for deserialization."""
+    verify_engine_hmac(
+        engine_path,
+        expected_onnx_sha256=expected_onnx_sha256,
+        expected_gpu_id=expected_gpu_id,
+        expected_trt_version=expected_trt_version,
+        vault=vault,
+    )
+    return Path(engine_path).read_bytes()
+
+
 class TensorRTBuilder:
     """Asynchronous manager for TensorRT engine builds."""
 
     _jobs: dict[str, EngineBuildJob] = {}
     _lock = threading.Lock()
 
-    def __init__(self, models_dir: str | Path):
+    def __init__(self, models_dir: str | Path, *, vault: KeyVault | None = None):
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.model_manager = ModelManager(self.models_dir)
+        self.vault = vault or global_hardware_rot.vault
+
+    def seal_engine(
+        self,
+        engine_path: str | Path,
+        *,
+        onnx_sha256: str,
+        gpu_id: str | None = None,
+        trt_version: str | None = None,
+    ) -> dict[str, Any]:
+        return seal_engine_hmac(
+            engine_path,
+            onnx_sha256=onnx_sha256,
+            gpu_id=gpu_id,
+            trt_version=trt_version,
+            vault=self.vault,
+        )
+
+    def verify_engine(
+        self,
+        engine_path: str | Path,
+        *,
+        expected_onnx_sha256: str | None = None,
+        expected_gpu_id: str | None = None,
+        expected_trt_version: str | None = None,
+    ) -> dict[str, Any]:
+        return verify_engine_hmac(
+            engine_path,
+            expected_onnx_sha256=expected_onnx_sha256,
+            expected_gpu_id=expected_gpu_id,
+            expected_trt_version=expected_trt_version,
+            vault=self.vault,
+        )
+
+    def load_engine_bytes(
+        self,
+        engine_path: str | Path,
+        *,
+        expected_onnx_sha256: str | None = None,
+        expected_gpu_id: str | None = None,
+        expected_trt_version: str | None = None,
+    ) -> bytes:
+        return load_verified_engine_bytes(
+            engine_path,
+            expected_onnx_sha256=expected_onnx_sha256,
+            expected_gpu_id=expected_gpu_id,
+            expected_trt_version=expected_trt_version,
+            vault=self.vault,
+        )
 
     @staticmethod
     def find_trtexec() -> str | None:
@@ -90,12 +353,20 @@ class TensorRTBuilder:
         for engine_file in self.models_dir.glob("*.engine"):
             sha_file = engine_file.with_suffix(".engine.sha256")
             provenance_file = engine_file.with_suffix(".engine.provenance.json")
+            hmac_file = engine_hmac_sidecar_path(engine_file)
 
             sha256 = None
             if sha_file.is_file():
                 try:
                     sha256 = sha_file.read_text(encoding="ascii").split()[0]
                 except OSError:
+                    pass
+
+            trt_hmac = None
+            if hmac_file.is_file():
+                try:
+                    trt_hmac = json.loads(hmac_file.read_text(encoding="utf-8")).get("hmac_sha256")
+                except (OSError, json.JSONDecodeError):
                     pass
 
             engines.append(
@@ -105,6 +376,8 @@ class TensorRTBuilder:
                     "size_bytes": engine_file.stat().st_size,
                     "sha256": sha256,
                     "has_provenance": provenance_file.is_file(),
+                    "has_hmac": hmac_file.is_file(),
+                    "trt_hmac": trt_hmac,
                     "created_at": datetime.fromtimestamp(
                         engine_file.stat().st_mtime, timezone.utc
                     ).isoformat(),
@@ -227,19 +500,31 @@ class TensorRTBuilder:
 
             job.progress = 90
             digest = self.model_manager.write_checksum(engine_target)
-            parent_digest = self.model_manager.calculate_sha256(pt_path)
+            source_model_path = (
+                pt_path.with_suffix(".onnx")
+                if pt_path.with_suffix(".onnx").is_file()
+                else pt_path
+            )
+            parent_digest = self.model_manager.calculate_sha256(source_model_path)
             self.model_manager.write_provenance(
                 engine_target,
-                source=f"derived-from:{pt_path.name}",
+                source=f"derived-from:{source_model_path.name}",
                 acquisition="automated-tensorrt-builder",
                 parent_sha256=parent_digest,
+            )
+            hmac_rec = self.seal_engine(
+                engine_target,
+                onnx_sha256=parent_digest,
             )
 
             job.engine_path = str(engine_target)
             job.sha256 = digest
+            job.trt_hmac = str(hmac_rec["hmac_sha256"])
             job.progress = 100
             job.status = "completed"
-            job.logs.append(f"Successfully compiled and verified {engine_target.name} (SHA: {digest[:16]}...)")
+            job.logs.append(
+                f"Successfully compiled and HMAC-sealed {engine_target.name} (SHA: {digest[:16]}...)"
+            )
 
         except Exception as exc:
             logger.exception("TensorRT compilation failed for %s", model_name)

@@ -28,7 +28,16 @@ class SystemHealth:
 
 
 def get_gpu_temperature() -> float | None:
-    """Read GPU temperature from Jetson thermal zones."""
+    """Read GPU temperature via discrete NVIDIA NVML (pynvml/libnvidia-ml) or Jetson sysfs."""
+    try:
+        from sentinel.gpu_runtime.nvml_governor import probe_nvidia_gpu  # noqa: PLC0415
+
+        snap = probe_nvidia_gpu(0)
+        if snap.temp_c is not None and 0 < snap.temp_c < 130:
+            return float(snap.temp_c)
+    except Exception:
+        pass
+
     thermal_paths = [
         Path("/sys/devices/virtual/thermal/thermal_zone1/temp"),
         Path("/sys/devices/virtual/thermal/thermal_zone2/temp"),

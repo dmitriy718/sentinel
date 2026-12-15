@@ -252,3 +252,9 @@ Sentinel 3.0 makes **no real-world detection-rate, false-alert-rate, or timing c
   1. **Legal provenance sign-off** on `rtmpose-t-body7` training datasets (or migration to an in-house COCO-only checkpoint) recorded in [legal/MODEL_PROVENANCE.md](legal/MODEL_PROVENANCE.md), clearing `"provenance": "pending_signoff"` on `/api/patterns/status`.
   2. **Staged, consented evaluation dataset** recorded across representative target camera heights, lighting conditions, and benign look-alike activities (hugs, sports, carrying everyday items, sitting/kneeling).
   3. **`>= 100` camera-hour negative soak** on live normal-activity scenes measuring empirical false alerts per camera-day (short smoke-test soaks do not qualify as efficacy evidence).
+
+---
+
+## See Also
+
+- [engineering/ALLSTAR_TOP3_ARCHITECTURE.md](engineering/ALLSTAR_TOP3_ARCHITECTURE.md) — Anytime-valid log-supermartingale e-processes, online Adaptive Conformal Inference, Laplace epistemic variance, ORT-CUDA `ENetSession` (`scripts/train_enet_conformal.py`), Horvitz-Thompson debiased IRLS + Benjamini-Hochberg multi-camera FDR (`sentinel/risk/`, migration `014`), and zero-copy CUDA `grid_sample` -> ORT `IOBinding` execution (`sentinel/gpu_runtime/`).

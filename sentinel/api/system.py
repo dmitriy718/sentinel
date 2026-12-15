@@ -1172,3 +1172,8 @@ async def get_license_info(
         notifications_enabled=info.notifications_enabled,
         message=info.message,
     )
+
+
+from sentinel.api.gpu_runtime import router as _gpu_runtime_router  # noqa: E402
+
+router.include_router(_gpu_runtime_router)

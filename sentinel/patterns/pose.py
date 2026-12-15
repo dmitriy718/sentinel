@@ -151,26 +151,33 @@ class PoseEngine:
         *,
         device_id: int = 0,
         gpu_mem_limit_mb: int = 512,
+        vram_ledger: Any | None = None,
         session_factory: Callable[[Path], Any] | None = None,
         verify: bool = True,
     ) -> None:
         model_path = Path(model_path)
+        self.device_id = int(device_id)
         try:
             if verify:
                 verify_pose_model(model_path)
         except PoseModelError as exc:
             raise PoseEngineError(str(exc)) from exc
-        options = {
-            "gpu_mem_limit": int(gpu_mem_limit_mb) * 1024 * 1024,
-            "arena_extend_strategy": "kSameAsRequested",
-        }
+        from sentinel.gpu_runtime.vram_ledger import (  # noqa: PLC0415
+            SLOT_RTMPOSE_ORT,
+            get_default_vram_ledger,
+        )
+
+        ledger = vram_ledger or get_default_vram_ledger(device_index=self.device_id)
+        effective_mb = min(int(gpu_mem_limit_mb), ledger.slot_cap_mb(SLOT_RTMPOSE_ORT))
+        options = ledger.ort_provider_options(SLOT_RTMPOSE_ORT, limit_mb=effective_mb)
+        self.provider_options = dict(options)
         try:
             if session_factory is None:
                 from sentinel.faces.engine import create_cuda_session  # noqa: PLC0415 - engine helpers only
 
                 self.session = create_cuda_session(
                     model_path,
-                    device_id=device_id,
+                    device_id=self.device_id,
                     provider_options=options,
                     allow_shape_ops_on_host=True,
                 )
@@ -216,6 +223,56 @@ class PoseEngine:
             xs.append(np.asarray(out_x)[: len(chunk)])
             ys.append(np.asarray(out_y)[: len(chunk)])
         return np.concatenate(xs), np.concatenate(ys)
+
+    def infer_gpu_tensor(
+        self,
+        inputs_nchw_cuda: Any,
+        *,
+        producer_stream: Any = None,
+    ) -> tuple[Any, Any]:
+        """Zero-copy ORT ``IOBinding`` execution for ``(N, 3, 256, 192)`` FP32 CUDA tensors."""
+        import torch  # noqa: PLC0415
+
+        from sentinel.gpu_runtime.tensor_bus import run_ort_iobinding_cuda  # noqa: PLC0415
+        from sentinel.inference.gpu import require_gpu  # noqa: PLC0415
+
+        require_gpu(self.device_id)
+        if not getattr(inputs_nchw_cuda, "is_cuda", False):
+            raise PoseEngineError("PoseEngine.infer_gpu_tensor requires a CUDA tensor")
+        if inputs_nchw_cuda.ndim != 4 or tuple(inputs_nchw_cuda.shape[1:]) != (3, INPUT_H, INPUT_W):
+            raise PoseEngineError(
+                f"Expected (N, 3, {INPUT_H}, {INPUT_W}) CUDA tensor, got {tuple(inputs_nchw_cuda.shape)}"
+            )
+
+        n = int(inputs_nchw_cuda.shape[0])
+        dev = inputs_nchw_cuda.device
+        expected_x, expected_y = POSE_MODEL.output_shapes
+        xs_gpu, ys_gpu = [], []
+        for start in range(0, n, MAX_BATCH):
+            chunk = inputs_nchw_cuda[start : start + MAX_BATCH]
+            c_len = int(chunk.shape[0])
+            size = bucket_size(c_len)
+            if c_len == size and chunk.is_contiguous() and chunk.dtype == torch.float32:
+                batch_cuda = chunk
+            else:
+                batch_cuda = torch.zeros(
+                    (size, 3, INPUT_H, INPUT_W), dtype=torch.float32, device=dev
+                )
+                batch_cuda[:c_len].copy_(chunk.to(dtype=torch.float32))
+            out_x = torch.empty((size, *expected_x), dtype=torch.float32, device=dev)
+            out_y = torch.empty((size, *expected_y), dtype=torch.float32, device=dev)
+            run_ort_iobinding_cuda(
+                self.session,
+                self.input_name,
+                self.output_names,
+                batch_cuda,
+                (out_x, out_y),
+                device_id=self.device_id,
+                producer_stream=producer_stream,
+            )
+            xs_gpu.append(out_x[:c_len])
+            ys_gpu.append(out_y[:c_len])
+        return torch.cat(xs_gpu, dim=0), torch.cat(ys_gpu, dim=0)
 
 
 # ── circuit breaker ──────────────────────────────────────────────────────
@@ -286,9 +343,10 @@ class PoseJob:
     capture_ts: float
     keys: list[int]
     boxes: list[tuple[float, float, float, float]]
-    inputs: np.ndarray  # (N, 256, 192, 3) float32
+    inputs: np.ndarray  # (N, 256, 192, 3) float32 (empty when dispatched via GPURoiTensorBus)
     centers: np.ndarray  # (N, 2)
     scales: np.ndarray  # (N, 2)
+    frame_bgr: np.ndarray | None = None
 
 
 @dataclass
@@ -338,10 +396,12 @@ class PoseWorker:
         self,
         engine: PoseEngine,
         *,
+        gpu_bus: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
         start: bool = True,
     ) -> None:
         self.engine = engine
+        self.gpu_bus = gpu_bus
         self.breaker = CircuitBreaker(clock=clock)
         self.counters = PoseCounters()
         self._clock = clock
@@ -399,8 +459,19 @@ class PoseWorker:
             return
         started = time.perf_counter()
         try:
-            simcc_x, simcc_y = self.engine.infer(job.inputs)
-            keypoints, scores = decode_simcc(simcc_x, simcc_y, job.centers, job.scales)
+            if self.gpu_bus is not None and (
+                job.frame_bgr is not None
+                or self.gpu_bus.get_frame_rgb_gpu(job.camera_id) is not None
+            ):
+                keypoints, scores, _ = self.gpu_bus.run_pose_iobinding(
+                    job.camera_id,
+                    job.boxes,
+                    self.engine,
+                    frame_bgr=job.frame_bgr,
+                )
+            else:
+                simcc_x, simcc_y = self.engine.infer(job.inputs)
+                keypoints, scores = decode_simcc(simcc_x, simcc_y, job.centers, job.scales)
         except Exception as exc:  # ORT/CUDA runtime errors
             self.counters.dropped["error"] += len(job.keys)
             self.breaker.record_error(str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__)

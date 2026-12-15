@@ -6,6 +6,12 @@ import type { OverlayToggles } from '@/lib/live/renderer';
 
 export type HudToggles = OverlayToggles & { hud: boolean };
 
+export interface HudGpuTelemetry {
+  vramMb?: number;
+  voiTier?: string;
+  gpuTempC?: number;
+}
+
 function Sparkline({ values }: { values: number[] }) {
   if (values.length < 2) return <span className="inline-block h-3 w-12" aria-hidden />;
   const max = Math.max(...values, 1);
@@ -30,6 +36,7 @@ export default function LiveHUD({
   live,
   stale,
   compact = false,
+  gpuTelemetry,
 }: {
   stats: HudStats;
   mode: LiveModeName;
@@ -41,6 +48,7 @@ export default function LiveHUD({
   live: boolean;
   stale: boolean;
   compact?: boolean;
+  gpuTelemetry?: HudGpuTelemetry;
 }) {
   const aiFps = stats.aiFps ?? 0;
   const beat = live && !stale && aiFps > 0 && !reducedMotion
@@ -81,6 +89,25 @@ export default function LiveHUD({
             {effective !== 'cinematic' && <span>{stats.tracked} {LIVE_COPY.tracked}</span>}
             {effective === 'analyst' && stats.facesKnown !== null && (
               <span>{stats.facesKnown} {LIVE_COPY.facesKnown} · {stats.facesNew ?? 0} {LIVE_COPY.facesNew}</span>
+            )}
+            {effective === 'analyst' && !compact && gpuTelemetry && (
+              <>
+                {typeof gpuTelemetry.vramMb === 'number' && Number.isFinite(gpuTelemetry.vramMb) && (
+                  <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-slate-200">
+                    VRAM {Math.round(gpuTelemetry.vramMb)} MB
+                  </span>
+                )}
+                {Boolean(gpuTelemetry.voiTier) && (
+                  <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-sky-200">
+                    VoI {gpuTelemetry.voiTier}
+                  </span>
+                )}
+                {typeof gpuTelemetry.gpuTempC === 'number' && Number.isFinite(gpuTelemetry.gpuTempC) && (
+                  <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-amber-200">
+                    GPU {Math.round(gpuTelemetry.gpuTempC)}°C
+                  </span>
+                )}
+              </>
             )}
           </>
         )}

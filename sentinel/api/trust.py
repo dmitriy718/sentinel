@@ -124,3 +124,8 @@ async def verify_evidence(
         "evidence_id": payload.manifest.get("evidence", {}).get("evidence_id"),
         "timestamp": payload.manifest.get("evidence", {}).get("timestamp"),
     }
+
+
+from sentinel.api.provenance import router as provenance_router  # noqa: E402
+
+router.include_router(provenance_router)

@@ -99,6 +99,7 @@ class DetectionPipeline:
             tenant_id=tenant_id,
             camera_id=camera_id,
             completion_callback=self._clip_completed,
+            provenance_callback=self._on_clip_provenance,
         )
         if config.inference.tracker == "centroid":
             self.tracker = CentroidTracker(max_disappeared=5.0, iou_threshold=0.15)
@@ -154,6 +155,11 @@ class DetectionPipeline:
         self.face_stage = None
         # Shared GPU Early Warning pattern stage, attached by the runtime (None = off).
         self.pattern_stage = None
+        # Optional ORT-CUDA GOP DCT forensic head, attached by runtime (None = off).
+        self.gop_forensics = None
+        self._last_gop_forensic_score: float | None = None
+        self._loaded_model_sha256: str | None = None
+        self._loaded_trt_hmac: str | None = None
         self._pattern_event_ids: set[str] = set()
         self._pattern_clip_lock = threading.Lock()
 
@@ -254,7 +260,19 @@ class DetectionPipeline:
             self._model_name,
             self.config.inference.precision,
         )
+        self._loaded_model_sha256 = self.model_manager.calculate_sha256(model_path)
         if model_path.suffix == ".engine":
+            from sentinel.inference.tensorrt_builder import (  # noqa: PLC0415
+                engine_hmac_sidecar_path,
+                verify_engine_hmac,
+            )
+
+            if (
+                engine_hmac_sidecar_path(model_path).is_file()
+                or os.environ.get("SENTINEL_REQUIRE_TRT_HMAC") == "1"
+            ):
+                hmac_rec = verify_engine_hmac(model_path)
+                self._loaded_trt_hmac = str(hmac_rec["hmac_sha256"])
             logger.info("Loading verified TensorRT engine: %s", model_path)
             self._model = YOLO(str(model_path), task="detect")
         else:
@@ -929,6 +947,25 @@ class DetectionPipeline:
             confidence,
         )
 
+    def _on_clip_provenance(self, summary) -> None:
+        """Emit operator trace receipt when a lossless SEI-chained GOP clip is sealed."""
+        epoch_tag = summary.epoch_ids[-1] if summary.epoch_ids else 0
+        score = self._last_gop_forensic_score
+        score_text = f" · splice_p={score:.3f}" if score is not None else ""
+        try:
+            self.trace.emit(
+                "alert",
+                (
+                    f"provenance: GOP lossless remux ({summary.gop_count} GOPs, SEI chained)"
+                    f"{score_text} · epoch=#{epoch_tag} signed"
+                ),
+                gop_count=summary.gop_count,
+                gop_merkle_root=summary.gop_merkle_root,
+                epoch_id=epoch_tag,
+            )
+        except Exception:
+            logger.debug("Could not emit GOP provenance trace receipt", exc_info=True)
+
     def _clip_completed(
         self,
         source_event_ids: set[str],
@@ -968,20 +1005,31 @@ class DetectionPipeline:
                         duration_s,
                     )
                 continue
-            payload = json.dumps(
-                {
-                    "event_kind": "clip_finalized",
-                    "source_event_id": source_event_id,
-                    "tenant_id": self.tenant_id,
-                    "camera_id": self.camera_id,
-                    "clip_path": clip_path,
-                    "thumbnail_path": thumbnail_path,
-                    "duration_s": duration_s,
-                    "size_bytes": size_bytes,
-                    "sha256": digest,
-                    "error": error,
+            prov_summary = self.recorder.get_clip_provenance(clip_path)
+            clip_event: dict[str, object] = {
+                "event_kind": "clip_finalized",
+                "source_event_id": source_event_id,
+                "tenant_id": self.tenant_id,
+                "camera_id": self.camera_id,
+                "clip_path": clip_path,
+                "thumbnail_path": thumbnail_path,
+                "duration_s": duration_s,
+                "size_bytes": size_bytes,
+                "sha256": digest,
+                "error": error,
+            }
+            if prov_summary is not None:
+                clip_event["provenance"] = {
+                    "remux_mode": prov_summary.remux_mode,
+                    "gop_count": prov_summary.gop_count,
+                    "gop_merkle_root": prov_summary.gop_merkle_root,
+                    "sei_chain_head": prov_summary.sei_chain_head,
+                    "epoch_id": prov_summary.epoch_ids[-1] if prov_summary.epoch_ids else 0,
+                    "gop_forensic_score": self._last_gop_forensic_score,
+                    "model_sha256": self._loaded_model_sha256,
+                    "trt_hmac": self._loaded_trt_hmac,
                 }
-            )
+            payload = json.dumps(clip_event)
             try:
                 self.redis_client.xadd("sentinel:alerts", {"payload": payload})
             except Exception:

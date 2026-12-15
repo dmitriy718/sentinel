@@ -79,6 +79,9 @@ async def _expire_pending(session: AsyncSession, now: datetime) -> None:
 
 async def _quorum_problem(session: AsyncSession, request: FootageChangeRequest) -> str | None:
     from sentinel.footage.changes import quorum_inputs  # noqa: PLC0415
+    from sentinel.provenance.quorum_sig import (  # noqa: PLC0415
+        verify_request_approval_signatures,
+    )
 
     owners, approvers, admins, reconfirmed = await quorum_inputs(session, request)
     quorum = evaluate_quorum(
@@ -89,6 +92,27 @@ async def _quorum_problem(session: AsyncSession, request: FootageChangeRequest) 
         return (
             f"Approval no longer valid: {len(approvers & owners)} of "
             f"{quorum.required} current owners approved"
+        )
+
+    sigs_ok, verified_approvers, sig_problem = await verify_request_approval_signatures(
+        session, request
+    )
+    if not sigs_ok:
+        return f"Approval cryptographic attestation invalid: {sig_problem}"
+
+    verified_quorum = evaluate_quorum(
+        request.action,
+        request.params,
+        owners,
+        verified_approvers,
+        request.required_approvals,
+        admins=admins,
+        reconfirmed=reconfirmed,
+    )
+    if not verified_quorum.reached:
+        return (
+            f"Cryptographically verified quorum not met: "
+            f"{len(verified_approvers & owners)} of {verified_quorum.required} current owners verified"
         )
     return None
 

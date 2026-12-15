@@ -122,6 +122,9 @@ class PatternEvent(Base):
     scorer_version: Mapped[str] = mapped_column(String(40), nullable=False)
     sop_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     escalation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    e_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    conformal_p: Mapped[float | None] = mapped_column(Float, nullable=True)
+    epistemic_sd: Mapped[float | None] = mapped_column(Float, nullable=True)
     capture_ts: Mapped[float] = mapped_column(Float, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
 
@@ -180,6 +183,7 @@ class PatternFeatureSample(Base):
     )
     pattern: Mapped[str] = mapped_column(String(40), nullable=False)
     features_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    sampling_propensity: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False, index=True)
 
 
@@ -200,6 +204,9 @@ class PatternCalibration(Base):
     pattern: Mapped[str] = mapped_column(String(40), nullable=False)
     kind: Mapped[str] = mapped_column(String(8), nullable=False)
     weights_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    hessian_diag_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    conformal_q_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    eprocess_cfg_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     bias: Mapped[float] = mapped_column(Float, nullable=False)
     scale: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     n_events: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

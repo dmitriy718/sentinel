@@ -13,6 +13,7 @@ from pathlib import Path
 import redis
 
 from sentinel.config import load_config
+from sentinel.gpu_runtime.nvml_governor import NVMLGovernor
 from sentinel.watchdog.health import (
     check_disk_space,
     check_memory_pressure,
@@ -51,13 +52,16 @@ def run_watchdog() -> None:
     redis_client = redis.Redis.from_url(config.redis.url)
     last_backup_date = ""
     memory_restart_gate = MemoryRestartGate()
+    nvml_governor = NVMLGovernor()
 
     logger.info("Watchdog started")
 
     while True:
         try:
-            # 1. Check system health
+            # 1. Check system health & update 1 Hz-compatible NVML PID state
             health = get_system_health()
+            nvml_state = nvml_governor.step(health.gpu_temp_c)
+            nvml_governor.publish(redis_client, nvml_state)
 
             # Publish health to Redis for API/dashboard
             health_data = {
@@ -73,8 +77,15 @@ def run_watchdog() -> None:
             }
             redis_client.set("sentinel:health", json.dumps(health_data), ex=30)
 
-            # 2. Thermal management
-            throttle = check_thermal_throttle(health.gpu_temp_c)
+            # 2. Thermal management (NVML PID sheds idle cameras smoothly; hard pause > 93C cutoff)
+            throttle = (
+                "pause"
+                if nvml_state.emergency_cutoff
+                else check_thermal_throttle(health.gpu_temp_c)
+            )
+            if throttle == "pause" and not nvml_state.emergency_cutoff:
+                # Between 90C and 93C cutoff, let VoI + NVML PID keep pinned emergencies alive
+                throttle = "throttle"
             if throttle == "pause":
                 logger.critical(f"GPU temp {health.gpu_temp_c}°C — pausing inference")
                 redis_client.publish("sentinel:control", json.dumps({

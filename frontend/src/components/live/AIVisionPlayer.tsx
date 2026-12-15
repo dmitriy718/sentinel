@@ -15,6 +15,7 @@ import { hitTest, type RibbonBucket } from '@/lib/live/overlayMath';
 import { BAND_LABELS, LIVE_COPY } from '@/lib/live/copy';
 import LiveHUD, { type HudToggles } from './LiveHUD';
 import PatternOverlayHUD from './PatternOverlayHUD';
+import ProvenanceSealBadge, { type ProvenanceSealInfo } from './ProvenanceSealBadge';
 import TimelineRibbon from './TimelineRibbon';
 import { useLiveLink, type WatchedTrack } from './liveLinkContext';
 
@@ -78,6 +79,7 @@ export interface AIVisionPlayerProps {
   compact?: boolean;
   className?: string;
   onStatusChange?: (status: ConnectionStatus) => void;
+  provenance?: ProvenanceSealInfo | null;
   /** Test seams. */
   getTicket?: (cameraId: number) => Promise<string>;
   createSocket?: (url: string) => WebSocket;
@@ -101,6 +103,7 @@ export default function AIVisionPlayer({
   compact = false,
   className,
   onStatusChange,
+  provenance = null,
   getTicket = defaultTicket,
   createSocket,
   decode = decodeJpeg,
@@ -349,6 +352,14 @@ export default function AIVisionPlayer({
         )}
         {(toggles.patterns ?? true) && (
           <PatternOverlayHUD pattern={patternLayer} stale={stale} compact={compact} />
+        )}
+        {(toggles.hud || !compact) && provenance && (
+          <ProvenanceSealBadge
+            provenance={provenance}
+            stale={stale}
+            compact={compact}
+            elevated={Boolean(banner)}
+          />
         )}
         {live && stale && (
           <div className="absolute inset-x-0 top-1/2 z-10 mx-auto w-fit -translate-y-1/2 rounded-md border border-amber-400/40 bg-slate-950/85 px-3 py-1.5 text-xs font-semibold tracking-wide text-amber-200" role="status">

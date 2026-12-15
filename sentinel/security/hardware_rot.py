@@ -1,37 +1,39 @@
-"""Hardware Root of Trust (TPM 2.0 & Jetson Hardware Security Fuses) and Evidence Signing."""
+"""Hardware Root of Trust (TPM 2.0 & Forward-Secure Ratcheted KeyVault) and Evidence Signing."""
 
 from __future__ import annotations
 
 import base64
+from dataclasses import asdict
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
 import os
-import secrets
-from datetime import datetime, timezone
 from pathlib import Path
+import secrets
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
+from sentinel.provenance.key_vault import EpochPublicRecord, KeyVault
 
 logger = logging.getLogger("sentinel.security.trust")
 
 
 class HardwareRootOfTrust:
     """
-    Manages cryptographic hardware root of trust.
-    Binds signing keys and secret derivation to Jetson TPM 2.0 or hardware fuses.
+    Manages cryptographic hardware root of trust via capability-probed TPM 2.0 or
+    forward-secure ratcheted AEAD KeyVault (zero plaintext PEM private keys on disk).
     """
 
     def __init__(self, key_dir: str | Path | None = None) -> None:
-        self.key_dir = Path(key_dir) if key_dir else Path("/var/lib/sentinel/.keys")
+        env_dir = os.environ.get("SENTINEL_KEY_VAULT_DIR")
+        self.key_dir = (
+            Path(key_dir)
+            if key_dir is not None
+            else Path(env_dir or "/var/lib/sentinel/.keys")
+        )
         self._tpm_present = self._check_tpm()
         self._fuse_secure_boot = self._check_tegra_fuses()
-        self._private_key: ed25519.Ed25519PrivateKey | None = None
-        self._public_key: ed25519.Ed25519PublicKey | None = None
-        self._init_keys()
+        self.vault = KeyVault(key_dir=self.key_dir)
 
     def _check_tpm(self) -> bool:
         """Check for TPM 2.0 character device nodes."""
@@ -46,58 +48,28 @@ class HardwareRootOfTrust:
         ]
         return any(os.path.exists(p) for p in fuse_paths)
 
-    def _init_keys(self) -> None:
-        """Initialize or load the hardware-bound Ed25519 signing keypair."""
-        try:
-            self.key_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-
-        key_file = self.key_dir / "sentinel_rot_ed25519.pem"
-        if key_file.is_file():
-            try:
-                pem_data = key_file.read_bytes()
-                self._private_key = serialization.load_pem_private_key(
-                    pem_data, password=None
-                )  # type: ignore
-                if self._private_key:
-                    self._public_key = self._private_key.public_key()
-                    return
-            except Exception as e:
-                logger.warning("Failed to load existing Root of Trust key (%s); generating new keypair", e)
-
-        # Generate fresh Ed25519 hardware signing keypair
-        self._private_key = ed25519.Ed25519PrivateKey.generate()
-        self._public_key = self._private_key.public_key()
-
-        try:
-            pem_bytes = self._private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption(),
-            )
-            key_file.write_bytes(pem_bytes)
-            # Secure file permissions (rw-------)
-            key_file.chmod(0o600)
-        except OSError:
-            pass
+    @property
+    def current_epoch_id(self) -> int:
+        """Active forward-secure signing epoch index."""
+        return self.vault.current_epoch_id
 
     @property
     def public_key_pem(self) -> str:
-        """Export public key in PEM format."""
-        if self._public_key is None:
-            raise RuntimeError("Root of trust public key not initialized")
-        pem = self._public_key.public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
-        return pem.decode("utf-8")
+        """Export current epoch public key in PEM format."""
+        return self.vault.public_key_pem
 
     @property
     def public_key_fingerprint(self) -> str:
-        """SHA-256 fingerprint of the public key."""
-        pem = self.public_key_pem.encode("utf-8")
-        return hashlib.sha256(pem).hexdigest()
+        """SHA-256 fingerprint of the current epoch public key."""
+        return self.vault.public_key_fingerprint
+
+    def rotate_epoch(self) -> EpochPublicRecord:
+        """Advance the forward-secure signing ratchet and zeroize previous epoch key material."""
+        return self.vault.rotate_epoch()
+
+    def get_epoch_history(self) -> list[dict[str, Any]]:
+        """Return public verification metadata for all historical and active epochs."""
+        return [asdict(rec) for rec in self.vault.list_epochs()]
 
     def get_status(self) -> dict[str, Any]:
         """Hardware root of trust telemetry."""
@@ -105,33 +77,39 @@ class HardwareRootOfTrust:
             "tpm_2_0_present": self._tpm_present,
             "tegra_secure_boot_fused": self._fuse_secure_boot,
             "key_algorithm": "Ed25519",
-            "key_type": "Hardware-Bound HSM" if self._tpm_present else "Software-Isolated RoT",
+            "key_type": (
+                "Hardware-Bound HSM"
+                if self.vault.tpm_sealed_active or self._tpm_present
+                else "Forward-Secure Ratcheted RoT"
+            ),
+            "vault_backend": self.vault.backend_type,
+            "forward_secure": True,
+            "epoch_id": self.current_epoch_id,
             "fingerprint_sha256": self.public_key_fingerprint,
             "signature_scheme": "Ed25519-SHA512",
         }
 
     def sign_bytes(self, data: bytes) -> bytes:
-        """Cryptographically sign raw data bytes with the hardware root key."""
-        if self._private_key is None:
-            raise RuntimeError("Root of trust private key not initialized")
-        return self._private_key.sign(data)
+        """Cryptographically sign raw data bytes with the active epoch key."""
+        return self.vault.sign_bytes(data)
 
-    def verify_bytes(self, data: bytes, signature: bytes, public_key_pem: str | None = None) -> bool:
-        """Verify signature against data bytes using public key."""
-        try:
-            if public_key_pem:
-                pub_key = serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
-            else:
-                pub_key = self._public_key
-            if not isinstance(pub_key, ed25519.Ed25519PublicKey):
-                return False
-            pub_key.verify(signature, data)
-            return True
-        except InvalidSignature:
-            return False
-        except Exception as e:
-            logger.debug("Signature verification failed with exception: %s", e)
-            return False
+    def verify_bytes(
+        self,
+        data: bytes,
+        signature: bytes,
+        public_key_pem: str | None = None,
+        *,
+        epoch_id: int | None = None,
+        fingerprint: str | None = None,
+    ) -> bool:
+        """Verify signature against explicit PEM, specific epoch, or historical epoch ledger."""
+        return self.vault.verify_bytes(
+            data,
+            signature,
+            epoch_id=epoch_id,
+            public_key_pem=public_key_pem,
+            fingerprint=fingerprint,
+        )
 
 
 class EvidenceSigner:
@@ -173,33 +151,37 @@ class EvidenceSigner:
         timestamp = datetime.now(timezone.utc).isoformat()
         evidence_id = f"ev_{secrets.token_hex(8)}"
 
-        canonical_data = {
-            "evidence_id": evidence_id,
-            "tenant_id": tenant_id,
-            "evidence_type": evidence_type,
-            "payload_sha256": payload_hash,
-            "payload_size_bytes": payload_size_bytes,
-            "timestamp": timestamp,
-            "public_key_fingerprint": self.rot.public_key_fingerprint,
-            "metadata": metadata or {},
-        }
+        with self.rot.vault._lock:
+            epoch_id = self.rot.current_epoch_id
+            pub_pem = self.rot.public_key_pem
+            pub_fp = self.rot.public_key_fingerprint
+            canonical_data = {
+                "evidence_id": evidence_id,
+                "tenant_id": tenant_id,
+                "evidence_type": evidence_type,
+                "payload_sha256": payload_hash,
+                "payload_size_bytes": payload_size_bytes,
+                "timestamp": timestamp,
+                "epoch_id": epoch_id,
+                "public_key_fingerprint": pub_fp,
+                "metadata": metadata or {},
+            }
+            canonical_bytes = json.dumps(canonical_data, sort_keys=True).encode("utf-8")
+            signature_raw = self.rot.sign_bytes(canonical_bytes)
+            status_snapshot = self.rot.get_status()
 
-        # Sign canonical UTF-8 JSON
-        canonical_bytes = json.dumps(canonical_data, sort_keys=True).encode("utf-8")
-        signature_raw = self.rot.sign_bytes(canonical_bytes)
         signature_b64 = base64.b64encode(signature_raw).decode("ascii")
-
-        manifest = {
+        return {
             "version": "1.0",
             "evidence": canonical_data,
             "signature": {
                 "algorithm": "Ed25519",
+                "epoch_id": epoch_id,
                 "signature_base64": signature_b64,
-                "public_key_pem": self.rot.public_key_pem,
-                "hardware_root_of_trust": self.rot.get_status(),
+                "public_key_pem": pub_pem,
+                "hardware_root_of_trust": status_snapshot,
             },
         }
-        return manifest
 
     def verify_evidence_manifest(
         self,
@@ -216,19 +198,26 @@ class EvidenceSigner:
             if not evidence or not sig_info:
                 return False, "Missing evidence or signature block in manifest"
 
-            # 1. Check payload hash if payload provided
             if payload_bytes is not None:
                 calc_hash = hashlib.sha256(payload_bytes).hexdigest()
                 expected_hash = evidence.get("payload_sha256")
                 if calc_hash != expected_hash:
-                    return False, f"Payload SHA-256 mismatch (expected {expected_hash}, calculated {calc_hash})"
+                    return (
+                        False,
+                        f"Payload SHA-256 mismatch (expected {expected_hash}, calculated {calc_hash})",
+                    )
 
-            # 2. Check cryptographic signature
             canonical_bytes = json.dumps(evidence, sort_keys=True).encode("utf-8")
             sig_raw = base64.b64decode(sig_info.get("signature_base64", ""))
-            pub_pem = sig_info.get("public_key_pem", "")
+            pub_pem = sig_info.get("public_key_pem") or None
+            epoch_id = evidence.get("epoch_id")
 
-            valid = self.rot.verify_bytes(canonical_bytes, sig_raw, public_key_pem=pub_pem)
+            valid = self.rot.verify_bytes(
+                canonical_bytes,
+                sig_raw,
+                public_key_pem=pub_pem,
+                epoch_id=int(epoch_id) if isinstance(epoch_id, int) else None,
+            )
             if not valid:
                 return False, "Cryptographic digital signature verification failed"
 

@@ -17,8 +17,25 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from sentinel.config import load_config
+from sentinel.gpu_runtime import (
+    ACTION_DETECT_POSE_BURST,
+    ACTION_SKIP,
+    CameraVoIInput,
+    GPURoiTensorBus,
+    NVMLGovernor,
+    VoIScheduler,
+    get_default_nvml_governor,
+    get_default_voi_scheduler,
+    get_default_vram_ledger,
+    read_camera_epistemic_sd,
+)
 from sentinel.inference.engine import ModelManager
-from sentinel.inference.gpu import GPUUnavailableError, publish_status, require_gpu
+from sentinel.inference.gpu import (
+    GPUUnavailableError,
+    configure_gpu_vram_ledger,
+    publish_status,
+    require_gpu,
+)
 from sentinel.inference.live import (
     CaptureReader,
     EncodeBudget,
@@ -146,6 +163,12 @@ class SharedInferenceRuntime:
         self._cycle = 0
         self._throttle_level: str | None = None
         self.gpu = None
+        self.vram_ledger = get_default_vram_ledger(0)
+        self.gpu_bus: GPURoiTensorBus | None = None
+        self.voi_scheduler: VoIScheduler = get_default_voi_scheduler(0)
+        self.nvml_governor: NVMLGovernor = get_default_nvml_governor(0)
+        self._nvml_tick_at = 0.0
+        self._ledger_publish_at = 0.0
         self.face_stage = None
         self.pattern_stage = None
         self._pattern_status_at = 0.0
@@ -220,6 +243,17 @@ class SharedInferenceRuntime:
                 self.gpu.name, self.gpu.compute_capability, self.gpu.total_memory_mb,
                 self.gpu.torch_version, self.gpu.cuda_version,
             )
+            self.vram_ledger = configure_gpu_vram_ledger(
+                self.gpu, apply_hardware_caps=True
+            )
+            try:
+                self.gpu_bus = GPURoiTensorBus(
+                    device_index=self.gpu.device_index,
+                    vram_ledger=self.vram_ledger,
+                )
+            except Exception:
+                logger.warning("GPURoiTensorBus initialization deferred", exc_info=True)
+            self.vram_ledger.publish(self._status_redis)
             publish_status(self._status_redis, "running", gpu=self.gpu)
             return True
         return False
@@ -305,10 +339,15 @@ class SharedInferenceRuntime:
             decisions = {}
         for camera_id, runtime in self.cameras.items():
             decision = decisions.get(camera_id)
+            p2_stream = self.gpu_bus.p2_stream if self.gpu_bus is not None else None
             if decision is None:
                 self.face_stage.forget(camera_id)
+                self.vram_ledger.on_face_gate_decision(camera_id, False, p2_stream=p2_stream)
                 continue
             self.face_stage.set_gate(camera_id, decision, runtime.pipeline.trace)
+            self.vram_ledger.on_face_gate_decision(
+                camera_id, bool(decision.open), p2_stream=p2_stream
+            )
 
     def _reconcile(self) -> None:
         definitions = self._db_loop.run_until_complete(
@@ -317,6 +356,10 @@ class SharedInferenceRuntime:
         for camera_id in set(self.cameras) - set(definitions):
             runtime = self.cameras.pop(camera_id)
             self._close_camera(runtime)
+            if self.gpu_bus is not None:
+                self.gpu_bus.forget_camera(camera_id)
+            else:
+                self.vram_ledger.unregister_p2_camera(camera_id)
             if self.face_stage is not None:
                 self.face_stage.forget(camera_id)
             if self.pattern_stage is not None:
@@ -364,12 +407,9 @@ class SharedInferenceRuntime:
             runtime.pipeline.pattern_stage = self.pattern_stage
         self._refresh_face_gates()
         self._refresh_pattern_settings()
-        if DetectionPipeline._cuda_available():
-            try:
-                import torch
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
+        # Deterministic VRAMLedger slot caps and ORT kSameAsRequested arenas
+        # replace the legacy 5-second torch.cuda.empty_cache() global sync stall.
+        self.vram_ledger.publish(self._status_redis)
         import gc
         gc.collect()
 
@@ -430,6 +470,19 @@ class SharedInferenceRuntime:
         try:
             while self.running:
                 now = time.monotonic()
+                if now - self._nvml_tick_at >= 1.0:
+                    self._nvml_tick_at = now
+                    nvml_ctrl = self.nvml_governor.publish(self._status_redis)
+                    scaled_fps = max(
+                        1.0,
+                        self.live_settings.encode_budget_fps * nvml_ctrl.encode_fps_scale,
+                    )
+                    if hasattr(self.encode_budget, "fps"):
+                        self.encode_budget.fps = scaled_fps
+                if now - self._ledger_publish_at >= 5.0:
+                    self._ledger_publish_at = now
+                    self.vram_ledger.publish(self._status_redis)
+                    self.voi_scheduler.publish(self._status_redis)
                 if now - self._status_at >= 10:
                     self._status_at = now
                     publish_status(self._status_redis, "running", gpu=self.gpu)
@@ -499,13 +552,78 @@ class SharedInferenceRuntime:
                 if skip_non_burst and not burst_allowed:
                     time.sleep(0.03)
                     continue
-                # Take the newest frame from each reader; a camera whose reader
+                # Evaluate Dual-Ascent Lagrangian VoI schedule bounded by min(C_mode, C_NVML)
+                mode_budget_ms = {
+                    "efficiency": 12.0,
+                    "balanced": 20.0,
+                    "detail": 28.0,
+                }.get(resource_mode, 20.0)
+                nvml_last = self.nvml_governor.last_state
+                nvml_budget_ms = (
+                    nvml_last.budget_ms if nvml_last is not None else mode_budget_ms
+                )
+                nvml_cutoff = bool(nvml_last.emergency_cutoff) if nvml_last is not None else False
+                effective_budget_ms = min(mode_budget_ms, nvml_budget_ms)
+
+                transient_client = None
+                try:
+                    transient_client = get_transient_redis(self.config, socket_timeout=0.1)
+                except Exception:
+                    transient_client = None
+
+                voi_inputs: list[CameraVoIInput] = []
+                for camera_id, runtime in list(self.cameras.items()):
+                    wants_burst = bool(
+                        self.pattern_stage is not None
+                        and self.pattern_stage.wants_frames(camera_id)
+                    )
+                    rec_active = bool(
+                        getattr(getattr(runtime.pipeline, "recorder", None), "active", False)
+                    )
+                    epi_sd = read_camera_epistemic_sd(
+                        camera_id,
+                        transient_redis=transient_client,
+                        pattern_stage=self.pattern_stage,
+                    )
+                    zone_risk = min(1.0, 0.25 * len(runtime.definition.zones))
+                    kin_entropy = 0.85 if wants_burst else 0.10
+                    voi_inputs.append(
+                        CameraVoIInput(
+                            camera_id=camera_id,
+                            kinematic_entropy=kin_entropy,
+                            epistemic_sd=epi_sd,
+                            zone_risk=zone_risk,
+                            active_alert=rec_active,
+                            stage="critical" if rec_active else None,
+                        )
+                    )
+
+                voi_plan = self.voi_scheduler.schedule(
+                    voi_inputs,
+                    budget_ms=effective_budget_ms,
+                    max_budget_ms=28.0,
+                    emergency_cutoff=nvml_cutoff,
+                )
+
+                # Take the newest frame from each VoI-selected reader; a camera whose reader
                 # has nothing newer than the last inferred frame is skipped, so
                 # the same or a stale frame is never inferred twice.
                 frames = []
                 for camera_id, runtime in list(self.cameras.items()):
-                    if skip_non_burst and not self.pattern_stage.wants_frames(camera_id):
-                        continue
+                    action_a = voi_plan.actions.get(camera_id, ACTION_SKIP)
+                    is_pinned = camera_id in voi_plan.pinned_cameras
+                    if not is_pinned:
+                        if action_a == ACTION_SKIP:
+                            continue
+                        if (
+                            skip_non_burst
+                            and action_a != ACTION_DETECT_POSE_BURST
+                            and not (
+                                self.pattern_stage is not None
+                                and self.pattern_stage.wants_frames(camera_id)
+                            )
+                        ):
+                            continue
                     captured = runtime.reader.take_new(runtime.last_seq)
                     if captured is not None:
                         frames.append((camera_id, captured))
@@ -544,6 +662,11 @@ class SharedInferenceRuntime:
                         if runtime is None:
                             continue
                         runtime.last_seq = captured.seq
+                        if self.gpu_bus is not None:
+                            try:
+                                self.gpu_bus.upload_frame_bgr(camera_id, captured.frame)
+                            except Exception:
+                                logger.debug("GPU tensor bus upload skipped", exc_info=True)
                         runtime.pipeline.process_result(
                             captured.frame,
                             result,
@@ -551,6 +674,29 @@ class SharedInferenceRuntime:
                             device=self._device_label,
                             seq=captured.seq,
                             capture_ts=captured.ts,
+                        )
+                        cam_action = voi_plan.actions.get(camera_id, 1)
+                        self.voi_scheduler.record_trajectory(
+                            kinematic_entropy=0.85 if cam_action == ACTION_DETECT_POSE_BURST else 0.15,
+                            epistemic_sd=0.0,
+                            zone_risk=min(1.0, 0.25 * len(runtime.definition.zones)),
+                            nvml_headroom=voi_plan.nvml_headroom,
+                            action_a=cam_action,
+                            gpu_ms=infer_ms,
+                            alert_info_gain=1.0 if camera_id in voi_plan.pinned_cameras else 0.0,
+                        )
+                        runtime.pipeline.trace.gpu_bus(
+                            voi_lambda=voi_plan.lambda_shadow_price,
+                            bucket=self.gpu_bus.last_bucket if self.gpu_bus is not None else len(chunk),
+                            vram_allocated_mb=self.vram_ledger.allocated_mb,
+                            vram_total_mb=self.vram_ledger.total_memory_mb,
+                            p2_face_kernels=self.vram_ledger.p2_face_kernels_for(camera_id),
+                            p2_gate_open=self.vram_ledger.is_p2_gate_open(camera_id),
+                            pose_iobind_ms=(
+                                self.gpu_bus.last_pose_iobind_ms
+                                if self.gpu_bus is not None and self.gpu_bus.last_pose_iobind_ms > 0
+                                else None
+                            ),
                         )
 
                 # Enforce smooth frame-rate pacing to prevent 100% CPU spinning
@@ -571,6 +717,10 @@ class SharedInferenceRuntime:
                 if sleep_needed > 0.003:
                     time.sleep(sleep_needed)
         finally:
+            if self.gpu_bus is not None:
+                self.gpu_bus.shutdown()
+            else:
+                self.vram_ledger.zeroize_all_p2(reason="runtime_shutdown")
             if self.pattern_stage is not None:
                 self.pattern_stage.stop()
             for runtime in self.cameras.values():

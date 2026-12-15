@@ -236,7 +236,10 @@ def _calibration_dict(row: PatternCalibration) -> dict[str, Any]:
     return {
         "id": row.id, "site_id": row.site_id, "pattern": row.pattern, "label": catalog.display_label(row.pattern),
         "kind": row.kind, "status": row.status, "n_events": row.n_events, "n_pos": row.n_pos, "n_neg": row.n_neg,
-        "bias": row.bias, "scale": row.scale, "weights": row.weights_json, "model": row.model,
+        "bias": row.bias, "scale": row.scale, "weights": row.weights_json,
+        "has_laplace_hessian": row.hessian_diag_json is not None,
+        "conformal_q": row.conformal_q_json, "eprocess_cfg": row.eprocess_cfg_json,
+        "model": row.model,
         "scorer_version": row.scorer_version, "current": calibration_is_current(row),
         "proposed_by": row.proposed_by, "approved_by": row.approved_by, "self_approved": bool(row.self_approved),
         "created_at": _iso(row.created_at), "activated_at": _iso(row.activated_at),
@@ -1110,3 +1113,8 @@ async def rollback(calibration_id: int, user: User = Depends(get_current_user),
     await session.commit()
     await _bump_settings_version()
     return _calibration_dict(row)
+
+
+from sentinel.api.risk import router as _risk_router  # noqa: E402
+
+router.include_router(_risk_router)

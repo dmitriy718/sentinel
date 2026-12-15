@@ -5,6 +5,7 @@ import { LIVE_COPY } from '@/lib/live/copy';
 import type { PatternLayer } from '@/lib/live/protocol';
 import { patternDisplayLabel, type PatternStageName } from '@/lib/patterns';
 import StageBadge from '@/components/patterns/StageBadge';
+import RiskTelemetryBadge from '@/components/live/RiskTelemetryBadge';
 
 const METER_FILL: Record<PatternStageName, string> = {
   early_warning: 'bg-amber-400',
@@ -90,6 +91,7 @@ export default function PatternOverlayHUD({
               style={{ transform: `scaleX(${clampedScore.toFixed(3)})` }}
             />
           </div>
+          {pattern.rk && <RiskTelemetryBadge telemetry={pattern.rk} compact={compact} />}
         </div>
       )}
 

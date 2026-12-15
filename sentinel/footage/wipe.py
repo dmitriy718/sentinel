@@ -42,6 +42,8 @@ from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
 from sentinel.models.zone import Zone
+from sentinel.provenance.key_vault import crypto_shred_tenant_kek
+from sentinel.provenance.models import ProvenanceReceipt, ensure_provenance_tables
 
 logger = logging.getLogger("sentinel.footage.wipe")
 
@@ -51,6 +53,7 @@ async def wipe_tenant_footage(
 ) -> dict[str, Any]:
     """Delete all tenant footage and footage-derived data. Commits."""
 
+    await ensure_provenance_tables(session)
     alert_ids_result = await session.execute(
         select(Alert.id).where(Alert.tenant_id == tenant_id)
     )
@@ -73,6 +76,13 @@ async def wipe_tenant_footage(
         _stage_tenant_media, config.storage.clips_dir, tenant_id
     )
     try:
+        # O(1) tenant KEK crypto-shredding: zeroize and rotate salt_{tenant,v}
+        # before media unlinking while preserving MerkleAuditBlock hash chains.
+        shred_summary = await crypto_shred_tenant_kek(session, tenant_id)
+        await session.execute(
+            delete(ProvenanceReceipt).where(ProvenanceReceipt.tenant_id == tenant_id)
+        )
+
         if alert_ids:
             await session.execute(
                 delete(AlertNotification).where(
@@ -165,6 +175,8 @@ async def wipe_tenant_footage(
         "cameras_deleted": len(cam_ids),
         "media_removed": media_removed,
         "audit_log_preserved": True,
+        "kek_shredded": True,
+        "new_key_version": shred_summary["new_key_version"],
     }
 
 

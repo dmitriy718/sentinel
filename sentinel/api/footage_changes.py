@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,13 +58,31 @@ async def list_footage_changes(
     }
 
 
+class ApproveFootageChangePayload(BaseModel):
+    signature_b64: str | None = Field(
+        default=None,
+        description="Optional detached Ed25519 or WebAuthn-ES256 signature over canonical approval digest",
+    )
+    key_id: str | None = Field(
+        default=None,
+        description="Optional registered OwnerApprovalKey identifier",
+    )
+
+
 @router.post("/{request_id}/approve", summary="Approve a footage change (owner)")
 async def approve_footage_change(
     request_id: int,
+    payload: ApproveFootageChangePayload | None = Body(default=None),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    request = await approve_change_request(session, user, request_id)
+    request = await approve_change_request(
+        session,
+        user,
+        request_id,
+        signature_b64=payload.signature_b64 if payload else None,
+        key_id=payload.key_id if payload else None,
+    )
     await session.commit()
     # Database-only changes apply as soon as the last required owner approves.
     await run_inline_if_ready(session, request)

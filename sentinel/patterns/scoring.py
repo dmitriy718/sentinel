@@ -24,8 +24,9 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from sentinel.patterns.catalog import (
     FEATURE_ALLOWLIST,
@@ -54,6 +55,7 @@ class ScoreResult:
     signals: tuple[Signal, ...]
     calibrated: bool
     features: dict[str, float] = field(default_factory=dict)
+    mean_override: dict[str, float] | None = None
 
     @property
     def over(self) -> bool:
@@ -118,6 +120,7 @@ def score_pattern(
         signals=tuple(Signal(name, _level(c)) for name, c in ranked),
         calibrated=calibration is not None,
         features={k: float(v) for k, v in features.items()},
+        mean_override={k: float(v) for k, v in mean_override.items()} if mean_override else None,
     )
 
 
@@ -130,8 +133,15 @@ class _Persist:
 @dataclass(frozen=True)
 class FireDecision:
     fire: bool
-    reason: str  # "fire" | "persisting" | "below" | "cooldown" | "shadow_cap"
+    reason: str  # "fire" | "persisting" | "below" | "cooldown" | "shadow_cap" | "ood_abstain"
     escalation: bool = False
+    e_value: float = 1.0
+    log_e: float = 0.0
+    threshold_log_e: float = 0.0
+    e_ratio: float = 0.0
+    conformal_p: float = 1.0
+    epistemic_sd: float = 0.0
+    aleatoric_sd: float = 0.0
 
 
 class EventGate:
@@ -196,3 +206,184 @@ class EventGate:
     def prune(self, live_groups: set[tuple[str, frozenset]]) -> None:
         for key in [k for k in self._persist if k not in live_groups]:
             del self._persist[key]
+
+    def _apply_cooldown_and_shadow_cap(self, pattern: str, stage: str, shadow: bool) -> tuple[bool, str, bool]:
+        now = self._clock()
+        rank = STAGE_RANK[stage]
+        last = self._last_fire.get(pattern)
+        escalation = last is not None and rank > last[1] and now - last[0] < self.cooldown_s
+        if last is not None and now - last[0] < self.cooldown_s and not escalation:
+            self.suppressed_cooldown += 1
+            return False, "cooldown", False
+        if shadow:
+            while self._shadow and now - self._shadow[0] > 3600.0:
+                self._shadow.popleft()
+            if len(self._shadow) >= self.shadow_cap:
+                self.suppressed_shadow_cap += 1
+                return False, "shadow_cap", False
+            self._shadow.append(now)
+        self._last_fire[pattern] = (now, rank)
+        return True, "fire", escalation
+
+
+class SequentialRiskGate(EventGate):
+    """Anytime-valid continuous-time log-supermartingale e-process + adaptive conformal gate (E2).
+
+    Replaces step-reset ``persistence_ms`` accumulation with Laplace/kinematic probit
+    attenuation, online regime-stratified Adaptive Conformal Inference, optional ORT-CUDA
+    ``ENetSession`` tilt-centered density ratios, and reflected log-supermartingale
+    wealth ``l_t = max(0, l_{t-1} + log e_t)`` firing at ``l_t >= log(1 / alpha_t)``,
+    while sharing cooldown (escalation bypass) and shadow hourly caps with :class:`EventGate`.
+    """
+
+    def __init__(
+        self,
+        *,
+        cooldown_s: float = 30.0,
+        shadow_cap_per_hour: int = 60,
+        clock: Callable[[], float] = time.monotonic,
+        alpha_target: float = 0.05,
+        tau_ood: float = 1.25,
+        require_cuda: bool = False,
+        enet_session: Any | None = None,
+    ) -> None:
+        super().__init__(cooldown_s=cooldown_s, shadow_cap_per_hour=shadow_cap_per_hour, clock=clock)
+        from sentinel.risk.conformal import CudaUncertaintyProjector, RegimeAdaptiveConformal  # noqa: PLC0415
+        from sentinel.risk.eprocess import ContinuousTimeEProcess, EProcessConfig  # noqa: PLC0415
+
+        self.alpha_target = float(alpha_target)
+        self.tau_ood = float(tau_ood)
+        self.projector = CudaUncertaintyProjector(require_cuda=require_cuda, tau_ood=tau_ood)
+        self.eprocess = ContinuousTimeEProcess(EProcessConfig(alpha_target=alpha_target))
+        self.conformal: dict[str, RegimeAdaptiveConformal] = {
+            p: RegimeAdaptiveConformal(alpha_target=alpha_target, tau_ood=tau_ood) for p in PATTERNS
+        }
+        self.enet_session = enet_session
+        self.risk_metadata: dict[str, dict[str, Any]] = {}
+
+    def configure_pattern_risk(
+        self,
+        pattern: str,
+        *,
+        hessian_inv: Mapping[str, Any] | None = None,
+        conformal_q: Mapping[str, Any] | None = None,
+        eprocess_cfg: Mapping[str, Any] | None = None,
+    ) -> None:
+        if pattern not in PATTERNS:
+            raise ValueError(f"unknown pattern {pattern!r}")
+        self.risk_metadata[pattern] = {
+            "hessian_inv": hessian_inv,
+            "conformal_q": conformal_q,
+            "eprocess_cfg": eprocess_cfg,
+        }
+
+    def max_log_e(self) -> float:
+        return self.eprocess.max_log_e()
+
+    def observe(  # type: ignore[override]
+        self,
+        result: ScoreResult,
+        *,
+        group: frozenset,
+        capture_ts: float,
+        stage: str,
+        shadow: bool,
+        max_gap_s: float,
+        calibration: CalibrationParams | None = None,
+        observation: Any | None = None,
+        regime: str = "low_crowd:day",
+        mean_override: Mapping[str, float] | None = None,
+    ) -> FireDecision:
+        from sentinel.risk.eprocess import standardize_allowlist_window  # noqa: PLC0415
+
+        meta = self.risk_metadata.get(result.pattern) or {}
+        hessian_inv = meta.get("hessian_inv")
+        eff_mean_override = mean_override if mean_override is not None else result.mean_override
+        unc = self.projector.evaluate(
+            result.pattern,
+            result.features,
+            calibration=calibration,
+            hessian_inv=hessian_inv,
+            observation=observation,
+            mean_override=eff_mean_override,
+        )
+        aci_engine = self.conformal[result.pattern]
+        aci = aci_engine.observe(
+            unc.eta_eff,
+            regime=regime,
+            sigma_epi=unc.sigma_epi,
+            is_null_sample=not result.over,
+        )
+        key = (result.pattern, group)
+        window = self.eprocess.push_features(key, result.features)
+
+        if unc.ood_abstain or aci.abstained_ood:
+            cur_log_e = self.eprocess.state_log_e(key)
+            thresh_l = math.log(1.0 / max(1e-4, aci.alpha_t))
+            return FireDecision(
+                False,
+                "ood_abstain",
+                e_value=math.exp(min(cur_log_e, 60.0)),
+                log_e=cur_log_e,
+                threshold_log_e=thresh_l,
+                e_ratio=min(1.0, cur_log_e / max(thresh_l, 1e-9)),
+                conformal_p=aci.p_conf,
+                epistemic_sd=unc.sigma_epi,
+                aleatoric_sd=unc.sigma_ale,
+            )
+
+        cfg_p0 = (meta.get("eprocess_cfg") or {}).get("p0")
+        fallback_p0 = float(cfg_p0) if isinstance(cfg_p0, (int, float)) else (0.22 * result.threshold)
+        p0 = min(
+            0.55 * result.threshold,
+            max(0.05, aci_engine.null_baseline_prob(regime, fallback_p0=fallback_p0)),
+        )
+
+        enet_e: float | None = None
+        if self.enet_session is not None:
+            seq_fp16 = standardize_allowlist_window(window)
+            enet_vals = self.enet_session.infer_tilted_evalues(seq_fp16[None, :, :], pattern=result.pattern)
+            enet_e = float(enet_vals[0])
+
+        step = self.eprocess.observe(
+            key,
+            unc.prob_attenuated,
+            capture_ts=capture_ts,
+            max_gap_s=max_gap_s,
+            alpha_t=aci.alpha_t,
+            p0=p0,
+            enet_tilted_e=enet_e,
+        )
+
+        if not (step.fired and result.over):
+            reason = "persisting" if (result.over or step.log_e > 0.0) else "below"
+            return FireDecision(
+                False,
+                reason,
+                e_value=step.e_value,
+                log_e=step.log_e,
+                threshold_log_e=step.threshold_log_e,
+                e_ratio=step.e_ratio,
+                conformal_p=aci.p_conf,
+                epistemic_sd=unc.sigma_epi,
+                aleatoric_sd=unc.sigma_ale,
+            )
+
+        ok, gate_reason, escalation = self._apply_cooldown_and_shadow_cap(result.pattern, stage, shadow)
+        self.eprocess.reset_key(key)
+        return FireDecision(
+            ok,
+            gate_reason,
+            escalation=escalation,
+            e_value=step.e_value,
+            log_e=step.log_e,
+            threshold_log_e=step.threshold_log_e,
+            e_ratio=step.e_ratio,
+            conformal_p=aci.p_conf,
+            epistemic_sd=unc.sigma_epi,
+            aleatoric_sd=unc.sigma_ale,
+        )
+
+    def prune(self, live_groups: set[tuple[str, frozenset]]) -> None:
+        super().prune(live_groups)
+        self.eprocess.prune(live_groups)

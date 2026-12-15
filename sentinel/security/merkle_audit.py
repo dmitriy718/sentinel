@@ -270,8 +270,13 @@ class MerkleAuditEngine:
         tree = MerkleTree([b.block_hash for b in blocks])
         merkle_root = tree.root
 
-        # Sign Merkle Root with Hardware Root of Trust Ed25519 key
-        sig_raw = self.rot.sign_bytes(merkle_root.encode("utf-8"))
+        # Anchor KeyVault public epoch ledger and sign Merkle Root atomically
+        from sentinel.provenance.key_vault import sync_vault_epochs_to_db  # noqa: PLC0415
+
+        await sync_vault_epochs_to_db(db, self.rot.vault)
+        _rot_epoch_id, sig_raw, pub_fp = self.rot.vault.sign_with_epoch(
+            merkle_root.encode("utf-8")
+        )
         sig_b64 = base64.b64encode(sig_raw).decode("ascii")
 
         # Find latest epoch index
@@ -291,12 +296,24 @@ class MerkleAuditEngine:
             end_sequence=end_seq,
             merkle_root=merkle_root,
             signature_base64=sig_b64,
-            public_key_fingerprint=self.rot.public_key_fingerprint,
+            public_key_fingerprint=pub_fp,
         )
         db.add(seal)
         await db.commit()
         await db.refresh(seal)
         return seal
+
+    def verify_epoch_seal(self, seal: MerkleEpochSeal) -> bool:
+        """Verify a MerkleEpochSeal signature across historical ratcheted RoT epochs."""
+        try:
+            sig_raw = base64.b64decode(seal.signature_base64)
+            return self.rot.verify_bytes(
+                seal.merkle_root.encode("utf-8"),
+                sig_raw,
+                fingerprint=seal.public_key_fingerprint,
+            )
+        except Exception:
+            return False
 
 
 # Global Merkle Audit Singleton

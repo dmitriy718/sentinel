@@ -43,6 +43,13 @@ from sentinel.models.pattern import (
 )
 from sentinel.models.user import User
 from sentinel.patterns import catalog
+from sentinel.risk.debiased_calibrator import (
+    PropensityObservation,
+    benjamini_hochberg_fdr,
+    clamp_propensity,
+    empirical_bernstein_precision_bounds,
+    fit_debiased_irls,
+)
 
 POSITIVE_LABELS = frozenset({"true_escalated", "true_resolved"})
 NEGATIVE_LABELS = frozenset({"false_benign"})
@@ -71,6 +78,8 @@ class LabeledEvent:
     features: dict[str, float]
     label: int  # 1 positive, 0 negative
     weight: float
+    propensity: float = 1.0
+    camera_id: int | None = None
 
 
 def resolve_label(reviews: list[tuple[str, str]]) -> tuple[str, str] | None:
@@ -155,7 +164,13 @@ async def labeled_events(session: AsyncSession, tenant_id: int, site_id: int, pa
     """Distinct labeled events for a site + pattern (unsure excluded)."""
     rows = (
         await session.execute(
-            select(PatternEvent.id, PatternEvent.features_json, PatternFeedback.label, PatternFeedback.reviewer_role)
+            select(
+                PatternEvent.id,
+                PatternEvent.camera_id,
+                PatternEvent.features_json,
+                PatternFeedback.label,
+                PatternFeedback.reviewer_role,
+            )
             .join(PatternFeedback, PatternFeedback.event_id == PatternEvent.id)
             .join(Camera, Camera.id == PatternEvent.camera_id)
             .where(
@@ -167,11 +182,11 @@ async def labeled_events(session: AsyncSession, tenant_id: int, site_id: int, pa
             )
         )
     ).all()
-    grouped: dict[int, tuple[dict, list[tuple[str, str]]]] = {}
-    for event_id, features, label, role in rows:
-        grouped.setdefault(event_id, (features or {}, []))[1].append((label, role))
+    grouped: dict[int, tuple[int, dict, list[tuple[str, str]]]] = {}
+    for event_id, camera_id, features, label, role in rows:
+        grouped.setdefault(event_id, (int(camera_id), features or {}, []))[2].append((label, role))
     out = []
-    for event_id, (features, reviews) in sorted(grouped.items()):
+    for event_id, (camera_id, features, reviews) in sorted(grouped.items()):
         resolved = resolve_label(reviews)
         if resolved is None:
             continue
@@ -183,14 +198,29 @@ async def labeled_events(session: AsyncSession, tenant_id: int, site_id: int, pa
         else:
             continue
         clean = {k: float(v) for k, v in features.items() if k in catalog.FEATURE_ALLOWLIST}
-        out.append(LabeledEvent(event_id, clean, y, ROLE_WEIGHT.get(role, 1.0)))
+        out.append(
+            LabeledEvent(
+                event_id,
+                clean,
+                y,
+                ROLE_WEIGHT.get(role, 1.0),
+                propensity=1.0,
+                camera_id=camera_id,
+            )
+        )
     return out
 
 
-async def sampled_negatives(session: AsyncSession, tenant_id: int, site_id: int, pattern: str) -> list[dict]:
+async def sampled_negatives_with_propensity(
+    session: AsyncSession, tenant_id: int, site_id: int, pattern: str
+) -> list[tuple[dict[str, float], float, int]]:
     rows = (
         await session.execute(
-            select(PatternFeatureSample.features_json)
+            select(
+                PatternFeatureSample.features_json,
+                PatternFeatureSample.sampling_propensity,
+                PatternFeatureSample.camera_id,
+            )
             .join(Camera, Camera.id == PatternFeatureSample.camera_id)
             .where(
                 PatternFeatureSample.tenant_id == tenant_id,
@@ -199,8 +229,20 @@ async def sampled_negatives(session: AsyncSession, tenant_id: int, site_id: int,
                 Camera.tenant_id == tenant_id,
             )
         )
-    ).scalars().all()
-    return [{k: float(v) for k, v in (r or {}).items() if k in catalog.FEATURE_ALLOWLIST} for r in rows]
+    ).all()
+    return [
+        (
+            {k: float(v) for k, v in (feat_raw or {}).items() if k in catalog.FEATURE_ALLOWLIST},
+            clamp_propensity(pi_raw if pi_raw is not None else 1.0),
+            int(cam_id),
+        )
+        for feat_raw, pi_raw, cam_id in rows
+    ]
+
+
+async def sampled_negatives(session: AsyncSession, tenant_id: int, site_id: int, pattern: str) -> list[dict]:
+    items = await sampled_negatives_with_propensity(session, tenant_id, site_id, pattern)
+    return [feat_dict for feat_dict, _pi, _cid in items]
 
 
 async def propose_calibration(
@@ -216,18 +258,50 @@ async def propose_calibration(
             f"needs at least {MIN_EVENTS} labeled events with {MIN_POSITIVES} confirmed "
             f"(have {len(data)} events, {n_pos} confirmed)"
         )
-    negatives = await sampled_negatives(session, tenant_id, site_id, pattern) if use_samples else []
-    total_neg = n_neg + len(negatives)
-    if n_pos >= FULL_MIN_POSITIVES and total_neg >= FULL_MIN_NEGATIVES:
-        weights, bias = fit_full(pattern, data, negatives)
-        kind, scale = "full", 1.0
-    else:
-        bias, scale = fit_platt(pattern, data, negatives)
-        kind, weights = "platt", None
+    neg_samples = (
+        await sampled_negatives_with_propensity(session, tenant_id, site_id, pattern)
+        if use_samples
+        else []
+    )
+    total_neg = n_neg + len(neg_samples)
+    kind = "full" if (n_pos >= FULL_MIN_POSITIVES and total_neg >= FULL_MIN_NEGATIVES) else "platt"
+    observations = [
+        PropensityObservation(
+            features=e.features,
+            label=e.label,
+            role_weight=e.weight,
+            propensity=e.propensity,
+            camera_id=e.camera_id,
+        )
+        for e in data
+    ] + [
+        PropensityObservation(
+            features=feat_dict,
+            label=0,
+            role_weight=1.0,
+            propensity=pi_val,
+            camera_id=cam_id,
+        )
+        for feat_dict, pi_val, cam_id in neg_samples
+    ]
+    debiased = fit_debiased_irls(pattern, observations, kind=kind, ridge_lambda=RIDGE_LAMBDA)
     row = PatternCalibration(
-        tenant_id=tenant_id, site_id=site_id, pattern=pattern, kind=kind, weights_json=weights,
-        bias=bias, scale=scale, n_events=len(data), n_pos=n_pos, n_neg=total_neg,
-        model=catalog.MODEL_ID, scorer_version=catalog.SCORER_VERSION, status="proposed",
+        tenant_id=tenant_id,
+        site_id=site_id,
+        pattern=pattern,
+        kind=debiased.kind,
+        weights_json=debiased.weights,
+        hessian_diag_json=debiased.hessian_diag_json,
+        conformal_q_json=debiased.conformal_q_json,
+        eprocess_cfg_json=debiased.eprocess_cfg_json,
+        bias=debiased.bias,
+        scale=debiased.scale,
+        n_events=len(data),
+        n_pos=n_pos,
+        n_neg=total_neg,
+        model=catalog.MODEL_ID,
+        scorer_version=catalog.SCORER_VERSION,
+        status="proposed",
         proposed_by=user.id,
     )
     session.add(row)
@@ -333,15 +407,25 @@ def poisson_lower_tail(k: int, mu: float) -> float:
 
 
 def fairness_flags(cameras: dict[int, tuple[int, float]], alpha: float = 0.05) -> dict[int, dict]:
-    """cameras: id -> (alert events, exposure hours). Two-sided Poisson test vs the site rate."""
+    """cameras: id -> (alert events, exposure hours). Two-sided Poisson test + BH step-up FDR."""
     eligible = {c: v for c, v in cameras.items() if v[1] >= FAIRNESS_MIN_HOURS}
     total_events = sum(v[0] for v in eligible.values())
     total_hours = sum(v[1] for v in eligible.values())
     out: dict[int, dict] = {}
+    raw_p: dict[int, float] = {}
+    stats_cache: dict[int, tuple[float, float | None]] = {}
     for camera_id, (events, hours) in cameras.items():
         if camera_id not in eligible or total_hours <= 0 or len(eligible) < 2:
-            out[camera_id] = {"eligible": False, "flag": False, "z": None, "p": None,
-                              "events": events, "exposure_hours": round(hours, 1)}
+            out[camera_id] = {
+                "eligible": False,
+                "flag": False,
+                "z": None,
+                "p": None,
+                "q_value": None,
+                "bh_threshold": None,
+                "events": events,
+                "exposure_hours": round(hours, 1),
+            }
             continue
         mu = total_events / total_hours * hours
         if events >= mu:
@@ -349,9 +433,23 @@ def fairness_flags(cameras: dict[int, tuple[int, float]], alpha: float = 0.05) -
         else:
             p = min(1.0, 2 * poisson_lower_tail(events, mu))
         z = (events - mu) / math.sqrt(mu) if mu > 0 else None
+        raw_p[camera_id] = p
+        stats_cache[camera_id] = (mu, z)
+
+    bh = benjamini_hochberg_fdr(raw_p, q_fdr=alpha) if raw_p else {}
+    for camera_id, p in raw_p.items():
+        events, hours = cameras[camera_id]
+        mu, z = stats_cache[camera_id]
+        bh_entry = bh[camera_id]
         out[camera_id] = {
-            "eligible": True, "flag": bool(p < alpha), "z": round(z, 2) if z is not None else None,
-            "p": round(p, 4), "events": events, "exposure_hours": round(hours, 1),
+            "eligible": True,
+            "flag": bool(bh_entry["flag"]),
+            "z": round(z, 2) if z is not None else None,
+            "p": round(p, 4),
+            "q_value": round(float(bh_entry["q_value"]), 4),
+            "bh_threshold": round(float(bh_entry["bh_threshold"]), 4),
+            "events": events,
+            "exposure_hours": round(hours, 1),
             "expected": round(mu, 2),
         }
     return out
@@ -408,6 +506,7 @@ async def camera_statistics(session: AsyncSession, tenant_id: int, *, now: datet
                 fp += 1
         labeled = tp + fp
         precision = tp / labeled if labeled else None
+        eb_low, eb_high = empirical_bernstein_precision_bounds(tp, fp) if labeled else (None, None)
         # Exposure: the window, clipped to when Early Warning settings were first written
         # for the camera (or its first event), as camera-hours.
         start = since
@@ -425,6 +524,8 @@ async def camera_statistics(session: AsyncSession, tenant_id: int, *, now: datet
             "camera_name": camera.name,
             "n_labeled": labeled,
             "precision": round(precision, 3) if precision is not None else None,
+            "precision_ci_low": round(eb_low, 3) if eb_low is not None else None,
+            "precision_ci_high": round(eb_high, 3) if eb_high is not None else None,
             "false_alerts_per_camera_day": round(fp / days, 3) if hours >= 24 else None,
             "alert_events_7d": len(alerts),
             "noisy_camera_suggestion": bool(precision is not None and labeled >= NOISY_MIN_N

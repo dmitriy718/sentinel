@@ -119,8 +119,16 @@ from sentinel.patterns.catalog import (
 from sentinel.patterns.gate import GateResult, Group, InteractionGate, PersonState, WeaponBox, WeaponValidator
 from sentinel.patterns.history import KeypointHistory
 from sentinel.patterns.manifest import POSE_MODEL
-from sentinel.patterns.scoring import EventGate, ScoreResult, score_pattern, threshold_for
+from sentinel.patterns.scoring import (
+    EventGate,
+    FireDecision,
+    ScoreResult,
+    SequentialRiskGate,
+    score_pattern,
+    threshold_for,
+)
 from sentinel.patterns.settings import EffectivePatternSettings
+from sentinel.risk.conformal import ObservationUncertainty, classify_scene_regime
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +136,9 @@ STATUS_KEY = "sentinel:patterns:status"
 STATUS_TTL_S = 30
 METRICS_KEY = "sentinel:patterns:metrics"
 METRICS_TTL_S = 120
+RISK_CAMERA_KEY_PREFIX = "sentinel:risk:camera:"
+RISK_CAMERA_TTL_S = 10
+RISK_TRANSIENT_BACKOFF_S = 10.0
 THROTTLE_KEY = "sentinel:control:throttle"
 THROTTLE_POLL_S = 5.0
 THROTTLE_KEEP_S = 30.0
@@ -165,6 +176,11 @@ def redact(text: str | None) -> str | None:
     text = re.sub(r"(?:/[^\s/:]+)+/([^\s/:]+)", r"\1", text)
     text = re.sub(r"(?i)(password|token|secret|key)=\S+", r"\1=<redacted>", text)
     return text.splitlines()[0][:200] if text else None
+
+
+def risk_camera_key(camera_id: int) -> str:
+    """Transient Redis key holding compact ``{epistemic_sd, max_log_e}`` telemetry (``EX=10``)."""
+    return f"{RISK_CAMERA_KEY_PREFIX}{int(camera_id)}"
 
 
 # ── publishing with an outage spool ───────────────────────────────────────
@@ -310,6 +326,11 @@ class _CamState:
     frame_scores: list[tuple[tuple, str, float, float, str]] = field(default_factory=list)
     effective_fps: float = 0.0
     inference_fps: float = 0.0
+    last_epistemic_sd: float = 0.0
+    last_max_log_e: float = 0.0
+    last_conformal_p: float = 1.0
+    last_e_ratio: float = 0.0
+    last_threshold_log_e: float = 2.9957
 
 
 @dataclass
@@ -347,6 +368,8 @@ class PatternStage:
         unavailable_reason: str | None = None,
         config=None,
         redis_client=None,
+        transient_redis_client=None,
+        enet_session=None,
         spool_dir: Path | str | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -361,6 +384,9 @@ class PatternStage:
         self._clock = clock
         self._wall = wall_clock
         self._redis = redis_client
+        self._transient_redis = transient_redis_client
+        self._transient_error_at = -math.inf
+        self._enet_session = enet_session
         self.scheduler = BurstScheduler(
             budget_per_s=self.config.pose_budget_per_s,
             max_burst_cameras=self.config.max_burst_cameras,
@@ -394,13 +420,36 @@ class PatternStage:
         """Build the CUDA pose engine, or a stage that explains why it is not running."""
         patterns = config.patterns
         spool_dir = Path(config.storage.logs_dir) / SPOOL_DIRNAME
-        common = {"config": patterns, "redis_client": redis_client, "spool_dir": spool_dir}
+        transient_client = None
+        try:
+            from sentinel.utils.transient_redis import get_transient_redis  # noqa: PLC0415
+
+            transient_client = get_transient_redis(config, socket_timeout=0.2)
+        except Exception:
+            transient_client = None
+        common: dict[str, Any] = {
+            "config": patterns,
+            "redis_client": redis_client,
+            "transient_redis_client": transient_client,
+            "spool_dir": spool_dir,
+        }
         if not patterns.enabled:
             return cls(
                 unavailable_reason="early warning kill switch is engaged (patterns.enabled=false)",
                 enabled=False,
                 **common,
             )
+        enet_sess = None
+        try:
+            from sentinel.risk.eprocess import ENetSession  # noqa: PLC0415
+            from sentinel.risk.manifest import ENET_FILENAME, enet_model_provisioned, risk_models_dir  # noqa: PLC0415
+
+            if enet_model_provisioned(config):
+                enet_sess = ENetSession(risk_models_dir(config) / ENET_FILENAME, device_id=device_id)
+        except Exception as exc:
+            logger.info("Optional E-Net CUDA session not loaded (%s); running analytical e-process", redact(str(exc)))
+            enet_sess = None
+        common["enet_session"] = enet_sess
         try:
             from sentinel.patterns.manifest import pose_models_dir, resolve_pose_model  # noqa: PLC0415
             from sentinel.patterns.pose import PoseEngine, PoseWorker  # noqa: PLC0415
@@ -490,6 +539,59 @@ class PatternStage:
         """True while the camera is in a pose burst (runtime may bypass its frame divisor)."""
         return self.available and self.scheduler.in_burst(camera_id)
 
+    def camera_epistemic_sd(self, camera_id: int) -> float:
+        """Latest per-camera Laplace epistemic standard deviation (E2 -> E8 VoI signal)."""
+        cam = self._cams.get(camera_id)
+        return float(cam.last_epistemic_sd) if cam is not None else 0.0
+
+    def camera_risk_snapshot(self, camera_id: int) -> dict[str, float]:
+        cam = self._cams.get(camera_id)
+        if cam is None:
+            return {"epistemic_sd": 0.0, "max_log_e": 0.0, "e_ratio": 0.0, "conformal_p": 1.0}
+        return {
+            "epistemic_sd": round(float(cam.last_epistemic_sd), 4),
+            "max_log_e": round(float(cam.last_max_log_e), 4),
+            "e_ratio": round(float(cam.last_e_ratio), 4),
+            "conformal_p": round(float(cam.last_conformal_p), 4),
+        }
+
+    def set_risk_calibration(
+        self,
+        camera_id: int,
+        pattern: str,
+        *,
+        hessian_inv: dict[str, Any] | None = None,
+        conformal_q: dict[str, Any] | None = None,
+        eprocess_cfg: dict[str, Any] | None = None,
+    ) -> None:
+        cam = self._cams.setdefault(camera_id, self._new_cam())
+        if isinstance(cam.events, SequentialRiskGate):
+            cam.events.configure_pattern_risk(
+                pattern,
+                hessian_inv=hessian_inv,
+                conformal_q=conformal_q,
+                eprocess_cfg=eprocess_cfg,
+            )
+
+    def _publish_camera_risk(self, camera_id: int, cam: _CamState) -> None:
+        if self._transient_redis is None:
+            return
+        now = self._clock()
+        if now - self._transient_error_at < RISK_TRANSIENT_BACKOFF_S:
+            return
+        payload = json.dumps(
+            {
+                "epistemic_sd": round(float(cam.last_epistemic_sd), 4),
+                "max_log_e": round(float(cam.last_max_log_e), 4),
+            },
+            separators=(",", ":"),
+        )
+        try:
+            self._transient_redis.set(risk_camera_key(camera_id), payload, ex=RISK_CAMERA_TTL_S)
+        except Exception:
+            self._transient_error_at = now
+            logger.debug("Could not publish transient camera risk for camera %s", camera_id, exc_info=True)
+
     # ── per frame ───────────────────────────────────────────────────────
 
     def process(
@@ -570,6 +672,10 @@ class PatternStage:
         inactive: dict[str, str] = {}
         fired: list[dict] = []
         live_keys: set[tuple[str, frozenset]] = set()
+        frame_max_epi = 0.0
+        frame_best_er = 0.0
+        frame_best_cp = 1.0
+        frame_best_thresh = cam.last_threshold_log_e
         for pattern in PATTERNS:
             if not settings.pattern_on(pattern):
                 continue
@@ -584,21 +690,51 @@ class PatternStage:
             if reason:
                 inactive[pattern] = reason
                 continue
+            spec_p = PATTERNS[pattern]
+            fps_p = cam.effective_fps if spec_p.keypoint_based else cam.inference_fps
+            regime = classify_scene_regime(
+                person_count=len(persons),
+                effective_fps=fps_p if fps_p > 0.0 else spec_p.min_fps * 1.2,
+                min_fps=spec_p.min_fps,
+            )
+            cal_p = settings.calibration.get(pattern)
             for group_key, union, result, stage in evaluated:
                 live_keys.add((pattern, group_key))
                 cam.frame_scores.append((union, pattern, result.score, result.threshold, stage))
-                self._trace_crossing(cam, trace, pattern, result, group_key)
-                decision_fire = cam.events.observe(
-                    result,
-                    group=group_key,
-                    capture_ts=ts,
-                    stage=stage,
-                    shadow=settings.shadow,
-                    max_gap_s=PATTERNS[pattern].max_gap_s,
-                )
+                obs_unc = self._observation_uncertainty(cam, group_key, ts)
+                t0_gpu = time.perf_counter()
+                if isinstance(cam.events, SequentialRiskGate):
+                    decision_fire = cam.events.observe(
+                        result,
+                        group=group_key,
+                        capture_ts=ts,
+                        stage=stage,
+                        shadow=settings.shadow,
+                        max_gap_s=spec_p.max_gap_s,
+                        calibration=cal_p,
+                        observation=obs_unc,
+                        regime=regime,
+                    )
+                else:
+                    decision_fire = cam.events.observe(
+                        result,
+                        group=group_key,
+                        capture_ts=ts,
+                        stage=stage,
+                        shadow=settings.shadow,
+                        max_gap_s=spec_p.max_gap_s,
+                    )
+                risk_ms = (time.perf_counter() - t0_gpu) * 1000.0
+                frame_max_epi = max(frame_max_epi, decision_fire.epistemic_sd)
+                if decision_fire.e_ratio >= frame_best_er:
+                    frame_best_er = decision_fire.e_ratio
+                    frame_best_cp = decision_fire.conformal_p
+                    frame_best_thresh = decision_fire.threshold_log_e or frame_best_thresh
+                self._trace_crossing(cam, trace, pattern, result, group_key, decision_fire, risk_ms)
                 if decision_fire.fire:
                     payload = self._fire(camera_id, settings, result, stage, union, len(group_key),
-                                         ts, seq, width, height, cam, trace, decision_fire.escalation)
+                                         ts, seq, width, height, cam, trace, decision_fire.escalation,
+                                         decision_fire)
                     if payload is not None:
                         fired.append(payload)
                     if pattern == "person_down":
@@ -611,6 +747,12 @@ class PatternStage:
                 if reason:
                     inactive[pattern] = reason
         cam.events.prune(live_keys)
+        cam.last_epistemic_sd = frame_max_epi
+        cam.last_max_log_e = cam.events.max_log_e() if isinstance(cam.events, SequentialRiskGate) else 0.0
+        cam.last_e_ratio = frame_best_er
+        cam.last_conformal_p = frame_best_cp
+        cam.last_threshold_log_e = frame_best_thresh
+        self._publish_camera_risk(camera_id, cam)
         self._trace_inactive(cam, trace, inactive, settings)
         cam.inactive = inactive
         out.events = fired
@@ -621,11 +763,37 @@ class PatternStage:
 
     def _new_cam(self) -> _CamState:
         return _CamState(
-            events=EventGate(
+            events=SequentialRiskGate(
                 cooldown_s=self.config.cooldown_s,
                 shadow_cap_per_hour=self.config.shadow_events_per_camera_hour,
                 clock=self._clock,
+                enet_session=self._enet_session,
             )
+        )
+
+    def _observation_uncertainty(
+        self, cam: _CamState, group_members: frozenset[int], ts: float
+    ) -> ObservationUncertainty:
+        confs: list[float] = []
+        violation = False
+        for key in group_members:
+            if key < 0:
+                continue
+            if key in cam.violations:
+                violation = True
+            pose = cam.last_pose.get(key)
+            if pose is not None and ts - pose[0] <= STALE_RESULT_S:
+                arr = np.asarray(pose[2], dtype=np.float64)
+                valid = arr[arr >= 0.3]
+                if valid.size > 0:
+                    confs.extend(float(v) for v in valid)
+        mean_c = float(np.mean(confs)) if confs else 0.88
+        min_c = float(np.min(confs)) if confs else 0.78
+        return ObservationUncertainty(
+            mahalanobis_ratio=1.25 if violation else 0.20,
+            mean_kp_conf=mean_c,
+            min_kp_conf=min_c,
+            gate_violation=violation,
         )
 
     @staticmethod
@@ -895,7 +1063,7 @@ class PatternStage:
         return out
 
     def _fire(self, camera_id, settings, result: ScoreResult, stage, union, group_size, ts, seq,
-              width, height, cam, trace, escalation) -> dict | None:
+              width, height, cam, trace, escalation, decision: FireDecision | None = None) -> dict | None:
         from sentinel.faces.messages import new_msg_id  # noqa: PLC0415 - id helper only
 
         spec = PATTERNS[result.pattern]
@@ -937,13 +1105,23 @@ class PatternStage:
             notes.append("escalation")
         if stage == STAGE_INFO:
             notes.append("timeline only")
-        trace.emit(
-            "pattern",
-            f"pattern: EVENT {spec.label} → {stage.replace('_', ' ')} stage · score {result.score:.2f} "
-            f"vs threshold {result.threshold:.2f} ({'; '.join(notes)}) · signals: {signals}",
-            pattern=result.pattern, stage=stage, score=round(result.score, 3),
-            threshold=round(result.threshold, 3), shadow=settings.shadow, event=payload["msg_id"],
-        )
+        risk_note = ""
+        if decision is not None and decision.threshold_log_e > 0.0:
+            risk_note = (
+                f" · log_e={decision.log_e:.2f}/{decision.threshold_log_e:.2f}"
+                f" conf_p={decision.conformal_p:.3f} epi_sd={decision.epistemic_sd:.2f}"
+            )
+        if trace is not None:
+            trace.emit(
+                "pattern",
+                f"pattern: EVENT {spec.label} → {stage.replace('_', ' ')} stage · score {result.score:.2f} "
+                f"vs threshold {result.threshold:.2f} ({'; '.join(notes)}){risk_note} · signals: {signals}",
+                pattern=result.pattern, stage=stage, score=round(result.score, 3),
+                threshold=round(result.threshold, 3), shadow=settings.shadow, event=payload["msg_id"],
+                log_e=round(decision.log_e, 3) if decision else 0.0,
+                conf_p=round(decision.conformal_p, 4) if decision else 1.0,
+                epi_sd=round(decision.epistemic_sd, 3) if decision else 0.0,
+            )
         return payload
 
     # ── trace ───────────────────────────────────────────────────────────
@@ -988,14 +1166,33 @@ class PatternStage:
                                  reason=decision.reason)
         cam.in_burst = decision.in_burst
 
-    def _trace_crossing(self, cam: _CamState, trace, pattern: str, result: ScoreResult, group) -> None:
+    def _trace_crossing(
+        self,
+        cam: _CamState,
+        trace,
+        pattern: str,
+        result: ScoreResult,
+        group,
+        decision: FireDecision | None = None,
+        risk_ms: float = 0.0,
+    ) -> None:
         over = result.over
-        if over and not cam.over.get(pattern):
+        if over and not cam.over.get(pattern) and trace is not None:
+            risk_str = ""
+            if decision is not None and decision.threshold_log_e > 0.0:
+                risk_str = (
+                    f" · log_e={decision.log_e:.2f}/{decision.threshold_log_e:.2f}"
+                    f" conf_p={decision.conformal_p:.3f} epi_sd={decision.epistemic_sd:.2f}"
+                    f" · {risk_ms:.2f} ms"
+                )
             trace.emit_throttled(
                 f"pattern-cross:{pattern}", 2.0, "pattern",
                 f"pattern: {PATTERNS[pattern].label} score {result.score:.2f} ≥ threshold "
-                f"{result.threshold:.2f} ({'calibrated' if result.calibrated else 'uncalibrated'})",
+                f"{result.threshold:.2f} ({'calibrated' if result.calibrated else 'uncalibrated'}){risk_str}",
                 pattern=pattern, score=round(result.score, 3),
+                log_e=round(decision.log_e, 3) if decision else 0.0,
+                conf_p=round(decision.conformal_p, 4) if decision else 1.0,
+                epi_sd=round(decision.epistemic_sd, 3) if decision else 0.0,
             )
         cam.over[pattern] = over
 
@@ -1054,6 +1251,11 @@ class PatternStage:
                 pt["risk"] = round(float(min(1.0, risk)), 2)
                 pt["stage"] = stage
                 pt["groups"] = groups[:8]
+                pt["rk"] = {
+                    "er": round(float(min(1.0, max(0.0, cam.last_e_ratio))), 2),
+                    "cp": round(float(min(1.0, max(0.0, cam.last_conformal_p))), 3),
+                    "es": round(float(min(9.99, max(0.0, cam.last_epistemic_sd))), 2),
+                }
         pt["inactive"] = sorted(p for p in cam.inactive if settings.pattern_on(p))
         if settings.shadow:
             pt["sh"] = True
@@ -1189,6 +1391,8 @@ def skeleton_entry(box, keypoints: np.ndarray, conf: np.ndarray) -> dict:
 __all__ = [
     "INACTIVE_REASONS",
     "METRICS_KEY",
+    "RISK_CAMERA_KEY_PREFIX",
+    "RISK_CAMERA_TTL_S",
     "STATUS_KEY",
     "Group",
     "PatternFrame",
@@ -1196,5 +1400,6 @@ __all__ = [
     "PatternStage",
     "dedupe_cell",
     "redact",
+    "risk_camera_key",
     "skeleton_entry",
 ]

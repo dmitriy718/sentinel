@@ -24,7 +24,12 @@ from sentinel.models.face import (
 )
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.incident import IncidentAlert
-from sentinel.models.pattern import PATTERN_MODELS
+from sentinel.models.pattern import (
+    PATTERN_MODELS,
+    PatternCalibration,
+    PatternEvent,
+    PatternFeatureSample,
+)
 from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.utils.camera_source import (
     camera_source_fingerprint,
@@ -385,6 +390,17 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             )
             applied_now.append("013")
 
+        if "014" not in applied:
+            await _migrate_014_risk_eprocess_conformal(connection)
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "014", "applied_at": _migration_timestamp()},
+            )
+            applied_now.append("014")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
@@ -566,4 +582,23 @@ async def _migrate_013_early_warning(connection) -> None:
     await connection.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_pattern_events_tenant_camera_created "
         "ON pattern_events(tenant_id, camera_id, created_at)"
+    )
+
+
+async def _migrate_014_risk_eprocess_conformal(connection) -> None:
+    """Anytime-valid e-process, conformal uncertainty, and HT propensity columns (E2).
+
+    Idempotently adds ``hessian_diag_json``, ``conformal_q_json``, and
+    ``eprocess_cfg_json`` to ``pattern_calibrations``; ``sampling_propensity``
+    (``FLOAT DEFAULT 1.0``) to ``pattern_feature_samples``; and ``e_value``,
+    ``conformal_p``, and ``epistemic_sd`` to ``pattern_events``.
+    """
+    for model in PATTERN_MODELS:
+        await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+    await _add_missing_columns(connection, PatternCalibration)
+    await _add_missing_columns(connection, PatternFeatureSample)
+    await _add_missing_columns(connection, PatternEvent)
+    await connection.exec_driver_sql(
+        "UPDATE pattern_feature_samples SET sampling_propensity = 1.0 "
+        "WHERE sampling_propensity IS NULL"
     )

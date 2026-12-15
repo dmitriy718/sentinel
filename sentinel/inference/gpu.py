@@ -92,3 +92,25 @@ def read_status(raw: bytes | str | None) -> dict | None:
         return json.loads(raw)
     except (TypeError, ValueError):
         return None
+
+
+def configure_gpu_vram_ledger(
+    gpu: GPUInfo,
+    *,
+    apply_hardware_caps: bool = True,
+):
+    """Install and enforce the deterministic 8 GB VRAM ledger for ``gpu``."""
+    from sentinel.gpu_runtime.vram_ledger import (
+        SLOT_YOLO_PYTORCH,
+        VRAMLedger,
+        reset_default_vram_ledger,
+    )
+
+    ledger = VRAMLedger(
+        total_memory_mb=gpu.total_memory_mb,
+        device_index=gpu.device_index,
+        apply_hardware_caps=apply_hardware_caps,
+    )
+    ledger.reserve(SLOT_YOLO_PYTORCH, "ultralytics_yolo", ledger.slot_cap_mb(SLOT_YOLO_PYTORCH))
+    reset_default_vram_ledger(ledger)
+    return ledger

@@ -31,6 +31,7 @@ from sentinel.footage.policy import (
 )
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.user import User
+from sentinel.provenance.quorum_sig import record_detached_approval_signature
 from sentinel.security.merkle_audit import global_merkle_engine
 
 PENDING = "pending"
@@ -306,7 +307,13 @@ async def _get_tenant_request(
 
 
 async def _record_approval(
-    session: AsyncSession, request: FootageChangeRequest, user: User, now: datetime
+    session: AsyncSession,
+    request: FootageChangeRequest,
+    user: User,
+    now: datetime,
+    *,
+    signature_b64: str | None = None,
+    key_id: str | None = None,
 ) -> None:
     spec = ACTIONS[request.action]
     existing = await session.scalar(
@@ -316,6 +323,7 @@ async def _record_approval(
             FootageChangeApproval.decision == "approve",
         )
     )
+    approval_row: FootageChangeApproval
     if existing is not None:
         owners_now = await active_owner_ids(session, request.tenant_id)
         first = as_utc(existing.created_at)
@@ -327,6 +335,7 @@ async def _record_approval(
             and now - first >= PRIVACY_COOLING_OFF
         ):
             existing.decision = CONFIRMED  # re-confirmation after the cooling-off period
+            approval_row = existing
         elif spec.privacy_sensitive and len(owners_now) <= 1 and user.id in owners_now:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -338,8 +347,19 @@ async def _record_approval(
                 detail="You have already approved this change; a different owner must approve it",
             )
     else:
-        session.add(FootageChangeApproval(request_id=request.id, user_id=user.id, decision="approve"))
+        approval_row = FootageChangeApproval(
+            request_id=request.id, user_id=user.id, decision="approve"
+        )
+        session.add(approval_row)
     await session.flush()
+    await record_detached_approval_signature(
+        session,
+        request=request,
+        approval=approval_row,
+        user=user,
+        signature_b64=signature_b64,
+        key_id=key_id,
+    )
     owners, approvers, admins, reconfirmed = await quorum_inputs(session, request)
     quorum = evaluate_quorum(
         request.action, request.params, owners, approvers, request.required_approvals,
@@ -372,6 +392,8 @@ async def create_change_request(
     params: dict[str, Any] | None = None,
     *,
     now: datetime | None = None,
+    signature_b64: str | None = None,
+    key_id: str | None = None,
 ) -> FootageChangeRequest:
     """Record an owner's request. The requester counts as the first approval.
 
@@ -401,7 +423,14 @@ async def create_change_request(
         if existing.params != clean:
             continue
         if user.id not in await approval_user_ids(session, existing.id):
-            await _record_approval(session, existing, user, now)
+            await _record_approval(
+                session,
+                existing,
+                user,
+                now,
+                signature_b64=signature_b64,
+                key_id=key_id,
+            )
         return existing
 
     if action == "owner.remove":
@@ -455,12 +484,25 @@ async def create_change_request(
     session.add(request)
     await session.flush()
     await _chain(session, request, "footage.change_requested", user.id)
-    await _record_approval(session, request, user, now)
+    await _record_approval(
+        session,
+        request,
+        user,
+        now,
+        signature_b64=signature_b64,
+        key_id=key_id,
+    )
     return request
 
 
 async def approve_change_request(
-    session: AsyncSession, user: User, request_id: int, *, now: datetime | None = None
+    session: AsyncSession,
+    user: User,
+    request_id: int,
+    *,
+    now: datetime | None = None,
+    signature_b64: str | None = None,
+    key_id: str | None = None,
 ) -> FootageChangeRequest:
     now = now or utcnow()
     request = await _get_tenant_request(session, user, request_id)
@@ -480,8 +522,18 @@ async def approve_change_request(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Change request is {request.status}, not pending",
         )
-    await _record_approval(session, request, user, now)
+    await _record_approval(
+        session,
+        request,
+        user,
+        now,
+        signature_b64=signature_b64,
+        key_id=key_id,
+    )
     return request
+
+
+approve_change = approve_change_request
 
 
 async def reject_change_request(

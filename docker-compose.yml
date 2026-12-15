@@ -336,6 +336,7 @@ services:
       - CHOWN
       - SETUID
       - SETGID
+      - DAC_READ_SEARCH
     tmpfs:
       - /var/cache/nginx:size=32m,nosuid
       - /var/run:size=4m,nosuid

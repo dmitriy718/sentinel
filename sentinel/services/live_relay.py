@@ -235,9 +235,20 @@ def _sanitize_pt(raw_pt: Any, *, role: str) -> dict[str, Any] | None:
             out["risk"] = max(0.0, min(1.0, risk))
             out["stage"] = stage
             out["groups"] = groups_clean
+        raw_rk = raw_pt.get("rk")
+        if isinstance(raw_rk, dict):
+            er = _num(raw_rk.get("er"), digits=2)
+            cp = _num(raw_rk.get("cp"), digits=3)
+            es = _num(raw_rk.get("es"), digits=2)
+            if er is not None and cp is not None and es is not None:
+                out["rk"] = {
+                    "er": max(0.0, min(1.0, er)),
+                    "cp": max(0.0, min(1.0, cp)),
+                    "es": max(0.0, min(9.99, es)),
+                }
         if is_shadow and privileged:
             out["sh"] = True
-    if not out["sk"] and "risk" not in out and not out["inactive"]:
+    if not out["sk"] and "risk" not in out and "rk" not in out and not out["inactive"]:
         return None
     return out
 

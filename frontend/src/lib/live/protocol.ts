@@ -50,6 +50,15 @@ export interface PatternGroup {
   level: PatternLevel;
 }
 
+export interface PatternRiskTelemetry {
+  /** E-process log-wealth ratio `l_t / log(1 / alpha_t)` clamped to `[0, 1]`. */
+  er: number;
+  /** Adaptive conformal p-value `p_conf` in `[0, 1]`. */
+  cp: number;
+  /** Laplace epistemic standard deviation `sigma_epi` (`>= 0`). */
+  es: number;
+}
+
 export interface PatternLayer {
   sk: PatternSkeleton[];
   inactive: string[];
@@ -57,6 +66,7 @@ export interface PatternLayer {
   stage?: PatternStage;
   groups?: PatternGroup[];
   sh?: boolean;
+  rk?: PatternRiskTelemetry;
 }
 
 export interface PerceptionPacket {

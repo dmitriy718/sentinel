@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sentinel.models.camera import Camera
 from sentinel.models.pattern import PatternFeatureSample, PatternSiteSettings
 from sentinel.patterns import catalog
+from sentinel.risk.debiased_calibrator import clamp_propensity
 
 SAMPLE_MAX_AGE = timedelta(days=30)
 
@@ -41,15 +42,27 @@ async def sampling_enabled(session: AsyncSession, camera: Camera) -> bool:
     return bool(settings and settings.tenant_id == camera.tenant_id and settings.sampling_opt_in)
 
 
-async def record_sample(session: AsyncSession, camera: Camera, pattern: str, features: dict) -> bool:
-    """Store one sample if the site opted in; returns whether it was stored."""
+async def record_sample(
+    session: AsyncSession,
+    camera: Camera,
+    pattern: str,
+    features: dict,
+    *,
+    sampling_propensity: float = 1.0,
+) -> bool:
+    """Store one propensity-tagged sample if the site opted in; returns whether it was stored."""
     if pattern not in catalog.PATTERNS or camera.deleted_at is not None:
         return False
+    propensity = clamp_propensity(sampling_propensity)
     if not await sampling_enabled(session, camera):
         return False
     session.add(
         PatternFeatureSample(
-            tenant_id=camera.tenant_id, camera_id=camera.id, pattern=pattern, features_json=clean_features(features)
+            tenant_id=camera.tenant_id,
+            camera_id=camera.id,
+            pattern=pattern,
+            features_json=clean_features(features),
+            sampling_propensity=propensity,
         )
     )
     await session.flush()
