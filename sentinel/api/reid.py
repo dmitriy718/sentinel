@@ -7,8 +7,12 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from sentinel.api.deps import get_current_user
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.models.user import User
+from sentinel.patterns.catalog import is_pattern_alert_type
+from sentinel.patterns.exclusions import EXCLUDED_DETAIL, ensure_not_pattern_alert
 from sentinel.services.reid import (
     global_cross_camera_tracker,
 )
@@ -117,8 +121,17 @@ async def match_feature(
 async def ingest_detection(
     payload: IngestDetectionRequest,
     current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Process a single camera detection into the multi-camera tracking engine."""
+    metadata = payload.metadata or {}
+    if is_pattern_alert_type(str(metadata.get("alert_type") or "")) or any(
+        key in metadata for key in ("pattern", "pattern_event_id")
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=EXCLUDED_DETAIL)
+    alert_id = metadata.get("alert_id")
+    if isinstance(alert_id, int):
+        await ensure_not_pattern_alert(session, current_user.tenant_id, alert_id)
     try:
         import numpy as np
         vector = np.array(payload.feature_vector, dtype=np.float32)

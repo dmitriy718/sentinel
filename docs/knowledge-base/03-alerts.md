@@ -1,53 +1,31 @@
-# Alerts
+# Alerts, Evidence Receipts & Early Warning SOPs
 
 ## What is the Alerts page?
-The Alerts page is where you review every security event Sentinel has detected. Each alert includes the detection type, severity level, confidence score, which camera triggered it, and (when available) a 30-second video clip. You can filter, triage, and mark alerts so your team always knows what has been handled.
+The Alerts page (`/alerts`) is your central review queue for every security and safety event Sentinel records — including zone detections, specialist watchlist matches, and active **Early Warning** physical-event stages (`alert`, `critical`, `welfare`, and site-calibrated `early_warning`).
 
-## What problem does it solve?
-Without a central alert review screen, detections would pile up with no way to distinguish real threats from false alarms. The Alerts page gives you a single place to assess, prioritize, and close out events so nothing falls through the cracks.
+## Reviewing and Filtering Alerts
+1. Open **Alerts** in the sidebar. Alerts appear newest-first with severity color bars (`critical`, `high`, `medium`, `low` / `info`), camera name, relative timestamp, and disposition status (`New`, `Reviewed`, `False Positive`, `Escalated`).
+2. Filter by **Severity** or **Camera** at the top of the queue.
+3. Select any alert to inspect its inline MP4 clip, metadata, **Evidence Integrity Receipt**, and (for `pattern:*` Early Warning events) the site's **Standard Operating Procedure (SOP)** playbook.
 
-## How to use
+## Early Warning Physical-Event Alerts & Welfare Checks
+Alerts whose type begins with `pattern:` describe observable body-movement or object-proximity geometry — never a person's motives, emotions, or identity:
+- **Welfare checks (`pattern:person_down`)** — Displayed as **`Person down — welfare check`** (`welfare` stage, `high` dispatcher priority) with distinct welfare styling so operators prioritize checking whether someone needs medical assistance.
+- **Object-near-hand events (`pattern:weapon_near_hand`)** — Always displayed with the observable label **`Knife-like object near hand`** rather than claiming a confirmed weapon classification. Fires at `alert` (`high`) when corroborated across 2 of 3 frames, and escalates to `critical` only when combined with a raised arm and close proximity within 3 seconds.
+- **Uncalibrated scores & signals** — Pattern events show up to three plain-language contributing signals (for example, `Fast approach`, `Fast drop to the ground`, `Not moving after the drop`) with coarse levels (`low`, `medium`, `high`) and an **`event score (uncalibrated)`** value. Percentage signs are never displayed for uncalibrated pattern scores.
+- **SOP Playbooks & Fixed Disclaimer** — Every Early Warning event displays the site's versioned SOP instructions for that stage directly above the permanent, non-editable rule:
+  > *"No action is taken against an individual on this alert alone."*
+- **Privacy exclusions on `pattern:*` clips** — Early Warning alerts store no bounding box (`bbox = NULL`) and no identity link. Their clips are blocked server-side (`HTTP 403`) from Face Search, multi-camera Re-Identification (ReID), and AI Video Search indexing.
 
-### Reviewing alerts
-1. Navigate to **Alerts** in the sidebar.
-2. The left panel shows all alerts sorted newest-first (up to 50 at a time).
-3. Each row displays:
-   - A **severity color bar** (red = critical, orange = high, amber = medium, blue = low)
-   - The detection type (e.g., "person detected", "restricted zone breach")
-   - A **severity badge**, camera name, and confidence percentage
-   - A **status dot** indicating whether the alert is New, Reviewed, False Positive, or Escalated
-   - Relative time ("2 min ago", "1 hour ago")
-
-### Filtering
-Use the controls at the top of the page:
-- **Severity filter buttons** — Click All, Critical, High, Medium, or Low to show only that severity level.
-- **Camera dropdown** — Select a specific camera to see only its alerts, or choose "All Cameras".
-
-### Viewing details and clips
-1. Click any alert row to open its detail panel on the right.
-2. The detail panel shows:
-   - **Video player** — If a clip was recorded, it plays inline. If no clip is available, a placeholder message is shown.
-   - **Metadata grid** — Confidence, Status, Camera, and exact timestamp.
-3. Use the video controls (play, pause, scrub) to review the clip.
-
-### Marking alerts
-At the bottom of the detail panel, two action buttons appear:
-- **Reviewed** — Marks the alert as acknowledged. Use this when the alert is legitimate and you have handled it.
-- **False Positive** — Marks the alert as incorrect. This data is saved for future model retraining so the system gets smarter over time.
-
-The alert status can also be set to **Escalated** via the API for integrations that need a three-tier workflow.
-
-## Tradeoffs
-- Alerts are paginated at 50 per request. Very busy systems may need to filter by camera or severity to find a specific event.
-- Clips are only available if "Save Alert Clips" is enabled in Settings > System. Disabling clip saving reduces disk usage but removes video evidence.
-- Marking an alert as False Positive cannot be undone from the UI. Contact support if you need to reverse it.
+## Dispositions, Sealed Clips & Evidence Protection
+- **Reviewed / False Positive / Escalated** — Record your review outcome at the bottom of the detail panel. For Early Warning events, owners and administrators can also submit structured outcome labels and fixed reason codes (see [Early Warning and Calibration](17-early-warning-and-calibration.md)).
+- **Immutable clip lock & SHA-256 receipt** — Finalized clips are locked read-only on disk (mode `0440`), mounted read-only inside the API container, and anchored in the tenant's Merkle audit chain (`footage.sealed`). Use the **Evidence Receipt** action to re-hash the on-disk file and confirm `observed_sha256 == recorded_sha256` without mutating database state.
+- **Permanent escalation & incident hold** — Linking an alert to an **Incident** or marking it **Escalated** permanently latches evidence protection (`evidence_protected_at`), exempting its clip and thumbnail from automatic retention cleanup. See [Footage Integrity and Dual Control](18-footage-integrity-and-dual-control.md).
 
 ## Troubleshooting
 
 | Issue | Fix |
 |-------|-----|
-| "No alerts found" even though cameras are running | Verify your confidence threshold is not set too high in Settings > System. A threshold of 90%+ may suppress most detections. |
-| Alert has no video clip | Check that "Save Alert Clips" is toggled on in Settings > System > Pipeline Controls. Clips require disk space, so also check disk usage in Analytics > System Health. |
-| Clicking an alert does not load the detail panel | Refresh the page. If the alert was recently deleted (e.g., by retention cleanup), it may no longer be available. |
-| False Positive button does not seem to work | The status update is sent to the server immediately. Refresh the alert list to confirm the change. If it still shows "New", check your network connection. |
-| Filters show 0 results for a severity I know exists | The severity must match exactly (critical, high, medium, low). Custom alert types do not have a severity filter override. |
+| No alerts appear while cameras stream | Confirm an active profile with zones is enabled on the camera, **Readiness Center** reports the NVIDIA GPU as ready, and Early Warning is not set to **Shadow mode** (shadow events appear only in the Early Warning shadow review list for owners/admins). |
+| Alert has no video clip | Verify **Save Alert Clips** is enabled in **Settings > System** (disabling clip saving requires owner approval) and check free disk headroom. |
+| Face Search or AI Video Search rejects an alert clip (`403`) | Expected for all `pattern:*` Early Warning clips, which are strictly isolated from biometric search, ReID, and semantic indexing. |

@@ -1,9 +1,10 @@
 import { useEffect, useState, useCallback } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { ArrowLeft, Save, Loader2, AlertTriangle } from "lucide-react";
+import { ArrowLeft, Save, Loader2, AlertTriangle, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ZoneCanvas, { type ZoneShape } from "@/components/ZoneCanvas";
 import { useStreamTicket, getStreamUrl, getPreviewStreamUrl } from "@/hooks/useStreamTicket";
+import { PATTERN_CATALOG, PATTERN_KEYS, ZONE_COLORS } from "@/lib/patterns";
 import {
   profiles,
   zones as zonesApi,
@@ -18,6 +19,7 @@ interface TemplateInfo {
   name: string;
   drawingTool: "rectangle" | "line";
   zoneTypes: string[];
+  minZones?: number;
   maxZones: number;
   instructions: string;
 }
@@ -81,18 +83,7 @@ const TEMPLATES: Record<string, TemplateInfo> = {
   },
 };
 
-// ── Zone color map (mirrors ZoneCanvas) ─────────────────────────────────────
-
-const ZONE_COLORS: Record<string, string> = {
-  restricted: "#ef4444",
-  entry_line: "#22c55e",
-  parking_spot: "#3b82f6",
-  merchandise: "#f59e0b",
-  checkout: "#8b5cf6",
-  property: "#06b6d4",
-  exit_zone: "#f97316",
-  weapons_scan: "#dc2626",
-};
+const PATTERN_ZONE_TYPES = new Set(["pattern_exclusion", "pattern_dwell"]);
 
 // ── Convert API Zone to ZoneShape ───────────────────────────────────────────
 
@@ -103,6 +94,7 @@ function zoneToShape(zone: Zone): ZoneShape {
     zone_type: zone.zone_type,
     points: zone.polygon,
     color: ZONE_COLORS[zone.zone_type] ?? "#94a3b8",
+    config: zone.config,
   };
 }
 
@@ -122,6 +114,9 @@ export default function ZoneEditor() {
   const [originalZones, setOriginalZones] = useState<Zone[]>([]);
   const [currentZones, setCurrentZones] = useState<ZoneShape[]>([]);
   const [polygonMode, setPolygonMode] = useState(false);
+  const [zoneMode, setZoneMode] = useState<"template" | "pattern_exclusion" | "pattern_dwell">("template");
+  const [excludedPatterns, setExcludedPatterns] = useState<string[]>([...PATTERN_KEYS]);
+  const [dwellSecondsInput, setDwellSecondsInput] = useState<string>("300");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -187,15 +182,68 @@ export default function ZoneEditor() {
 
     try {
       const originalIds = new Set(originalZones.map((z) => String(z.id)));
-      await zonesApi.replaceProfile(
-        numProfileId,
-        currentZones.map((shape) => ({
-          id: originalIds.has(shape.id) ? Number(shape.id) : undefined,
-          name: shape.name,
-          zone_type: shape.zone_type,
-          polygon: shape.points,
-        })),
-      );
+      const templateShapes = currentZones.filter((z) => !PATTERN_ZONE_TYPES.has(z.zone_type));
+      const patternShapes = currentZones.filter((z) => PATTERN_ZONE_TYPES.has(z.zone_type));
+      const origPatternZones = originalZones.filter((z) => PATTERN_ZONE_TYPES.has(z.zone_type));
+
+      if (template && templateShapes.length >= (template.minZones ?? (template.key === "anti_theft" ? 2 : 1))) {
+        await zonesApi.replaceProfile(
+          numProfileId,
+          templateShapes.map((shape) => ({
+            id: originalIds.has(shape.id) ? Number(shape.id) : undefined,
+            name: shape.name,
+            zone_type: shape.zone_type,
+            polygon: shape.points,
+            config: shape.config ?? null,
+          })),
+        );
+        // replaceProfile replaces all profile zones; recreate Early Warning zones via /api/zones.
+        for (const pShape of patternShapes) {
+          const fallbackConfig =
+            pShape.zone_type === "pattern_exclusion"
+              ? { patterns: [...PATTERN_KEYS] }
+              : { dwell_s: 300 };
+          await zonesApi.create({
+            profile_id: numProfileId,
+            camera_id: cameraId,
+            name: pShape.name,
+            zone_type: pShape.zone_type,
+            polygon: pShape.points,
+            config: pShape.config ?? fallbackConfig,
+          });
+        }
+      } else {
+        const keptPatternIds = new Set(
+          patternShapes.filter((s) => originalIds.has(s.id)).map((s) => Number(s.id)),
+        );
+        for (const orig of origPatternZones) {
+          if (!keptPatternIds.has(orig.id)) {
+            await zonesApi.delete(orig.id);
+          }
+        }
+        for (const pShape of patternShapes) {
+          const fallbackConfig =
+            pShape.zone_type === "pattern_exclusion"
+              ? { patterns: [...PATTERN_KEYS] }
+              : { dwell_s: 300 };
+          if (originalIds.has(pShape.id)) {
+            await zonesApi.update(Number(pShape.id), {
+              name: pShape.name,
+              polygon: pShape.points,
+              config: pShape.config ?? fallbackConfig,
+            });
+          } else {
+            await zonesApi.create({
+              profile_id: numProfileId,
+              camera_id: cameraId,
+              name: pShape.name,
+              zone_type: pShape.zone_type,
+              polygon: pShape.points,
+              config: pShape.config ?? fallbackConfig,
+            });
+          }
+        }
+      }
 
       navigate(`/cameras/${cameraId}/profiles`);
     } catch (err: unknown) {
@@ -203,23 +251,45 @@ export default function ZoneEditor() {
       setError(e.response?.data?.detail || "Failed to save zones. Please try again.");
       setSaving(false);
     }
-  }, [originalZones, currentZones, numProfileId, cameraId, navigate]);
+  }, [originalZones, currentZones, template, numProfileId, cameraId, navigate]);
 
   // ── Determine drawing tool ──
-  const drawingTool: "rectangle" | "polygon" | "line" = template
-    ? template.drawingTool === "line"
-      ? "line"
-      : polygonMode
+  const drawingTool: "rectangle" | "polygon" | "line" =
+    zoneMode !== "template"
+      ? polygonMode
         ? "polygon"
         : "rectangle"
-    : "rectangle";
+      : template
+        ? template.drawingTool === "line"
+          ? "line"
+          : polygonMode
+            ? "polygon"
+            : "rectangle"
+        : "rectangle";
 
-  // ── Active zone type (rotate through template zoneTypes) ──
-  const activeZoneType = template
-    ? template.zoneTypes[
-        Math.min(currentZones.length, template.zoneTypes.length - 1)
-      ] ?? template.zoneTypes[0] ?? "zone"
-    : "zone";
+  // ── Active zone type (template zone types or Early Warning zone types) ──
+  const templateZoneCount = currentZones.filter((z) => !PATTERN_ZONE_TYPES.has(z.zone_type)).length;
+  const activeZoneType =
+    zoneMode !== "template"
+      ? zoneMode
+      : template
+        ? template.zoneTypes[
+            Math.min(templateZoneCount, template.zoneTypes.length - 1)
+          ] ?? template.zoneTypes[0] ?? "zone"
+        : "zone";
+
+  const parsedDwellSeconds = Number(dwellSecondsInput);
+  const activeZoneConfig: Record<string, unknown> | null =
+    zoneMode === "pattern_exclusion"
+      ? { patterns: excludedPatterns.length > 0 ? excludedPatterns : [...PATTERN_KEYS] }
+      : zoneMode === "pattern_dwell"
+        ? {
+            dwell_s: Math.max(
+              10,
+              Math.min(86400, Number.isFinite(parsedDwellSeconds) && parsedDwellSeconds > 0 ? parsedDwellSeconds : 300),
+            ),
+          }
+        : null;
 
   // ── Existing zones to pass to canvas (only on first load) ──
   const existingForCanvas = !zonesEdited && currentZones.length > 0
@@ -315,6 +385,106 @@ export default function ZoneEditor() {
         <p className="text-sm text-slate-400">{template.instructions} Press Delete to remove a selected zone. Press Escape to cancel drawing.</p>
       </div>
 
+      {/* Zone Type Selector (Profile template vs Early Warning exclusion / dwell) */}
+      <div className="glass-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label="Zone type to draw">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={zoneMode === "template"}
+            onClick={() => setZoneMode("template")}
+            className={cn(
+              "rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors",
+              zoneMode === "template"
+                ? "border-horizon-400/50 bg-horizon-500/15 text-horizon-300"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-slate-600",
+            )}
+          >
+            {template.name} zone
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={zoneMode === "pattern_exclusion"}
+            onClick={() => setZoneMode("pattern_exclusion")}
+            className={cn(
+              "rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors",
+              zoneMode === "pattern_exclusion"
+                ? "border-teal-400/50 bg-teal-500/15 text-teal-200"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-slate-600",
+            )}
+          >
+            Early Warning exclusion zone (pattern_exclusion)
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={zoneMode === "pattern_dwell"}
+            onClick={() => setZoneMode("pattern_dwell")}
+            className={cn(
+              "rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors",
+              zoneMode === "pattern_dwell"
+                ? "border-purple-400/50 bg-purple-500/15 text-purple-200"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-slate-600",
+            )}
+          >
+            Early Warning dwell zone (pattern_dwell)
+          </button>
+        </div>
+
+        {zoneMode === "pattern_exclusion" && (
+          <div className="space-y-2 border-t border-slate-800 pt-3">
+            <p className="text-xs text-slate-300">
+              Suppress selected Early Warning patterns inside this zone (for example seating, beds, gyms, or play areas):
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {PATTERN_KEYS.map((patKey) => {
+                const checked = excludedPatterns.includes(patKey);
+                return (
+                  <label
+                    key={patKey}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900/60 px-2.5 py-1 text-xs text-slate-200"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => {
+                        setExcludedPatterns((prev) =>
+                          e.target.checked
+                            ? [...prev, patKey]
+                            : prev.length > 1
+                              ? prev.filter((k) => k !== patKey)
+                              : prev,
+                        );
+                      }}
+                      className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 text-teal-400"
+                    />
+                    <span>{PATTERN_CATALOG[patKey].label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {zoneMode === "pattern_dwell" && (
+          <div className="flex flex-wrap items-center gap-3 border-t border-slate-800 pt-3">
+            <label htmlFor="pattern-dwell-seconds" className="text-xs text-slate-300">
+              Dwell threshold (10–86400 seconds):
+            </label>
+            <input
+              id="pattern-dwell-seconds"
+              type="number"
+              min={10}
+              max={86400}
+              value={dwellSecondsInput}
+              onChange={(e) => setDwellSecondsInput(e.target.value)}
+              className="input-field w-28 py-1 text-xs"
+            />
+          </div>
+        )}
+      </div>
+
       {/* Canvas */}
       <div
         className="rounded-xl overflow-hidden"
@@ -326,9 +496,60 @@ export default function ZoneEditor() {
           drawingTool={drawingTool}
           existingZones={existingForCanvas}
           zoneType={activeZoneType}
+          zoneConfig={activeZoneConfig}
           onZonesChange={handleZonesChange}
         />
       </div>
+
+      {currentZones.length > 0 && (
+        <div className="glass-card p-4 space-y-2">
+          <p className="section-label">Configured zones</p>
+          <ul className="space-y-1.5">
+            {currentZones.map((z) => (
+              <li
+                key={z.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2 text-xs"
+              >
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className="h-3 w-3 rounded-full shrink-0"
+                    style={{ backgroundColor: z.color }}
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={z.name}
+                    aria-label={`Name for ${z.zone_type} zone`}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      setCurrentZones((prev) =>
+                        prev.map((item) => (item.id === z.id ? { ...item, name: nextName } : item)),
+                      );
+                      setZonesEdited(true);
+                    }}
+                    className="rounded border border-slate-700 bg-slate-950/60 px-2 py-1 text-xs text-slate-100"
+                  />
+                  <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                    {z.zone_type}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurrentZones((prev) => prev.filter((item) => item.id !== z.id));
+                    setZonesEdited(true);
+                  }}
+                  aria-label={`Remove ${z.name}`}
+                  className="inline-flex items-center gap-1 rounded px-2 py-1 text-red-400 hover:bg-red-500/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Remove</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Zone count + controls */}
       <div className="flex items-center justify-between flex-wrap gap-3">
@@ -345,7 +566,7 @@ export default function ZoneEditor() {
           </p>
 
           {/* Polygon mode toggle (only for rectangle templates) */}
-          {template.drawingTool === "rectangle" && (
+          {(zoneMode !== "template" || template.drawingTool === "rectangle") && (
             <label className="flex items-center gap-2 text-sm text-slate-400 cursor-pointer select-none">
               <input
                 type="checkbox"

@@ -1,204 +1,166 @@
-# Sentinel 2.1 Troubleshooting Runbook
+# Sentinel 3.0 Troubleshooting Runbook
 
-Use least-privilege diagnostics first. Do not paste passwords into a command
-line, edit password hashes directly, disable authorization, or delete the
-database to recover a site.
+Use least-privilege, read-only diagnostics first. Never pass passwords or Redis secrets on a command line, never weaken auth or compliance gates to test a camera, and never delete `sentinel.db` or `merkle_audit_blocks` to recover an appliance.
 
-## First checks
+---
 
-Container installation:
+## 1. First checks
+
+Container deployment:
 
 ```bash
 docker compose ps
-docker compose logs --tail=100 api inference worker watchdog redis
-docker compose exec -T api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/ready').read().decode())"
+docker compose logs --tail=100 api inference faces worker watchdog redis redis-transient
+docker compose exec -T api python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=3).read().decode())"
 ```
 
-Native Windows installation:
-
-```powershell
-Get-NetTCPConnection -LocalPort 8000,6379 -State Listen -ErrorAction SilentlyContinue
-Get-Process python,redis-server -ErrorAction SilentlyContinue
-Invoke-RestMethod http://127.0.0.1:8000/api/ready
-```
-
-Record the timestamp, Sentinel version, hardware summary, service state, and
-sanitized error. Never include tokens, passwords, camera credentials, secret
-files, or full RTSP URLs in a support bundle.
-
-## Camera not found
-
-1. Close all other camera applications.
-2. Confirm operating-system privacy permission for desktop applications.
-3. Unplug/reconnect USB cameras and avoid an unpowered hub.
-4. Run **Settings > Cameras > Scan for cameras** again.
-5. Confirm the intended color camera is present in Device Manager or:
+Authenticated operational snapshots (replace `$TOKEN` with a valid bearer token):
 
 ```bash
-v4l2-ctl --list-devices
-ls -l /dev/video*
+curl -sk -H "Authorization: Bearer $TOKEN" https://127.0.0.1:8443/api/system/readiness | python3 -m json.tool
+curl -sk -H "Authorization: Bearer $TOKEN" https://127.0.0.1:8443/api/faces/status | python3 -m json.tool
+curl -sk -H "Authorization: Bearer $TOKEN" https://127.0.0.1:8443/api/patterns/status | python3 -m json.tool
+curl -sk -H "Authorization: Bearer $TOKEN" https://127.0.0.1:8443/api/system/continuity | python3 -m json.tool
 ```
 
-On Windows, a linked phone can appear as a camera. Disable mobile-device camera
-handoff in Windows if it is selected. Windows Hello IR is commonly a separate
-sensor and may not be available as a normal webcam. A camera source held
-exclusively by another application cannot be scanned reliably.
+Or download a sanitized ZIP diagnostic package (contains `readiness.json`, `continuity.json`, `outbound-map.json`, `safe-config.json`, and `hardware.json` — zero secrets, biometrics, or footage) from **Settings > System > Support bundle** (`GET /api/system/support-bundle`).
 
-On Linux, make sure the Sentinel process is in the `video` group and the
-container receives the intended device. Do not use permissive `chmod 777`.
+---
 
-## Camera appears but preview is blank
+## 2. GPU unavailable or CUDA provider errors (`gpu_unavailable` / `not_running`)
 
-- Verify the camera is enabled and its source did not change after a reboot.
-- Check inference logs for open/read retries.
-- Test a lower resolution or FPS.
-- Verify Redis is ready and has not reached its configured memory ceiling.
-- Live frames come from `redis-transient`: check `docker compose ps
-  redis-transient` (healthy) and `sentinel_transient_redis_up` on `/metrics`.
-  Detection keeps working without it, but Live View shows "Live view
-  unavailable" and setup previews stay blank.
-- For RTSP, verify DNS, route, credentials, and codec outside Sentinel without
-  exposing the URL in logs.
+Sentinel 3.0 **never falls back to CPU inference**. If `GET /api/system/readiness` shows `gpu.ready: false` (`gpu_unavailable` or `"Inference service is not reporting"`):
 
-If only the browser fails, request a new preview/stream ticket and check browser
-developer tools for 401, 403, codec, or TLS errors. Media routes require a valid
-tenant-scoped authorization ticket.
+1. **Verify the host NVIDIA driver and container runtime:**
 
-## Live View is choppy, stuck, or shows a message
+   ```bash
+   # x86-64 Linux host (requires NVIDIA driver 580+ for CUDA 13.0 wheels):
+   nvidia-smi
 
-| What you see | Likely cause and action |
+   # Jetson Orin host (requires JetPack 6.1 / L4T 36.4):
+   cat /etc/nv_tegra_release
+   ```
+
+2. **Test PyTorch CUDA and ONNX Runtime `CUDAExecutionProvider` inside the container:**
+
+   ```bash
+   docker compose exec -T inference python -c "
+   from sentinel.inference.gpu import require_gpu
+   import onnxruntime as ort
+   print('GPU:', require_gpu(0))
+   print('ORT providers:', ort.get_available_providers())
+   "
+   ```
+
+3. **Common causes and fixes:**
+   - `no CUDA device is visible` / `nvidia-container-cli` error: Install/configure `nvidia-container-toolkit` (`sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`) and ensure `runtime: nvidia` is active.
+   - `GPU architecture sm_XX is not supported` or driver mismatch on x86-64: Upgrade the host NVIDIA driver to `580` or newer (required by CUDA 13.0 PyTorch wheels).
+   - `CUDAExecutionProvider` missing from `ort.get_available_providers()`: On x86-64, ensure `onnxruntime-gpu` from `requirements-inference-amd64.lock` is installed (not CPU `onnxruntime`). On Jetson, verify a JetPack 6.1 CUDA-enabled `onnxruntime_gpu` wheel is installed if using Face Recognition or Early Warning (`YOLO` continues running on PyTorch/TensorRT even when ORT CUDA is absent).
+
+---
+
+## 3. Early Warning (`RTMPose-t`) circuit breaker or `inactive_low_fps`
+
+Inspect `GET /api/patterns/status` and `/early-warning`:
+
+| `GET /api/patterns/status` observation | Meaning and remediation |
 |---|---|
-| "Viewer limit reached" (close 4429) | Four viewers already watch this camera, the server has twelve live views, or you have six open. Close a view; it retries in 15 s. Limits are `streaming.live_*`. |
-| "Live view unavailable" | Main Redis is down (tickets are refused for live view) or redis-transient is down. Check both services. |
-| "AI PAUSED – video only" | Video is fine but no detections arrive: inference restarting, thermal pause, or GPU unavailable. Check `/api/system/status`. |
-| Low fps on a slow link | Expected: quality drops first (72 → 55 → 40), then fps (15 → 10 → 5). Check `sentinel_live_drops_total` and the browser's network panel. |
-| Disconnects behind a proxy | The proxy must forward WebSocket upgrades on `/ws/` and the original `Host` (with port); a mismatched Origin is rejected with 4403. Add extra origins to `streaming.live_allowed_origins`. |
-| Live view closes after sign-out or a role change | Intended: sessions are re-checked every 60 s and immediately on these changes. |
+| `kill_switch: true` | `patterns.enabled` is `false` in `sentinel.yaml` or `SENTINEL_PATTERNS__ENABLED=false`. Set `true` and restart/reconcile. |
+| `inference.running: false`, reason `Pose model rtmpose-t-body7 is missing` or `SHA-256 mismatch` | Provision the pinned artifact: `docker compose run --rm inference python scripts/download_models.py --pose`. Never edit manifest hashes to bypass a mismatch. |
+| `inference.breaker.state: "open"` (`opened > 0`, `retry_in_s`) | `PoseWorker` recorded **5 ORT/CUDA errors within 60 s** and tripped the circuit breaker (30 s initial backoff, doubling up to 600 s, then `half_open` single-batch probe). Check `inference.last_error` and `docker compose logs inference` for GPU OOM. Lower `patterns.pose_budget_per_s`, keep `patterns.max_burst_cameras: 1`, or adjust `patterns.pose_gpu_mem_limit_mb` (default `512`). |
+| `inactive_reason: "thermal"` | Watchdog set `sentinel:control:throttle` to `throttle` (`>85°C`) or `pause` (`>90°C`). Pose bursts automatically shed until GPU temperature drops `<= 85°C`. Clean fans/heatsinks, improve airflow, or switch `inference.resource_mode` to `efficiency`. |
+| `inactive_reason: "load"` | Main detection loop p95 exceeded `patterns.loop_p95_target_ms` (`120 ms`) for 10 s; bursts shed to protect core alerts and restore automatically after 30 s below `96 ms`. Reduce `inference.input_size`, compile a TensorRT `.engine`, or lower camera resolution. |
+| `inactive_reason: "budget"` | Global `pose_budget_per_s` (`60` default) or `max_burst_cameras` (`1` default) cannot supply the pattern's `min_fps` (`12` fps for `contact_impulse` / `multi_person_rapid_movement`, `8` for `rapid_approach`, `6` for `person_down` / `weapon_near_hand`). |
+| `inactive_reason: "low_fps"` | Camera source FPS or `resource_mode` (`efficiency` paces at ~10 FPS) is below the pattern's `min_fps`, or `>50%` of pose windows had gaps exceeding `max_gap_s`. Raise source FPS to `>= 15` and use `balanced` or `detail` mode. |
+| Pattern shows `disabled_by_policy` (`site_unknown`, `location_incomplete`, `dpia_required`, `employee_notice_required`, `eu_uk_restricted_site`) | Expected fail-closed policy gate. Complete site country/state onboarding (`/api/faces/onboarding/site`), upload the PDF DPIA (EU/EEA/UK), or have a tenant owner acknowledge the employee-monitoring notice (`POST /api/patterns/cameras/{id}/notice-ack`). |
 
-## Model is missing or rejected
+---
 
-Expected messages include “No model artifact is installed,” “checksum is
-missing,” “provenance is missing,” or an integrity verification failure.
+## 4. Face Recognition not matching or `faces` service not reporting
+
+1. **Check `GET /api/faces/status`:**
+   - `models_ready: false`: Run `docker compose run --rm inference python scripts/download_models.py --face` to install verified `YuNet` and `SFace` ONNX models into `/mnt/sentinel-data/models/face`.
+   - `service: "not_reporting"`: Check `docker compose ps faces` and `docker compose logs --tail=100 faces`. The `faces` service requires `runtime: nvidia` and a fresh signed `sentinel:faces:heartbeat` every 10 s.
+2. **Check camera compliance gates (`GET /api/faces/onboarding`):**
+   - Every camera reports `gate.open`, `gate.reason`, and `gate.hint`. If `onboarding_state != "active"`, an owner must set the site jurisdiction and acknowledge the current `BIOMETRIC_POLICY_TEXT` hash.
+   - `public_facing` cameras always keep the face gate closed and emit **zero crops**.
+   - Widening changes (`faces.camera.enable`, `faces.camera.audience`, `faces.auto_enroll.enable`) stay pending in `GET /api/footage/changes` until approved by the required second owner (or cooling-off period).
+3. **`redis-transient` restarted (`nogroup_recreated` incrementing):**
+   - `FacesService` automatically recreates the `faces` consumer group on `sentinel:faces:crops` when `redis-transient` restarts; verify `docker compose ps redis-transient` is healthy, not crash-looping at its `96m` memory limit.
+4. **Live overlay shows `"Known"` instead of names:**
+   - By design: identity names are transmitted only to `owner` and `admin` sockets in **Analyst** mode (`PUT /api/live/preferences` `{"mode": "analyst"}`), and provisional auto-enrolled identities cannot be renamed until linked to an active signed release (`POST /api/faces/identities/{id}/link`).
+
+---
+
+## 5. Alert and pattern disk spool recovery (`logs/alert-spool`, `logs/pattern-spool`)
+
+During a main `redis` outage, `inference` writes unsent events to `/mnt/sentinel-data/logs/`:
+
+- **Object/zone alerts:** `/mnt/sentinel-data/logs/alert-spool/camera-<id>.jsonl` (and `.draining.jsonl`, 64 MiB limit).
+- **Early Warning patterns:** `/mnt/sentinel-data/logs/pattern-spool/camera-<id>.jsonl` (`0600` permissions, 10,000-line limit per camera; unsigned payloads).
+
+### How automatic drain works (and when to intervene)
+1. **Do not manually edit or copy spool files into Redis.**
+   - `alert-spool` drains automatically in 256-event batches on each camera's 10 s heartbeat once `redis` is healthy.
+   - `pattern-spool` drains automatically on the next pattern publish (or runtime drain), signing each payload with `pattern-event-v1` at drain time, dropping entries older than **15 minutes (`900 s`)** (`spool_dropped_stale` in `sentinel:patterns:metrics`), and unlinking the file when empty.
+2. **Check spool backlog and worker consumption:**
+
+   ```bash
+   docker compose exec -T inference sh -c 'ls -lh /mnt/sentinel-data/logs/alert-spool /mnt/sentinel-data/logs/pattern-spool 2>/dev/null || true'
+   ```
+
+3. **If spool files remain after `redis` recovers:**
+   - Check `redis` memory (`maxmemory 192mb`, `noeviction`): if `redis` hit `OOM command not allowed`, confirm `worker` is running (`docker compose ps worker`) so `sentinel:alerts`, `sentinel:faces:events`, and `sentinel:patterns` are being consumed and trimmed.
+   - Never point live video frames at persistent `redis`; verify `SENTINEL_REDIS__TRANSIENT_URL` points to `redis-transient`.
+
+---
+
+## 6. Post-upgrade `pending_vacuum` stays visible in Readiness Center
+
+After migration `012`, `GET /api/system/readiness` displays `"Database query completed · pending vacuum (post-upgrade maintenance runs automatically)"` until `'vacuum_after_012'` is cleared from `maintenance_flags`.
+
+If the note persists for more than 2 hours with `worker` running:
+1. Check `docker compose logs worker | grep -i vacuum`.
+2. If you see `"Deferred VACUUM postponed: less than 2x the database size is free"`, free disk space on `/mnt/sentinel-data` (export old archives or approve a dual-owner footage reclaim request) so free space exceeds **`2×` the size of `/mnt/sentinel-data/analytics/sentinel.db`**. The worker will complete `PRAGMA secure_delete=ON; VACUUM; PRAGMA wal_checkpoint(TRUNCATE)` automatically on its next hourly maintenance tick.
+
+---
+
+## 7. Camera Bridge and AI Vision Live View issues
+
+### Camera Bridge (`scripts/camera_bridge.py`)
+| Symptom | Check & fix |
+|---|---|
+| `Bridges must be on your local network or a private network such as Tailscale` (HTTP 400) | `/api/camera-bridge` only contacts RFC 1918 private IPs, Tailscale CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`). Public, loopback (`127.0.0.1`), and link-local addresses are rejected to prevent SSRF. Use the bridge host's LAN or Tailscale IP. |
+| `Could not reach the camera bridge` (HTTP 502) | Confirm `camera_bridge.py run` (or `systemctl --user status sentinel-camera-bridge`) is active and TCP ports `9997` (MediaMTX API) and `8554` (RTSP) are open from the Sentinel server. |
+| `The bridge rejected the username or password` (HTTP 401) | Run `python3 camera_bridge.py show` on the camera PC and copy the exact `read_password` for user `sentinel`. |
+
+### AI Vision Live View (`/ws/live/{camera_id}`)
+| Symptom / WebSocket close code | Cause & fix |
+|---|---|
+| `"Viewer limit reached"` (`4429`) | Caps are `4` viewers/camera, `12`/API process, `6`/user (`streaming.live_*`). Close unused tabs. |
+| Immediate disconnect (`4403`) behind a reverse proxy | Proxy must pass `Upgrade`, `Connection "upgrade"`, and `Host $http_host` (including port) on `/ws/`, or add the external origin to `streaming.live_allowed_origins`. |
+| `"Live view unavailable"` (`4503` or blank preview) | Check both `docker compose ps redis` (required for single-use `live` tickets) and `docker compose ps redis-transient` (carries `sentinel:live:*` and `sentinel:frame:*`). |
+| `"AI PAUSED – video only"` banner | Video frames are arriving from `CaptureReader`, but perception packets paused (`>1 s` stale): check `sentinel:control:throttle` (`pause` above `90°C`) or `inference` container logs. |
+
+---
+
+## 8. Verify or restore a backup
+
+Read-only integrity check (safe while services are running):
 
 ```bash
-python scripts/download_models.py --model yolov8s
+docker compose exec -T api python scripts/restore_backup.py /mnt/sentinel-data/backups/<timestamp>
 ```
 
-Use `--trust-existing` with `--source-url` only after independently verifying
-the source of an already-present artifact. Never regenerate a checksum or
-provenance record merely to silence an unexpected mismatch. Quarantine the
-file and reprovision it.
-
-TensorRT engine failures after moving an artifact between devices are expected:
-engines depend on target GPU, TensorRT, CUDA, input shape, and precision.
-Re-export and benchmark on the target Jetson.
-
-## Inference is slow or memory constrained
-
-Check:
-
-- actual model and input size
-- source resolution and codec
-- camera count and capture retries
-- CPU/GPU utilization, shared RAM, swap, disk, and temperature
-- whether more than one inference process loaded the model
-
-Actions, one at a time:
-
-1. Reduce input size while preserving multiples of 32.
-2. Reduce camera resolution or sampling FPS.
-3. Use a smaller validated model.
-4. Disable optional face or natural-language models.
-5. Improve cooling or use the correct Jetson power mode.
-6. Re-run a sustained workload test and record accuracy impact.
-
-Do not hide resource exhaustion by removing container memory limits.
-
-## Clips are absent or do not play
-
-- Confirm the configured clips directory is writable by the Sentinel service.
-- Check free disk and inode capacity.
-- Check recorder logs for encode, writer, or callback errors.
-- Confirm the alert belongs to the signed-in tenant.
-- Install a trusted FFmpeg package if browser H.264 playback is required.
-
-Without FFmpeg, Sentinel retains a valid MP4V clip. If FFmpeg fails after
-creating a partial output, Sentinel discards the partial file and preserves the
-raw clip.
-
-## Login fails
-
-- Use a complete email address such as `admin@sentinel.com`.
-- Verify system time; token validation depends on accurate clocks.
-- Wait for the bounded login lockout window after repeated failures.
-- Confirm browser cookies/storage are permitted for the Sentinel origin.
-
-Provisioning is idempotent and will not reset an existing password. Use the
-supported administrator recovery process for that deployment. If no recovery
-operator exists, restore a verified backup or escalate; do not run a direct
-database password rewrite from a copied support snippet.
-
-## API is live but not ready
-
-`/api/health` proves the process is alive. `/api/ready` also checks required
-dependencies. Inspect Redis and database accessibility, volume permissions,
-migration logs, secret directory ownership, and production license state.
-
-SQLite “database is locked” errors should be uncommon with WAL and the busy
-timeout. Look for long transactions, duplicate processes using different
-volume views, full disks, or network filesystems. SQLite must be on local
-storage.
-
-## Verify or restore a backup
-
-Verification does not require stopping services:
+Full offline atomic restore (stop `api`, `worker`, `inference`, `faces`, and `watchdog` first):
 
 ```bash
-python scripts/restore_backup.py /mnt/sentinel-data/backups/<timestamp>
-```
-
-If verification reports a checksum, manifest, member, size, or SQLite
-integrity failure, do not restore that set or recreate its manifest. Preserve
-it for investigation and select an older verified set.
-
-For a restore, stop API, worker, inference, and watchdog together, retain a
-separate copy of the current data volume, then run:
-
-```bash
-python scripts/restore_backup.py /path/to/verified/backup \
+docker compose stop api worker inference faces watchdog
+docker compose run --rm api python scripts/restore_backup.py \
+  /mnt/sentinel-data/backups/<timestamp> \
   --data-dir /mnt/sentinel-data --restore --confirm-services-stopped
+docker compose up -d
 ```
 
-The tool verifies the complete set before changing data, restores local key
-files first, writes the database last, and records a pre-restore database copy
-when one exists. It does not overwrite `sentinel.yaml`; compare the saved
-configuration and apply intentional site changes manually. Restart services
-and verify `/api/ready`, login, migrations, camera commissioning, and one
-known evidence receipt.
-
-## Notifications do not arrive
-
-- Confirm the alert worker is healthy.
-- Confirm Redis Streams consumer-group lag is decreasing.
-- Test the configured channel from Settings.
-- Verify credentials through the secret/configuration mechanism.
-- Confirm egress DNS/TLS and provider status.
-- Check per-user notification type preferences and quieting/deduplication.
-
-Do not test by printing provider tokens. Rotate credentials if they enter logs.
-
-## Safe escalation package
-
-Include:
-
-- Sentinel version and architecture
-- redacted configuration keys (not values)
-- `docker compose ps`
-- a short, sanitized log window around the failure
-- camera type, resolution, codec, and connection class
-- reproduction steps and whether failure persists after a normal restart
-- model filename and SHA-256, not the model itself
-
-Exclude credentials, JWTs, license payloads, face images, customer video, and
-database files unless an approved secure transfer and data-processing procedure
-is in place.
+`restore_backup.py` verifies `manifest.json` SHA-256 digests and SQLite integrity before writing, restores `secrets/` keys before `sentinel.db`, saves a pre-restore database snapshot, and leaves `sentinel.yaml` untouched for manual review. After restarting, verify `/api/ready`, `/api/audit/chain/verify`, and `/api/alerts/{id}/receipt` on a known clip.

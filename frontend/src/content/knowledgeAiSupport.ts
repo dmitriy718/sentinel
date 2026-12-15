@@ -4,82 +4,57 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
   {
     id: 'models-and-sizes',
     category: 'ai',
-    title: 'AI Models: Nano through Extra Large',
+    title: 'AI Models & GPU-Only Runtime',
     description:
-      'Choose a detector by measured site workload and understand what a larger YOLO11 model can—and cannot—improve.',
+      'Understand Sentinel 3.0’s strict NVIDIA CUDA GPU-only policy across YOLO11, ByteTrack, YuNet/SFace, and RTMPose-t.',
     readTime: 12,
-    keywords: ['model', 'YOLO11', 'nano', 'small', 'medium', 'large', 'extra large', 'accuracy'],
+    keywords: [
+      'model', 'YOLO11', 'nano', 'small', 'medium', 'large', 'extra large', 'gpu only', 'cuda',
+      'bytetrack', 'yunet', 'sface', 'rtmpose', 'accuracy',
+    ],
     sections: [
+      {
+        id: 'gpu-only',
+        title: 'Strict GPU-only vision stack',
+        blocks: [
+          {
+            type: 'paragraph',
+            text:
+              'Sentinel 3.0 executes all computer-vision inference exclusively on an NVIDIA CUDA GPU (CUDA 13.0 / driver 580+ on amd64 workstations and servers, or JetPack 6.1 on NVIDIA Jetson Orin appliances). Silent CPU inference fallback is disabled by design: if CUDA is absent, Readiness Center reports gpu_unavailable and Live View continues streaming raw video labeled AI PAUSED – video only.',
+          },
+          {
+            type: 'table',
+            columns: ['Pipeline Stage', 'Pinned Model / Algorithm', 'Accelerator Contract'],
+            rows: [
+              ['General Object Detection', 'YOLO11 (Nano through Extra Large)', 'PyTorch CUDA (FP16 recommended; calibrated TensorRT INT8 or CUDA FP32)'],
+              ['Multi-Object Tracking', 'ByteTrack (two-stage Kalman + Hungarian IoU)', 'Preserves track IDs across brief 0.10–0.49 partial occlusions (instant config rollback to centroid available)'],
+              ['Front-Line Face Recognition', 'YuNet (160×160) + SFace (112×112, 128-d)', 'ONNX Runtime CUDAExecutionProvider inside dedicated faces service (open-gate cameras only)'],
+              ['Early Warning Kinematics', 'RTMPose-t (192×256 SimCC 17-keypoint)', 'ONNX Runtime CUDAExecutionProvider in bounded 512 MiB pose worker when InteractionGate opens'],
+            ],
+          },
+        ],
+      },
       {
         id: 'family',
         title: 'The pinned YOLO11 detector family',
         blocks: [
           {
             type: 'table',
-            columns: ['Model', 'Parameters', 'Artifact', 'Sentinel posture'],
+            columns: ['Model', 'Parameters', 'Artifact', 'Sentinel 3.0 GPU posture'],
             rows: [
-              ['YOLO11 Nano (n)', '2.6 million', 'about 5.4 MiB', 'CPU, constrained ARM, or dense low-power edge starting point'],
-              ['YOLO11 Small (s)', '9.4 million', 'about 18.4 MiB', 'Lightweight GPU and Jetson starting point'],
-              ['YOLO11 Medium (m)', '20.1 million', 'about 38.8 MiB', 'Performance tier with more compute and memory'],
-              ['YOLO11 Large (l)', '25.3 million', 'about 49.0 MiB', 'High-memory GPU when camera density leaves headroom'],
-              ['YOLO11 Extra Large (x)', '56.9 million', 'about 109.3 MiB', 'Maximum catalog detector accuracy on a high-end GPU with a small camera count'],
-            ],
-          },
-          {
-            type: 'paragraph',
-            text:
-              'Model size influences capacity, latency, memory, and often general detector accuracy, but it is only one dimension. Camera codecs, resolution, scene density, frame sampling, tracking, clip creation, optional modules, system memory, cooling, and storage all share the appliance.',
-          },
-        ],
-      },
-      {
-        id: 'bigger',
-        title: 'Why bigger is not automatically better',
-        blocks: [
-          {
-            type: 'comparison',
-            items: [
-              {
-                title: 'Larger detector',
-                kicker: 'More representational capacity',
-                description: 'Can improve supported-class detection on capable hardware.',
-                points: ['Higher compute', 'More memory', 'Potentially fewer inferences per second'],
-              },
-              {
-                title: 'Smaller detector',
-                kicker: 'More operating headroom',
-                description: 'Can preserve camera density, thermals, responsiveness, and power efficiency.',
-                points: ['Lower latency', 'Lower memory', 'May miss difficult or small supported objects more often'],
-              },
+              ['YOLO11 Nano (n)', '2.6 million', 'about 5.4 MiB', 'Jetson Orin Nano with multiple cameras or tight shared-memory/thermal budget'],
+              ['YOLO11 Small (s)', '9.4 million', 'about 18.4 MiB', 'Entry NVIDIA GPU or Jetson Orin starting point'],
+              ['YOLO11 Medium (m)', '20.1 million', 'about 38.8 MiB', 'Balanced multi-camera discrete GPU tier'],
+              ['YOLO11 Large (l)', '25.3 million', 'about 49.0 MiB', 'High-VRAM GPU when camera density and specialist stages leave headroom'],
+              ['YOLO11 Extra Large (x)', '56.9 million', 'about 109.3 MiB', 'Maximum catalog detector capacity on a high-end GPU with a small camera count'],
             ],
           },
           {
             type: 'callout',
             tone: 'warning',
-            title: 'General model, general classes',
+            title: 'General detector size never unlocks specialist modules',
             text:
-              'The pinned detector is trained for general object detection. Moving from Nano to Extra Large does not install license-plate OCR, face embeddings, weapon validation, fire/smoke validation, queue timing, checkout-loss reasoning, or parking-state logic.',
-          },
-        ],
-      },
-      {
-        id: 'evaluation',
-        title: 'Evaluate on the actual site',
-        blocks: [
-          {
-            type: 'steps',
-            items: [
-              'Start with Sentinel’s hardware- and camera-aware recommendation.',
-              'Build a representative test set including easy, difficult, day, night, crowded, partial, and negative scenes.',
-              'Measure missed events, false positives, median and tail latency, memory, temperatures, and clip backlog.',
-              'Run all intended cameras and optional modules together for a sustained period.',
-              'Choose the smallest configuration that meets the documented operating requirement with headroom.',
-            ],
-          },
-          {
-            type: 'paragraph',
-            text:
-              'The validated RTX 5090 laptop with one camera recommends YOLO11 Extra Large in FP16 Detail mode and measured a median 12.88 ms detector call on one current frame. That isolated measurement is not a guaranteed end-to-end rate or an eight-camera capacity claim.',
+              'Moving from Nano to Extra Large can improve small or partially occluded general-object detection, but it never supplies license-plate OCR, YuNet/SFace biometrics, RTMPose-t physical-event scoring, smoke/fire validation, or parking logic.',
           },
         ],
       },
@@ -90,25 +65,25 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'flow',
             items: [
-              { title: 'Allow list', description: 'Sentinel chooses an exact catalog entry and HTTPS release host.' },
-              { title: 'Bounded download', description: 'Bytes stream into a temporary file with timeout and maximum size.' },
-              { title: 'Exact verification', description: 'Expected byte count and pinned SHA-256 must both match.' },
-              { title: 'Provenance', description: 'Artifact, checksum, and origin record remain together for runtime verification.' },
+              { title: 'Allow list', description: 'Sentinel selects an exact pinned catalog entry and HTTPS release origin.' },
+              { title: 'Bounded download', description: 'Streams into a temporary file with strict byte-size and timeout limits.' },
+              { title: 'SHA-256 check', description: 'Both expected byte length and pinned SHA-256 digest must match.' },
+              { title: 'Provenance', description: 'Writes .sha256 and .provenance.json sidecars verified on every startup.' },
             ],
           },
         ],
       },
     ],
-    related: ['precision', 'hardware-recommendation', 'status-language'],
+    related: ['precision', 'hardware-recommendation', 'early-warning'],
   },
   {
     id: 'precision',
     category: 'ai',
     title: 'Precision Explained: FP32, FP16, FP8 & INT8',
     description:
-      'Understand numeric precision as a speed, memory, compatibility, and validation choice—not a quality slider.',
+      'Understand numeric precision on NVIDIA CUDA GPUs as a throughput, VRAM, compatibility, and calibration choice—not a quality slider.',
     readTime: 14,
-    keywords: ['FP32', 'FP16', 'FP8', 'INT8', 'precision', 'quantization', 'TensorRT', 'calibration'],
+    keywords: ['FP32', 'FP16', 'FP8', 'INT8', 'precision', 'quantization', 'TensorRT', 'calibration', 'CUDA'],
     sections: [
       {
         id: 'meaning',
@@ -117,89 +92,60 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'A neural network performs many arithmetic operations on weights and intermediate activations. Precision describes how those values are represented. Fewer bits can reduce memory traffic and unlock faster hardware units, but they also reduce numeric detail or range and require the model, runtime, operators, and target accelerator to support the chosen format.',
+              'Numeric precision defines how neural-network weights and activations are represented on the GPU. Using fewer bits reduces memory bandwidth and activates faster Tensor Core paths on NVIDIA accelerators, provided the export graph, runtime operators, and calibration contract are validated.',
           },
           {
             type: 'callout',
             tone: 'info',
             title: 'Precision is not camera resolution',
             text:
-              'FP16 and FP8 describe numeric values inside inference. Input Resolution controls the pixel dimensions presented to the model. They affect different parts of the workload and should be evaluated separately.',
+              'FP16 and INT8 describe arithmetic inside GPU inference. Input Resolution (320, 480, 640) controls resized detector pixels, while camera settings control recorded clip pixels.',
           },
         ],
       },
       {
         id: 'formats',
-        title: 'Compare the formats',
+        title: 'Compare the formats in Sentinel 3.0',
         blocks: [
           {
             type: 'table',
-            columns: ['Format', 'Representation', 'Operational character', 'Sentinel 2.3 support'],
+            columns: ['Format', 'Representation', 'Operational character', 'Sentinel 3.0 support'],
             rows: [
-              ['FP32', '32-bit floating point', 'Broad compatibility and numeric headroom; highest memory traffic of these choices', 'Supported; CPU recommendation and fallback posture'],
-              ['FP16', '16-bit floating point with sign, exponent, and fraction', 'Roughly half FP32 storage for represented values; strong NVIDIA GPU default when supported', 'Supported; recommended for compatible NVIDIA GPUs'],
-              ['FP8', '8-bit floating point, commonly E4M3 for TensorRT data paths', 'Half FP16 storage for represented values, less fraction/range, hardware- and graph-dependent gains', 'Not selectable or runtime-validated in Sentinel 2.3'],
-              ['INT8', '8-bit signed integer plus quantization scales', 'Efficient low-precision inference when calibrated and supported; different numeric behavior from FP8', 'Supported only through a compatible calibrated TensorRT engine'],
+              ['FP16', '16-bit floating point with sign, exponent, and fraction', 'Half the memory footprint of FP32 with mature NVIDIA Tensor Core acceleration', 'Supported; recommended default for NVIDIA CUDA GPUs'],
+              ['FP32', '32-bit floating point', 'Maximum numeric headroom and highest VRAM/bandwidth cost on GPU (no CPU inference fallback in 3.0)', 'Supported on NVIDIA CUDA GPUs'],
+              ['FP8', '8-bit floating point, commonly E4M3 on newer Tensor Cores', 'Smaller dynamic range and mantissa; requires dedicated export, quantization, and accuracy validation', 'Not selectable or runtime-validated in Sentinel 3.0'],
+              ['INT8', '8-bit signed integer plus calibrated quantization scales', 'High-throughput low-bit inference when calibrated for the exact target GPU and TensorRT version', 'Supported only through a compatible calibrated TensorRT engine'],
             ],
           },
         ],
       },
       {
         id: 'fp16-fp8',
-        title: 'FP16 versus FP8 in plain language',
+        title: 'FP16 versus FP8—and why INT8 is different',
         blocks: [
           {
             type: 'comparison',
             items: [
               {
                 title: 'FP16',
-                kicker: 'Mature default',
-                description: 'Keeps more numeric detail and is widely supported across NVIDIA inference paths.',
-                points: ['Two bytes per represented value', 'Good speed/memory balance', 'Current Sentinel GPU recommendation'],
+                kicker: 'Validated CUDA default',
+                description: 'Preserves numeric detail and runs reliably across supported discrete NVIDIA GPUs and Jetson Orin.',
+                points: ['Two bytes per value', 'Strong speed and VRAM balance', 'Recommended Sentinel 3.0 production posture'],
               },
               {
                 title: 'FP8',
-                kicker: 'Newer low-precision float',
-                description: 'Uses one byte and can accelerate suitable graphs on newer NVIDIA architectures.',
-                points: ['Less mantissa and range', 'Requires compatible hardware/runtime/graph', 'Must be validated for accuracy and real throughput'],
+                kicker: 'Hardware capability != app feature',
+                description: 'Supported in silicon on Ada and Blackwell GPUs, but deliberately unexposed until full graph quantization and multi-arch parity are certified.',
+                points: ['One byte floating point', 'Not active in PyTorch FP16 paths', 'Remains disabled rather than mislabeled'],
               },
             ],
-          },
-          {
-            type: 'paragraph',
-            text:
-              'An RTX 5090 has hardware support for FP8 in current NVIDIA TensorRT-RTX support matrices. That fact does not make Sentinel’s present YOLO PyTorch path an FP8 pipeline. Sentinel 2.3 deliberately offers FP32, FP16, and calibrated INT8 only. FP8 should be added only after an export path, operator coverage, artifact naming/provenance, representative accuracy tests, and AMD64/ARM64/Jetson compatibility rules are implemented.',
           },
           {
             type: 'callout',
             tone: 'warning',
             title: 'Do not relabel INT8 as FP8',
             text:
-              'Both use eight bits, but one is integer quantization and the other is floating point. Their range, scaling, operator support, engine requirements, and accuracy behavior differ. A UI or sales claim must preserve that distinction.',
-          },
-        ],
-      },
-      {
-        id: 'decision',
-        title: 'How Sentinel makes the choice',
-        blocks: [
-          {
-            type: 'flow',
-            items: [
-              { title: 'CPU only', description: 'Use FP32 with a compact portable model.' },
-              { title: 'Compatible NVIDIA GPU', description: 'Use FP16 as the safe high-performance default.' },
-              { title: 'Calibrated target engine', description: 'Consider INT8 only after accuracy and target compatibility validation.' },
-              { title: 'FP8 request', description: 'Treat as unsupported in 2.2; do not force a config value or rename an engine.' },
-            ],
-          },
-          {
-            type: 'bullets',
-            items: [
-              'Measure end-to-end performance rather than assuming half the bits means twice the system throughput.',
-              'Compare per-class misses and false positives, not just one aggregate score.',
-              'Never move a serialized TensorRT engine between unlike GPU/runtime profiles and assume it is valid.',
-              'Retain the portable verified model and documented rollback configuration.',
-            ],
+              'Both use eight bits, but INT8 is scale-calibrated integer quantization while FP8 is floating point. Their operator coverage, calibration artifacts, and accuracy behavior differ; never rename an INT8 TensorRT engine or .pt file to imply FP8.',
           },
         ],
       },
@@ -211,141 +157,101 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
     category: 'ai',
     title: 'Input Resolution, Confidence & Resource Mode',
     description:
-      'Tune the three controls that most directly trade sensitivity, small-object detail, sampling, heat, and alert volume.',
+      'Tune resized detector pixels, confidence thresholds, and GPU thermal resource modes while keeping specialist stages healthy.',
     readTime: 11,
-    keywords: ['input resolution', '320', '480', '640', 'confidence', 'efficiency', 'balanced', 'detail'],
+    keywords: ['input resolution', '320', '480', '640', 'confidence', 'efficiency', 'balanced', 'detail', 'thermal'],
     sections: [
       {
         id: 'controls',
-        title: 'Three different questions',
+        title: 'Three distinct controls',
         blocks: [
           {
             type: 'table',
             columns: ['Control', 'Question it answers', 'Primary tradeoff'],
             rows: [
-              ['Confidence Threshold', 'How strong must a supported-class match be before downstream logic accepts it?', 'Lower finds more candidates and false positives; higher can miss true events.'],
-              ['Input Resolution', 'How many resized pixels does the detector analyze?', 'Larger can retain small-object detail but increases compute and memory.'],
-              ['Resource Mode', 'How aggressively should Sentinel sample frames under normal conditions?', 'Detail observes more frames; Efficiency protects power and heat.'],
+              ['Confidence Threshold', 'How strong must a YOLO11 detection be (default 0.50) before rules, counts, live boxes, and face crops use it?', 'Lower catches fainter objects and more false positives; ByteTrack still uses 0.10–0.49 internally only to hold existing tracks across brief occlusions.'],
+              ['Input Resolution', 'How many resized pixels (320, 480, or 640) enter YOLO11?', '640 preserves small/distant detail; 320 lowers GPU latency at the cost of fine detail.'],
+              ['Resource Mode', 'How aggressively should Sentinel sample frames under normal GPU temperature?', 'Detail maximizes sampling; Efficiency lowers heat and power draw.'],
             ],
           },
         ],
       },
       {
-        id: 'resolution',
-        title: '320, 480, and 640 pixels',
-        blocks: [
-          {
-            type: 'paragraph',
-            text:
-              'The input value is the model’s inference size, not the camera’s stored resolution. A 4K camera still gets resized for detection. 320 is the fastest option but can erase small distant details. 480 is a middle point. 640 is the standard detail setting for the pinned detector catalog. A larger source still helps framing and evidence, but it also costs decode bandwidth and storage.',
-          },
-        ],
-      },
-      {
         id: 'modes',
-        title: 'Efficiency, Balanced, and Detail',
+        title: 'Efficiency, Balanced, Detail, and graceful pose-burst shedding',
         blocks: [
           {
             type: 'comparison',
             items: [
               {
                 title: 'Efficiency',
-                kicker: 'Coolest / lowest power',
-                description: 'Reduces frame sampling for constrained or thermally sensitive edge operation.',
-                points: ['Best starting point under pressure', 'May miss brief events between samples', 'Useful for battery/power-conscious sites'],
+                kicker: 'Lowest heat & power',
+                description: 'Conserves shared memory and thermal headroom on compact Jetson enclosures.',
+                points: ['Coolest steady-state operation', 'Best under high ambient heat', 'Check Early Warning min_fps requirements'],
               },
               {
                 title: 'Balanced',
                 kicker: 'Recommended baseline',
-                description: 'Maintains practical sampling while reserving operating headroom.',
-                points: ['Default commissioning posture', 'Suitable for most initial trials', 'Still subject to thermal protection'],
+                description: 'Delivers responsive multi-camera detection with reserved GPU headroom for face and pose bursts.',
+                points: ['Standard commissioning posture', 'Leaves burst room for RTMPose-t and SFace', 'Subject to automatic thermal protection'],
               },
               {
                 title: 'Detail',
-                kicker: 'Maximum normal sampling',
-                description: 'Uses measured headroom to observe more frames.',
-                points: ['Best on validated high-end hardware', 'Higher heat and system load', 'Not permission to override safety'],
+                kicker: 'High-headroom GPU sampling',
+                description: 'Uses available discrete GPU capacity when camera count is modest.',
+                points: ['Ideal on well-cooled RTX GPUs with few streams', 'Higher sustained wattage', 'Automatically yields if thermal throttle triggers'],
               },
             ],
           },
           {
             type: 'callout',
             tone: 'warning',
-            title: 'Thermal protection always wins',
+            title: 'Thermal protection sheds pose bursts first',
             text:
-              'The selected mode is combined with protective throttling. Sentinel can sample less aggressively when the device reports pressure; Detail cannot force an edge computer to ignore thermal safety.',
-          },
-        ],
-      },
-      {
-        id: 'method',
-        title: 'A safe tuning method',
-        blocks: [
-          {
-            type: 'steps',
-            items: [
-              'Use the recommended model, precision, 640 input, and recommended resource mode as the documented baseline.',
-              'Collect controlled true events and challenging negatives across representative conditions.',
-              'Adjust confidence one step at a time and record false/missed changes.',
-              'Change input size only when object scale or capacity evidence justifies it.',
-              'Run a sustained all-camera test after moving to Detail or a larger model.',
-              'Keep the prior settings and verified artifact available for rollback.',
-            ],
+              'When GPU temperature enters throttle/pause or main-loop p95 latency exceeds 120 ms for 10 seconds, Sentinel sheds Early Warning RTMPose-t bursts first (marking affected patterns inactive_low_fps) so core YOLO11 detection, recording, and live video stay stable.',
           },
         ],
       },
     ],
-    related: ['precision', 'models-and-sizes', 'performance-storage-troubleshooting'],
+    related: ['precision', 'early-warning', 'performance-storage-troubleshooting'],
   },
   {
     id: 'hardware-recommendation',
     category: 'ai',
     title: 'Hardware-Aware AI Recommendation',
     description:
-      'Understand how Sentinel chooses a model for a workstation, Jetson, ARM CPU, and changing camera count.',
-    readTime: 12,
-    keywords: ['hardware recommendation', 'GPU', 'VRAM', 'Jetson', 'ARM', 'camera count', 'install apply'],
+      'Understand how Sentinel sizes YOLO11 tiers across CUDA 13 workstations and JetPack 6.1 Jetson Orin appliances as camera count changes.',
+    readTime: 11,
+    keywords: ['hardware recommendation', 'GPU', 'VRAM', 'Jetson', 'CUDA 13', 'JetPack 6.1', 'camera count', 'install apply'],
     sections: [
       {
         id: 'inputs',
-        title: 'What the policy measures',
+        title: 'What the GPU sizing policy evaluates',
         blocks: [
           {
             type: 'flow',
             items: [
-              { title: 'Architecture', description: 'AMD64 or ARM64 changes portable runtime and edge assumptions.' },
-              { title: 'Accelerator', description: 'NVIDIA identity and reported accelerator memory define a capability tier.' },
-              { title: 'System memory', description: 'CPU work and shared-memory Jetson operation need host headroom.' },
-              { title: 'Camera density', description: 'More enabled streams cause a deliberate model downshift.' },
+              { title: 'CUDA GPU & VRAM', description: 'Identifies discrete NVIDIA VRAM or Jetson Orin shared memory.' },
+              { title: 'Host RAM & Arch', description: 'Accounts for amd64 CUDA 13 versus ARM64 JetPack 6.1 shared memory.' },
+              { title: 'Camera Density', description: 'Reserves decode, ByteTrack, faces (1 GB), and RTMPose (512 MiB) headroom.' },
+              { title: 'Pinned Tier', description: 'Recommends a verified YOLO11 model, FP16 precision, 640 input, and resource mode.' },
             ],
-          },
-          {
-            type: 'paragraph',
-            text:
-              'The recommendation is deterministic and inspectable. It does not run an unbounded stress test when the Settings page opens. It chooses a conservative catalog tier, precision, 640-pixel input, and resource mode that should then be commissioned against the exact site.',
           },
         ],
       },
       {
         id: 'examples',
-        title: 'How the same product adapts',
+        title: 'Typical NVIDIA GPU baselines',
         blocks: [
           {
             type: 'table',
             columns: ['Host profile', 'Typical starting posture', 'Why'],
             rows: [
-              ['RTX 5090 laptop, one camera', 'YOLO11x, FP16, Detail', 'High discrete VRAM and low camera density leave detector headroom.'],
-              ['High-memory GPU, many cameras', 'Large, Medium, or Small depending on count', 'Decode, tracking, recording, and parallel stream scheduling need room.'],
-              ['Jetson Orin Nano 8 GB', 'Small for a very small camera count; Nano as density rises', 'CPU and GPU share memory and the thermal/power envelope is compact.'],
-              ['Generic ARM CPU', 'Nano, FP32, Efficiency', 'Portable compatibility and responsiveness take priority.'],
+              ['High-VRAM RTX GPU, 1–2 cameras', 'YOLO11x or YOLO11l, FP16, Detail/Balanced', 'Discrete VRAM comfortably fits YOLO11 plus SFace and RTMPose-t bursts.'],
+              ['Mid-range RTX GPU (e.g. 8 GB), multiple cameras', 'YOLO11m or YOLO11s, FP16, Balanced', 'Leaves deterministic VRAM for ONNX Runtime CUDA face and pose sessions.'],
+              ['Jetson Orin Nano 8 GB (JetPack 6.1)', 'YOLO11s (1–2 cams) or YOLO11n as density rises, FP16', 'CPU, video decode, and CUDA share unified memory inside a compact thermal envelope.'],
+              ['Host without NVIDIA CUDA GPU', 'gpu_unavailable in Readiness Center', 'Sentinel 3.0 requires an NVIDIA GPU and never falls back to CPU inference.'],
             ],
-          },
-          {
-            type: 'callout',
-            tone: 'info',
-            title: 'The recommendation can change',
-            text:
-              'Adding enabled cameras can legitimately produce a smaller recommendation on the same GPU. That is not Sentinel forgetting the hardware; it is reserving system headroom for the expanded workload.',
           },
         ],
       },
@@ -356,282 +262,185 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'steps',
             items: [
-              'Sign in with platform-administrator authority and open Settings > System.',
-              'Review detected GPU, accelerator memory, system memory, current detector, and rationale.',
-              'Choose Install & Apply; Sentinel recomputes the recommendation at request time.',
-              'Wait while the pinned artifact is downloaded, size/digest verified, and provenance written.',
-              'Allow inference to release cameras and restart cleanly.',
-              'Refresh readiness and verify every camera heartbeat and live frame.',
-              'Run a representative event and sustained workload before declaring the change commissioned.',
+              'Sign in as a Platform Administrator and open Settings > System.',
+              'Review detected NVIDIA GPU, VRAM, enabled camera count, and recommended YOLO11 tier.',
+              'Click Install & Apply to download the pinned artifact, verify exact byte count and SHA-256, record provenance, and trigger a clean inference restart.',
+              'Re-check Readiness Center and Live View to confirm all cameras, face gates, and Early Warning stages return to running.',
             ],
-          },
-          {
-            type: 'callout',
-            tone: 'security',
-            title: 'No silent fallback',
-            text:
-              'If download, size, digest, provenance, configuration, or model loading fails, Sentinel reports the failure. It does not silently fetch an arbitrary model or claim specialist features became ready.',
-          },
-        ],
-      },
-      {
-        id: 'edge',
-        title: 'Physical Jetson validation still matters',
-        blocks: [
-          {
-            type: 'paragraph',
-            text:
-              'Portable ARM64 images prove dependency installation and application imports under emulation. They do not prove JetPack CUDA ABI integration, TensorRT, CSI capture, shared-memory pressure, thermal behavior, camera reconnection, or reboot persistence. Complete the on-device 60-minute soak and recovery checklist before certifying a Jetson profile.',
           },
         ],
       },
     ],
-    related: ['models-and-sizes', 'precision', 'readiness-center'],
+    related: ['models-and-sizes', 'readiness-center', 'model-troubleshooting'],
   },
   {
     id: 'camera-troubleshooting',
     category: 'support',
-    title: 'Camera Troubleshooting Decision Guide',
+    title: 'Camera & USB Bridge Troubleshooting',
     description:
-      'Recover an integrated, USB, phone, CSI, or RTSP source without creating camera ownership conflicts.',
+      'Diagnose First-Run Wizard, camera_bridge.py, V4L2 Docker device mapping, Windows webcam handoff, and RTSP connectivity issues.',
     readTime: 12,
-    keywords: ['camera undetected', 'phone camera', 'Windows Hello', 'stream unavailable', 'USB', 'RTSP'],
+    keywords: ['camera undetected', 'camera_bridge.py', 'mediamtx', 'tailscale', 'phone camera', 'Windows Hello', 'stream unavailable', 'USB', 'RTSP'],
     sections: [
       {
-        id: 'not-detected',
-        title: 'Local camera does not appear in Scan',
-        blocks: [
-          {
-            type: 'flow',
-            items: [
-              { title: 'Release', description: 'Close Camera, Teams, Zoom, OBS, calls, and browser tabs using video.' },
-              { title: 'Permit', description: 'Enable Windows camera access, app access, and desktop-app access.' },
-              { title: 'Correct', description: 'Disable linked-phone camera handoff and select the integrated color camera.' },
-              { title: 'Rescan', description: 'Reconnect USB, avoid an unpowered hub, then run one fresh scan.' },
-            ],
-          },
-          {
-            type: 'paragraph',
-            text:
-              'Windows Hello often uses a separate infrared sensor that is not exposed as a normal color camera. Hello becoming unavailable and Sentinel not seeing a color webcam can share a driver/privacy cause, but they are not the same device contract. Confirm the camera in Windows Device Manager and the Windows Camera application before diagnosing Sentinel.',
-          },
-        ],
-      },
-      {
-        id: 'phone',
-        title: 'Windows selects a cellphone camera',
+        id: 'bridge',
+        title: 'Sentinel Camera Bridge (camera_bridge.py) cannot be reached',
         blocks: [
           {
             type: 'steps',
             items: [
-              'Open Windows Bluetooth & devices and the mobile-device or camera settings.',
-              'Turn off the connected-camera/phone-camera feature for the linked phone.',
-              'Close any application that cached the phone device as its default.',
-              'Restart the camera-using application or Windows when the device list remains stale.',
-              'Run Sentinel Scan again and choose the integrated color camera by its tested resolution/name.',
+              'On the Linux machine holding the USB cameras, run python3 camera_bridge.py list to confirm V4L2 capture nodes exist and your user has /dev/video* read/write access (video group).',
+              'Confirm ffmpeg is installed (which ffmpeg) and python3 camera_bridge.py run (or systemctl --user status sentinel-camera-bridge) is active.',
+              'Run python3 camera_bridge.py show and verify the IP address (LAN or Tailscale 100.64.0.0/10), username (sentinel), and password match what you entered in /setup.',
+              'Verify firewall rules allow TCP port 9997 (MediaMTX discovery API) and TCP port 8554 (RTSP stream transport) from the Sentinel host.',
+            ],
+          },
+        ],
+      },
+      {
+        id: 'not-detected',
+        title: 'Direct local camera does not appear in Scan',
+        blocks: [
+          {
+            type: 'flow',
+            items: [
+              { title: 'Expose /dev/video*', description: 'On Docker deployments, include docker-compose.camera.yml for local USB nodes.' },
+              { title: 'Release', description: 'Close Teams, Zoom, OBS, Camera, and browser tabs holding the device.' },
+              { title: 'Unlink phone/IR', description: 'On Windows, disable linked-phone camera handoff and ignore Windows Hello IR nodes.' },
+              { title: 'Rescan', description: 'Use a powered USB port/hub and click Scan again.' },
             ],
           },
         ],
       },
       {
         id: 'stream',
-        title: 'Camera is configured but Stream unavailable',
+        title: 'Camera is configured but video is unavailable',
         blocks: [
           {
             type: 'table',
-            columns: ['Commissioning result', 'Likely boundary', 'Next action'],
+            columns: ['Commissioning check', 'Likely boundary', 'Next action'],
             rows: [
-              ['Broker not ready', 'Redis coordination path', 'Start/check Redis and configured connection.'],
-              ['No capture heartbeat', 'Inference process, device ownership, driver, or source reachability', 'Close competing consumers; inspect inference and source.'],
-              ['Heartbeat ready, no live frame', 'Decode/frame publication/browser stream path', 'Inspect codec, recent inference errors, and stream ticket retry.'],
-              ['All ready, browser fails', 'Session/browser/network path', 'Sign in again, hard refresh, test a supported browser, inspect local proxy/TLS.'],
-            ],
-          },
-        ],
-      },
-      {
-        id: 'rtsp',
-        title: 'RTSP-specific checks',
-        blocks: [
-          {
-            type: 'bullets',
-            items: [
-              'Verify the camera stream from the Sentinel host, not only from another workstation.',
-              'Confirm the least-privilege streaming account and exact path/profile.',
-              'Check site routing, VLAN, VPN, DNS, and the deployment’s private-network source policy.',
-              'Prefer a supported H.264 profile when the device offers several streams; test decode cost under the full camera count.',
-              'Do not weaken SSRF or private-network policy globally to make one unapproved URL work.',
+              ['Broker not ready', 'Main Redis connectivity', 'Check redis container and /mnt/sentinel-data/redis-secrets/.'],
+              ['No capture heartbeat', 'Inference reader thread, RTSP credentials, VLAN, or unplugged USB cable', 'Verify RTSP URL/bridge status and inspect inference logs.'],
+              ['Capture ready, Live View unavailable', 'redis-transient or WebSocket /ws/ proxy headers', 'Verify redis-transient is up and reverse proxy forwards Upgrade, Connection, and Host on /ws/.'],
             ],
           },
         ],
       },
     ],
-    related: ['camera-commissioning', 'live-view', 'readiness-center'],
+    related: ['camera-wizard-and-bridge', 'camera-commissioning', 'live-view'],
   },
   {
     id: 'model-troubleshooting',
     category: 'support',
-    title: 'Model & Capability Troubleshooting',
+    title: 'GPU, Model & Capability Troubleshooting',
     description:
-      'Resolve provisioning, checksum, provenance, restart, and greyed-template states without bypassing safeguards.',
+      'Resolve gpu_unavailable, ONNX Runtime CUDA provider errors, checksum mismatches, and compliance-gated modules safely.',
     readTime: 10,
-    keywords: ['model missing', 'checksum', 'provenance', 'module required', 'hardware limited', 'restart'],
+    keywords: ['gpu_unavailable', 'CUDAExecutionProvider', 'model missing', 'checksum', 'provenance', 'module required', 'dpia'],
     sections: [
       {
-        id: 'not-ready',
-        title: 'Model readiness fails',
-        blocks: [
-          {
-            type: 'flow',
-            items: [
-              { title: 'Name', description: 'Confirm the selected detector matches the intended artifact name.' },
-              { title: 'Artifact', description: 'Confirm the model file exists in the configured models directory.' },
-              { title: 'Sidecars', description: 'Require both matching .sha256 and .provenance.json records.' },
-              { title: 'Resolve', description: 'Use the pinned installer or restore the complete approved artifact set.' },
-            ],
-          },
-          {
-            type: 'callout',
-            tone: 'security',
-            title: 'Do not edit a digest to match unknown bytes',
-            text:
-              'A checksum mismatch can indicate corruption, incomplete copy, wrong version, or tampering. Re-acquire the approved artifact and verify its source. Changing the sidecar to silence readiness destroys the control.',
-          },
-        ],
-      },
-      {
-        id: 'template',
-        title: 'A camera template is greyed out',
-        blocks: [
-          {
-            type: 'table',
-            columns: ['Status', 'Meaning', 'Correct response'],
-            rows: [
-              ['Upgrade Available', 'A stronger pinned general detector is sufficient for that general workflow.', 'Review and apply the hardware recommendation, then recommission.'],
-              ['Hardware Limited', 'Measured accelerator/memory tier is below the workflow requirement.', 'Reduce workload or move to approved stronger hardware; do not force-enable.'],
-              ['Module Required', 'Dedicated inference, policy, or license is absent.', 'Install and validate the named specialist capability; a larger YOLO model is not the fix.'],
-              ['Ready but setup fails', 'A configuration or authorization validation failed.', 'Read the server message; verify profile geometry, model state, and role.'],
-            ],
-          },
-        ],
-      },
-      {
-        id: 'restart',
-        title: 'Recommendation applied but cameras are temporarily offline',
-        blocks: [
-          {
-            type: 'paragraph',
-            text:
-              'A clean inference restart releases camera handles, loads the verified model once, and re-registers enabled cameras. A short interruption is expected. Refresh readiness after the model loads. If heartbeat and frame do not return, check the inference process, exact model path, CUDA/runtime compatibility, and camera ownership.',
-          },
-        ],
-      },
-      {
-        id: 'int8',
-        title: 'INT8 or FP8 confusion',
+        id: 'gpu',
+        title: 'Readiness reports gpu_unavailable or AI PAUSED – video only',
         blocks: [
           {
             type: 'bullets',
             items: [
-              'INT8 requires a compatible target-specific calibrated TensorRT engine.',
-              'FP8 is not a supported Sentinel 2.3 selection even on hardware that advertises FP8.',
-              'A portable .pt artifact does not become a calibrated INT8 or FP8 engine by renaming it.',
-              'Return to the hardware-recommended FP16 or CPU FP32 path when a low-precision engine is not fully validated.',
+              'Sentinel 3.0 is strictly GPU-only; YOLO11, YuNet, SFace, and RTMPose-t refuse to fall back to CPU.',
+              'On amd64 Linux, verify nvidia-smi works on the host with driver 580+ (CUDA 13.0) and nvidia-container-toolkit passes GPUs into both inference and faces containers.',
+              'On NVIDIA Jetson Orin, confirm JetPack 6.1 and deploy using Dockerfile.jetson + docker-compose.jetson.yml.',
+              'During an Install & Apply detector switch, AI PAUSED – video only appears briefly for 15–30 seconds while inference restarts cleanly.',
+            ],
+          },
+        ],
+      },
+      {
+        id: 'not-ready',
+        title: 'Model checksum, provenance, or specialist gate blocks activation',
+        blocks: [
+          {
+            type: 'table',
+            columns: ['Condition', 'Meaning', 'Correct fix'],
+            rows: [
+              ['Checksum or provenance mismatch', '.sha256 or .provenance.json does not match model bytes.', 'Re-download via Install & Apply or scripts/download_models.py; never hand-edit a .sha256 file.'],
+              ['People camera gate Blocked', 'Site location, policy acknowledgement, audience, or dual-control approval incomplete.', 'Open People (/faces) as an Owner and complete the Next step shown on that camera row.'],
+              ['Early Warning disabled by policy', 'Missing site state/country, unacknowledged US employee notice, EU workplace/school restriction, or missing EU PDF DPIA.', 'Check camera Early Warning policy reason; upload PDF DPIA or acknowledge notice as a tenant Owner.'],
+              ['Calibration marked stale', 'Pose MODEL_ID or SCORER_VERSION updated since calibration.', 'Normal operation falls back to priors automatically; propose and Owner-approve a fresh calibration when ready.'],
             ],
           },
         ],
       },
     ],
-    related: ['models-and-sizes', 'precision', 'status-language'],
+    related: ['models-and-sizes', 'face-recognition', 'early-warning'],
   },
   {
     id: 'performance-storage-troubleshooting',
     category: 'support',
     title: 'Performance, Heat & Storage Troubleshooting',
     description:
-      'Diagnose a slow dashboard, high resource use, thermal protection, growing backlog, or a filling disk in the right order.',
-    readTime: 12,
-    keywords: ['slow', 'CPU', 'GPU', 'memory', 'temperature', 'disk full', 'backlog', 'safe mode'],
+      'Diagnose GPU thermal throttling, inactive_low_fps pose shedding, growing queues, and disk pressure without breaking evidence locks.',
+    readTime: 11,
+    keywords: ['slow', 'GPU', 'memory', 'temperature', 'inactive_low_fps', 'disk full', 'backlog', '0440', 'retention'],
     sections: [
       {
-        id: 'method',
-        title: 'Separate symptom from bottleneck',
-        blocks: [
-          {
-            type: 'flow',
-            items: [
-              { title: 'Observe', description: 'Record time, camera count, active model/mode, health gauges, and user-visible symptom.' },
-              { title: 'Localize', description: 'Distinguish capture, inference, worker/backlog, storage, API, and browser behavior.' },
-              { title: 'Reduce safely', description: 'Return one recent change or move to Balanced/Efficiency without disabling safeguards.' },
-              { title: 'Soak', description: 'Run the representative workload long enough to expose heat and backlog behavior.' },
-            ],
-          },
-        ],
-      },
-      {
         id: 'resources',
-        title: 'Common resource patterns',
+        title: 'Common GPU and host resource patterns',
         blocks: [
           {
             type: 'table',
-            columns: ['Pattern', 'Likely contributors', 'Safe response'],
+            columns: ['Symptom', 'Likely cause', 'Safe response'],
             rows: [
-              ['High CPU, modest GPU', 'Video decode, CPU inference, clip conversion, too many high-resolution sources', 'Check codec/resolution, recommendation, and camera count.'],
-              ['High GPU memory', 'Large detector, dense batch, optional models, several streams', 'Downshift model/mode or remove unneeded optional modules, then remeasure.'],
-              ['High system memory', 'Jetson shared memory, queues, model load, many capture buffers', 'Use Efficiency, smaller model, fewer cameras; verify recovery and leaks.'],
-              ['High temperature / safe mode', 'Cooling, dust, power mode, ambient heat, sustained Detail load', 'Preserve protective throttling; improve cooling or reduce workload.'],
-              ['Growing continuity backlog', 'Worker/provider/database outage or poison event', 'Restore dependency, inspect retries/dead letters, do not blindly purge.'],
+              ['Early Warning shows inactive_low_fps', 'GPU thermal throttle/pause, main-loop p95 > 120 ms, or multi-camera burst contention exceeding pose_budget_per_s.', 'Improve GPU cooling, switch Resource Mode to Balanced, or step down one YOLO11 size tier.'],
+              ['High CPU with normal GPU', 'Many high-bitrate RTSP decodes or maximum concurrent Live View sockets.', 'Use camera substreams/1280×720 15 fps on Camera Bridge and close idle Live View tabs.'],
+              ['High VRAM / unified memory', 'YOLO11x/l paired with many cameras plus optional NL-search module on an 8 GB device.', 'Apply Hardware-Aware AI recommendation and disable unused optional modules.'],
+              ['Growing Redis stream or pattern spool', 'alert_worker paused or disk nearing full.', 'Check alert_worker health and free storage headroom; spooled events (< 15 min) drain automatically.'],
             ],
           },
         ],
       },
       {
         id: 'storage',
-        title: 'Disk or quota pressure',
+        title: 'Relieving disk pressure under immutable footage rules',
         blocks: [
           {
             type: 'steps',
             items: [
-              'Open Settings > System and compare measured runway with physical free space and tenant quota.',
-              'Check whether a rule, Detect All Objects, or threshold change caused an alert/clip surge.',
-              'Shorten retention only after confirming evidence and legal requirements.',
-              'Move approved exports and external backups out of the runtime data root.',
-              'Expand durable storage when the steady-state workload legitimately requires it.',
-              'Verify database integrity and camera operation after any low-space event.',
+              'Open Settings > System and compare measured runway against physical free space and tenant quota.',
+              'Review noisy zones or overly low detector confidence thresholds that inflate daily clip creation.',
+              'If S3 archival is enabled, request Reclaim archived clip storage (>= 7 days old) under Footage Changes.',
+              'If shorter local retention is permitted by site policy, submit a retention reduction in Settings > System (remember: requires dual-owner approval on multi-owner sites and waits 7 days before taking effect).',
+              'Expand physical storage volume rather than deleting mode-0440 files by hand—manual rm commands break database records and Evidence Receipts.',
             ],
-          },
-          {
-            type: 'callout',
-            tone: 'warning',
-            title: 'Do not delete runtime directories by hand during operation',
-            text:
-              'Manual removal can leave database rows, finalized evidence state, checksums, or active writers inconsistent. Use retention and approved maintenance/backup procedures.',
-          },
-        ],
-      },
-      {
-        id: 'edge',
-        title: 'Edge-device reality',
-        blocks: [
-          {
-            type: 'paragraph',
-            text:
-              'An Orin Nano’s shared memory, compact cooling, and power envelope are fundamentally different from a laptop RTX 5090. Success on the workstation proves product behavior, not edge capacity. Validate the exact JetPack, power mode, cameras, codecs, model, optional modules, ambient temperature, storage, and reboot path on the target.',
           },
         ],
       },
     ],
-    related: ['analytics', 'storage-continuity', 'hardware-recommendation'],
+    related: ['storage-continuity', 'footage-integrity', 'input-and-resource-mode'],
   },
   {
     id: 'notifications-browser-troubleshooting',
     category: 'support',
-    title: 'Notification, Login & Browser Troubleshooting',
+    title: 'Live WebSocket, Notification & Login Troubleshooting',
     description:
-      'Recover provider delivery, authentication, blank-page, and stale-dashboard issues without exposing secrets.',
+      'Resolve WebSocket viewer limits and reverse-proxy headers, missing notifications, mandatory password activation, and stale browser caches.',
     readTime: 10,
-    keywords: ['notification failed', 'login', 'blank page', 'browser cache', 'too many attempts', 'test'],
+    keywords: ['websocket', 'viewer limit', 'notification failed', 'login', 'blank page', 'browser cache', 'change-password'],
     sections: [
+      {
+        id: 'websocket',
+        title: 'Live View WebSocket disconnects or hits viewer limits',
+        blocks: [
+          {
+            type: 'table',
+            columns: ['Live View message', 'Cause', 'Resolution'],
+            rows: [
+              ['Viewer limit reached for this camera', 'More than 4 viewers on one camera, 6 live tabs for your user, or 12 per API worker.', 'Close unused Live View tabs; the remaining view reconnects automatically.'],
+              ['Live view not permitted / immediate close (4403)', 'Reverse proxy stripped Host or Origin header on /ws/live/{id}.', 'Ensure nginx forwards Upgrade, Connection, and Host $http_host on /ws/ (no WebRTC/UDP ports are used in 3.0).'],
+              ['Live view unavailable – retrying (4503)', 'redis-transient container restarting or unreachable.', 'Verify redis-transient health; recording and alerts continue unaffected on main Redis.'],
+            ],
+          },
+        ],
+      },
       {
         id: 'notifications',
         title: 'A notification did not arrive',
@@ -639,70 +448,29 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'flow',
             items: [
-              { title: 'Recorded?', description: 'Confirm the alert exists and inspect its severity/type.' },
-              { title: 'Selected?', description: 'Confirm event preference and an enabled channel.' },
-              { title: 'Budgeted?', description: 'Check hourly budget, medium delay, SMS cooldown, and deduplication.' },
-              { title: 'Delivered?', description: 'Inspect continuity, provider test, provider logs, egress, and recipient filtering.' },
+              { title: 'Shadow / Timeline?', description: 'Shadow events and uncalibrated rapid_approach do not send push notifications.' },
+              { title: 'Preferences?', description: 'Confirm both the severity in Settings > Alerts and an active channel in Settings > Channels.' },
+              { title: 'Budget / Cooldown?', description: 'Check noncritical hourly budget, 30 s medium delay, 30 s pattern cooldown, and 5 min SMS cooldown.' },
+              { title: 'Provider?', description: 'Run Send Test and inspect Continuity pending notifications and outbound firewall rules.' },
             ],
-          },
-          {
-            type: 'callout',
-            tone: 'security',
-            title: 'Troubleshoot without sharing secrets',
-            text:
-              'Do not send SMTP passwords, bot tokens, Twilio auth tokens, webhook destinations, or screenshots that reveal them. Use the sanitized support bundle and provider-side request IDs where available.',
           },
         ],
       },
       {
         id: 'login',
-        title: 'Cannot sign in',
-        blocks: [
-          {
-            type: 'steps',
-            items: [
-              'Confirm the full email-format username, keyboard layout, Caps Lock state, and password manager entry.',
-              'After repeated failures, stop and wait for the rate limit rather than continuing to retry.',
-              'Clear only the Sentinel site session/cookies or try a private window to distinguish stale browser state.',
-              'Confirm the local URL and API health from the Sentinel host.',
-              'Use the approved recovery process; never ask support to email the password or place it in a command argument.',
-            ],
-          },
-        ],
-      },
-      {
-        id: 'browser',
-        title: 'Blank, stale, or broken dashboard',
-        blocks: [
-          {
-            type: 'table',
-            columns: ['Symptom', 'First action', 'Then'],
-            rows: [
-              ['Old controls after upgrade', 'Hard refresh the Sentinel origin.', 'Clear site cache/service data if the version remains stale.'],
-              ['Blank content but navigation loads', 'Open another route and refresh once.', 'Check browser console/API health and the packaged frontend build.'],
-              ['Layout cramped on mobile', 'Rotate or use current Chrome/Edge/Firefox.', 'Use the responsive Knowledge navigation and report exact viewport/version.'],
-              ['Session returns to login', 'Sign in again.', 'If repeated, check clock, session revocation, proxy/TLS, and API logs.'],
-            ],
-          },
-        ],
-      },
-      {
-        id: 'support',
-        title: 'Prepare a useful escalation',
+        title: 'Sign-in, mandatory activation, and browser refresh',
         blocks: [
           {
             type: 'bullets',
             items: [
-              'Record Sentinel version, browser/version, local time/timezone, affected user role, and exact route.',
-              'State the expected result, observed result, and the last known working time.',
-              'Include safe readiness/commissioning results and a sanitized support bundle.',
-              'Do not attach footage or personal data unless an approved secure process specifically requires it.',
-              'Mention recent camera, model, network, provider, operating-system, or browser changes.',
+              'First-time bootstrap or admin-created accounts redirect to /change-password until the assigned credential is replaced with a compliant 12+ character private password.',
+              'After repeated failed logins, wait 60 seconds for the rate limiter to clear before retrying.',
+              'After upgrading to Sentinel 3.0, perform one hard refresh (Ctrl+Shift+R / Cmd+Shift+R) so the browser loads the new AI Vision canvas bundle.',
             ],
           },
         ],
       },
     ],
-    related: ['notification-channels', 'account-and-security', 'readiness-center'],
+    related: ['live-view', 'notification-channels', 'account-and-security'],
   },
 ];

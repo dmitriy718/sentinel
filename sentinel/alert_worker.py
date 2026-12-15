@@ -32,6 +32,7 @@ from sentinel.license import validate_license
 from sentinel.notifications.dispatcher import NotificationDispatcher
 from sentinel.notifications.preferences import decrypt_preferences
 from sentinel.notifications.tasks import dispatch_with_tracking
+from sentinel.patterns import notify as pattern_notify
 from sentinel.security.merkle_audit import global_merkle_engine
 
 logger = logging.getLogger("sentinel.alert_worker")
@@ -395,23 +396,33 @@ async def deliver_pending_notifications(
                 notification.last_error = "Notification channel is disabled or invalid"
                 continue
 
-            message = dispatcher.format_message(
-                alert_type=alert.alert_type,
-                severity=alert.severity,
-                camera_name=camera.name if camera else "Removed camera",
-                confidence=alert.confidence,
-                timestamp=alert.created_at,
-            )
-            html = dispatcher.format_html_email(
-                alert_type=alert.alert_type,
-                severity=alert.severity,
-                camera_name=camera.name if camera else "Removed camera",
-                confidence=alert.confidence,
-                timestamp=alert.created_at,
-                thumbnail_cid=(
-                    "alert-thumbnail" if clip and clip.thumbnail_path else None
-                ),
-            )
+            if pattern_notify.handles(alert.alert_type):
+                # Early Warning: display labels, no percentages, banned-word checked.
+                camera_name = camera.name if camera else "Removed camera"
+                message = pattern_notify.format_pattern_message(alert, camera_name)
+                html = pattern_notify.format_pattern_html(
+                    alert,
+                    camera_name,
+                    "alert-thumbnail" if clip and clip.thumbnail_path else None,
+                )
+            else:
+                message = dispatcher.format_message(
+                    alert_type=alert.alert_type,
+                    severity=alert.severity,
+                    camera_name=camera.name if camera else "Removed camera",
+                    confidence=alert.confidence,
+                    timestamp=alert.created_at,
+                )
+                html = dispatcher.format_html_email(
+                    alert_type=alert.alert_type,
+                    severity=alert.severity,
+                    camera_name=camera.name if camera else "Removed camera",
+                    confidence=alert.confidence,
+                    timestamp=alert.created_at,
+                    thumbnail_cid=(
+                        "alert-thumbnail" if clip and clip.thumbnail_path else None
+                    ),
+                )
             outcome = await dispatch_with_tracking(
                 channel=notification.channel,
                 message=message,
@@ -798,6 +809,8 @@ async def run_alert_worker() -> None:
     delivery_task: asyncio.Task | None = None
     face_task: asyncio.Task | None = None
     face_redis = None
+    pattern_task: asyncio.Task | None = None
+    pattern_redis = None
     try:
         try:
             await redis_client.xgroup_create(
@@ -826,6 +839,15 @@ async def run_alert_worker() -> None:
         face_task = asyncio.create_task(
             run_face_event_loop(engine, face_redis, config),
             name="sentinel-face-events",
+        )
+        from sentinel.patterns.worker_loop import run_pattern_event_loop
+
+        pattern_redis = async_redis.Redis.from_url(
+            config.redis.url, socket_connect_timeout=5, socket_timeout=10, health_check_interval=30
+        )
+        pattern_task = asyncio.create_task(
+            run_pattern_event_loop(engine, pattern_redis, config),
+            name="sentinel-pattern-events",
         )
         last_reclaim_at = 0.0
 
@@ -875,12 +897,13 @@ async def run_alert_worker() -> None:
             except Exception:
                 logger.exception("Scheduled maintenance task failed")
     finally:
-        for task in (delivery_task, face_task):
+        for task in (delivery_task, face_task, pattern_task):
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-        if face_redis is not None:
-            await face_redis.aclose()
+        for extra_redis in (face_redis, pattern_redis):
+            if extra_redis is not None:
+                await extra_redis.aclose()
         await redis_client.aclose()
         await engine.dispose()
 

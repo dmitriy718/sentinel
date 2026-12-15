@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bell, AlertTriangle, Eye, X, ShieldCheck, Loader2 } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Activity, Bell, AlertTriangle, Eye, X, ShieldCheck, Loader2 } from 'lucide-react';
 import { cn, formatTimeAgo } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { AlertItemSkeleton } from '@/components/ui/Skeleton';
 import { AlertThumbnailPreview } from '@/components/AlertThumbnailPreview';
+import StageBadge from '@/components/patterns/StageBadge';
+import {
+  DEFAULT_SOPS,
+  SOP_FOOTER,
+  isPatternAlertType,
+  patternDisplayLabel,
+  patternKeyFromAlertType,
+  stageForPattern,
+} from '@/lib/patterns';
 import {
   alerts as alertsApi,
   cameras as camerasApi,
@@ -42,6 +52,12 @@ function AlertRowItem({
   index: number;
 }) {
   const [isHovered, setIsHovered] = useState(false);
+  const isPattern = isPatternAlertType(alert.alert_type);
+  const patKey = isPattern ? patternKeyFromAlertType(alert.alert_type) : null;
+  const patStage = patKey
+    ? stageForPattern(patKey, alert.severity === 'critical' ? 'critical' : undefined)
+    : null;
+  const isWelfare = patStage === 'welfare';
 
   return (
     <button
@@ -56,15 +72,19 @@ function AlertRowItem({
     >
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3.5 min-w-0">
-          {/* Severity color bar */}
+          {/* Severity / Welfare color bar */}
           <div
             className={cn(
               'w-1.5 h-12 rounded-full flex-shrink-0',
-              alert.severity === 'critical' && 'bg-red-500',
-              alert.severity === 'high' && 'bg-orange-500',
-              alert.severity === 'medium' && 'bg-amber-500',
-              alert.severity === 'low' && 'bg-blue-500',
-              alert.severity === 'info' && 'bg-slate-500'
+              isWelfare
+                ? 'bg-teal-400'
+                : cn(
+                    alert.severity === 'critical' && 'bg-red-500',
+                    alert.severity === 'high' && 'bg-orange-500',
+                    alert.severity === 'medium' && 'bg-amber-500',
+                    alert.severity === 'low' && 'bg-blue-500',
+                    alert.severity === 'info' && 'bg-slate-500',
+                  ),
             )}
           />
 
@@ -76,18 +96,26 @@ function AlertRowItem({
           />
 
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold text-slate-100 capitalize">
-                {alert.alert_type.replace(/_/g, ' ')}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={cn('text-sm font-semibold text-slate-100', !isPattern && 'capitalize')}>
+                {patKey ? patternDisplayLabel(patKey) : alert.alert_type.replace(/_/g, ' ')}
               </span>
-              <Badge variant={severityVariants[alert.severity] || 'info'}>
-                {alert.severity}
-              </Badge>
+              {patStage ? (
+                <StageBadge stage={patStage} size="xs" />
+              ) : (
+                <Badge variant={severityVariants[alert.severity] || 'info'}>
+                  {alert.severity}
+                </Badge>
+              )}
             </div>
             <div className="flex items-center gap-3 mt-1.5 text-xs text-slate-400">
               <span className="font-medium text-slate-300">{getCameraName(alert.camera_id)}</span>
               <span className="text-slate-600">•</span>
-              <span>{(alert.confidence * 100).toFixed(0)}% confidence</span>
+              <span>
+                {isPattern
+                  ? `Event score: ${alert.confidence.toFixed(2)}`
+                  : `${(alert.confidence * 100).toFixed(0)}% confidence`}
+              </span>
             </div>
           </div>
         </div>
@@ -107,11 +135,16 @@ function AlertRowItem({
 }
 
 export default function Alerts() {
+  const [searchParams] = useSearchParams();
   const [alertList, setAlertList] = useState<Alert[]>([]);
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [filter, setFilter] = useState<string>('');
-  const [cameraFilter, setCameraFilter] = useState<number | undefined>(undefined);
+  const [cameraFilter, setCameraFilter] = useState<number | undefined>(() => {
+    const raw = searchParams.get('camera_id');
+    const parsed = raw ? Number(raw) : NaN;
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+  });
   const [loading, setLoading] = useState(true);
   const [receipt, setReceipt] = useState<EvidenceReceipt | null>(null);
   const [receiptLoading, setReceiptLoading] = useState(false);
@@ -266,36 +299,73 @@ export default function Alerts() {
               </div>
 
               <div className="p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-semibold text-lg text-white capitalize">
-                    {selectedAlert.alert_type.replace(/_/g, ' ')}
-                  </h3>
-                  <Badge variant={severityVariants[selectedAlert.severity] || 'info'}>
-                    {selectedAlert.severity}
-                  </Badge>
-                </div>
+                {(() => {
+                  const selIsPattern = isPatternAlertType(selectedAlert.alert_type);
+                  const selPatKey = selIsPattern ? patternKeyFromAlertType(selectedAlert.alert_type) : null;
+                  const selPatStage = selPatKey
+                    ? stageForPattern(selPatKey, selectedAlert.severity === 'critical' ? 'critical' : undefined)
+                    : null;
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className={cn('font-semibold text-lg text-white', !selIsPattern && 'capitalize')}>
+                          {selPatKey ? patternDisplayLabel(selPatKey) : selectedAlert.alert_type.replace(/_/g, ' ')}
+                        </h3>
+                        {selPatStage ? (
+                          <StageBadge stage={selPatStage} />
+                        ) : (
+                          <Badge variant={severityVariants[selectedAlert.severity] || 'info'}>
+                            {selectedAlert.severity}
+                          </Badge>
+                        )}
+                      </div>
 
-                <div className="grid grid-cols-2 gap-3 text-sm">
-                  <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Confidence</p>
-                    <p className="text-slate-200 font-medium">{(selectedAlert.confidence * 100).toFixed(0)}%</p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Status</p>
-                    <div className="flex items-center gap-1.5">
-                      <div className={cn('w-2 h-2 rounded-full', statusConfig[selectedAlert.status]?.color)} />
-                      <span className="text-slate-200">{statusConfig[selectedAlert.status]?.label}</span>
-                    </div>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Camera</p>
-                    <p className="text-slate-200">{getCameraName(selectedAlert.camera_id)}</p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Time</p>
-                    <p className="text-slate-200">{new Date(selectedAlert.created_at).toLocaleString()}</p>
-                  </div>
-                </div>
+                      <div className="grid grid-cols-2 gap-3 text-sm">
+                        <div>
+                          <p className="text-xs text-slate-500 mb-0.5">
+                            {selIsPattern ? 'Event score' : 'Confidence'}
+                          </p>
+                          <p className="text-slate-200 font-medium">
+                            {selIsPattern
+                              ? selectedAlert.confidence.toFixed(2)
+                              : `${(selectedAlert.confidence * 100).toFixed(0)}%`}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-xs text-slate-500 mb-0.5">Status</p>
+                          <div className="flex items-center gap-1.5">
+                            <div className={cn('w-2 h-2 rounded-full', statusConfig[selectedAlert.status]?.color)} />
+                            <span className="text-slate-200">{statusConfig[selectedAlert.status]?.label}</span>
+                          </div>
+                        </div>
+                        <div>
+                          <p className="text-xs text-slate-500 mb-0.5">Camera</p>
+                          <p className="text-slate-200">{getCameraName(selectedAlert.camera_id)}</p>
+                        </div>
+                        <div>
+                          <p className="text-xs text-slate-500 mb-0.5">Time</p>
+                          <p className="text-slate-200">{new Date(selectedAlert.created_at).toLocaleString()}</p>
+                        </div>
+                      </div>
+
+                      {selPatStage && (
+                        <div className="rounded-lg border border-slate-700/60 bg-slate-900/50 p-3 space-y-2">
+                          <p className="text-xs text-slate-200">{DEFAULT_SOPS[selPatStage]}</p>
+                          <p className="border-t border-slate-800 pt-1.5 text-[11px] text-amber-200/90">
+                            {SOP_FOOTER}
+                          </p>
+                          <Link
+                            to="/early-warning"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-horizon-400 hover:text-horizon-300"
+                          >
+                            <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+                            Open in Early Warning
+                          </Link>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
                 <div className="flex gap-2 pt-2 border-t border-slate-700/50">
                   <button

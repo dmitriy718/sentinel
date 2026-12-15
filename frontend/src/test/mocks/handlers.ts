@@ -476,4 +476,98 @@ export const handlers = [
   http.get('/api/timelapse', () => {
     return HttpResponse.json([])
   }),
+
+  // Early Warning (/api/patterns)
+  http.get('/api/patterns/status', () => {
+    return HttpResponse.json({
+      kill_switch: false,
+      inference: {
+        running: true,
+        reason: null,
+        provider: 'CUDAExecutionProvider',
+        model: 'rtmpose-t-body7@a6c2f6a3',
+        model_sha256: 'a6c2f6a3',
+        breaker: { state: 'closed', opened: 0 },
+        last_error: null,
+        updated_at: Date.now() / 1000,
+      },
+      provenance: 'pending_signoff',
+      model_id: 'rtmpose-t-body7@a6c2f6a3',
+      scorer_version: 'priors-2026-12-15',
+      cameras: [
+        {
+          camera_id: 1,
+          name: 'Front Door',
+          site_id: 1,
+          jurisdiction: 'us',
+          enabled: true,
+          shadow: false,
+          sensitivity: 'standard',
+          notice_required: false,
+          notice_acknowledged: false,
+          dpia_on_file: false,
+          in_burst: false,
+          patterns: {},
+        },
+      ],
+      calibrations: [],
+    })
+  }),
+
+  http.get('/api/patterns/events', () => {
+    return HttpResponse.json({ events: [], next_before_id: null })
+  }),
+
+  http.get('/api/patterns/sites/:siteId/sop', ({ params }) => {
+    return HttpResponse.json({
+      site_id: Number(params.siteId),
+      version: 0,
+      stages: {
+        early_warning: { text: 'Watch the camera live for 30–60 seconds.', text_html: 'Watch the camera live for 30–60 seconds.', default: true },
+        alert: { text: 'On-site staff observe the area and de-escalate if needed.', text_html: 'On-site staff observe the area and de-escalate if needed.', default: true },
+        critical: { text: 'After confirming on the live view, follow the site emergency procedure.', text_html: 'After confirming on the live view, follow the site emergency procedure.', default: true },
+        welfare: { text: 'Check on the person. Call for medical help if they need it.', text_html: 'Check on the person. Call for medical help if they need it.', default: true },
+        info: { text: 'Review when convenient. No action is required.', text_html: 'Review when convenient. No action is required.', default: true },
+      },
+      footer: 'No action is taken against an individual on this alert alone.',
+      footer_editable: false,
+      max_bytes: 2048,
+      updated_at: null,
+    })
+  }),
+
+  http.get('/api/patterns/sites/:siteId/sampling', ({ params }) => {
+    return HttpResponse.json({
+      site_id: Number(params.siteId),
+      sampling_opt_in: false,
+      dpia_required: false,
+      dpia_on_file: false,
+      dpia: null,
+      samples_stored: 0,
+      max_age_days: 30,
+      policy_text: null,
+    })
+  }),
+
+  http.get('/api/patterns/calibration', () => {
+    return HttpResponse.json({
+      model_id: 'rtmpose-t-body7@a6c2f6a3',
+      scorer_version: 'priors-2026-12-15',
+      cameras: [],
+      calibrations: [],
+      last_refit_at: null,
+      requirements: {
+        min_events: 30,
+        min_positives: 10,
+        full_min_positives: 100,
+        full_min_negatives: 300,
+        fairness_min_camera_hours: 24,
+      },
+      notes: [
+        'Feedback on alerts calibrates precision, not recall.',
+        'Sampled moments (opt-in) are presumed negatives.',
+        'Welfare checks are excluded from alert counts and fairness statistics.',
+      ],
+    })
+  }),
 ]

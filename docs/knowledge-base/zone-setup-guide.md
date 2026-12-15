@@ -1,40 +1,38 @@
-# Setting Up Camera Detection Zones
+# Setting Up Camera Detection, Exclusion & Dwell Zones
 
 ## Overview
-Sentinel lets you draw detection zones directly on your camera's live feed. Zones define what your cameras watch for — from counting foot traffic to detecting restricted area intrusions.
+Sentinel lets you draw normalized (`0`–`1`) detection lines and polygons directly over your camera's live preview. In Sentinel 3.0, standard profile zones are complemented by Early Warning **pattern exclusion (`pattern_exclusion`)** and **extended dwell (`pattern_dwell`)** zones that work alongside any active profile template.
 
-## Adding a Camera
-1. Go to **Settings** → **Cameras** tab
-2. Click **Add Camera** and enter the camera name, connection type, and address
-3. After the camera is added, you'll be prompted to set up detection zones
+## Connecting & Selecting a Profile
+1. Onboard your camera through the **First-Run Camera Wizard** (`/setup`) or **Settings > Cameras**, and confirm its **Commissioning** checks pass.
+2. Open **Camera Setup** (`/cameras/<id>/setup`) and select a **Ready** profile template:
+   - **Foot Traffic** (`entry_line`) — Two-point doorway line counting directional entries and exits with `ByteTrack` occlusion continuity.
+   - **Restricted Area** (`restricted`) — Polygon/rectangle alerting when a supported object enters a protected region.
+   - **Property Boundary** (`property`) — Perimeter zone for after-hours or boundary monitoring.
+   - **Merchandise Watch** (`merchandise`), **Parking** (`parking_spot`), **Anti-Theft** (`checkout` + `exit_zone`), **Weapons Scan** (`weapons_scan`), **Queue Monitor**, **Smoke & Fire**, **License Plate Reader**, **Face Recognition** — Specialist workflows (marked `Module Required` unless their dedicated model and policy gate are active).
 
-## Choosing a Detection Profile
-When setting up zones, you'll choose from these profiles:
+## Early Warning Zone Types (`pattern_exclusion` & `pattern_dwell`)
+Unlike template-specific zones, Early Warning zones (`POST /api/zones`) can be attached to **any** camera profile template:
 
-- **Foot Traffic** — Draw a line across a doorway to count people entering and exiting
-- **Restricted Area** — Outline an area that should trigger an alert when entered
-- **Merchandise Watch** — Monitor an area for loitering near high-value items
-- **Parking** — Mark individual parking spots to track occupancy
-- **Property Boundary** — Define your property perimeter for after-hours monitoring
-- **Anti-Theft** — Mark checkout areas and exits to detect unpaid exits
-- **Weapons Scan** — Monitor an area for weapon detection (sends critical alerts)
+| Zone Type | Configuration | Purpose |
+|---|---|---|
+| **`pattern_exclusion`** | `{"patterns": ["person_down", "contact_impulse", ...]}` | Suppresses selected Early Warning physical-event patterns inside areas where rapid motion or horizontal posture is expected — such as gym mats, dance floors, playgrounds, couches, benches, or beds. |
+| **`pattern_dwell`** | `{"dwell_s": 300}` (`10` to `86400` seconds) | Defines an owner-designated region for the opt-in **`Extended dwell (owner zones)`** (`extended_dwell`) informational pattern (`info` stage, events list only — never sends push notifications or escalates). |
 
-## Drawing Zones
-1. Select a profile template
-2. Your camera's live feed will appear with a drawing canvas
-3. Follow the on-screen instructions to draw zones:
-   - **For lines**: Tap two points across the doorway
-   - **For areas**: Click and drag to draw a rectangle, then adjust corners
-   - **Advanced**: Toggle "Polygon mode" to draw irregular shapes by clicking each corner
-4. Review your zones and click **Activate Profile**
+If reviewers repeatedly label false Early Warning alerts with the structured reason code `exclusion_zone_missed`, add a `pattern_exclusion` polygon around that bench, play area, or workout zone.
 
-## Switching Profiles
-You can have multiple profiles per camera and switch between them:
-1. Go to **Settings** → find your camera → **Manage Profiles**
-2. Click **Switch** on any inactive profile
-3. Or use the quick-switch dropdown on the **Live View** page
+## Drawing Rules & Geometry Limits
+1. **Lines (`entry_line`)** — Click two points across the floor threshold with clear approach space on both sides.
+2. **Rectangles & Polygons** — Drag a rectangle or enable **Advanced: Polygon mode** to place between `3` and `100` vertices following floor perspective.
+3. **80% Maximum Area Guard** — Closed polygons covering more than **80% of the camera frame** are rejected automatically so operators draw intentional boundaries rather than accidentally outlining the entire viewport.
+4. **Verify in AI Vision Live View** — Toggle **Zones** in Live View (`/live`). Occupied zones glow and draw a dotted tether to tracked objects inside them.
+
+## Dual-Owner Governance When Narrowing or Deleting Zones
+Adding a new zone or re-enabling a disabled zone applies immediately. However, **deleting a zone, shrinking/editing its polygon, disabling it, or replacing a profile's zones** can reduce what Sentinel records as evidence and is therefore protected by `gate_coverage_change`:
+- Only active tenant **Owners** can approve coverage-reducing zone changes.
+- When a tenant has **two or more active owners**, the edit creates a pending request in **Settings > System > Footage Changes** (`HTTP 202 Accepted`) requiring a second owner's approval before taking effect.
 
 ## Troubleshooting
-- **Camera offline during setup**: Ensure the camera is powered on and connected. Try refreshing.
-- **Zones not appearing**: Check that the profile is activated (green badge on Live View).
-- **Drawing not working on phone**: Use one finger to draw, two fingers to zoom/pan.
+- **Zone save returns `"Awaiting approval"` (`202`)**: Expected on multi-owner sites when deleting, disabling, or modifying existing zone geometry. Have a second Owner approve under **Settings > System > Footage Changes**.
+- **`"Zone covers 85% of the frame which is too large"`**: Redraw the polygon around the specific floor area or doorway (must be `<= 80%` of the frame).
+- **Zones misaligned after camera maintenance**: Even slight pan/tilt/zoom movement invalidates normalized coordinates. Open Live View, enable **Zones**, and update the geometry.

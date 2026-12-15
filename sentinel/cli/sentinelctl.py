@@ -12,17 +12,19 @@ import time
 import cv2
 import numpy as np
 
+from sentinel.version import __version__
+
 
 def print_banner() -> None:
     print("=" * 60)
     print("  SENTINEL AI: Unified Edge Intelligence CLI (sentinelctl)")
-    print("  Version: 2.4.0-enterprise | Jetson JetPack 6.1 Ready")
+    print(f"  Version: {__version__}-enterprise | Jetson JetPack 6.1 & CUDA 13 Ready")
     print("=" * 60)
 
 
 def cmd_version(args: argparse.Namespace) -> int:
     """Print version and capability matrix."""
-    print("Sentinel AI Platform: v2.4.0")
+    print(f"Sentinel AI Platform: v{__version__}")
     print(f"Architecture: {platform.machine()} ({platform.system()} {platform.release()})")
     print(f"Python Runtime: {sys.version.split()[0]}")
     print("\nCapability Matrix:")

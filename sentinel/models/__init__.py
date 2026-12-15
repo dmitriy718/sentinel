@@ -31,6 +31,16 @@ from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.models.mesh import MeshNode, MeshStreamLease
 from sentinel.models.motion_proposal import MotionProposalConfig
 from sentinel.models.onboarding import OnboardingProgress
+from sentinel.models.pattern import (
+    PatternCalibration,
+    PatternCameraSettings,
+    PatternDpiaDocument,
+    PatternEvent,
+    PatternEventClip,
+    PatternFeatureSample,
+    PatternFeedback,
+    PatternSiteSettings,
+)
 from sentinel.models.plate_read import PlateRead, VehicleOfInterest
 from sentinel.models.plugin import InstalledPlugin
 from sentinel.models.reid import CameraHandover, CameraTopologyEdge, GlobalTrack
@@ -87,6 +97,14 @@ __all__ = [
     "MeshStreamLease",
     "MotionProposalConfig",
     "OnboardingProgress",
+    "PatternCalibration",
+    "PatternCameraSettings",
+    "PatternDpiaDocument",
+    "PatternEvent",
+    "PatternEventClip",
+    "PatternFeatureSample",
+    "PatternFeedback",
+    "PatternSiteSettings",
     "PlateRead",
     "ProfileSchedule",
     "S3ArchiveConfig",

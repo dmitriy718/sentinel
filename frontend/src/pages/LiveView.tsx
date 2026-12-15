@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Video, Maximize2, X, AlertTriangle, Layers, Terminal } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { Badge, StatusDot } from '@/components/ui/Badge';
 import { CameraFeedSkeleton } from '@/components/ui/Skeleton';
@@ -24,7 +24,7 @@ interface CameraProfileData {
 }
 
 const TOGGLES_KEY = 'sentinel-live-toggles';
-const DEFAULT_TOGGLES: HudToggles = { boxes: true, trails: true, faces: true, zones: false, hud: true };
+const DEFAULT_TOGGLES: HudToggles = { boxes: true, trails: true, faces: true, patterns: true, zones: false, hud: true };
 
 function loadToggles(): HudToggles {
   try {
@@ -36,8 +36,13 @@ function loadToggles(): HudToggles {
 }
 
 export default function LiveView() {
+  const [searchParams] = useSearchParams();
   const [cameraList, setCameraList] = useState<Camera[]>([]);
-  const [expandedCamera, setExpandedCamera] = useState<number | null>(null);
+  const [expandedCamera, setExpandedCamera] = useState<number | null>(() => {
+    const raw = searchParams.get('camera_id');
+    const parsed = raw ? Number(raw) : NaN;
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  });
   const [streamStatus, setStreamStatus] = useState<Record<number, ConnectionStatus>>({});
   const [loading, setLoading] = useState(true);
   const [profileData, setProfileData] = useState<Record<number, CameraProfileData>>({});

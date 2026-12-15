@@ -23,6 +23,7 @@ const Incidents = lazy(() => import('./pages/Incidents'));
 const ALPR = lazy(() => import('./pages/ALPR'));
 const NLSearch = lazy(() => import('./pages/NLSearch'));
 const People = lazy(() => import('./pages/People'));
+const EarlyWarning = lazy(() => import('./pages/EarlyWarning'));
 const Hotkeys = lazy(() => import('./pages/Hotkeys'));
 const CameraSetup = lazy(() => import('./pages/CameraSetup'));
 const ProfileManager = lazy(() => import('./pages/ProfileManager'));
@@ -56,6 +57,7 @@ export default function App() {
               <Route element={<Layout />}>
                 <Route path="/" element={<Dashboard />} />
                 <Route path="/live" element={<LiveView />} />
+                <Route path="/early-warning" element={<EarlyWarning />} />
                 <Route path="/alerts" element={<Alerts />} />
                 <Route path="/search" element={<Search />} />
                 <Route path="/ai-search" element={<CapabilityRoute capability="nl_search"><NLSearch /></CapabilityRoute>} />

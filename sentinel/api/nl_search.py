@@ -13,6 +13,8 @@ from sentinel.api.deps import get_current_user, get_db_session, require_write_ac
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.frame_embedding import FrameEmbedding
 from sentinel.models.user import User
+from sentinel.patterns.catalog import is_pattern_alert_type
+from sentinel.patterns.exclusions import EXCLUDED_DETAIL
 from sentinel.services.nl_search import embed_frame, search_frames_db
 
 router = APIRouter(prefix="/api/nl-search", tags=["nl-search"])
@@ -77,6 +79,9 @@ async def index_alert_keyframe(
     alert = result.scalar_one_or_none()
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
+    if is_pattern_alert_type(alert.alert_type):
+        # Early Warning clips are never embedded for search (plan F6).
+        raise HTTPException(status_code=403, detail=EXCLUDED_DETAIL)
 
     clip_result = await session.execute(
         select(AlertClip).where(AlertClip.alert_id == alert_id)

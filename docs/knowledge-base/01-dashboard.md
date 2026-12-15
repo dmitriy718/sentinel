@@ -1,35 +1,31 @@
 # Dashboard Overview
 
 ## What is the Dashboard?
-The Dashboard is your command center — a single screen that shows the health of your entire security system at a glance. It's the first thing you see after logging in.
-
-## What problem does it solve?
-Without a unified dashboard, you'd need to check cameras, alerts, parking, and analytics on separate screens. The Dashboard saves time by putting the most critical information front and center.
+The Dashboard is your operational command center — a single screen showing live camera activity, occupancy estimates, recent alerts, and appliance health right after sign-in. If no cameras have been commissioned yet, owners and administrators can launch the **First-Run Camera Wizard** (`/setup`) to connect networked, USB-bridged, or direct local cameras in minutes.
 
 ## What you'll see
 
 ### Stat Cards (top row)
-- **People Inside** — Current occupancy count. Shows how many people entered today.
-- **Alerts Today** — Number of alerts fired. Shows how many are unreviewed.
-- **Cameras Online** — How many cameras are currently streaming. Shows total configured.
-- **Parking Available** — Open parking spots (if parking detection is configured).
+- **People Inside** — Current occupancy estimate derived from configured line-crossing profiles (`ByteTrack` multi-object tracking preserves track continuity across brief partial occlusions).
+- **Alerts Today** — Total alerts recorded today, including the unreviewed count across zone rules, specialist modules, and active Early Warning physical-event stages.
+- **Cameras Online** — Cameras with an active capture heartbeat out of all configured sources.
+- **Parking Available** (or **Exited Today**) — Open spaces when the specialist parking workflow is active, or daily exit count otherwise.
 
-These numbers animate when they update, so you can spot changes instantly.
+### Camera Previews (middle)
+A compact 2x2 preview grid of your first four cameras with online/offline status dots. Click any camera tile to open **Live View**, where the full source-rate WebSocket video stream, synchronized AI Vision canvas HUD, zone overlays, and side-by-side Live Model Trace are available.
 
-### Camera Feeds (middle)
-A 2x2 grid showing your first 4 camera feeds. Click any camera to jump to the full Live View page. A green dot means the camera is streaming; red means it's offline.
-
-### Recent Alerts (right side)
-The 5 most recent alerts with severity badges (critical, high, medium, low). Click any alert to jump to the Alerts page for details.
+### Recent Alerts & System Health
+- **Recent Alerts** — Chronological pulse of the latest alerts with severity badges (`critical`, `high`, `medium`, `low`). Welfare checks (`Person down — welfare check`) and urgent detections link directly to the **Alerts** queue for clip and SOP review.
+- **System Health** — Live CPU, memory, disk, GPU temperature, and thermal throttle/safe-mode indicators.
 
 ## Tradeoffs
-- The dashboard shows a summary, not every detail. For deep dives, use the dedicated pages.
-- Camera feeds on the dashboard are live MJPEG streams — they use bandwidth. If you're on a slow connection, the dedicated Live View page gives you more control.
+- Dashboard camera tiles are compact overview previews rather than full inspection views. Use **Live View** for smooth source-rate video, AI Vision HUD layers, and profile switching.
+- Green system health gauges confirm host responsiveness, not full operational readiness. Check **Settings > System > Readiness Center** to verify NVIDIA GPU availability, model provenance, Redis brokers, camera heartbeats, and storage runway.
 
 ## Troubleshooting
 
 | Issue | Fix |
 |-------|-----|
-| Stat cards show 0 | The system may still be starting up. Wait 30 seconds and refresh. If it persists, check that cameras are enabled in Settings. |
-| Camera feeds show "Stream unavailable" | The detection pipeline may not be running for that camera. Check Settings > Cameras to verify the camera is enabled and online. |
-| Alerts show "No recent alerts" | This is normal if nothing has been detected. Verify your confidence threshold isn't set too high in Settings > System. |
+| Stat cards show `0` | Allow 30 seconds after startup. Confirm cameras are enabled, an active profile with counting/detection zones is assigned, and **Readiness Center** reports the NVIDIA GPU as ready (`Sentinel 3.0` runs inference on GPU only). |
+| Camera preview unavailable | Open **Settings > Cameras** (or `/setup`) and check the camera's **Commissioning** card (Broker, Capture, Live Frame). If using `camera_bridge.py`, confirm the bridge process is running on the remote host. |
+| No recent alerts | Normal on a calm site or while Early Warning cameras are running a **Shadow mode** pilot (shadow events record review clips without creating Alerts). Also verify detector confidence in **Settings > System**. |

@@ -16,6 +16,8 @@ from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
+from sentinel.patterns.catalog import PATTERNS
+from sentinel.patterns.policy import PATTERN_ZONE_TYPES
 from sentinel.capabilities import profile_is_supported
 from sentinel.config import load_config
 from sentinel.profiles.templates import PROFILE_TEMPLATES
@@ -96,6 +98,20 @@ def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
             )
 
 
+def _validate_pattern_zone_config(zone_type: str, config: dict | None) -> dict:
+    """Early Warning zones: ``{"patterns": [catalog keys]}`` or ``{"dwell_s": seconds}``."""
+    config = dict(config or {})
+    if zone_type == "pattern_exclusion":
+        patterns = config.get("patterns") or []
+        if not isinstance(patterns, list) or any(p not in PATTERNS for p in patterns):
+            raise ValueError("pattern_exclusion zones need 'patterns': a list of Early Warning pattern keys")
+        return {"patterns": sorted(set(patterns))}
+    dwell_s = config.get("dwell_s", 300)
+    if isinstance(dwell_s, bool) or not isinstance(dwell_s, (int, float)) or not 10 <= dwell_s <= 86400:
+        raise ValueError("pattern_dwell zones need 'dwell_s' between 10 and 86400 seconds")
+    return {"dwell_s": float(dwell_s)}
+
+
 class ZoneCreate(BaseModel):
     profile_id: int
     camera_id: int | None = None
@@ -114,10 +130,13 @@ class ZoneCreate(BaseModel):
                 "hyphens, underscores, and periods"
             )
 
-        if self.zone_type not in VALID_ZONE_TYPES:
-            raise ValueError(f"zone_type must be one of: {', '.join(sorted(VALID_ZONE_TYPES))}")
+        allowed_types = VALID_ZONE_TYPES | PATTERN_ZONE_TYPES
+        if self.zone_type not in allowed_types:
+            raise ValueError(f"zone_type must be one of: {', '.join(sorted(allowed_types))}")
 
         _validate_polygon(self.polygon, self.zone_type)
+        if self.zone_type in PATTERN_ZONE_TYPES:
+            self.config = _validate_pattern_zone_config(self.zone_type, self.config)
         if self.config is not None:
             validate_json_data(self.config)
         return self
@@ -208,7 +227,8 @@ async def create_zone(
             status_code=409,
             detail="Profile template is not available on this installation",
         )
-    if body.zone_type not in template.zone_types:
+    # Early Warning zones (exclusion / dwell) work with every profile template.
+    if body.zone_type not in template.zone_types and body.zone_type not in PATTERN_ZONE_TYPES:
         raise HTTPException(
             status_code=422,
             detail="Zone type is not allowed by this profile template",
@@ -306,7 +326,13 @@ async def update_zone(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         zone.polygon = body.polygon
     if body.config is not None:
-        zone.config = body.config
+        if zone.zone_type in PATTERN_ZONE_TYPES:
+            try:
+                zone.config = _validate_pattern_zone_config(zone.zone_type, body.config)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        else:
+            zone.config = body.config
     if body.is_enabled is not None:
         zone.is_enabled = body.is_enabled
 

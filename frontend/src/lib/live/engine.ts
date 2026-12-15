@@ -19,6 +19,7 @@ import type {
   EnrollEventPacket,
   FacePacket,
   LivePacket,
+  PatternLayer,
   PerceptionPacket,
   StatusPacket,
 } from './protocol';
@@ -84,6 +85,7 @@ export interface RenderSnapshot<I extends DrawableImage = DrawableImage> {
   occupiedZones: Set<number>;
   stale: boolean;
   alerts: AlertInfo[];
+  pattern?: PatternLayer | null;
 }
 
 const MAX_FRAMES = 12;
@@ -295,7 +297,27 @@ export class LiveEngine<I extends DrawableImage = DrawableImage> {
     this.alerts = this.alerts.filter((a) => now - a.receivedAt <= ALERT_TTL_MS);
     const occupiedZones = new Set<number>();
     for (const track of tracks) for (const zone of track.zones) occupiedZones.add(zone);
-    return { frame, packetW, packetH, tracks, faces: this.faces, occupiedZones, stale, alerts: this.alerts };
+    let activePacket: PerceptionPacket | null = null;
+    for (const pkt of this.packets) {
+      if (pkt.ts !== null && pkt.ts <= t) {
+        if (!activePacket || (activePacket.ts ?? -Infinity) <= pkt.ts) activePacket = pkt;
+      }
+    }
+    if (!activePacket) activePacket = latest ?? null;
+    let pattern: PatternLayer | null = null;
+    if (activePacket?.pt) {
+      const ageS = activePacket.ts !== null ? Math.max(0, t - activePacket.ts) : 0;
+      if (ageS <= 0.55) {
+        pattern = activePacket.pt;
+      } else if (activePacket.pt.inactive.length > 0 || activePacket.pt.sh) {
+        pattern = {
+          sk: [],
+          inactive: activePacket.pt.inactive,
+          ...(activePacket.pt.sh ? { sh: true } : {}),
+        };
+      }
+    }
+    return { frame, packetW, packetH, tracks, faces: this.faces, occupiedZones, stale, alerts: this.alerts, pattern };
   }
 
   stats(): HudStats {

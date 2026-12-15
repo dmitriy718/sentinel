@@ -1,13 +1,14 @@
 """Unit tests for Unified CLI (sentinelctl)."""
 
 from sentinel.cli.sentinelctl import main
+from sentinel.version import __version__
 
 
 def test_sentinelctl_version(capsys):
     ret = main(["version"])
     assert ret == 0
     captured = capsys.readouterr()
-    assert "Sentinel AI Platform: v2.4.0" in captured.out
+    assert f"Sentinel AI Platform: v{__version__}" in captured.out
     assert "NVIDIA DeepStream" in captured.out
     assert "Acoustic Anomaly Detection" in captured.out
 

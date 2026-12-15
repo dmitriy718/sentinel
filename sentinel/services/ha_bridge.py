@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.camera import Camera
 from sentinel.models.ha_bridge import HABridgeConfig
+from sentinel.version import __version__
 
 logger = logging.getLogger("sentinel.services.ha_bridge")
 
@@ -33,7 +34,7 @@ class HomeAssistantDiscoveryBuilder:
             "name": f"Sentinel {camera_name}",
             "manufacturer": "Sentinel AI",
             "model": "Edge Vision Appliance",
-            "sw_version": "2.4.0",
+            "sw_version": __version__,
         }
 
         topics: dict[str, dict[str, Any]] = {}

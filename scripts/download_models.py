@@ -8,6 +8,7 @@ import hmac
 import os
 import sys
 import urllib.request
+import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +21,14 @@ from sentinel.faces.model_manifest import (
     FaceModelSpec,
     face_models_dir,
     verify_artifact,
+)
+from sentinel.patterns.manifest import (
+    POSE_MODEL,
+    PoseModelError,
+    PoseModelSpec,
+    pose_models_dir,
+    verify_pose_model,
+    verify_pose_zip,
 )
 from sentinel.inference.engine import ModelManager
 from sentinel.inference.recommendation import (
@@ -118,6 +127,90 @@ def _provision_faces_cli(face_dir: str | None) -> int:
     return 0
 
 
+def _download_pose_model(spec: PoseModelSpec, target_dir: Path) -> Path:
+    """Download the pinned OpenMMLab RTMPose zip atomically, verify zip + ONNX SHA-256."""
+    parsed = urlsplit(spec.zip_url)
+    if parsed.scheme != "https" or parsed.hostname != "download.openmmlab.com":
+        raise ValueError("Pose model URL must be an allow-listed OpenMMLab HTTPS asset")
+    target = target_dir / spec.filename
+    zip_staging = target_dir / f".{spec.name}.{os.getpid()}.zip"
+    onnx_staging = target_dir / f".{spec.filename}.{os.getpid()}.part"
+    request = urllib.request.Request(
+        spec.zip_url, headers={"User-Agent": "Sentinel-model-provisioner/3.0"}
+    )
+    size = 0
+    try:
+        with urllib.request.urlopen(request, timeout=_FACE_DOWNLOAD_TIMEOUT_S * 2) as response:
+            with zip_staging.open("xb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > spec.zip_size_bytes:
+                        raise RuntimeError(f"{spec.name} archive exceeded its pinned size")
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+        verify_pose_zip(zip_staging, spec)
+        with zipfile.ZipFile(zip_staging, "r") as zf:
+            with zf.open(spec.member) as member, onnx_staging.open("xb") as out:
+                extracted = 0
+                while True:
+                    chunk = member.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    extracted += len(chunk)
+                    if extracted > spec.size_bytes:
+                        raise RuntimeError(f"{spec.name} ONNX exceeded its pinned size")
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+        verify_pose_model(onnx_staging, spec)
+        os.replace(onnx_staging, target)
+    finally:
+        zip_staging.unlink(missing_ok=True)
+        onnx_staging.unlink(missing_ok=True)
+    return target
+
+
+def provision_pose_model(
+    target_dir: Path,
+    *,
+    spec: PoseModelSpec = POSE_MODEL,
+    downloader=_download_pose_model,
+) -> Path:
+    """Provision the pinned pose model into *target_dir* with SHA-256 verification."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    manager = ModelManager(str(target_dir))
+    path = target_dir / spec.filename
+    acquisition = "pinned-https-asset"
+    try:
+        verify_pose_model(path, spec)
+        acquisition = "pinned-https-asset-existing-verified"
+    except PoseModelError:
+        path = downloader(spec, target_dir)
+    verify_pose_model(path, spec)
+    manager.write_provenance(
+        path,
+        source=spec.zip_url,
+        acquisition=acquisition,
+        license_identifier=f"{spec.spdx} (datasets: {', '.join(spec.datasets)}; {spec.provenance})",
+    )
+    return path
+
+
+def _provision_pose_cli(pose_dir: str | None) -> int:
+    config = load_config()
+    target = Path(pose_dir) if pose_dir else pose_models_dir(config)
+    path = provision_pose_model(target)
+    print(f"Ready: {path}")
+    print(f"SHA-256: {ModelManager.calculate_sha256(path)}")
+    print(f"Provenance: {ModelManager._provenance_path(path)}")
+    print("Sentinel runtime will not contact the network to load this model.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Download and checksum portable Sentinel inference models."
@@ -181,13 +274,30 @@ def main() -> int:
         "--face-dir",
         help="Target directory for --face (default: storage.face_models_dir or <models_dir>/face).",
     )
+    parser.add_argument(
+        "--pose",
+        action="store_true",
+        help="Download and verify the pinned pose model (RTMPose-t) only.",
+    )
+    parser.add_argument(
+        "--pose-dir",
+        help="Target directory for --pose (default: storage.pose_models_dir or <models_dir>/pose).",
+    )
     args = parser.parse_args()
     if args.face_dir and not args.face:
         parser.error("--face-dir requires --face")
+    if args.pose_dir and not args.pose:
+        parser.error("--pose-dir requires --pose")
+    if args.face and args.pose:
+        parser.error("--face and --pose cannot be combined in one invocation")
     if args.face:
         if args.model or args.recommended or args.apply or args.trust_existing or args.build_engine:
             parser.error("--face cannot be combined with detector options")
         return _provision_faces_cli(args.face_dir)
+    if args.pose:
+        if args.model or args.recommended or args.apply or args.trust_existing or args.build_engine:
+            parser.error("--pose cannot be combined with detector options")
+        return _provision_pose_cli(args.pose_dir)
     if args.recommended and args.model:
         parser.error("--recommended and --model cannot be combined")
     if args.apply and not args.recommended:

@@ -24,6 +24,7 @@ from sentinel.models.face import (
 )
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.incident import IncidentAlert
+from sentinel.models.pattern import PATTERN_MODELS
 from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.utils.camera_source import (
     camera_source_fingerprint,
@@ -373,6 +374,17 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             )
             applied_now.append("012")
 
+        if "013" not in applied:
+            await _migrate_013_early_warning(connection)
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "013", "applied_at": _migration_timestamp()},
+            )
+            applied_now.append("013")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
@@ -538,4 +550,20 @@ async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
     # never read again; overwrite them so secure_delete zeroes the old pages.
     await connection.exec_driver_sql(
         "UPDATE known_faces SET embedding = x'' WHERE length(embedding) > 0"
+    )
+
+
+async def _migrate_013_early_warning(connection) -> None:
+    """Early Warning tables (plan §6 F9 + F6). Additive: new tables only.
+
+    No existing table is altered; rolling back to 2.x leaves these tables
+    unused. Back up before upgrading (documented in the 3.0.0 notes).
+    """
+    for model in PATTERN_MODELS:
+        await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+    # source_msg_id is UNIQUE in the table definition (the worker's idempotency
+    # guard: INSERT ... ON CONFLICT (source_msg_id) DO NOTHING).
+    await connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_pattern_events_tenant_camera_created "
+        "ON pattern_events(tenant_id, camera_id, created_at)"
     )

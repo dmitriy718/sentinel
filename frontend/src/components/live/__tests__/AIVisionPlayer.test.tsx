@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
+import { http, HttpResponse } from 'msw'
 import axe from 'axe-core'
 import AIVisionPlayer from '../AIVisionPlayer'
 import LiveHUD from '../LiveHUD'
 import IdentityCard from '../IdentityCard'
+import InferenceTracePanel from '../../InferenceTracePanel'
 import { FakeSocket, frame } from '../../../test/fakeSocket'
+import { server } from '../../../test/mocks/server'
 import type { Zone } from '@/lib/api'
 
-const TOGGLES = { boxes: true, trails: true, faces: true, zones: true, hud: true }
+const TOGGLES = { boxes: true, trails: true, faces: true, patterns: true, zones: true, hud: true }
 const ZONES: Zone[] = [{ id: 2, profile_id: 1, camera_id: 4, name: 'Lobby', zone_type: 'restricted', polygon: [[0, 0], [0.5, 0], [0.5, 1], [0, 1]], config: null, is_enabled: true }]
 
 async function axeViolations(container: HTMLElement) {
@@ -110,6 +113,110 @@ describe('AIVisionPlayer', () => {
     await liveSocket()
     await screen.findByRole('group', { name: 'AI Vision status' })
     expect(await axeViolations(container)).toEqual([])
+  })
+
+  it('shows the Event score (uncalibrated) meter ONLY when pt.risk is present and never persists keypoints to browser storage', async () => {
+    localStorage.clear()
+    sessionStorage.clear()
+    const { container } = renderPlayer()
+    const socket = await liveSocket()
+    const now = Date.now() / 1000
+    const distinctiveKeypoints: Array<[number, number, number]> = Array.from({ length: 17 }, (_, idx) => [
+      713 + idx,
+      419 + idx,
+      8,
+    ])
+
+    // 1. Packet with skeletons + inactive pattern, NO risk (gate closed or below threshold): meter must NOT render
+    socket.message(frame(1, now))
+    socket.message({
+      ...perception(1, now),
+      pt: {
+        sk: [{ b: [10, 10, 200, 400], k: distinctiveKeypoints }],
+        inactive: ['contact_impulse'],
+      },
+    })
+
+    await waitFor(
+      () =>
+        expect(screen.getByTestId('live-pattern-inactive')).toHaveTextContent(
+          'Contact impulse (push or strike): Inactive (insufficient frame rate)',
+        ),
+      { timeout: 2500 },
+    )
+    expect(screen.queryByRole('meter')).toBeNull()
+
+    // 2. Packet with pt.risk present (gate open & >= early-warning threshold) + welfare stage + shadow indicator
+    socket.message(frame(2, now + 0.08))
+    socket.message({
+      ...perception(2, now + 0.08),
+      pt: {
+        sk: [{ b: [10, 10, 200, 400], k: distinctiveKeypoints }],
+        inactive: ['contact_impulse'],
+        risk: 0.78,
+        stage: 'welfare',
+        groups: [{ b: [10, 10, 200, 400], pattern: 'person_down', level: 'high' }],
+        sh: true,
+      },
+    })
+
+    const meter = await screen.findByRole('meter', { name: 'Event score (uncalibrated)' }, { timeout: 2500 })
+    expect(meter).toHaveAttribute('aria-valuemin', '0')
+    expect(meter).toHaveAttribute('aria-valuemax', '1')
+    expect(meter).toHaveAttribute('aria-valuenow', '0.78')
+    expect(meter.getAttribute('aria-valuetext')).not.toContain('%')
+    expect(meter).toHaveAttribute('tabindex', '0')
+    expect(screen.getByText('Welfare check').closest('[data-stage="welfare"]')).toBeInTheDocument()
+    expect(screen.getByTestId('live-pattern-shadow')).toHaveTextContent('Shadow pilot (no live alerts)')
+    expect(await axeViolations(container)).toEqual([])
+
+    // 3. Privacy invariant: zero keypoints or `pt.sk` entries written to localStorage or sessionStorage
+    const dumpStorage = (store: Storage) =>
+      Array.from({ length: store.length }, (_, i) => {
+        const key = store.key(i) ?? ''
+        return `${key}=${store.getItem(key) ?? ''}`
+      }).join('\n')
+    const persisted = `${dumpStorage(localStorage)}\n${dumpStorage(sessionStorage)}`
+    expect(persisted).not.toContain('713')
+    expect(persisted).not.toContain('419')
+    expect(persisted).not.toContain('"sk"')
+  })
+})
+
+describe('InferenceTracePanel pattern stage', () => {
+  it('renders and filters stage "pattern" entries without track linkage', async () => {
+    server.use(
+      http.get('/api/inference/trace/:cameraId', () =>
+        HttpResponse.json({
+          camera_id: 4,
+          cursor: 'c2',
+          inference: { state: 'running', device: 'CUDA' },
+          models: [
+            { stage: 'detect', name: 'yolov8s', available: true },
+            { stage: 'pattern', name: 'rtmpose-t-body7', available: true },
+          ],
+          entries: [
+            {
+              id: '1',
+              ts: '2026-12-15T12:00:00.100Z',
+              stage: 'pattern',
+              message: 'Person down — welfare check: event score 0.76 >= 0.70 (uncalibrated)',
+              data: { pattern: 'person_down', stage: 'welfare', track: 99 },
+            },
+          ],
+        }),
+      ),
+    )
+
+    render(<InferenceTracePanel cameraId={4} />)
+    expect(await screen.findByText(/Person down — welfare check: event score 0\.76/)).toBeInTheDocument()
+    expect(screen.queryByRole('img', { name: 'track 99' })).toBeNull()
+
+    const patternFilterBtn = screen.getByRole('button', { name: 'pattern' })
+    expect(patternFilterBtn).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(patternFilterBtn)
+    expect(patternFilterBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.queryByText(/Person down — welfare check: event score 0\.76/)).toBeNull()
   })
 })
 

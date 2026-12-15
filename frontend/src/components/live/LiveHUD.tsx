@@ -116,20 +116,23 @@ export default function LiveHUD({
               );
             })}
           </div>
-          {(Object.keys(LIVE_COPY.toggles) as Array<keyof HudToggles>).map((key) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={toggles[key]}
-              onClick={() => onToggle(key)}
-              className={cn(
-                'rounded px-1.5 py-0.5 text-[10px]',
-                toggles[key] ? 'bg-slate-700 text-slate-100' : 'text-slate-400 hover:bg-slate-800',
-              )}
-            >
-              {LIVE_COPY.toggles[key]}
-            </button>
-          ))}
+          {(Object.keys(LIVE_COPY.toggles) as Array<keyof HudToggles>).map((key) => {
+            const on = toggles[key] ?? (key === 'patterns');
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={on}
+                onClick={() => onToggle(key)}
+                className={cn(
+                  'rounded px-1.5 py-0.5 text-[10px]',
+                  on ? 'bg-slate-700 text-slate-100' : 'text-slate-400 hover:bg-slate-800',
+                )}
+              >
+                {LIVE_COPY.toggles[key]}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

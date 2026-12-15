@@ -7,7 +7,7 @@
  * video. Between two packets boxes are interpolated; past the newest packet
  * they are extrapolated briefly (capped, decaying) and drawn as predicted.
  */
-import type { PerceptionObject, PerceptionPacket } from './protocol';
+import type { PatternSkeleton, PerceptionObject, PerceptionPacket } from './protocol';
 
 export type Box = [number, number, number, number];
 
@@ -251,6 +251,53 @@ export function hitTest(boxes: Array<{ id: number; box: Box }>, x: number, y: nu
     if (x >= x1 && x <= x2 && y >= y1 && y <= y2) return boxes[i].id;
   }
   return null;
+}
+
+/** Bounding-box IoU used to align pose skeletons purely by box geometry (zero track IDs). */
+export function boxIou(a: Box, b: Box): number {
+  const ix1 = Math.max(a[0], b[0]);
+  const iy1 = Math.max(a[1], b[1]);
+  const ix2 = Math.min(a[2], b[2]);
+  const iy2 = Math.min(a[3], b[3]);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  if (inter <= 0) return 0;
+  const areaA = Math.max(0, a[2] - a[0]) * Math.max(0, a[3] - a[1]);
+  const areaB = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+  const union = areaA + areaB - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+/**
+ * Aligns a 17-keypoint skeleton (`sk.b`, `sk.k`) to the best-overlapping
+ * current person box (`IoU >= 0.3`) using box coordinates only — never track IDs.
+ */
+export function alignSkeletonToBoxes(
+  sk: PatternSkeleton,
+  personBoxes: readonly Box[],
+  minConfLevel = 3,
+): Array<[number, number, number]> {
+  let target: Box = sk.b;
+  let bestIou = 0.3;
+  for (const candidate of personBoxes) {
+    const iou = boxIou(sk.b, candidate);
+    if (iou >= bestIou) {
+      bestIou = iou;
+      target = candidate;
+    }
+  }
+  const sw = Math.max(1, sk.b[2] - sk.b[0]);
+  const sh = Math.max(1, sk.b[3] - sk.b[1]);
+  const tw = target[2] - target[0];
+  const th = target[3] - target[1];
+  return sk.k.map(([kx, ky, kc]) => {
+    if (kc < minConfLevel) return [0, 0, 0];
+    if (target === sk.b) return [kx, ky, kc];
+    const ax = target[0] + ((kx - sk.b[0]) / sw) * tw;
+    const ay = target[1] + ((ky - sk.b[1]) / sh) * th;
+    return [ax, ay, kc];
+  });
 }
 
 /** Bucket people counts for the 5-minute timeline ribbon. */

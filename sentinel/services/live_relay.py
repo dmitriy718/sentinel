@@ -34,6 +34,7 @@ import redis as redis_lib
 import redis.asyncio  # noqa: F401  (redis_lib.asyncio)
 
 from sentinel.metrics.exporter import global_metrics_registry
+from sentinel.patterns.catalog import PATTERNS, SIGNAL_LEVELS, STAGES
 from sentinel.services import session_revocation
 from sentinel.services.live_identity import (
     FACE_BANDS,
@@ -173,6 +174,74 @@ def _sanitize_objs(objs: Any) -> list[dict]:
     return clean
 
 
+def _int_box(value: Any) -> list[int] | None:
+    nums = _num_list(value, 4)
+    if nums is None:
+        return None
+    return [int(round(v)) for v in nums]
+
+
+def _sanitize_pt(raw_pt: Any, *, role: str) -> dict[str, Any] | None:
+    """Rebuild the optional ``pt`` pattern layer (plan §6 F7, F11).
+
+    Never carries track IDs or identities. For ``viewer`` sockets on shadow
+    cameras (``sh: True``), ``stage``, ``risk`` and ``groups`` are stripped so
+    shadow scoring never leaks to viewers.
+    """
+    if not isinstance(raw_pt, dict):
+        return None
+    sk_clean: list[dict[str, Any]] = []
+    raw_sk = raw_pt.get("sk")
+    if isinstance(raw_sk, list):
+        for item in raw_sk[:4]:
+            if not isinstance(item, dict):
+                continue
+            box = _int_box(item.get("b"))
+            kps = item.get("k")
+            if box is None or not isinstance(kps, list) or len(kps) != 17:
+                continue
+            kp_clean: list[list[int]] = []
+            valid_kp = True
+            for pt in kps:
+                if not isinstance(pt, list) or len(pt) != 3:
+                    valid_kp = False
+                    break
+                x, y, c = _num(pt[0], digits=0), _num(pt[1], digits=0), _num(pt[2], digits=0)
+                if x is None or y is None or c is None:
+                    valid_kp = False
+                    break
+                kp_clean.append([int(round(x)), int(round(y)), max(0, min(9, int(round(c))))])
+            if valid_kp:
+                sk_clean.append({"b": box, "k": kp_clean})
+    inactive = sorted(
+        {k for k in (raw_pt.get("inactive") or []) if isinstance(k, str) and k in PATTERNS}
+    )[:16]
+    out: dict[str, Any] = {"sk": sk_clean, "inactive": inactive}
+    is_shadow = bool(raw_pt.get("sh", False))
+    privileged = role in {"owner", "admin"}
+    if not (is_shadow and not privileged):
+        stage = raw_pt.get("stage")
+        risk = _num(raw_pt.get("risk"), digits=2)
+        if stage in STAGES and risk is not None:
+            groups_clean: list[dict[str, Any]] = []
+            for grp in (raw_pt.get("groups") or [])[:8]:
+                if not isinstance(grp, dict):
+                    continue
+                gbox = _int_box(grp.get("b"))
+                pat = grp.get("pattern")
+                lvl = grp.get("level")
+                if gbox is not None and pat in PATTERNS and lvl in SIGNAL_LEVELS:
+                    groups_clean.append({"b": gbox, "pattern": pat, "level": lvl})
+            out["risk"] = max(0.0, min(1.0, risk))
+            out["stage"] = stage
+            out["groups"] = groups_clean
+        if is_shadow and privileged:
+            out["sh"] = True
+    if not out["sk"] and "risk" not in out and not out["inactive"]:
+        return None
+    return out
+
+
 def sanitize_packet(
     packet: dict,
     *,
@@ -189,7 +258,7 @@ def sanitize_packet(
             if isinstance(zone, dict) and _int(zone.get("id")) is not None:
                 hits = [i for i in zone.get("hit") or [] if _int(i) is not None]
                 zones.append({"id": zone["id"], "hit": hits[:64]})
-        return {
+        out_p: dict[str, Any] = {
             "t": "p",
             "seq": _int(packet.get("seq")),
             "ts": _num(packet.get("ts")),
@@ -201,6 +270,10 @@ def sanitize_packet(
             "zones": zones[:64],
             "focus": [i for i in packet.get("focus") or [] if _int(i) is not None][:64],
         }
+        pt_clean = _sanitize_pt(packet.get("pt"), role=role)
+        if pt_clean is not None:
+            out_p["pt"] = pt_clean
+        return out_p
     if kind == "f":
         status = packet.get("st")
         if status not in FACE_STATUSES:

@@ -1,33 +1,125 @@
-# Sentinel Engineering Standards
+# CLAUDE.md — Sentinel 3.0 Engineering & Agent Reference
 
-Sentinel 2.x is a local-first camera analytics application supporting Windows
-and Linux on AMD64 and ARM64, including NVIDIA Jetson edge targets.
+Sentinel 3.0 is a local-first AI camera operations, physical-event early warning, and consented face recognition platform running on Python 3.12 and Node.js 22 across Linux x86-64 NVIDIA GPU servers, ARM64 NVIDIA Jetson Orin edge appliances (JetPack 6.1), and CUDA development workstations.
 
-## Non-negotiable invariants
+## Non-negotiable architectural invariants
 
-- Preserve role, tenant, ownership, media, and platform-admin boundaries.
-- Keep secrets, tokens, passwords, camera credentials, and private URLs out of
-  source, arguments, logs, and support artifacts.
-- Bound memory, queues, retries, network responses, subprocesses, and timeouts.
-- Keep startup free of implicit model or dependency downloads.
-- Degrade optional capabilities explicitly without taking down core service.
-- Maintain one shared model with isolated per-camera state.
-- Use additive, idempotent, transactional migrations.
-- Keep core service dependencies separate from inference dependencies.
-- Resolve and test production packages on AMD64 and ARM64.
-- Measure image size and representative edge memory/thermal behavior.
+1. **GPU-only inference (never CPU):** Every AI workload — Ultralytics YOLO detection, `YuNet` face detection, `SFace` face embedding, and `RTMPose-t` pose estimation — runs exclusively on an NVIDIA GPU (`torch.cuda` verified by `sentinel.inference.gpu.require_gpu` and ONNX Runtime `CUDAExecutionProvider` verified by `sentinel.faces.engine.create_cuda_session` with CPU fallback disabled). If no usable GPU is available, inference/face stages stay idle and report `gpu_unavailable` or `not_running`; never add a CPU inference fallback.
+2. **Strict tenant, role, and ownership boundaries:** Scope every SQL query, Redis key lookup, stream ticket, WebSocket session, and filesystem media path by `tenant_id`. Roles are `owner`, `admin`, and `viewer` (plus `is_platform_admin`, which is deliberately excluded from tenant footage ownership).
+3. **Zero identity linkage in Early Warning (`sentinel/patterns/`):** Early Warning evaluates only allowlisted geometric/kinematic scalars (`FEATURE_ALLOWLIST` in `sentinel/patterns/catalog.py`). `sentinel/patterns/` must never import face identity modules, read `sentinel:faces:resolved:*`, or persist bounding boxes or track IDs (`pattern_events` has no `bbox` or `track_id`; pattern `Alert` rows write `bbox=NULL`; `pattern:*` clips return `403` on face search and are excluded from ReID and NL-search).
+4. **Observable physical-event copy discipline:** Operator-facing Early Warning copy, trace lines, notifications, and Early Warning release notes must describe observable physical movement only and never contain banned words (`BANNED_WORDS` in `sentinel/patterns/catalog.py`), raw percentage confidence claims, or unverified accuracy/lead-time claims.
+5. **Dual-owner footage & biometric governance (`sentinel/footage/`):** Footage is evidence. The `api` container mounts `clips` and `timelapses` read-only. Destructive or coverage-reducing footage actions, owner promotions/removals, and widening biometric changes (`faces.camera.enable`, `faces.camera.audience`, `faces.auto_enroll.enable`) create `FootageChangeRequest` rows executed only after required owner approvals (`1` for single-owner tenants, `2` when 2+ active owners exist) and statutory/policy cooling-off windows.
+6. **Dual-Redis isolation:** Persistent main `redis` (`appendonly yes`, `noeviction`, `--requirepass`) holds durable event streams, tickets, control flags, and status keys — **never JPEGs or video frames**. Non-persistent `redis-transient` (`appendonly no`, `save ""`, `allkeys-lru`, 64 MB, `requirepass`) carries live frames (`sentinel:live:*`, `sentinel:frame:*`) and AES-GCM encrypted face crops (`sentinel:faces:crops`). Nothing hard-depends on `redis-transient` at startup; if it is down, live view and face crops degrade gracefully while detection and alerts continue.
+7. **Offline-only startup & pinned model manifests:** Services never download weights or packages at startup. All models (`ModelManager`, `sentinel/faces/model_manifest.py`, `sentinel/patterns/manifest.py`) are provisioned explicitly via `scripts/download_models.py` and verified against code-pinned sizes and SHA-256 digests before loading.
+8. **Secrets & credential hygiene:** Never pass passwords, tokens, RTSP credentials, or Redis URLs with injected passwords on CLI arguments, logs, tracebacks, or support bundles. `RedisConfig` injects passwords from secret files (`SENTINEL_REDIS__PASSWORD_FILE`, `SENTINEL_REDIS__TRANSIENT_PASSWORD_FILE`) and redacts `__repr__`.
+9. **Additive, idempotent SQLite WAL migrations:** Schema changes live in `sentinel/migrations/runner.py` (currently through migration `013`). Never rewrite existing migrations destructively; operations that cannot run inside a transaction (such as post-`012` `VACUUM`) use `maintenance_flags` and execute in `sentinel/maintenance.py`.
+10. **Core vs. inference dependency split:** `Dockerfile` (`requirements-core.lock`) must remain lightweight and portable across `linux/amd64` and `linux/arm64` with zero GPU/PyTorch/OpenCV packages. GPU packages live only in `Dockerfile.inference` (`requirements-inference-amd64.lock`, CUDA 13.0 wheel index) and `Dockerfile.jetson` (`requirements-jetson.lock` layered over NVIDIA's `24.12-py3-igpu` base image without replacing vendor Torch/CUDA/TensorRT/NumPy/OpenCV).
 
-## Change requirements
+## Codebase directory map
 
-Add regression tests for fixes and feature tests for new behavior. Run the
-backend, dashboard, marketing, Compose, Docker smoke, and shell checks described
-in `docs/DEVELOPMENT.md`. Do not weaken a control or test merely to make a check
-pass.
+```text
+sentinel/
+  main.py                 FastAPI entry point, lifespan migrations, middleware, static SPA mount
+  config.py               Pydantic Settings loader (SENTINEL_<SECTION>__<KEY> > YAML > defaults)
+  version.py              Single source of truth for __version__ and API_VERSION
+  capabilities.py         Runtime capability manifest (provisioned models & active pipelines)
+  license.py              Ed25519 license validation bound to host /etc/machine-id
+  alert_engine.py         Deduplication, severity classification, flood collapse
+  alert_worker.py         Durable worker: sentinel:alerts, outbound delivery, face & pattern loops, maintenance
+  maintenance.py          Scheduled jobs: deferred VACUUM (vacuum_after_012), heatmaps, retention, footage changes
+  api/                    FastAPI routers (cameras, camera_bridge, live, stream, inference_trace,
+                          faces, patterns, footage_changes, onboarding, audit_chain, alerts, system, ...)
+  inference/              GPU runtime (gpu.py), CaptureReader & live packets (live.py), DetectionPipeline
+                          (pipeline.py), ByteTrack (bytetrack.py), CentroidTracker rollback (tracker.py),
+                          live model trace (trace.py), ClipRecorder (recorder.py), ModelManager (engine.py)
+  faces/                  Face pipeline: HKDF/AES-GCM/HMAC (crypto.py, messages.py), ORT CUDA sessions
+                          (engine.py), YuNet crop stage (live.py), SFace matcher & FacesService
+                          (matching.py, gallery.py, service.py), worker persistence & retention (persist.py, worker_loop.py)
+  patterns/               Early Warning: catalog & allowlist (catalog.py), pinned RTMPose-t manifest (manifest.py),
+                          ORT CUDA PoseEngine & CircuitBreaker worker (pose.py), InteractionGate (gate.py),
+                          BurstScheduler (burst.py), One-Euro KeypointHistory (history.py, smoothing.py),
+                          kinematic FeatureExtractor (features.py), logistic priors/calibration (scoring.py,
+                          calibration.py), jurisdiction policy (policy.py), PatternStage & spool (stage.py),
+                          signed transport & single-tx persistence (messages.py, persist.py, worker_loop.py)
+  footage/                Dual-owner change requests (changes.py, policy.py, actions.py, executor.py, protection.py)
+  compliance/             Biometric jurisdiction rules, camera audience gates, policy text & hash (gate.py, jurisdictions.py, policy.py)
+  security/               Per-tenant append-only Merkle audit chain (merkle_audit.py), SEI watermarking, hardware RoT
+  migrations/             Deterministic additive migration runner (002 through 013 in runner.py)
+  models/                 SQLAlchemy 2.0 async ORM models (camera, alert, face, pattern, footage_change, audit_chain, ...)
+  notifications/          Email, Telegram, SMS, WhatsApp, Slack, and HMAC webhook dispatchers
+  watchdog/               Process/health monitor, GPU thermal throttle (sentinel:control:throttle), nightly online SQLite backups
+  web/static/             Built React SPA bundle served by Nginx (container) or FastAPI (native dev)
+scripts/
+  run_all_pipelines.py    Shared GPU inference runtime (one detector + LiveFaceStage + PatternStage across cameras)
+  run_faces_service.py    Dedicated GPU faces service entry point (SFace matching & auto-enroll proposals)
+  camera_bridge.py        Standalone stdlib helper sharing remote Linux V4L2 USB cameras over MediaMTX RTSP
+  download_models.py      Explicit offline model provisioner (detector, --face, --pose, --build-engine)
+  init_db.py              Idempotent tenant/admin bootstrap (--password-stdin)
+  restore_backup.py       Read-only backup verification and offline atomic restore
+  check_release.py        Verifies version parity across sentinel/version.py, frontend, web, and docker-compose.yml
+frontend/                 React 19 + TypeScript + Vite 8 + Tailwind CSS dashboard (builds into sentinel/web/static)
+web/                      Marketing site package
+```
 
-Use Semantic Versioning from `sentinel/version.py`; synchronize shipped package
-versions. Update `CHANGELOG.md`, a `docs/releases/` note, and every affected
-operator/customer document.
+## Container & network topology
 
-Do not automatically push, deploy, rewrite unrelated user changes, or assume a
-Jetson is attached. A target-specific production claim requires target-specific
-evidence.
+`docker-compose.yml` defines three isolated Docker networks:
+
+- **`frontend`:** `nginx` (port `8443`, TLS 1.3) and `api` only. `nginx` has no network route to `redis` or `redis-transient`.
+- **`backend`:** `api`, `inference`, `faces`, `worker`, `watchdog`, and persistent `redis`. Non-internal so `inference` can reach RTSP/bridge cameras and `worker` can deliver outbound notifications.
+- **`transient` (`internal: true`):** `api`, `inference`, `faces`, and `redis-transient`. Carries raw JPEG live frames, perception/overlay packets, and encrypted face crops with no route outside the host.
+
+`data-init` initializes `/mnt/sentinel-data` directories with UID `10001` (`sentinel`) and generates 32-byte random passwords in `/mnt/sentinel-data/redis-secrets/{redis,redis-transient}.password` (`0440`, group `999`) consumed by `redis` and `redis-transient` without appearing in environment variables.
+
+## Essential development, lint, and test commands
+
+### Python backend (Python 3.12)
+
+```bash
+# Static syntax, lint, and release version synchronization check
+python -m compileall -q sentinel scripts
+python -m ruff check sentinel scripts tests
+python scripts/check_release.py
+
+# Standard unit & integration test suite (no GPU required; CI default)
+SENTINEL_ENV=test SENTINEL_REDIS_URL=redis://127.0.0.1:6379/0 \
+  python -m pytest -m "not real_model" --cov=sentinel --cov-report=term-missing --cov-fail-under=55
+
+# Targeted fast test run
+SENTINEL_ENV=test python -m pytest tests/test_bytetrack.py -q
+
+# Real-model CUDA GPU verification (requires NVIDIA GPU + provisioned face & pose models)
+# SENTINEL_REQUIRE_REAL_MODEL=1 fails (never skips) if GPU, models, or golden fixtures are missing
+SENTINEL_FACE_MODELS_DIR=/mnt/sentinel-data/models/face \
+  SENTINEL_REQUIRE_REAL_MODEL=1 \
+  python -m pytest -m real_model --noconftest
+```
+
+### Dashboard (`frontend/`, Node.js 22)
+
+```bash
+cd frontend
+npm ci
+npm run lint          # eslint .
+npm run test:run      # vitest run (includes axe accessibility & overlay math tests)
+npm run build         # tsc -b && vite build -> outputs to ../sentinel/web/static
+npm audit --audit-level=high
+```
+
+### Marketing site (`web/`, Node.js 22) & deployment contracts
+
+```bash
+cd web && npm ci && npm run lint && npm test && npm run build && npm audit --audit-level=high
+cd ..
+shellcheck scripts/*.sh
+docker compose config --quiet
+docker compose -f docker-compose.yml -f docker-compose.camera.yml config --quiet
+docker compose -f docker-compose.yml -f docker-compose.jetson.yml config --quiet
+```
+
+## Change discipline
+
+- Add regression tests for every bug fix and unit + tenant-isolation + role-matrix tests for every new endpoint or worker path.
+- Keep `sentinel/version.py`, `frontend/package.json`, `web/package.json`, and `docker-compose.yml` image tags synchronized (`python scripts/check_release.py`).
+- Update `CHANGELOG.md`, `docs/releases/`, and affected operator docs whenever behavior, configuration keys, migrations, or API contracts change.
+- Never weaken a security gate, compliance policy check, hash verification, or test assertion merely to make a check pass.

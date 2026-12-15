@@ -35,6 +35,30 @@ export interface PerceptionObject {
   v: [number, number];
 }
 
+export type PatternStage = 'early_warning' | 'alert' | 'critical' | 'welfare' | 'info';
+export type PatternLevel = 'low' | 'medium' | 'high';
+
+export interface PatternSkeleton {
+  b: [number, number, number, number];
+  /** 17 COCO keypoints `[x, y, c]` in frame pixel space; `c` quantized `0..9` (`>= 3` valid). */
+  k: Array<[number, number, number]>;
+}
+
+export interface PatternGroup {
+  b: [number, number, number, number];
+  pattern: string;
+  level: PatternLevel;
+}
+
+export interface PatternLayer {
+  sk: PatternSkeleton[];
+  inactive: string[];
+  risk?: number;
+  stage?: PatternStage;
+  groups?: PatternGroup[];
+  sh?: boolean;
+}
+
 export interface PerceptionPacket {
   t: 'p';
   seq: number | null;
@@ -46,6 +70,7 @@ export interface PerceptionPacket {
   objs: PerceptionObject[];
   zones: Array<{ id: number; hit: number[] }>;
   focus: number[];
+  pt?: PatternLayer;
 }
 
 export type FaceStatus = 'matching' | 'known' | 'new' | 'enrolled' | 'uncertain' | 'lowq' | 'none';

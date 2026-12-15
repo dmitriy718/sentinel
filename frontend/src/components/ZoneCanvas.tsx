@@ -6,6 +6,7 @@ import {
 } from "react";
 import { Stage, Layer, Line, Circle, Group, Text } from "react-konva";
 import type Konva from "konva";
+import { ZONE_COLORS, defaultZoneName } from "@/lib/patterns";
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -15,6 +16,7 @@ export interface ZoneShape {
   zone_type: string;
   points: [number, number][]; // Normalized 0-1 coordinates
   color: string;
+  config?: Record<string, unknown> | null;
 }
 
 interface ZoneCanvasProps {
@@ -23,21 +25,9 @@ interface ZoneCanvasProps {
   drawingTool: "rectangle" | "polygon" | "line";
   existingZones?: ZoneShape[];
   zoneType: string;
+  zoneConfig?: Record<string, unknown> | null;
   onZonesChange: (zones: ZoneShape[]) => void;
 }
-
-// ── Zone color map ────────────────────────────────────────────────────────────
-
-const ZONE_COLORS: Record<string, string> = {
-  restricted: "#ef4444",
-  entry_line: "#22c55e",
-  parking_spot: "#3b82f6",
-  merchandise: "#f59e0b",
-  checkout: "#8b5cf6",
-  property: "#06b6d4",
-  exit_zone: "#f97316",
-  weapons_scan: "#dc2626",
-};
 
 // ── Geometry helpers ──────────────────────────────────────────────────────────
 
@@ -151,6 +141,7 @@ export default function ZoneCanvas({
   drawingTool,
   existingZones,
   zoneType,
+  zoneConfig,
   onZonesChange,
 }: ZoneCanvasProps) {
   // ── Refs ──
@@ -234,6 +225,7 @@ export default function ZoneCanvas({
     };
 
     measure();
+    if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
     ro.observe(container);
     return () => ro.disconnect();
@@ -343,10 +335,11 @@ export default function ZoneCanvas({
 
         const zone: ZoneShape = {
           id: genId(),
-          name: `${zoneType} zone`,
+          name: defaultZoneName(zoneType, "zone"),
           zone_type: zoneType,
           points: pts,
           color: colorFor(zoneType),
+          ...(zoneConfig ? { config: zoneConfig } : {}),
         };
 
         setZones((prev) => {
@@ -359,7 +352,7 @@ export default function ZoneCanvas({
         return null;
       });
     },
-    [drawingTool, zoneType, colorFor, emitZones, canvasSize.h, canvasSize.w],
+    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, canvasSize.h, canvasSize.w],
   );
 
   // ── Click handler (polygon & line tools) ──
@@ -382,10 +375,11 @@ export default function ZoneCanvas({
           // Second click - commit line
           const zone: ZoneShape = {
             id: genId(),
-            name: `${zoneType} line`,
+            name: defaultZoneName(zoneType, "line"),
             zone_type: zoneType,
             points: [prev.start, pos],
             color: colorFor(zoneType),
+            ...(zoneConfig ? { config: zoneConfig } : {}),
           };
           setZones((z) => {
             const next = [...z, zone];
@@ -422,10 +416,11 @@ export default function ZoneCanvas({
             }
             const zone: ZoneShape = {
               id: genId(),
-              name: `${zoneType} zone`,
+              name: defaultZoneName(zoneType, "zone"),
               zone_type: zoneType,
               points: verts,
               color: colorFor(zoneType),
+              ...(zoneConfig ? { config: zoneConfig } : {}),
             };
             setZones((z) => {
               const next = [...z, zone];
@@ -440,7 +435,7 @@ export default function ZoneCanvas({
         });
       }
     },
-    [drawingTool, zoneType, colorFor, emitZones, getPos, canvasSize.h, canvasSize.w],
+    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, getPos, canvasSize.h, canvasSize.w],
   );
 
   // ── Double-click to close polygon ──
@@ -464,10 +459,11 @@ export default function ZoneCanvas({
         }
         const zone: ZoneShape = {
           id: genId(),
-          name: `${zoneType} zone`,
+          name: defaultZoneName(zoneType, "zone"),
           zone_type: zoneType,
           points: verts,
           color: colorFor(zoneType),
+          ...(zoneConfig ? { config: zoneConfig } : {}),
         };
         setZones((z) => {
           const next = [...z, zone];
@@ -478,7 +474,7 @@ export default function ZoneCanvas({
         return null;
       });
     },
-    [drawingTool, zoneType, colorFor, emitZones, canvasSize.h, canvasSize.w],
+    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, canvasSize.h, canvasSize.w],
   );
 
   // ── Handle drag on zone vertices ──

@@ -1,87 +1,43 @@
-# Settings: Camera Management
+# Settings: Camera Management, First-Run Wizard & USB Camera Bridge
 
-## What is Camera Management?
-The Cameras tab in Settings is where you add, view, and manage all cameras connected to your Sentinel system. Each camera entry defines how Sentinel accesses the video feed: USB device path, CSI connector, or RTSP network stream.
+## Overview
+Sentinel 3.0 connects IP cameras, local V4L2 USB/CSI devices, and remote USB webcams attached to another workstation. Operators can onboard cameras during initial setup with the **First-Run Camera Wizard** (`/setup`) or manage them anytime under **Settings > Cameras**.
 
-## What problem does it solve?
-Sentinel needs to know which cameras to pull video from and how to connect to them. Without this configuration, the system has no video input and cannot perform any detection, counting, or parking analysis.
+## First-Run Camera Wizard (`/setup`)
+When a tenant has no cameras configured (or when opened directly at `/setup`), the guided wizard walks through four steps:
+1. **GPU Readiness Check** — Displays live NVIDIA GPU readiness upfront (`AI runs on GPU` vs `No GPU available for AI yet`). Sentinel 3.0 runs inference exclusively on NVIDIA CUDA GPUs and never falls back to CPU; you can still add and preview cameras while GPU setup finishes.
+2. **Choose Connection Path**:
+   - **Networked** — IP cameras on your LAN, or USB webcams plugged into another computer running the **Sentinel Camera Bridge**.
+   - **Plugged into this Sentinel device** — USB (`docker-compose.camera.yml` / `/dev/videoN`) or Jetson CSI cameras connected directly to the Sentinel appliance.
+3. **Discover & Name Cameras** — Select discovered streams or devices, assign clear location names (such as `"North Lobby"`), and add them in one batch.
+4. **Live Video Verification** — Polls authenticated preview tickets until each card confirms **`Receiving video`**, then completes onboarding and opens **Live View**.
 
-## How to use
+## Sharing Remote USB Webcams (`camera_bridge.py`)
+When Sentinel runs on a headless GPU server or container host while USB cameras are plugged into a nearby Linux desktop or mini-PC:
+1. In the wizard (or from the appliance at `GET /api/camera-bridge/script`), click **Download `camera_bridge.py`** onto the Linux machine with the USB cameras. Ensure `ffmpeg` is installed (`sudo apt install ffmpeg`).
+2. Inspect or start the bridge using standard-library Python 3:
+   ```bash
+   python3 camera_bridge.py list      # list detected V4L2 video capture nodes
+   python3 camera_bridge.py run       # start authenticated RTSP bridge (1280x720 @ 15 fps default)
+   python3 camera_bridge.py show      # reprint Address, Username (sentinel), and Password
+   python3 camera_bridge.py install   # enable automatic startup via systemd --user
+   ```
+3. On first run, `camera_bridge.py` downloads and verifies pinned **MediaMTX `v1.22.1`** by SHA-256, stores mode-`0600` random credentials in `~/.config/sentinel-bridge/bridge.json`, prefers V4L2 MJPEG capture so multiple webcams share one USB controller cleanly, and publishes RTSP-over-TCP streams (`:8554`, API `:9997`, 1400-byte RTP packets).
+4. In Sentinel's wizard (**Networked > Cameras on another computer**), enter the printed **Address** (LAN IP or Tailscale `100.64.0.0/10` address), **Username** (`sentinel`), and **Password**, click **Find cameras**, name the streams, and click **Add cameras**.
 
-### Viewing configured cameras
-1. Go to **Settings** and select the **Cameras** tab.
-2. Each camera is shown as a row with:
-   - **Status dot** — Green = online and streaming. Red = offline.
-   - **Camera name** — The friendly name you assigned (e.g., "Front Door").
-   - **Source info** — Type (USB, CSI, or RTSP), source URI, resolution, and FPS.
-   - **Enabled badge** — Green "Enabled" or gray "Disabled".
+> **Network security note:** RTSP is authenticated with the bridge's generated password (encrypted at rest in Sentinel) but is unencrypted on the wire. Run the Camera Bridge only across a trusted LAN segment or an encrypted mesh such as Tailscale.
 
-### Adding a laptop or USB camera
-
-1. Click **Scan for cameras**.
-2. Wait a few seconds while Sentinel checks the laptop and connected USB
-   devices.
-3. Review the detected name, connection type, resolution, and frame rate.
-4. Click **Add camera** next to the device you want.
-5. Leave the commissioning card open until Broker, Capture, and Live View show
-   ready, or follow the specific corrective action displayed.
-
-Sentinel fills in the source type, device path or Windows camera index,
-resolution, and FPS automatically. A camera already configured in Sentinel is
-labeled **Already added** and cannot be added twice. Commissioning reads the
-inference heartbeat and published frame; it does not open the camera a second
-time.
-
-### Adding a camera manually
-
-Use this fallback for an RTSP camera, CSI camera, or a device path you already
-know:
-
-1. Click **Add manually**.
-2. Fill in the form:
-   - **Name** — A descriptive name (e.g., "Parking Lot", "Rear Entrance"). Required.
-   - **Type** — Select the connection type:
-     - **USB** — For USB webcams or capture devices. Use a Windows index such
-       as `0` or a Linux path such as `/dev/video0`.
-     - **CSI** — For MIPI CSI ribbon-cable cameras (common with Jetson). Source URI format varies by camera module.
-     - **RTSP** — For IP cameras streaming RTSP. Source URI must start with `rtsp://` (e.g., `rtsp://192.168.1.50:554/stream1`).
-   - **Source URI** — The device path, Windows camera index, or network address. Required.
-3. Click **Save Camera**.
-4. The camera appears in the list. If it is reachable, the status dot turns green.
-
-### Windows laptop demo cameras
-
-1. Confirm the Windows Camera app shows a real image and that any physical or
-   electronic privacy shutter is open.
-2. In Sentinel, go to **Settings → Cameras → Scan for cameras**.
-3. Click **Add camera** beside the laptop camera.
-4. Open **Live View**.
-
-On Windows, USB source URIs are numeric DirectShow indices such as `0` or `1`.
-On Jetson/Linux, they remain V4L2 paths such as `/dev/video0`.
-
-### Default camera settings
-New cameras are created with these defaults:
-- **Resolution**: 1920x1080
-- **FPS**: 30
-
-These can be adjusted through the API if needed.
-
-## Tradeoffs
-- Cameras can be deleted from the list, but connection details cannot currently
-  be edited in place. Delete and re-add a camera to change its source.
-- USB cameras must be physically connected before adding them. If you add a USB camera entry but the device is not plugged in, it will show as offline.
-- RTSP cameras are accessed over the network. Firewalls, VLANs, or incorrect credentials in the RTSP URL can prevent connection. The system validates that the URI starts with `rtsp://` but does not test connectivity at creation time.
-- Adding many cameras increases CPU and GPU load. Monitor system health in Analytics after adding cameras.
+## Managing Cameras in Settings > Cameras
+- **Scan for cameras** — Probes local V4L2 (`/dev/videoN`) or Windows DirectShow indices without opening already-owned streams, skipping UVC metadata-only nodes.
+- **Add manually** — Add an `RTSP` (`rtsp://...`), `USB`, or `CSI` source directly. Prefer least-privilege, read-only streaming credentials on IP cameras.
+- **Commissioning card** — Verifies **Configured**, **Broker** (Redis), **Capture** (inference reader thread heartbeat), and **Live frame** without opening a competing second handle on the physical camera.
+- **Coverage governance** — Deleting a camera or narrowing its active profile/zone coverage reduces recorded evidence and therefore requires **tenant-owner sign-off** (two distinct owners on multi-owner tenants) under **Settings > System > Footage Changes**. Purging soft-deleted camera records (`camera.purge_deleted`) is likewise dual-owner gated.
 
 ## Troubleshooting
 
 | Issue | Fix |
 |-------|-----|
-| Scan finds no cameras | Confirm the camera is enabled in BIOS/firmware and Windows privacy settings, close other camera applications, then click **Scan again**. |
-| Camera shows red "Offline" dot | Check the physical connection. For RTSP cameras, verify the source is reachable from the Sentinel host without exposing credentials in logs. |
-| "Add Camera" form rejects my source URI | On Windows, use a non-negative camera index such as `0`. On Linux, use `/dev/videoN`. RTSP URIs must start with `rtsp://`. |
-| Windows feed shows a lock icon | Open the laptop's camera privacy shutter and enable **Settings → Privacy & security → Camera → Let desktop apps access your camera**. |
-| Camera is online but no feed on the Dashboard | Open commissioning. If Capture is ready but Live View is waiting, allow a few seconds for the first published frame and inspect inference logs if it never arrives. |
-| USB camera shows wrong device number | Linux may assign different `/dev/video` numbers after a reboot if multiple cameras are connected. Unplug and replug cameras in a consistent order, or use udev rules for persistent naming. |
-| RTSP stream is choppy or delayed | Check network loss, codec/decode load, camera resolution, and host utilization. Prefer a wired path and test a lower-resolution substream. |
+| Bridge says `"Could not reach the camera bridge"` | Confirm `python3 camera_bridge.py run` is active, `ffmpeg` is installed, and TCP ports `8554` (RTSP) and `9997` (discovery API) are reachable across your LAN or Tailscale subnet (`100.64.0.0/10`). |
+| Local USB cameras not visible in Docker | Start Sentinel with the USB device compose overlay (`docker-compose.camera.yml`) so V4L2 `/dev/video*` nodes are mapped into `inference`, then click **Scan again**. |
+| Scan picks up an IR sensor or phone camera on Windows | Close Teams/Zoom/Camera apps, disable Windows linked-phone camera handoff, and choose the color webcam sensor rather than a Windows Hello IR node. |
+| Camera online in Commissioning, no alerts firing | Live capture runs even before zones exist. Click **Set up now** on the Live View banner to select a profile template and draw zones, and confirm **Readiness Center** shows GPU CUDA ready. |

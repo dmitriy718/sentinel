@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   Video,
   Bell,
+  Activity,
   Search,
   Sparkles,
   ParkingCircle,
@@ -39,6 +40,7 @@ const navSections = [
   {
     label: 'Intelligence',
     items: [
+      { path: '/early-warning', label: 'Early Warning', icon: Activity },
       { path: '/alerts', label: 'Alerts', icon: Bell },
       { path: '/incidents', label: 'Incidents', icon: FileStack },
       { path: '/search', label: 'Smart Search', icon: Search },

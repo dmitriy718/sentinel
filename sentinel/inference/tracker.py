@@ -103,7 +103,7 @@ class CentroidTracker:
         return self._tracks
 
     def update(
-        self, detections: list[dict]
+        self, detections: list[dict], capture_ts: float | None = None
     ) -> list[Track]:
         """Update tracker with new frame detections.
 

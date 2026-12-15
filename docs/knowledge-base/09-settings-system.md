@@ -1,91 +1,41 @@
-# Settings: System
+# Settings: System, GPU Readiness & Footage Governance
 
-The System tab contains the Readiness Center, hardware-aware detector
-recommendation, pipeline controls, detection sensitivity, selected
-model/precision/input size, edge resource mode, clip retention, tenant
-timezone, continuity status, and safe diagnostic exports.
+The **System** tab (`Settings > System`) brings together the Readiness Center, hardware-aware AI configuration, pipeline toggles, detector sensitivity, clip retention, tenant timezone, continuity metrics, **Footage Changes** dual-owner sign-off queue, and privacy/support exports.
 
-## Readiness Center
+## Readiness Center (Strict GPU-Only Runtime)
+Readiness checks every runtime dependency before you declare a site commissioned:
+- **NVIDIA GPU (`gpu`)** — Sentinel 3.0 enforces a **strict GPU-only inference policy**. PyTorch CUDA (`torch.cuda`) and ONNX Runtime `CUDAExecutionProvider` are mandatory for `YOLO11`, `ByteTrack` pipeline execution, `YuNet`/`SFace` face recognition, and `RTMPose-t` Early Warning pose estimation (`amd64` CUDA 13.0 / driver 580+, or Jetson Orin on JetPack 6.1). Inference never falls back to CPU; if no CUDA GPU is available, Readiness reports `gpu_unavailable` with remediation steps while keeping the web UI, camera wizard, and existing clips accessible.
+- **Database & Dual Redis Brokers** — Verifies SQLite integrity, persistent `redis` (events, tickets, outboxes, durable streams), and isolated non-persistent `redis-transient` (`64 MiB` in-memory broker for live WebSocket video frames and encrypted face crops).
+- **Model Provenance, Camera Heartbeats & Storage Headroom** — Verifies pinned artifact sizes, `.sha256` checksums, `.provenance.json` manifests, per-camera capture reader heartbeats, and physical/quota disk runway.
+- **Installer & Support Exports** — Download a **Commissioning Report** (JSON) or **Sanitized Support Bundle** (ZIP excluding footage, credentials, plate reads, and biometric data).
 
-Readiness checks the local database, Redis, model integrity/provenance, tenant
-camera heartbeats, and storage headroom. It is stricter than a green API
-liveness light. The continuity line reports pending and quarantined work
-without showing event payloads. Installers can download a commissioning report
-or sanitized support bundle from the same card.
+## Hardware-Aware AI & Safe Tuning
+Platform administrators can review the host GPU, VRAM, system memory, and enabled camera count, then click **Install & Apply** to verify and load the recommended pinned YOLO11 tier cleanly.
+- **Confidence Threshold** — Controls how strong a supported object-class detection must be (`0.50` default) before downstream zone rules, counting, live boxes, and face crops accept it. (`ByteTrack` tracks down to `0.10` internally solely to bridge brief partial occlusions.)
+- **Precision** — **FP16** is the recommended NVIDIA CUDA default; **FP32** is supported on CUDA for full-precision comparison; **INT8** requires a target-specific calibrated TensorRT engine; **FP8** is not selectable or runtime-validated in Sentinel 3.0. See [Models and Precision](14-ai-models-and-precision.md).
+- **Input Size & Edge Resource Mode** — Choose `320`, `480`, or `640` resized detector input and `Efficiency`, `Balanced`, or `Detail` mode. GPU thermal protection always overrides user mode, shedding Early Warning pose bursts first (`inactive_low_fps`) before throttling core detection.
+- **Clip Retention** — Enforces a **7-day minimum floor** (`7`–`365` days). Lengthening retention applies immediately; shortening retention enters dual-owner review and waits 7 days after approval.
 
-## Hardware-Aware AI
+## Footage Changes & Owner Dual Control
+Finalized clips are locked read-only (`0440`) on disk, mounted read-only in the API container, and sealed into the tenant's Merkle audit chain. Only active tenant **owners** can approve destructive or coverage-reducing changes (`admin`, `viewer`, and `platform_admin` accounts cannot alter or delete tenant footage). When a tenant has **two or more active owners**, **two distinct owners** must approve (`HTTP 202 Accepted`, 72-hour request expiry):
 
-Platform administrators see the detected architecture, GPU, accelerator
-memory, system memory, current detector, and a recommendation adjusted for the
-enabled-camera count. **Install & Apply** downloads only an allow-listed pinned
-artifact, checks the exact size and SHA-256 digest, writes provenance, updates
-configuration, records an audit event, and requests a clean inference restart.
-
-A larger general detector does not supply specialist ALPR, face, weapon,
-smoke/fire, parking, queue, checkout, or loitering modules.
-
-## Safe tuning
-
-- **Confidence threshold**: higher values reduce detections and may miss real
-  events; lower values increase sensitivity and false positives.
-- **Model**: compact models generally need less memory and compute. Accuracy
-  must be evaluated on the site's footage rather than inferred from size alone.
-- **Precision**: FP16 is the recommended compatible NVIDIA GPU path. FP32 is
-  the portable CPU posture. INT8 requires a calibrated target-specific
-  TensorRT engine. FP8 is not selectable in Sentinel 2.3 even when the GPU has
-  FP8 hardware; see [Models and Precision](14-ai-models-and-precision.md).
-- **Input size**: larger inputs can help small-object detection while increasing
-  latency and memory.
-- **Edge resource mode**: Efficiency reduces frame sampling, Balanced is the
-  default, and Detail uses available headroom. Thermal protection can always
-  reduce sampling further.
-- **Retention**: longer retention consumes more storage and must be sized using
-  actual clip creation rates. The minimum is 7 days. Lengthening retention
-  applies immediately; shortening it is a footage change (see below).
-
-## Footage changes need owner sign-off
-
-Recorded footage is evidence and is locked once Sentinel finishes processing
-it. Only tenant **owners** can change it; admins and viewers have read-only
-access, and platform administrators cannot change a tenant's footage. When a
-tenant has two or more owners, a second, different owner must approve each
-change. Requests expire after 72 hours if not approved.
-
-These actions create a request in **Settings → System → Footage Changes**
-instead of taking effect immediately:
-
-| Action | After approval |
+| Action | Post-Approval Behavior |
 |---|---|
-| Shorten retention | Takes effect 7 days after approval |
-| Turn off Save Alert Clips | Applied by Sentinel within about a minute |
-| Delete all tenant data (privacy) | Footage and data removed; the audit trail is kept |
-| Delete an incident | Its clips lose retention protection |
-| Purge deleted cameras | Camera records removed |
-| Reclaim archived clip storage | Local copies older than at least 7 days removed |
+| **Shorten clip retention** (`>= 7` days) | Waits **7 days** after quorum approval before taking effect |
+| **Turn off Save Alert Clips / Detect All** | Applied by `alert_worker` once quorum is satisfied |
+| **Delete an Incident** | Releases permanent hold on the incident's clips |
+| **Narrow or delete zones, profiles, schedules, or cameras** | Gated as a coverage-reducing change (`gate_coverage_change`) |
+| **Reclaim S3-archived local clips / purge deleted cameras** | Removes eligible local copies (`>= 7` days old) or soft-deleted rows |
+| **Promote or remove a tenant owner** | Requires owner quorum; unconsented owner removal waits **7 days** |
+| **Delete all tenant data (`DELETE /api/privacy/delete-all`)** | Wipes footage and operational tables while preserving the Merkle audit chain |
 
-Changes that can reduce what cameras record also need owner approval:
-deleting or narrowing zones, profile and schedule changes, removing a camera,
-turning off detect-all, and frame-sampling changes. Owners add or remove other
-owners from the same card; removing an owner without their consent waits 7
-days.
-
-Any owner can stop an approved change before it is applied. Every request,
-approval, and execution is recorded in the tamper-evident audit chain.
-Incident-linked and escalated clips are never removed by automatic retention.
-
-Model and inference changes require a compatible artifact with verified
-checksum and provenance records and require inference restart. The dashboard
-reports that requirement. Runtime will not download one silently.
-
-Change one control at a time. Test both day and night scenes, record resource
-use and missed/false events, and retain a rollback value.
+Any active owner can **Reject** a pending request or **Stop** an approved delayed change before execution. **Owner-only Privacy Export** (`GET /api/privacy/export`) streams a redacted JSON metadata export exclusively to active tenant owners (`403` for admins and viewers). For full workflow details, see [Footage Integrity and Dual Control](18-footage-integrity-and-dual-control.md).
 
 ## Troubleshooting
 
 | Issue | Action |
 |---|---|
-| A model is unavailable | Ask an operator to provision and verify the artifact, checksum, and provenance. |
-| INT8 is rejected | Supply a calibrated target-specific TensorRT engine. |
-| Inference slowed | Restore the prior model/input, then inspect camera resolution, CPU/GPU, RAM, and temperature. |
-| Disk is filling | Request shorter retention (owner approval), review clip rate/resolution, and expand approved storage if needed. |
-| A field is read-only | It is deployment- or license-managed; use the verified support contact in Account. |
+| Readiness reports `gpu_unavailable` | Confirm an NVIDIA GPU, driver (`580+` on `amd64` CUDA 13, or JetPack `6.1` on Jetson Orin), and NVIDIA Container Toolkit are active. Sentinel 3.0 does not run CPU inference. |
+| Retention or zone deletion returns `"Awaiting approval"` (`202`) | Open **Settings > System > Footage Changes** and have a second active tenant owner approve (or wait out the mandatory 7-day retention reduction timer). |
+| Privacy export returns `403 Forbidden` | Tenant-wide data exports (`GET /api/privacy/export`) are restricted strictly to active tenant **Owners**. |
+| INT8 selection is rejected | Provision a calibrated TensorRT engine built specifically for the host GPU architecture and TensorRT version, or use **FP16**. |

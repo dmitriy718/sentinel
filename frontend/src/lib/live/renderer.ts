@@ -9,6 +9,7 @@
 import { BAND_LABELS, LIVE_COPY, classLabel, faceStatusText } from './copy';
 import type { DrawableImage, FaceInfo, RenderSnapshot } from './engine';
 import {
+  alignSkeletonToBoxes,
   confidenceSegments,
   containRect,
   formatDwell,
@@ -19,6 +20,13 @@ import {
   type Rect,
 } from './overlayMath';
 import type { LiveModeName } from './protocol';
+import {
+  COCO17_BONES,
+  MIN_KEYPOINT_CONF_LEVEL,
+  STAGE_PRESENTATION,
+  patternDisplayLabel,
+  stageForPattern,
+} from '@/lib/patterns';
 
 export interface OverlayZone {
   id: number;
@@ -31,6 +39,7 @@ export interface OverlayToggles {
   boxes: boolean;
   trails: boolean;
   faces: boolean;
+  patterns?: boolean;
   zones: boolean;
 }
 
@@ -66,6 +75,8 @@ const ZONE_COLORS: Record<string, string> = {
   merchandise: '#f59e0b',
   checkout: '#8b5cf6',
   exit_zone: '#f97316',
+  pattern_exclusion: '#14b8a6',
+  pattern_dwell: '#a855f7',
 };
 const ALERT_RED = '#ef4444';
 const SHOCKWAVE_MS = 900;
@@ -361,6 +372,67 @@ export function renderOverlay<I extends DrawableImage>(
         ctx.fillStyle = index === 0 ? (dim ? 'rgba(226,232,240,0.55)' : '#f8fafc') : 'rgba(203,213,225,0.85)';
         ctx.fillText(line, cardX + 7, cardY + 14 + index * 14);
       });
+    }
+  }
+
+  // Early Warning pattern layer: group halos and COCO-17 skeleton glyphs.
+  // Strict privacy: aligned purely by box coordinates; zero track IDs, zero face identities.
+  if ((options.toggles.patterns ?? true) && snapshot.pattern && !snapshot.stale) {
+    const sx = rect.w / Math.max(snapshot.packetW, 1);
+    const sy = rect.h / Math.max(snapshot.packetH, 1);
+    const personBoxes: Box[] = [];
+    for (const track of snapshot.tracks) {
+      if (track.cls === 'person') personBoxes.push(track.box);
+    }
+
+    for (const grp of snapshot.pattern.groups ?? []) {
+      const gbox = mapBox(grp.b, snapshot.packetW, snapshot.packetH, rect);
+      const grpStage = stageForPattern(grp.pattern, snapshot.pattern.stage);
+      const pres = STAGE_PRESENTATION[grpStage];
+      const pad = 6;
+      const hx = gbox[0] - pad;
+      const hy = gbox[1] - pad;
+      const hw = gbox[2] - gbox[0] + pad * 2;
+      const hh = gbox[3] - gbox[1] + pad * 2;
+      ctx.fillStyle = withAlpha(pres.canvasHex, grp.level === 'high' ? 0.11 : 0.06);
+      ctx.fillRect(hx, hy, hw, hh);
+      ctx.setLineDash(pres.canvasDash);
+      ctx.strokeStyle = withAlpha(
+        pres.canvasHex,
+        grp.level === 'high' ? 0.95 : grp.level === 'medium' ? 0.8 : 0.65,
+      );
+      ctx.lineWidth = grp.level === 'high' ? 2.5 : 1.75;
+      ctx.strokeRect(hx, hy, hw, hh);
+      ctx.setLineDash([]);
+      const haloLabel = `${pres.canvasPrefix} ${pres.label} · ${patternDisplayLabel(grp.pattern)} · ${grp.level.toUpperCase()}`;
+      chip(ctx, hx, Math.max(18, hy - 2), haloLabel, pres.canvasHex);
+    }
+
+    for (const sk of snapshot.pattern.sk) {
+      if (!Array.isArray(sk.k) || sk.k.length !== 17) continue;
+      const aligned = alignSkeletonToBoxes(sk, personBoxes, MIN_KEYPOINT_CONF_LEVEL);
+      const pts = aligned.map(([kx, ky, kc]) => [rect.x + kx * sx, rect.y + ky * sy, kc] as const);
+
+      ctx.lineWidth = 1.8;
+      for (const [a, b] of COCO17_BONES) {
+        const pa = pts[a];
+        const pb = pts[b];
+        if (!pa || !pb || pa[2] < MIN_KEYPOINT_CONF_LEVEL || pb[2] < MIN_KEYPOINT_CONF_LEVEL) continue;
+        const alpha = 0.35 + 0.55 * (Math.min(pa[2], pb[2]) / 9);
+        ctx.strokeStyle = withAlpha('#38bdf8', alpha);
+        ctx.beginPath();
+        ctx.moveTo(pa[0], pa[1]);
+        ctx.lineTo(pb[0], pb[1]);
+        ctx.stroke();
+      }
+
+      for (const [px, py, pc] of pts) {
+        if (pc < MIN_KEYPOINT_CONF_LEVEL) continue;
+        ctx.fillStyle = withAlpha('#e2e8f0', 0.45 + 0.5 * (pc / 9));
+        ctx.beginPath();
+        ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
 

@@ -1,0 +1,1200 @@
+"""Early Warning pattern stage: shared by all cameras of one inference process
+(one GPU session), like :class:`sentinel.faces.live.LiveFaceStage`.
+
+Per inference frame and camera (main loop, cheap):
+
+1. boxes of **confirmed** person tracks → :class:`~.gate.InteractionGate`
+   (proximity / approach / weapon-like / person-down / crowd);
+2. pose results of earlier frames are taken from the pose worker (results
+   older than 500 ms are discarded, never drawn) and appended to per-person
+   :class:`~.history.KeypointHistory` (One-Euro smoothed);
+3. :class:`~.burst.BurstScheduler` decides whether to pose this frame (global
+   crops/s budget, burst slots, thermal, loop-p95 shedding); crops are queued
+   to the pose worker thread (≤ 2 batches, drop-oldest);
+4. allowlisted features → :func:`~.scoring.score_pattern` →
+   :class:`~.scoring.EventGate` (persistence, cooldown, shadow cap);
+5. fired events are published **signed** on ``sentinel:patterns``
+   (:mod:`sentinel.patterns.messages`), or spooled on Redis failure;
+6. a compact ``pt`` layer is returned for the live perception packet and the
+   model trace gets stage ``"pattern"`` lines.
+
+Privacy: tracker ids are used only as in-memory keys here. No packet, trace
+line, status blob or event carries a track id, identity, crop or embedding.
+This package never imports face identity modules or reads ``faces:resolved:*``.
+
+GPU only: if the pose model cannot run on ``CUDAExecutionProvider`` the stage
+reports ``not running: <reason>`` and does nothing; YOLO and faces continue.
+
+Status blob
+-----------
+Every ~5 s the runtime calls :meth:`PatternStage.publish_status`, which writes
+JSON to the **main** Redis key ``sentinel:patterns:status`` (``SET … EX 30``)
+— read by ``GET /api/patterns/status``. Schema (version 1)::
+
+    {
+      "v": 1,
+      "updated_at": 1797000000.0,            # epoch seconds
+      "enabled": true,                       # patterns.enabled (config kill switch)
+      "running": true,                       # pose engine loaded on CUDA and breaker not open
+      "reason": null,                        # redacted "not running" reason, else null
+      "provider": "CUDAExecutionProvider",   # null when not running
+      "model": "rtmpose-t-body7@a6c2f6a3",   # catalog.MODEL_ID
+      "model_sha256": "a6c2f6a3…a70f",       # full pinned hash of end2end.onnx
+      "provenance": "pending_signoff",
+      "scorer_version": "priors-2026-12-15",
+      "breaker": {"state": "closed|open|half_open", "backoff_s": 30.0,
+                  "retry_in_s": null | float, "opened": 0},
+      "last_error": null | "redacted text",
+      "throttle": "normal|reduce|throttle|pause",
+      "shed": false,                         # bursts shed for main-loop p95
+      "cameras": {
+        "<camera_id>": {
+          "state": "off|idle|gate_open|burst",
+          "in_burst": false,
+          "gate_open": false,
+          "effective_fps": 0.0,              # pose fps from posed capture timestamps
+          "inference_fps": 0.0,              # inference fps from capture timestamps
+          "shadow": false,
+          "inactive": {"<pattern>": "<reason>"},   # see INACTIVE_REASONS
+          "disabled": {"<pattern>": "<policy reason>"}  # from the settings push
+        }
+      },
+      "metrics": { … same fields as the metrics hash below … }
+    }
+
+``inactive`` reasons: ``not_running`` (engine missing/breaker open),
+``thermal`` (throttle/pause), ``load`` (bursts shed for loop p95), ``budget``
+(no burst slot, or the budget's fps share is below the pattern minimum),
+``low_fps`` (measured fps below the minimum, or > 50 % abstentions over 10 s;
+this is ``inactive_low_fps``), ``insufficient_tracks`` / ``track_churn``
+(crowd convergence). Patterns listed there never emit events.
+
+Metrics
+-------
+The same counters are written to the hash ``sentinel:patterns:metrics``
+(``HSET``, ``EXPIRE 120``; string values): ``pose_ms_p50``, ``pose_ms_p95``,
+``crops_posed_per_s``, ``crops_posed_total``, ``crops_dropped_budget``,
+``crops_dropped_queue``, ``crops_dropped_thermal``, ``crops_dropped_error``,
+``crops_dropped_stale``, ``cameras_in_burst``, ``inactive_low_fps_count``,
+``events_per_min``, ``events_total``, ``suppressed_cooldown``,
+``suppressed_shadow_cap``, ``loop_p95_ms``, ``publish_errors``,
+``spool_lines``, ``spool_overflow``, ``spool_dropped_stale``, ``stream_len``,
+``burst_preemptions``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import time
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from sentinel.inference.zones import point_in_polygon
+from sentinel.patterns import features as feat
+from sentinel.patterns import messages
+from sentinel.patterns.baseline import MotionBaseline
+from sentinel.patterns.burst import BurstScheduler
+from sentinel.patterns.catalog import (
+    BURST_PRIORITY,
+    MODEL_ID,
+    PATTERNS,
+    SCORER_VERSION,
+    SIGNAL_LABELS,
+    STAGE_CRITICAL,
+    STAGE_EARLY_WARNING,
+    STAGE_INFO,
+    STAGE_RANK,
+    WEAPON_CLASSES,
+    WEAPON_DETECTOR_THRESHOLD,
+)
+from sentinel.patterns.gate import GateResult, Group, InteractionGate, PersonState, WeaponBox, WeaponValidator
+from sentinel.patterns.history import KeypointHistory
+from sentinel.patterns.manifest import POSE_MODEL
+from sentinel.patterns.scoring import EventGate, ScoreResult, score_pattern, threshold_for
+from sentinel.patterns.settings import EffectivePatternSettings
+
+logger = logging.getLogger(__name__)
+
+STATUS_KEY = "sentinel:patterns:status"
+STATUS_TTL_S = 30
+METRICS_KEY = "sentinel:patterns:metrics"
+METRICS_TTL_S = 120
+THROTTLE_KEY = "sentinel:control:throttle"
+THROTTLE_POLL_S = 5.0
+THROTTLE_KEEP_S = 30.0
+STALE_RESULT_S = 0.5
+MAX_CROPS_PER_FRAME = 16
+MAX_SKELETONS = 4
+WINDOW_S = 1.0
+ABSTAIN_WINDOW_S = 10.0
+ABSTAIN_RATIO = 0.5
+ABSTAIN_MIN_ATTEMPTS = 5
+LOW_FPS_GRACE_S = 1.5
+WEAPON_CORROBORATION_S = 3.0
+DWELL_GRACE_S = 2.0
+CHURN_WINDOW_S = 5.0
+SPOOL_DIRNAME = "pattern-spool"
+INACTIVE_REASONS = ("not_running", "thermal", "load", "budget", "low_fps", "insufficient_tracks", "track_churn")
+_PAIR_PATTERNS = ("rapid_approach", "contact_impulse", "multi_person_rapid_movement")
+
+_REASON_TEXT = {
+    "not_running": "pose model not running",
+    "thermal": "thermal throttle (no pose bursts)",
+    "load": "main loop under load (pose bursts shed)",
+    "budget": "pose budget too small for the minimum frame rate",
+    "low_fps": "insufficient frame rate",
+    "insufficient_tracks": "needs at least 6 people tracked for 1 s",
+    "track_churn": "too many people entering and leaving",
+}
+
+
+def redact(text: str | None) -> str | None:
+    """Strip URLs, credentials and directory paths from an error for status/trace."""
+    if not text:
+        return None
+    text = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "<url>", str(text))
+    text = re.sub(r"(?:/[^\s/:]+)+/([^\s/:]+)", r"\1", text)
+    text = re.sub(r"(?i)(password|token|secret|key)=\S+", r"\1=<redacted>", text)
+    return text.splitlines()[0][:200] if text else None
+
+
+# ── publishing with an outage spool ───────────────────────────────────────
+
+
+class PatternPublisher:
+    """Sign at publish/drain time; spool unsigned payloads on Redis failure (F1, G1)."""
+
+    def __init__(self, redis_client, spool_dir: Path | str, *, clock: Callable[[], float] = time.time) -> None:
+        self._redis = redis_client
+        self.spool_dir = Path(spool_dir)
+        self._clock = clock
+        self.publish_errors = 0
+        self.spool_overflow = 0
+        self.spool_dropped_stale = 0
+        self._lines: dict[int, int] = {}
+
+    def _spool_path(self, camera_id: int) -> Path:
+        return self.spool_dir / f"camera-{int(camera_id)}.jsonl"
+
+    def _xadd(self, kind: str, camera_id: int, payload: dict) -> None:
+        from sentinel.faces.messages import build_envelope  # noqa: PLC0415 - signing primitives only
+
+        fields = build_envelope(
+            messages.PURPOSE, kind, camera_id, payload, msg_id=payload["msg_id"], ts=self._clock()
+        )
+        self._redis.xadd(messages.STREAM, fields, maxlen=messages.STREAM_MAXLEN, approximate=True)
+
+    def publish(self, kind: str, camera_id: int, payload: dict) -> bool:
+        try:
+            self._xadd(kind, camera_id, payload)
+        except Exception:
+            self.publish_errors += 1
+            self._spool(kind, camera_id, payload)
+            return False
+        self.drain()
+        return True
+
+    def _spool(self, kind: str, camera_id: int, payload: dict) -> None:
+        path = self._spool_path(camera_id)
+        try:
+            self.spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self.spool_dir, 0o700)
+            if camera_id not in self._lines:
+                self._lines[camera_id] = sum(1 for _ in path.open("rb")) if path.is_file() else 0
+            if self._lines[camera_id] >= messages.SPOOL_MAX_LINES:
+                self.spool_overflow += 1
+                logger.error("Pattern spool is full for camera %s; event dropped", camera_id)
+                return
+            line = json.dumps(
+                {"kind": kind, "camera_id": int(camera_id), "payload": payload, "spooled_at": self._clock()},
+                separators=(",", ":"),
+            )
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (line + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(path, 0o600)
+            self._lines[camera_id] += 1
+        except OSError:
+            self.spool_overflow += 1
+            logger.exception("Pattern spool write failed for camera %s", camera_id)
+
+    def spool_lines(self) -> int:
+        return sum(self._lines.values())
+
+    def drain(self) -> None:
+        """Publish spooled payloads (fresh signature), drop > 15 min, purge the file."""
+        if not self.spool_dir.is_dir():
+            return
+        for path in sorted(self.spool_dir.glob("camera-*.jsonl")):
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            remaining: list[str] = []
+            failed = False
+            now = self._clock()
+            for line in lines:
+                if failed:
+                    remaining.append(line)
+                    continue
+                try:
+                    entry = json.loads(line)
+                    spooled_at = float(entry["spooled_at"])
+                    kind = str(entry["kind"])
+                    camera_id = int(entry["camera_id"])
+                    payload = dict(entry["payload"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if now - spooled_at > messages.SPOOL_MAX_AGE_SECONDS:
+                    self.spool_dropped_stale += 1
+                    continue
+                try:
+                    self._xadd(kind, camera_id, payload)
+                except Exception:
+                    failed = True
+                    remaining.append(line)
+            try:
+                if remaining:
+                    tmp = path.with_suffix(".tmp")
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write("\n".join(remaining) + "\n")
+                    os.replace(tmp, path)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Could not rewrite pattern spool %s", path.name)
+            cam = int(path.stem.split("-", 1)[1]) if path.stem.split("-", 1)[1].isdigit() else None
+            if cam is not None:
+                self._lines[cam] = len(remaining)
+            if failed:
+                return
+
+
+# ── per-camera state ─────────────────────────────────────────────────────
+
+
+@dataclass
+class _CamState:
+    gate: InteractionGate = field(default_factory=InteractionGate)
+    weapons: WeaponValidator = field(default_factory=WeaponValidator)
+    events: EventGate | None = None
+    kp: dict[int, KeypointHistory] = field(default_factory=dict)
+    violations: set[int] = field(default_factory=set)
+    last_pose: dict[int, tuple[float, np.ndarray, np.ndarray, tuple]] = field(default_factory=dict)
+    posed_ts: deque = field(default_factory=lambda: deque(maxlen=64))
+    infer_ts: deque = field(default_factory=lambda: deque(maxlen=64))
+    abstain: dict[str, deque] = field(default_factory=dict)
+    stillness: dict[int, tuple[float, float]] = field(default_factory=dict)  # key -> (seconds, last ts)
+    dwell: dict[tuple[int, int], tuple[float, float]] = field(default_factory=dict)  # (key, zone) -> (since, last)
+    churn: deque = field(default_factory=deque)
+    prev_keys: set[int] = field(default_factory=set)
+    gate_open: bool = False
+    in_burst: bool = False
+    burst_since: float | None = None
+    inactive: dict[str, str] = field(default_factory=dict)
+    over: dict[str, bool] = field(default_factory=dict)
+    weapon_corroborated_at: float = -math.inf
+    frame_scores: list[tuple[tuple, str, float, float, str]] = field(default_factory=list)
+    effective_fps: float = 0.0
+    inference_fps: float = 0.0
+
+
+@dataclass
+class PatternFrame:
+    """What the pipeline gets back for one frame."""
+
+    pt: dict | None = None
+    events: list[dict] = field(default_factory=list)
+
+
+def _fps(timestamps: Sequence[float], now_ts: float, window: float = 2.0) -> float:
+    recent = [t for t in timestamps if now_ts - t <= window]
+    if len(recent) < 3:
+        return 0.0
+    intervals = np.diff(np.array(recent))
+    intervals = intervals[intervals > 0]
+    if intervals.size == 0:
+        return 0.0
+    return float(1.0 / np.median(intervals))
+
+
+def dedupe_cell(box, width: int, height: int) -> int:
+    cx = (box[0] + box[2]) / 2.0 / max(width, 1)
+    cy = (box[1] + box[3]) / 2.0 / max(height, 1)
+    col = min(3, max(0, int(cx * 4)))
+    row = min(3, max(0, int(cy * 4)))
+    return row * 4 + col
+
+
+class PatternStage:
+    def __init__(
+        self,
+        *,
+        worker=None,
+        unavailable_reason: str | None = None,
+        config=None,
+        redis_client=None,
+        spool_dir: Path | str | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        enabled: bool = True,
+    ) -> None:
+        from sentinel.config import PatternsConfig  # noqa: PLC0415
+
+        self.config = config or PatternsConfig()
+        self.worker = worker
+        self.enabled = enabled
+        self.unavailable_reason = None if worker is not None else (unavailable_reason or "pose model not loaded")
+        self._clock = clock
+        self._wall = wall_clock
+        self._redis = redis_client
+        self.scheduler = BurstScheduler(
+            budget_per_s=self.config.pose_budget_per_s,
+            max_burst_cameras=self.config.max_burst_cameras,
+            burst_max_fps=self.config.burst_max_fps,
+            loop_p95_target_ms=self.config.loop_p95_target_ms,
+            clock=clock,
+        )
+        self.baseline = MotionBaseline(redis_client, clock=clock)
+        self.publisher = PatternPublisher(redis_client, spool_dir or Path("logs") / SPOOL_DIRNAME, clock=wall_clock)
+        self._settings: dict[int, EffectivePatternSettings] = {}
+        self._cams: dict[int, _CamState] = {}
+        self._throttle = "normal"
+        self._throttle_polled = -math.inf
+        self._throttle_ok_at = clock()
+        self.events_total = 0
+        self._event_times: deque[float] = deque()
+        self._stream_len: int | None = None
+
+    # ── construction ────────────────────────────────────────────────────
+
+    @classmethod
+    def from_config(
+        cls,
+        config,
+        *,
+        device_id: int = 0,
+        redis_client=None,
+        session_factory=None,
+        start_worker: bool = True,
+    ) -> PatternStage:
+        """Build the CUDA pose engine, or a stage that explains why it is not running."""
+        patterns = config.patterns
+        spool_dir = Path(config.storage.logs_dir) / SPOOL_DIRNAME
+        common = {"config": patterns, "redis_client": redis_client, "spool_dir": spool_dir}
+        if not patterns.enabled:
+            return cls(
+                unavailable_reason="early warning kill switch is engaged (patterns.enabled=false)",
+                enabled=False,
+                **common,
+            )
+        try:
+            from sentinel.patterns.manifest import pose_models_dir, resolve_pose_model  # noqa: PLC0415
+            from sentinel.patterns.pose import PoseEngine, PoseWorker  # noqa: PLC0415
+
+            path = resolve_pose_model(pose_models_dir(config))
+            engine = PoseEngine(
+                path,
+                device_id=device_id,
+                gpu_mem_limit_mb=patterns.pose_gpu_mem_limit_mb,
+                session_factory=session_factory,
+            )
+            return cls(worker=PoseWorker(engine, start=start_worker), **common)
+        except Exception as exc:  # missing model, no onnxruntime-gpu, no CUDA, bad outputs
+            reason = redact(str(exc)) or exc.__class__.__name__
+            logger.warning("Early Warning pattern stage not running: %s", reason)
+            return cls(unavailable_reason=reason, **common)
+
+    @property
+    def available(self) -> bool:
+        return self.worker is not None and self.worker.running
+
+    @property
+    def reason(self) -> str | None:
+        if self.worker is None:
+            return self.unavailable_reason
+        if not self.worker.running:
+            return "pose circuit breaker open after repeated errors"
+        return None
+
+    def stop(self) -> None:
+        if self.worker is not None:
+            self.worker.stop()
+        self.baseline.maybe_flush(force=True)
+
+    # ── settings / controls ─────────────────────────────────────────────
+
+    def set_settings(self, camera_id: int, settings: EffectivePatternSettings | None, trace=None) -> None:
+        previous = self._settings.get(camera_id)
+        if settings is None:
+            self.forget(camera_id)
+            return
+        self._settings[camera_id] = settings
+        if trace is not None and (previous is None or previous.to_dict() != settings.to_dict()):
+            on = [PATTERNS[k].label for k in PATTERNS if settings.pattern_on(k)]
+            if not settings.enabled or not on:
+                text = "pattern: Early Warning is off for this camera"
+            elif not self.available:
+                text = f"pattern: Early Warning enabled, but not running on this device: {self.reason}"
+            else:
+                mode = " · shadow mode (events logged, no alerts)" if settings.shadow else ""
+                text = f"pattern: Early Warning on · {len(on)} pattern(s) · sensitivity {settings.sensitivity}{mode}"
+            trace.emit("pattern", text, enabled=bool(settings.enabled and on), shadow=settings.shadow)
+
+    def settings_for(self, camera_id: int) -> EffectivePatternSettings | None:
+        return self._settings.get(camera_id)
+
+    def forget(self, camera_id: int) -> None:
+        self._settings.pop(camera_id, None)
+        self._cams.pop(camera_id, None)
+        self.scheduler.forget(camera_id)
+
+    def poll_throttle(self, redis_client, *, force: bool = False) -> str:
+        """Poll ``sentinel:control:throttle`` every 5 s (F2).
+
+        Missing key or Redis error → keep the last state for 30 s, then assume normal.
+        """
+        now = self._clock()
+        if not force and now - self._throttle_polled < THROTTLE_POLL_S:
+            return self._throttle
+        self._throttle_polled = now
+        try:
+            raw = redis_client.get(THROTTLE_KEY)
+        except Exception:
+            raw = None
+        if raw:
+            self._throttle = raw.decode() if isinstance(raw, bytes) else str(raw)
+            self._throttle_ok_at = now
+        elif now - self._throttle_ok_at > THROTTLE_KEEP_S:
+            self._throttle = "normal"
+        self.scheduler.set_thermal(self._throttle)
+        return self._throttle
+
+    def record_loop_ms(self, ms: float) -> None:
+        self.scheduler.record_loop_ms(ms)
+
+    def wants_frames(self, camera_id: int) -> bool:
+        """True while the camera is in a pose burst (runtime may bypass its frame divisor)."""
+        return self.available and self.scheduler.in_burst(camera_id)
+
+    # ── per frame ───────────────────────────────────────────────────────
+
+    def process(
+        self,
+        camera_id: int,
+        trace,
+        frame: np.ndarray,
+        tracks: Sequence[Any],
+        weapons: Sequence[tuple[str, tuple[float, float, float, float], float]] = (),
+        *,
+        seq: int = 0,
+        capture_ts: float | None = None,
+    ) -> PatternFrame:
+        out = PatternFrame()
+        settings = self._settings.get(camera_id)
+        if not self.enabled or settings is None or not any(settings.pattern_on(k) for k in PATTERNS):
+            if camera_id in self._cams:
+                self._cams.pop(camera_id, None)
+                self.scheduler.forget(camera_id)
+            return out
+        if not self.available:
+            cam = self._cams.setdefault(camera_id, self._new_cam())
+            cam.inactive = {k: "not_running" for k in PATTERNS if settings.pattern_on(k)}
+            out.pt = self._pt(cam, settings, None, {}, capture_ts or 0.0) if cam.inactive else None
+            return out
+        cam = self._cams.setdefault(camera_id, self._new_cam())
+        now = self._clock()
+        ts = float(capture_ts) if capture_ts is not None else self._wall()
+        height, width = frame.shape[:2]
+        cam.infer_ts.append(ts)
+        cam.inference_fps = _fps(cam.infer_ts, ts)
+
+        persons = [self._person(t, now) for t in tracks if getattr(t, "class_name", "") == "person"]
+        by_key = {p.key: p for p in persons}
+        self._update_churn(cam, set(by_key), now)
+        for p in persons:
+            if p.gate_violation:
+                cam.violations.add(p.key)
+        for key in list(cam.kp):
+            if key not in by_key:
+                del cam.kp[key]
+                cam.last_pose.pop(key, None)
+                cam.stillness.pop(key, None)
+                cam.violations.discard(key)
+
+        valid_weapons: list[WeaponBox] = []
+        if settings.pattern_on("weapon_near_hand"):
+            raw = [
+                WeaponBox(cls, tuple(float(v) for v in box), float(conf))
+                for cls, box, conf in weapons
+                if cls in settings.weapon_classes and cls in WEAPON_CLASSES and conf >= WEAPON_DETECTOR_THRESHOLD
+            ]
+            valid_weapons = cam.weapons.update(raw)
+        crowd_on = settings.pattern_on("crowd_convergence") and settings.venue_crowd
+        gate = cam.gate.update(persons, valid_weapons, ts=ts, frame_w=width, frame_h=height, crowd_enabled=crowd_on)
+        self._update_stillness(cam, persons, gate, ts)
+        self._ingest(cam, camera_id, ts, by_key)
+        self._trace_gate(cam, trace, gate, settings)
+
+        candidates = self._candidates(gate, settings)
+        wanted = any(PATTERNS[p].keypoint_based for p in candidates)
+        priority = min((BURST_PRIORITY[p] for p in candidates), default=99)
+        pose_keys = self._pose_keys(gate, by_key)
+        decision = self.scheduler.request(
+            camera_id, wanted=wanted, priority=priority, crops=len(pose_keys), capture_ts=ts
+        )
+        if decision.pose_now and pose_keys:
+            from sentinel.patterns.pose import build_job  # noqa: PLC0415
+
+            job = build_job(camera_id, seq, ts, frame, [(k, by_key[k].box) for k in pose_keys])
+            if job is not None:
+                self.worker.submit(job)
+        self._trace_burst(cam, trace, decision, wanted, now)
+        cam.effective_fps = _fps(cam.posed_ts, ts) if decision.in_burst else 0.0
+
+        motion_z = self._motion(camera_id, ts, persons, gate)
+        cam.frame_scores = []
+        inactive: dict[str, str] = {}
+        fired: list[dict] = []
+        live_keys: set[tuple[str, frozenset]] = set()
+        for pattern in PATTERNS:
+            if not settings.pattern_on(pattern):
+                continue
+            reason = self._inactive_reason(cam, pattern, decision, wanted, now)
+            if reason in {"not_running", "thermal", "load", "budget"}:
+                inactive[pattern] = reason
+                continue
+            evaluated = self._evaluate(
+                cam, pattern, gate, by_key, settings, ts, motion_z, width, height, trace
+            )
+            reason = self._inactive_reason(cam, pattern, decision, wanted, now)
+            if reason:
+                inactive[pattern] = reason
+                continue
+            for group_key, union, result, stage in evaluated:
+                live_keys.add((pattern, group_key))
+                cam.frame_scores.append((union, pattern, result.score, result.threshold, stage))
+                self._trace_crossing(cam, trace, pattern, result, group_key)
+                decision_fire = cam.events.observe(
+                    result,
+                    group=group_key,
+                    capture_ts=ts,
+                    stage=stage,
+                    shadow=settings.shadow,
+                    max_gap_s=PATTERNS[pattern].max_gap_s,
+                )
+                if decision_fire.fire:
+                    payload = self._fire(camera_id, settings, result, stage, union, len(group_key),
+                                         ts, seq, width, height, cam, trace, decision_fire.escalation)
+                    if payload is not None:
+                        fired.append(payload)
+                    if pattern == "person_down":
+                        for key in group_key:
+                            cam.gate.resolve_down(key)
+            if pattern == "crowd_convergence" and gate.crowd is not None and not any(
+                p == pattern for p, _g in live_keys
+            ):
+                reason = self._crowd_reason(cam, persons)
+                if reason:
+                    inactive[pattern] = reason
+        cam.events.prune(live_keys)
+        self._trace_inactive(cam, trace, inactive, settings)
+        cam.inactive = inactive
+        out.events = fired
+        out.pt = self._pt(cam, settings, gate, by_key, ts)
+        return out
+
+    # ── helpers ─────────────────────────────────────────────────────────
+
+    def _new_cam(self) -> _CamState:
+        return _CamState(
+            events=EventGate(
+                cooldown_s=self.config.cooldown_s,
+                shadow_cap_per_hour=self.config.shadow_events_per_camera_hour,
+                clock=self._clock,
+            )
+        )
+
+    @staticmethod
+    def _person(track, now: float) -> PersonState:
+        velocity = getattr(track, "velocity", (0.0, 0.0))
+        if not isinstance(velocity, tuple):
+            velocity = (0.0, 0.0)
+        return PersonState(
+            key=int(track.track_id),
+            box=tuple(float(v) for v in track.bbox),
+            velocity=(float(velocity[0]), float(velocity[1])),
+            age_s=max(0.0, now - float(getattr(track, "created_at", now))),
+            gate_violation=bool(getattr(track, "gate_violation", False)),
+        )
+
+    def _update_churn(self, cam: _CamState, keys: set[int], now: float) -> None:
+        changes = len(keys - cam.prev_keys) + len(cam.prev_keys - keys)
+        if changes:
+            cam.churn.append((now, changes))
+        while cam.churn and now - cam.churn[0][0] > CHURN_WINDOW_S:
+            cam.churn.popleft()
+        cam.prev_keys = keys
+
+    def _churn_ratio(self, cam: _CamState, count: int) -> float:
+        return sum(c for _t, c in cam.churn) / max(1, count)
+
+    def _update_stillness(self, cam: _CamState, persons: list[PersonState], gate: GateResult, ts: float) -> None:
+        for p in persons:
+            if p.key not in gate.down:
+                cam.stillness.pop(p.key, None)
+                continue
+            seconds, last = cam.stillness.get(p.key, (0.0, ts))
+            speed = math.hypot(*p.velocity) / p.height
+            dt = max(0.0, ts - last)
+            seconds = seconds + dt if speed < feat.STILL_SPEED else 0.0
+            cam.stillness[p.key] = (seconds, ts)
+
+    def _ingest(self, cam: _CamState, camera_id: int, ts: float, by_key: dict[int, PersonState]) -> None:
+        for result in self.worker.poll(camera_id):
+            if ts - result.capture_ts > STALE_RESULT_S:
+                self.worker.counters.dropped["stale"] += len(result.keys)
+                continue
+            cam.posed_ts.append(result.capture_ts)
+            for i, key in enumerate(result.keys):
+                if key not in by_key:
+                    continue
+                history = cam.kp.setdefault(key, KeypointHistory())
+                history.add(
+                    result.capture_ts,
+                    result.keypoints[i],
+                    result.scores[i],
+                    result.boxes[i],
+                    gate_violation=key in cam.violations,
+                )
+                cam.violations.discard(key)
+                cam.last_pose[key] = (result.capture_ts, result.keypoints[i], result.scores[i], result.boxes[i])
+
+    def _candidates(self, gate: GateResult, settings: EffectivePatternSettings) -> set[str]:
+        out: set[str] = set()
+        for group in gate.groups:
+            if len(group.members) >= 2 and group.reasons & {"proximity", "approach"}:
+                out.update(p for p in _PAIR_PATTERNS if settings.pattern_on(p))
+            if "weapon" in group.reasons and settings.pattern_on("weapon_near_hand"):
+                out.add("weapon_near_hand")
+        if gate.down and settings.pattern_on("person_down"):
+            out.add("person_down")
+        return out
+
+    @staticmethod
+    def _pose_keys(gate: GateResult, by_key: dict[int, PersonState]) -> list[int]:
+        ordered: list[int] = []
+        for group in sorted(gate.groups, key=lambda g: (-len(g.members), g.members)):
+            for key in sorted(group.members, key=lambda k: -by_key[k].height if k in by_key else 0):
+                if key in by_key and key not in ordered:
+                    ordered.append(key)
+        return ordered[:MAX_CROPS_PER_FRAME]
+
+    def _motion(self, camera_id: int, ts: float, persons: list[PersonState], gate: GateResult) -> float:
+        active = [p for g in gate.groups for p in persons if p.key in g.members] or persons
+        if not active:
+            return 0.0
+        energy = float(np.mean([math.hypot(*p.velocity) / p.height for p in active]))
+        z = self.baseline.observe(camera_id, ts, energy)
+        self.baseline.maybe_flush()
+        return z
+
+    def _record_attempt(self, cam: _CamState, pattern: str, abstained: bool, now: float) -> None:
+        # During initial burst warm-up (< LOW_FPS_GRACE_S), keypoint windows are still
+        # filling to MIN_WINDOW_S; only count successes during warm-up, not gap abstentions.
+        if abstained and (cam.burst_since is None or now - cam.burst_since < LOW_FPS_GRACE_S):
+            return
+        q = cam.abstain.setdefault(pattern, deque())
+        q.append((now, abstained))
+        while q and now - q[0][0] > ABSTAIN_WINDOW_S:
+            q.popleft()
+
+    def _inactive_reason(self, cam: _CamState, pattern: str, decision, wanted: bool, now: float) -> str | None:
+        spec = PATTERNS[pattern]
+        if not spec.keypoint_based:
+            if pattern == "crowd_convergence" and 0 < cam.inference_fps < spec.min_fps and len(cam.infer_ts) >= 5:
+                return "low_fps"
+            return None
+        if not self.available:
+            return "not_running"
+        blocked = self.scheduler.blocked_reason()
+        if blocked in {"thermal", "load"}:
+            return blocked
+        if not (wanted or decision.in_burst):
+            return None
+        if not decision.in_burst:
+            return "budget"
+        if 0 < decision.target_fps < spec.min_fps:
+            return "budget"
+        if cam.burst_since is not None and now - cam.burst_since >= LOW_FPS_GRACE_S:
+            if cam.effective_fps < spec.min_fps * 0.95:
+                return "low_fps"
+        attempts = cam.abstain.get(pattern) or ()
+        if len(attempts) >= ABSTAIN_MIN_ATTEMPTS:
+            ratio = sum(1 for _t, a in attempts if a) / len(attempts)
+            if ratio > ABSTAIN_RATIO:
+                return "low_fps"
+        return None
+
+    def _crowd_reason(self, cam: _CamState, persons: list[PersonState]) -> str | None:
+        settled = [p for p in persons if p.age_s >= feat.CROWD_MIN_AGE_S]
+        if len(settled) < feat.CROWD_MIN_TRACKS:
+            return "insufficient_tracks"
+        if self._churn_ratio(cam, len(persons)) > feat.CROWD_MAX_CHURN:
+            return "track_churn"
+        return None
+
+    def _excluded(self, settings: EffectivePatternSettings, pattern: str, union, width: int, height: int) -> bool:
+        cx = (union[0] + union[2]) / 2.0 / max(width, 1)
+        cy = (union[1] + union[3]) / 2.0 / max(height, 1)
+        for zone in settings.zones:
+            if zone.kind != "pattern_exclusion" or len(zone.polygon) < 3:
+                continue
+            if zone.patterns and pattern not in zone.patterns:
+                continue
+            if point_in_polygon(cx, cy, [list(p) for p in zone.polygon]):
+                return True
+        return False
+
+    def _windows(self, cam: _CamState, members, max_gap: float, ts: float) -> dict[int, list]:
+        out = {}
+        for key in members:
+            history = cam.kp.get(key)
+            if history is None:
+                continue
+            seg = history.segment(max_gap, WINDOW_S, now=ts)
+            if len(seg) >= 2 and seg[-1].ts - seg[0].ts >= feat.MIN_WINDOW_S:
+                out[key] = seg
+        return out
+
+    def _evaluate(
+        self,
+        cam: _CamState,
+        pattern: str,
+        gate: GateResult,
+        by_key: dict[int, PersonState],
+        settings: EffectivePatternSettings,
+        ts: float,
+        motion_z: float,
+        width: int,
+        height: int,
+        trace,
+    ):
+        spec = PATTERNS[pattern]
+        now = self._clock()
+        calibration = settings.calibration.get(pattern)
+        results = []
+
+        def scored(group_members, union, features, stage, mean_override=None):
+            if self._excluded(settings, pattern, union, width, height):
+                trace.emit_throttled(
+                    f"pattern-excl:{pattern}", 30.0, "pattern",
+                    f"pattern: {spec.label} not scored: inside an exclusion zone", pattern=pattern,
+                )
+                return
+            features = feat.check_allowlisted(features)
+            result = score_pattern(pattern, features, sensitivity=settings.sensitivity,
+                                   calibration=calibration, mean_override=mean_override)
+            results.append((frozenset(group_members), union, result, stage))
+
+        if pattern in _PAIR_PATTERNS:
+            for group in gate.groups:
+                if len(group.members) < 2 or not group.reasons & {"proximity", "approach"}:
+                    continue
+                windows = self._windows(cam, group.members, spec.max_gap_s, ts)
+                if len(windows) < 2:
+                    self._record_attempt(cam, pattern, True, now)
+                    continue
+                if pattern == "rapid_approach":
+                    features = feat.rapid_approach(windows, motion_z)
+                elif pattern == "contact_impulse":
+                    features = feat.contact_impulse(windows)
+                else:
+                    features = feat.multi_person_rapid_movement(windows, motion_z)
+                self._record_attempt(cam, pattern, features is None, now)
+                if features is not None:
+                    scored(group.members, group.union_box(by_key), features, spec.stage)
+        elif pattern == "weapon_near_hand":
+            for group in gate.groups:
+                if "weapon" not in group.reasons:
+                    continue
+                windows = self._windows(cam, group.members, spec.max_gap_s, ts)
+                best = None
+                for key, window in windows.items():
+                    f = feat.weapon_near_hand(window, group.weapons)
+                    if f is not None and (best is None or f["object_wrist_distance"] < best["object_wrist_distance"]):
+                        best = f
+                self._record_attempt(cam, pattern, best is None, now)
+                if best is None:
+                    continue
+                if best["raised_arm"] >= 1.0 and len(group.members) >= 2 and group.reasons & {"proximity"}:
+                    cam.weapon_corroborated_at = ts
+                stage = STAGE_CRITICAL if ts - cam.weapon_corroborated_at <= WEAPON_CORROBORATION_S else spec.stage
+                scored(group.members, group.union_box(by_key), best, stage)
+        elif pattern == "person_down":
+            for key in sorted(gate.down):
+                if key not in by_key:
+                    continue
+                history = cam.kp.get(key)
+                window = history.segment(spec.max_gap_s, WINDOW_S, now=ts) if history else []
+                stillness = cam.stillness.get(key, (0.0, ts))[0]
+                f = feat.person_down(cam.gate.boxes[key], window, ts=ts, stillness_s=stillness) if window else None
+                self._record_attempt(cam, pattern, not window, now)
+                if f is None:
+                    continue
+                scored((key,), by_key[key].box, f, spec.stage)
+        elif pattern == "crowd_convergence":
+            if gate.crowd is not None:
+                persons = list(by_key.values())
+                f = feat.crowd_divergence(persons, churn=self._churn_ratio(cam, len(persons)), motion_z=motion_z)
+                if f is not None:
+                    scored(gate.crowd.members, gate.crowd.union_box(by_key), f, spec.stage)
+        elif pattern == "extended_dwell":
+            results.extend(self._dwell(cam, settings, by_key, ts, width, height, calibration, trace))
+        return results
+
+    def _dwell(self, cam, settings, by_key, ts, width, height, calibration, trace):
+        spec = PATTERNS["extended_dwell"]
+        prior = spec.priors["dwell_s"]
+        zones = [z for z in settings.zones if z.kind == "dwell" and len(z.polygon) >= 3]
+        out = []
+        seen: set[tuple[int, int]] = set()
+        for zone in zones:
+            limit = float(zone.dwell_s or prior.mean)
+            logit_t = math.log(spec.base_threshold / (1 - spec.base_threshold))
+            mean = limit - prior.std * (logit_t - spec.bias) / prior.weight
+            for key, p in by_key.items():
+                fx = (p.box[0] + p.box[2]) / 2.0 / max(width, 1)
+                fy = p.box[3] / max(height, 1)
+                if not point_in_polygon(fx, fy, [list(pt) for pt in zone.polygon]):
+                    continue
+                since, _last = cam.dwell.get((key, zone.zone_id), (ts, ts))
+                cam.dwell[(key, zone.zone_id)] = (since, ts)
+                seen.add((key, zone.zone_id))
+                features = {"dwell_s": ts - since}
+                if self._excluded(settings, "extended_dwell", p.box, width, height):
+                    continue
+                result = score_pattern("extended_dwell", features, sensitivity=settings.sensitivity,
+                                       calibration=calibration, mean_override={"dwell_s": mean})
+                out.append((frozenset({key, -int(zone.zone_id) - 1}), p.box, result, spec.stage))
+        for k in [k for k, (_s, last) in cam.dwell.items() if k not in seen and ts - last > DWELL_GRACE_S]:
+            del cam.dwell[k]
+        return out
+
+    def _fire(self, camera_id, settings, result: ScoreResult, stage, union, group_size, ts, seq,
+              width, height, cam, trace, escalation) -> dict | None:
+        from sentinel.faces.messages import new_msg_id  # noqa: PLC0415 - id helper only
+
+        spec = PATTERNS[result.pattern]
+        fps = cam.effective_fps if spec.keypoint_based else cam.inference_fps
+        try:
+            payload = messages.PatternEventPayload(
+                msg_id=new_msg_id(),
+                camera_id=camera_id,
+                pattern=result.pattern,
+                stage=stage,
+                score=round(min(1.0, max(0.0, result.score)), 4),
+                threshold=round(result.threshold, 4),
+                calibrated=result.calibrated,
+                shadow=settings.shadow,
+                signals=[{"name": s.name, "level": s.level} for s in result.signals],
+                features={k: round(v, 4) for k, v in result.features.items()},
+                group_size=max(1, min(500, int(group_size))),
+                effective_fps=round(min(120.0, max(0.0, fps)), 2),
+                model=MODEL_ID,
+                scorer_version=SCORER_VERSION,
+                capture_ts=float(ts),
+                seq=max(0, int(seq)),
+                dedupe_cell=dedupe_cell(union, width, height),
+            ).model_dump()
+        except Exception:
+            logger.exception("Could not build pattern event payload")
+            return None
+        self.publisher.publish(messages.TYPE_EVENT, camera_id, payload)
+        self.events_total += 1
+        self._event_times.append(self._clock())
+        self.baseline.exclude(camera_id)
+        signals = ", ".join(f"{SIGNAL_LABELS.get(s.name, s.name)} ({s.level})" for s in result.signals)
+        notes = []
+        if not result.calibrated:
+            notes.append("uncalibrated")
+        if settings.shadow:
+            notes.append("shadow mode: logged, no alert")
+        if escalation:
+            notes.append("escalation")
+        if stage == STAGE_INFO:
+            notes.append("timeline only")
+        trace.emit(
+            "pattern",
+            f"pattern: EVENT {spec.label} → {stage.replace('_', ' ')} stage · score {result.score:.2f} "
+            f"vs threshold {result.threshold:.2f} ({'; '.join(notes)}) · signals: {signals}",
+            pattern=result.pattern, stage=stage, score=round(result.score, 3),
+            threshold=round(result.threshold, 3), shadow=settings.shadow, event=payload["msg_id"],
+        )
+        return payload
+
+    # ── trace ───────────────────────────────────────────────────────────
+
+    def _trace_gate(self, cam: _CamState, trace, gate: GateResult, settings) -> None:
+        if gate.open == cam.gate_open:
+            return
+        cam.gate_open = gate.open
+        if gate.open:
+            parts = []
+            for group in gate.groups:
+                reasons = sorted(group.reasons)
+                labels = {"proximity": "close together", "approach": "closing fast", "weapon": "knife-like object",
+                          "down": "possible fall"}
+                parts.append(f"{len(group.members)} people ({', '.join(labels.get(r, r) for r in reasons)})"
+                             if len(group.members) > 1 else
+                             f"1 person ({', '.join(labels.get(r, r) for r in reasons)})")
+            if gate.crowd is not None:
+                parts.append(f"crowd of {len(gate.crowd.members)}")
+            trace.emit("pattern", "pattern: interaction gate open · " + "; ".join(parts), gate=True)
+        else:
+            trace.emit("pattern", "pattern: interaction gate closed", gate=False)
+
+    def _trace_burst(self, cam: _CamState, trace, decision, wanted: bool, now: float) -> None:
+        if decision.in_burst and not cam.in_burst:
+            cam.burst_since = now
+            trace.emit(
+                "pattern",
+                f"pattern: pose burst started · target {decision.target_fps:.1f} fps "
+                f"(budget {self.config.pose_budget_per_s:.0f} crops/s)",
+                burst=True, fps=round(decision.target_fps, 1),
+            )
+        elif not decision.in_burst and cam.in_burst:
+            cam.burst_since = None
+            trace.emit("pattern", "pattern: pose burst ended", burst=False)
+        if decision.preempted is not None:
+            trace.emit("pattern", "pattern: pose burst slot taken from a lower-priority camera "
+                       "(order: person down, multi-person / knife-like, contact, approach)")
+        if wanted and not decision.in_burst and decision.reason:
+            trace.emit_throttled(f"pattern-noburst:{decision.reason}", 15.0, "pattern",
+                                 f"pattern: pose burst not started: {_REASON_TEXT.get(decision.reason, decision.reason)}",
+                                 reason=decision.reason)
+        cam.in_burst = decision.in_burst
+
+    def _trace_crossing(self, cam: _CamState, trace, pattern: str, result: ScoreResult, group) -> None:
+        over = result.over
+        if over and not cam.over.get(pattern):
+            trace.emit_throttled(
+                f"pattern-cross:{pattern}", 2.0, "pattern",
+                f"pattern: {PATTERNS[pattern].label} score {result.score:.2f} ≥ threshold "
+                f"{result.threshold:.2f} ({'calibrated' if result.calibrated else 'uncalibrated'})",
+                pattern=pattern, score=round(result.score, 3),
+            )
+        cam.over[pattern] = over
+
+    def _trace_inactive(self, cam: _CamState, trace, inactive: dict[str, str], settings) -> None:
+        for pattern, reason in inactive.items():
+            if cam.inactive.get(pattern) == reason:
+                continue
+            spec = PATTERNS[pattern]
+            detail = _REASON_TEXT.get(reason, reason)
+            if reason == "low_fps":
+                fps = cam.effective_fps if spec.keypoint_based else cam.inference_fps
+                detail = f"insufficient frame rate ({fps:.1f} fps, needs {spec.min_fps:g})"
+            trace.emit("pattern", f"pattern: {spec.label} inactive: {detail}", pattern=pattern,
+                       inactive=reason)
+        for pattern in cam.inactive:
+            if pattern not in inactive and settings.pattern_on(pattern):
+                trace.emit_throttled(f"pattern-active:{pattern}", 10.0, "pattern",
+                                     f"pattern: {PATTERNS[pattern].label} active again", pattern=pattern)
+
+    # ── live layer ──────────────────────────────────────────────────────
+
+    def _pt(self, cam: _CamState, settings, gate: GateResult | None, by_key, ts: float) -> dict | None:
+        pt: dict[str, Any] = {}
+        skeletons = []
+        if gate is not None:
+            order: list[int] = []
+            for group in sorted(gate.groups, key=lambda g: -len(g.members)):
+                order.extend(k for k in group.members if k not in order)
+            order.extend(k for k in by_key if k not in order)
+            for key in order:
+                pose = cam.last_pose.get(key)
+                if pose is None or ts - pose[0] > STALE_RESULT_S or pose[0] > ts + 1e-6:
+                    continue
+                _pts, kps, conf, box = pose
+                skeletons.append(skeleton_entry(box, kps, conf))
+                if len(skeletons) >= MAX_SKELETONS:
+                    break
+        pt["sk"] = skeletons
+        ew = threshold_for(PATTERNS["rapid_approach"], settings.sensitivity)
+        scores = [s for s in cam.frame_scores if s[4] != STAGE_INFO]
+        if gate is not None and gate.open and scores:
+            risk = max(s[2] for s in scores)
+            if risk >= ew:
+                groups = []
+                stage_rank = -1
+                stage = "none"
+                for union, pattern, score, threshold, s_stage in sorted(scores, key=lambda s: -s[2]):
+                    if score < ew:
+                        continue
+                    level = "high" if score >= threshold else "medium" if score >= (ew + threshold) / 2 else "low"
+                    groups.append({"b": [int(round(v)) for v in union], "pattern": pattern, "level": level})
+                    if score >= threshold and STAGE_RANK[s_stage] > stage_rank:
+                        stage_rank, stage = STAGE_RANK[s_stage], s_stage
+                if stage == "none":
+                    stage = STAGE_EARLY_WARNING
+                pt["risk"] = round(float(min(1.0, risk)), 2)
+                pt["stage"] = stage
+                pt["groups"] = groups[:8]
+        pt["inactive"] = sorted(p for p in cam.inactive if settings.pattern_on(p))
+        if settings.shadow:
+            pt["sh"] = True
+        if not pt["sk"] and "risk" not in pt and not pt["inactive"]:
+            return None
+        return pt
+
+    # ── clips ───────────────────────────────────────────────────────────
+
+    def publish_clip(self, camera_id: int, event_msg_id: str, path: str, sha256: str,
+                     duration_s: float | None) -> bool:
+        from sentinel.faces.messages import new_msg_id  # noqa: PLC0415
+
+        try:
+            payload = messages.PatternClipPayload(
+                msg_id=new_msg_id(), event_msg_id=event_msg_id, camera_id=camera_id, path=path[:500],
+                sha256=sha256, duration_s=None if duration_s is None else max(0.0, min(3600.0, duration_s)),
+            ).model_dump()
+        except Exception:
+            logger.exception("Could not build pattern clip payload")
+            return False
+        return self.publisher.publish(messages.TYPE_CLIP, camera_id, payload)
+
+    # ── status / metrics ────────────────────────────────────────────────
+
+    def metrics(self) -> dict[str, float | int]:
+        now = self._clock()
+        while self._event_times and now - self._event_times[0] > 60.0:
+            self._event_times.popleft()
+        out: dict[str, float | int] = {
+            "pose_ms_p50": 0.0, "pose_ms_p95": 0.0, "crops_posed_per_s": 0.0, "crops_posed_total": 0,
+            "crops_dropped_budget": self.scheduler.dropped_budget,
+            "crops_dropped_queue": 0, "crops_dropped_thermal": self.scheduler.dropped_thermal,
+            "crops_dropped_error": 0, "crops_dropped_stale": 0,
+            "cameras_in_burst": len(self.scheduler.active_cameras()),
+            "inactive_low_fps_count": sum(len(c.inactive) for c in self._cams.values()),
+            "events_per_min": len(self._event_times), "events_total": self.events_total,
+            "suppressed_cooldown": sum(c.events.suppressed_cooldown for c in self._cams.values() if c.events),
+            "suppressed_shadow_cap": sum(c.events.suppressed_shadow_cap for c in self._cams.values() if c.events),
+            "loop_p95_ms": round(self.scheduler.loop_p95_ms, 1),
+            "publish_errors": self.publisher.publish_errors,
+            "spool_lines": self.publisher.spool_lines(),
+            "spool_overflow": self.publisher.spool_overflow,
+            "spool_dropped_stale": self.publisher.spool_dropped_stale,
+            "stream_len": -1 if self._stream_len is None else self._stream_len,
+            "burst_preemptions": self.scheduler.preemptions,
+        }
+        if self.worker is not None:
+            counters = self.worker.counters
+            if counters.pose_ms:
+                values = np.array(counters.pose_ms)
+                out["pose_ms_p50"] = round(float(np.percentile(values, 50)), 2)
+                out["pose_ms_p95"] = round(float(np.percentile(values, 95)), 2)
+            recent = [t for t in counters.posed_at if now - t <= 10.0]
+            out["crops_posed_per_s"] = round(len(recent) / 10.0, 2)
+            out["crops_posed_total"] = counters.crops_posed
+            out["crops_dropped_queue"] = counters.dropped["queue"]
+            out["crops_dropped_error"] = counters.dropped["error"]
+            out["crops_dropped_stale"] = counters.dropped["stale"]
+        return out
+
+    def status(self) -> dict[str, Any]:
+        engine = getattr(self.worker, "engine", None)
+        breaker = self.worker.breaker.snapshot() if self.worker is not None else {
+            "state": "closed", "backoff_s": 30.0, "retry_in_s": None, "opened": 0}
+        cameras: dict[str, Any] = {}
+        for camera_id, settings in sorted(self._settings.items()):
+            cam = self._cams.get(camera_id)
+            on = settings.enabled and any(settings.pattern_on(k) for k in PATTERNS)
+            in_burst = self.scheduler.in_burst(camera_id)
+            state = "off" if not on else "burst" if in_burst else "gate_open" if cam and cam.gate_open else "idle"
+            cameras[str(camera_id)] = {
+                "state": state,
+                "in_burst": in_burst,
+                "gate_open": bool(cam and cam.gate_open),
+                "effective_fps": round(cam.effective_fps, 2) if cam else 0.0,
+                "inference_fps": round(cam.inference_fps, 2) if cam else 0.0,
+                "shadow": settings.shadow,
+                "inactive": dict(cam.inactive) if cam and on else {},
+                "disabled": dict(settings.disabled_reasons),
+            }
+        return {
+            "v": 1,
+            "updated_at": self._wall(),
+            "enabled": self.enabled,
+            "running": self.available,
+            "reason": redact(self.reason),
+            "provider": getattr(engine, "provider", None) if self.available else None,
+            "model": MODEL_ID,
+            "model_sha256": POSE_MODEL.sha256,
+            "provenance": POSE_MODEL.provenance,
+            "scorer_version": SCORER_VERSION,
+            "breaker": breaker,
+            "last_error": redact(self.worker.breaker.last_error) if self.worker is not None else None,
+            "throttle": self._throttle,
+            "shed": self.scheduler.shed,
+            "cameras": cameras,
+            "metrics": self.metrics(),
+        }
+
+    def publish_status(self, redis_client) -> None:
+        """Best-effort status + metrics + spool drain (expires if inference dies)."""
+        try:
+            self._stream_len = int(redis_client.xlen(messages.STREAM))
+        except Exception:
+            self._stream_len = None
+        try:
+            self.publisher.drain()
+        except Exception:
+            logger.debug("Pattern spool drain failed", exc_info=True)
+        status = self.status()
+        try:
+            redis_client.set(STATUS_KEY, json.dumps(status, separators=(",", ":")), ex=STATUS_TTL_S)
+            redis_client.hset(METRICS_KEY, mapping={k: str(v) for k, v in status["metrics"].items()})
+            redis_client.expire(METRICS_KEY, METRICS_TTL_S)
+        except Exception:
+            logger.debug("Could not publish pattern stage status", exc_info=True)
+        self.baseline.maybe_flush()
+
+
+def skeleton_entry(box, keypoints: np.ndarray, conf: np.ndarray) -> dict:
+    """``{"b": [x1,y1,x2,y2], "k": [[x,y,c]×17]}`` ints; c = clip(conf, 0, 1) quantized 0–9 (F11)."""
+    k = []
+    for (x, y), c in zip(np.asarray(keypoints), np.asarray(conf)):
+        level = int(round(min(1.0, max(0.0, float(c))) * 9))
+        if not (math.isfinite(float(x)) and math.isfinite(float(y))) or float(c) < 0.3:
+            k.append([0, 0, 0])
+        else:
+            k.append([int(round(float(x))), int(round(float(y))), level])
+    return {"b": [int(round(float(v))) for v in box], "k": k}
+
+
+__all__ = [
+    "INACTIVE_REASONS",
+    "METRICS_KEY",
+    "STATUS_KEY",
+    "Group",
+    "PatternFrame",
+    "PatternPublisher",
+    "PatternStage",
+    "dedupe_cell",
+    "redact",
+    "skeleton_entry",
+]

@@ -6,173 +6,94 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
-## [Unreleased]
+## [3.0.0] - 2026-12-15
 
-### Security
+### Summary
 
-- AI Vision live view sockets (`/ws/live/{camera_id}`) are locked down:
-  - single-use `live` stream tickets (atomic `GETDEL`), refused while Redis is
-    down (no in-memory fallback for live); the existing memory fallback for
-    setup tickets now expires with the ticket TTL and is bounded;
-  - browser Origin must be same-origin or in `streaming.live_allowed_origins`;
-  - the ticket's user, role, token version, session and camera tenant are
-    re-checked on connect, every 60 s, and immediately after logout, password,
-    role or deactivation changes (in this or another API process);
-  - caps of 4 viewers per camera, 12 per API process and 6 sockets per user
-    (close code 4429); sessions end at access-token expiry (the browser rolls
-    over to a fresh ticket without a gap) and after 12 h at most;
-  - connect and disconnect are audited (`live.connect`, `live.disconnect`).
-- Video frames never touch the persistent main Redis. Live frames and the
-  setup still (`sentinel:frame:{camera}`) live only in the new non-persistent
-  `redis-transient` service (no AOF/RDB, LRU, password from a generated secret
-  file, read-only, all capabilities dropped, internal network).
-- Identity names never transit Redis: face packets carry only an
-  `identity_id` and the API resolves names per socket, for owner/admin
-  sessions in Analyst mode only. Every packet is rebuilt from a whitelist.
-- The WebRTC/WHEP stub was removed (`POST/DELETE /api/stream/{id}/whep`,
-  `WebRTCManager` with its synthesized SDP, `streaming.webrtc_*` settings and
-  the dashboard WHEP attempt). It never carried media.
-
-- Dependency advisories fixed:
-  - PyJWT 2.13.0 → 2.15.0 (13 advisories);
-  - urllib3 2.7.0 → 2.8.0;
-  - Pillow 12.3.0 → 13.0.0 (12 CVEs);
-  - setuptools → 84.2.1;
-  - dashboard axios 1.18.1 → 1.22.0, react-router-dom → 7.18.7, plus vite, vitest, postcss, and typescript-eslint;
-  - marketing site react-router-dom and toolchain.
-
-  `npm audit` now reports 0 vulnerabilities in both web apps.
-- Python 3.10 reached end of life, so images, CI, and locks move to Python 3.12. The Jetson lock is now resolved for 3.12, the Python its NVIDIA base image actually ships.
-- Optional capabilities (ALPR, parking, face recognition) no longer report "ready" just because `SENTINEL_ENV` is `development`, `demo`, or `e2e`. Fixture mode exists only inside the test process.
-
-### Fixed
-
-- Live video was about 7.5 fps with 0.27 s gaps and drifting latency, because
-  frames were only published from the inference loop and cameras were read
-  once per inference cycle. Each camera now has a capture reader thread that
-  reads at source rate and keeps only the newest frame, so inference never
-  processes a stale frame and live viewers get source-rate video.
-- CI was failing on every branch:
-  - the backend job could not install the CPU torch wheels (missing PyTorch index, and `--no-deps` like the image build);
-  - a dashboard lint error in the alert clip preview;
-  - `.env.example` was excluded by `.gitignore`;
-  - the camera override duplicated the `video` group.
+Major architecture, intelligence, and evidence-governance release. Sentinel 3.0.0 transitions all AI execution (`YOLO`, `YuNet`, `SFace`, `RTMPose-t`) to a strict GPU-only CUDA 13.0 / JetPack 6.1 runtime on Python 3.12, replaces inference-coupled MJPEG polling with a sub-100 ms source-rate AI Vision WebSocket live plane backed by an isolated non-persistent `redis-transient` broker, introduces compliance-gated Front-Line Face Recognition and identity-isolated Early Warning: Physical Events, and consolidates pre-roll tenant isolation, read-only footage immutability, and two-owner dual control. See `docs/releases/3.0.0.md` and `docs/releases/3.0.0-upgrade-and-rollback.md`.
 
 ### Added
 
-- AI Vision live view (Live View grid and expanded view, Dashboard previews):
-  - WebSocket video at source fps (binary frames with `seq` and capture time)
-    plus one perception packet per detector pass (tracks, scores, boxes,
-    velocity, zone hits, focus, GPU time, AI fps) and alert events;
-  - a canvas overlay drawn for exactly the frame on screen, with a jitter
-    buffer (≈ p95 metadata latency, ≤ 200 ms) so boxes interpolate; dashed
-    predicted boxes, capped and decaying extrapolation, and an
-    "AI PAUSED – video only" state when detections stop;
-  - Guard (default, saved per user), Analyst (owners and administrators) and
-    Cinematic modes; lock-on reticles, trails, heading chevron, zone glow,
-    face cards ("Known"/"New", names only where permitted), critical-only
-    shockwave, HUD with video/AI fps, GPU time sparkline and AI heartbeat,
-    and a 5-minute timeline ribbon; reduced motion forces Guard with no
-    animation;
-  - adaptive quality: JPEG quality drops first (72 → 55 → 40), then fps
-    (15 → 10 → 5), from the browser's receive-rate reports;
-  - the model trace is linked with the overlay: shared track colors, hover
-    highlighting both ways, a "Now watching" strip and stage filters; alert
-    and face lines appear instantly.
-- `redis-transient` Compose service and `systemd/sentinel-redis-transient.service`
-  for native installs; `redis.transient_url`, `redis.transient_password_file`
-  and `redis.password_file` settings; `sentinel/utils/transient_redis.py`.
-- Live-plane Prometheus metrics: reader fps, reader/queue/backpressure drops,
-  encode time, viewers, relay bytes, transient Redis memory and pub/sub
-  clients.
-- `GET/PUT /api/live/preferences` (overlay mode per user) and a `mode`
-  parameter on `GET /api/inference/trace/{camera_id}`.
-- First-run camera setup wizard (`/setup`). It asks whether cameras are
-  networked or plugged in, and can add cameras shared from another computer
-  through the new camera bridge (`scripts/camera_bridge.py`: MediaMTX with
-  authenticated RTSP, MJPEG capture, RTSP over TCP).
-- Live model trace in Live View: a terminal-style panel beside the expanded
-  video that streams what the models actually reported for that camera
-  (detector classes, confidences, GPU time, tracker changes, rule decisions,
-  suppressed duplicates, alerts). Metadata only, with no pixels or biometric
-  data; tenant-scoped `GET /api/inference/trace/{camera_id}`; kept in a capped
-  Redis stream that expires one hour after inference stops.
+- **First-Run Camera Setup Wizard & USB-to-RTSP Camera Bridge**:
+  - Guided `/setup` onboarding flow (`/api/onboarding`) for direct RTSP/ONVIF IP cameras, local V4L2 USB devices (`docker-compose.camera.yml`), and cameras attached to a remote computer over LAN or Tailscale (`100.64.0.0/10`).
+  - `scripts/camera_bridge.py` (`GET /api/camera-bridge/script`, `POST /api/camera-bridge/discover`, `POST /api/camera-bridge/add`): provisions SHA-256-verified MediaMTX `v1.22.1`, generates `0600` credentials, and streams V4L2/MJPEG cameras over authenticated RTSP-over-TCP with 1400-byte RTP packets.
+- **AI Vision Live View & Live Model Trace**:
+  - Dedicated per-camera `CaptureReader` threads read at source frame rate and overwrite a lock-protected latest-frame `(frame, seq, capture_ts)` slot (sub-100 ms reader-to-relay handoff), ensuring inference never processes stale queued frames and viewers receive smooth source-rate video.
+  - Multiplexed `/ws/live/{camera_id}` WebSocket transport streaming binary JPEG frames (16-byte `seq` + `capture_ts` header) alongside JSON perception packets (tracks, boxes, uncalibrated detector scores, velocity vectors, zone hits, focus, GPU latency, AI fps) and instant alert/face events.
+  - Frame-synchronized HTML5 canvas HUD overlay with an adaptive jitter buffer (`<= 200 ms`), dashed motion-extrapolated predictions with confidence decay, `"AI PAUSED – video only"` state when detections pause, GPU latency sparkline, AI heartbeat, and 5-minute timeline ribbon.
+  - **Guard** (calm default, persisted per user via `GET/PUT /api/live/preferences`), **Analyst** (`owner` and `admin` only), and **Cinematic** overlay modes; `prefers-reduced-motion` forces Guard without animation.
+  - Receiver-driven adaptive quality degradation: lowers JPEG quality first (`72 -> 55 -> 40`), then caps frame rate (`15 -> 10 -> 5` fps), and skips live JPEG encoding entirely when no viewer demand key is active.
+  - Terminal-style **Live Model Trace** panel (`GET /api/inference/trace/{camera_id}` with optional `mode`) streaming real-time metadata-only detector, tracker, rule, suppression, alert, face, and pattern decisions from a capped Redis stream (`EX 3600`), bidirectionally linked with overlay track colors and hover highlighting.
+  - Non-persistent `redis-transient` Compose service and `systemd/sentinel-redis-transient.service` (`--appendonly no --save ""`, `allkeys-lru`, bounded pub/sub buffers), `sentinel/utils/transient_redis.py`, and live-plane Prometheus metrics (`sentinel_live_*`, `sentinel_transient_redis_*`).
+- **Front-Line Face Recognition** (`sentinel/faces/`, migration `012`):
+  - Enabled by default (`faces.enabled: true` acts as an instant config kill switch), but fail-closed per camera behind a multi-site compliance gate: versioned biometric policy acknowledgement (`BIOMETRIC_POLICY_TEXT` SHA-256), site country/region jurisdiction rules (`sentinel/compliance/jurisdictions.py`), per-camera `face_recognition_enabled`, and camera `audience` (`public_facing`, `employee_only`, `consented_population`, `residential`). Closed-gate and `public_facing` cameras produce **zero crops**; the model trace states why the gate is closed and what unlocks it.
+  - GPU-only face engine on ONNX Runtime `CUDAExecutionProvider` (`onnxruntime-gpu==1.32.0`, CUDA 13, CPU fallback disabled): `LiveFaceStage` runs pinned `YuNet` (`face_detection_yunet_2026may.onnx`) on tracked head regions in `inference`, and the dedicated GPU `faces` service (`scripts/run_faces_service.py`) computes 128-d `SFace` (`face_recognition_sface_2021dec.onnx`) embeddings and matches tenant galleries in memory.
+  - Purpose-separated HKDF-SHA256 encryption and signing from `<secret_dir>/encryption.key`: AES-256-GCM transient head crops (`face-crop-v1` over `redis-transient`, `<= 2 s` freshness, immediate `XACK` + `XDEL`), stored templates (`face-embedding-v1` with row-bound AAD), encrypted face media (`face-media-v1` under `/mnt/sentinel-data/faces`), encrypted enrollment job blobs (`face-job-v1`), HMAC-SHA256 replay-protected worker events (`face-event-v1`) and heartbeats (`face-heartbeat-v1`), and pseudonymous Merkle chain references (`audit-subject-v1`).
+  - Matching bands: recognized at cosine `>= 0.42` (`>= 0.50` watchlist floor) with `>= 0.05` top-1/top-2 identity margin and **2-of-3** frame agreement; uncertain from `0.30` to `< 0.42`; novel below `0.30`.
+  - Automatic enrollment at US `consented_population` sites after owner attestation and dual-control approval (single-owner tenants require an `admin` co-approver or 24-hour cooling-off re-confirmation): requires 3 sharp frontal samples `>= 1 s` apart (`IOD >= 40 px`, `|yaw| <= 15°`), enforces a daily per-camera cap (default `50`) and server-side dedup, supports release-backed nameless do-not-re-enroll suppression templates, and creates **7-day provisional** `Visitor N` (`auto-enrolled · unverified`) identities unless linked to a Signed Release Roster record (stores the document's SHA-256 hash, expiring at the earliest of release end, withdrawal, 90 days unseen, or 3 years).
+  - **People** page (`/people`) and rewritten `/api/faces/*` surface covering site onboarding, release roster, identity linking/renaming/merging, dual-control erasure, audited reads of names and face media (`owner`/`admin` only), **owner-only** 30-day sightings (10-minute visit deduplication), and owner-only subject/tenant privacy export.
+
+### Early Warning: Physical Events
+
+- **Two-stage `ByteTrack` tracker** (`sentinel/inference/bytetrack.py`):
+  - Constant-velocity Kalman filter in `(x, y, a, h)` state space driven by capture timestamps (`dt`), with exact numpy Munkres (Hungarian) IoU assignment per connected component (and deterministic greedy fallback above 64 boxes).
+  - YOLO executes at `inference.tracker_low_threshold` (`0.1`) so stage-2 association (`0.1` to `< 0.5`) bridges partial occlusions and motion blur without fragmenting track IDs; new tracks initialize only at `>= confidence_threshold` (`0.5`) and require 2 hits before confirmation.
+  - Detections are re-filtered at `confidence_threshold` (`0.5`) before zone rules, people counting, `AlertEngine`, perception boxes, trace `detect` lines, and `LiveFaceStage`.
+  - **Documented occlusion behavior change:** A person temporarily partially occluded (detector score `0.1..0.49`) retains their original track ID across the occlusion rather than receiving a new track ID on re-emergence, reducing duplicate re-entry counts while preserving identical outputs on unoccluded scenes. Set `inference.tracker: centroid` to revert immediately to legacy `CentroidTracker` with no database change.
+- **Gated GPU pose pipeline** (`sentinel/patterns/`):
+  - Box-and-Kalman **`InteractionGate`** runs every frame at zero pose GPU cost when idle, opening only on close proximity (`< 1.2` mean box heights), rapid closing speed (`> 1.5 h/s` within `2.5 h`), corroborated knife-like/tool objects near a person box, rapid vertical drop / aspect change (`person_down` candidate), or `>= 6` settled tracks (`crowd_convergence` on `venue_crowd` cameras).
+  - **`BurstScheduler`** allocates pose bursts up to `15` fps per camera within global `patterns.pose_budget_per_s` (`60` crops/s default) and `patterns.max_burst_cameras` (`1` default), prioritizing `person_down` welfare and critical-capable candidates via `BURST_PRIORITY`, shedding bursts on watchdog thermal `throttle`/`pause` or when main-loop p95 exceeds `120 ms` (with 10 s / 30 s hysteresis), and marking patterns `inactive_low_fps` whenever effective posed frame rate falls below `min_fps`.
+  - Off-loop **`PoseWorker`** and **`PoseEngine`** run pinned **`RTMPose-t`** (`rtmpose-t_body7_end2end.onnx`, `rtmpose-t-body7@a6c2f6a3`, SimCC `192×256` RGB, fixed batch buckets `1/2/4/8/16`, `512 MiB` ORT arena limit) exclusively on ONNX Runtime `CUDAExecutionProvider`, guarded by a 5-error/60 s exponential `CircuitBreaker` (`30 s` to `600 s` backoff).
+- **Kinematics, standardized priors, SOP playbooks & welfare check**:
+  - Per-track **`KeypointHistory`** applies **One-Euro smoothing** before differentiation, enforces per-pattern `max_gap_s = max(0.2, 2.0 / min_fps) * 1.1` continuity windows and Kalman Mahalanobis swap resets, and feeds **`FeatureExtractor`** (strict 18-scalar torso-normalized `FEATURE_ALLOWLIST` plus per-camera hourly `MotionBaseline` z-score clipped to `±5`).
+  - Regularized logistic-regression scoring with documented standardized **priors** (`priors-2026-12-15`), always labeled **uncalibrated** until an owner approves a site calibration (no percentage signs on uncalibrated scores; zero accuracy or lead-time claims).
+  - Seven observable physical-event patterns: `rapid_approach` (`early_warning`, timeline-only until calibrated), `contact_impulse` (`alert`, suppressed by sustained low-velocity overlap), `multi_person_rapid_movement` (`critical`, `1500 ms` persistence), `person_down` (`welfare` — **welfare check** playbook, distinct non-red UX, bypasses hourly notification budget up to 10/camera-hour, excluded from fairness rate alerts), `weapon_near_hand` (`knife` on by default, `scissors` and `baseball bat` opt-in at `0.25` in 2-of-3 frames; escalates to `critical` only with raised-arm + proximity corroboration within 3 s), opt-in `crowd_convergence` (tracked-person velocity divergence), and opt-in `extended_dwell` (owner `pattern_dwell` zones, events list only).
+  - Editable, versioned per-stage **SOP playbooks** (`/early-warning`) with the permanent non-editable footer *"No action is taken against an individual on this alert alone."* plus `pattern_exclusion` polygons for benches, beds, gyms, and play areas.
+- **Shadow mode, Platt/IRLS site calibration, DPIA gate & strict identity isolation** (migration `013`):
+  - Per-camera **shadow mode** (`shadow: true`, capped at 60 events/camera-hour) records `PatternEvent` rows and 30-day review clips (`pattern_event_clips`) while creating zero `Alert` rows and zero notifications, and hides shadow events/risk meters from `viewer` accounts.
+  - Structured operator feedback (fixed enum labels and reason codes, no free text) drives owner-approved per-pattern site **calibration** (`platt` scale+bias refit at `N >= 30` distinct events with `>= 10` positives; `full` L2-regularized numpy IRLS refit toward priors at `>= 100` positives and `>= 300` negatives, with optional 30-day scalar-only non-alert window sampling, noisy-camera flags, and Poisson camera-rate fairness monitoring).
+  - Fail-closed jurisdiction & **DPIA gate**: US `employee_only` cameras in `patterns.employee_notice_states` (`CT`, `NY`, `DE`, `CA`) stay disabled until owner notice acknowledgement; EU/EEA/UK sites default off, require an owner-uploaded PDF DPIA (`<= 10 MB`, SHA-256 audited) before enabling any pattern or feature sampling, and permanently block confrontation patterns at workplace, school, or unclassified sites.
+  - **Strict identity isolation & single-transaction persistence**: `sentinel.patterns` imports zero face or identity modules, omits track IDs from live `pt` skeleton/halo packets and `pattern` trace lines, persists `alerts.bbox = NULL` (using transient 4×4 `dedupe_cell` grid memory only), blocks face search (`403`), ReID ingest, and NL-search embedding on `pattern:*` clips, spools unsigned events during Redis outages (`logs/pattern-spool/`, `0600`), signs `sentinel:patterns` envelopes with `pattern-event-v1` (`max_age=900 s`), and writes `PatternEvent` + `Alert` + notification outbox rows in one atomic database transaction before `XACK`.
 
 ### Changed
 
-- Live View and Dashboard previews use the AI Vision WebSocket player; boxes
-  are no longer burned into JPEGs. Setup previews (zone editor, camera setup,
-  setup wizard) keep the MJPEG/still path, now read from `redis-transient`
-  and refreshed by the capture reader (5 fps while a preview is open, 1 fps
-  otherwise).
-- `inference.capture_workers` was removed (capture now uses one reader thread
-  per licensed camera). New `streaming.live_*` settings replace the
-  `streaming.webrtc_*` and `mjpeg_fallback_enabled` keys; old keys are ignored.
-- `GET /api/stream/config` now describes the WebSocket live view and its limits.
-- Inference is GPU-only. Inference refuses to start on CPU and reports
-  `gpu_unavailable` in readiness. The inference image is CUDA 13.0 (cu130) on amd64
-  only (NVIDIA driver 580+).
-
-### Face recognition (PR #3)
-
-- On by default (`faces.enabled: true` is the kill switch). Live faces are
-  processed only for cameras whose compliance gate is open: onboarding
-  acknowledged against the versioned biometric policy, and a site jurisdiction
-  and camera audience that allow it. Otherwise the model trace says why it is off
-  and what unlocks it.
-- GPU-only face engine: YuNet detection and SFace embedding on ONNX Runtime's
-  CUDA execution provider, with no CPU fallback (`onnxruntime-gpu==1.32.0`, CUDA
-  13).
-- New `faces` service (GPU) for identity matching:
-  - Crops arrive encrypted over the non-persistent `redis-transient`.
-  - Bands: recognized at 0.42 or above with a 0.05 identity margin, and 2 of 3
-    frames must agree; uncertain from 0.30 to 0.42; new person below 0.30.
-  - Events to the worker are signed and replay-protected. Names never travel
-    over Redis.
-- Identify and store at consented sites (automatic enrollment):
-  - Only on cameras classified "consented population", at US sites, after an
-    owner attestation approved under dual control. With a single owner, an admin
-    approves, or the owner re-confirms after 24 hours.
-  - New faces need 3 sharp, frontal samples at least 1 second apart.
-  - New identities are provisional ("auto-enrolled · unverified") and expire
-    after 7 days unless linked to a signed release on the roster.
-  - Linked identities expire at the earliest of: release end, withdrawal, 90
-    days unseen, or 3 years. Sightings are kept 30 days.
-  - Per-camera daily cap (default 50).
-  - Server-side dedup and an idempotent enrollment key.
-  - Optional nameless do-not-re-enroll template, kept only under a written
-    release.
-- Face API rewritten: onboarding, site, policy acknowledgement, per-camera
-  audience and enable, automatic enrollment, release roster (stores a hash of the
-  signed document, not the document), identities (link, rename, merge, erase),
-  and owner-only sightings.
-  - Names and face images are visible to owners and admins only.
-  - Every read of identities, images, or sightings is audited.
-  - The legacy InsightFace upload API is removed.
-- The live model trace shows identity names to owners and admins; everyone else
-  sees "a known person".
-- Readiness reports the faces service, and "pending vacuum" until the
-  post-upgrade VACUUM has run.
-- Migration 012 (additive):
-  - New tables: face settings, sites, enrollment samples, release roster,
-    suppression templates, compliance records, subject requests.
-  - Cameras gain `site_id`, `audience`, and `face_recognition_enabled`.
-  - Legacy plaintext embeddings are overwritten under `secure_delete`, and a
-    deferred VACUUM rewrites the file.
-  - Legacy identities become `legacy_unverified`; legacy watchlist rows expire
-    in 30 days.
-  - **Back up before upgrading:** 2.4.0 cannot read the migrated face tables.
+- **GPU-only CUDA 13.0 / JetPack 6.1 inference (breaking)**: Sentinel no longer runs AI inference on the CPU. `Dockerfile.inference` targets `linux/amd64` with PyTorch CUDA 13.0 (`cu130`) and `onnxruntime-gpu==1.32.0` (requiring NVIDIA driver `580+`); Jetson Orin uses `Dockerfile.jetson` + `docker-compose.jetson.yml` on JetPack `6.1`. Hosts without a working CUDA GPU report `gpu_unavailable` in Readiness Center while keeping the dashboard and stored evidence accessible.
+- **Python 3.12 runtime baseline (breaking)**: Upgraded container images, hash-locked `requirements-*.lock` manifests (including `requirements-jetson.lock` matching NVIDIA's Python 3.12 base image), and CI workflows from EOL Python 3.10 to **Python 3.12** (and GitHub Actions to Node 24 releases).
+- **Per-host `/etc/machine-id` hardware licensing (breaking for 2.x Docker licenses)**: `docker-compose.yml` mounts `/etc/machine-id:/host/machine-id:ro` (`SENTINEL_HOST_MACHINE_ID_FILE=/host/machine-id`), deriving a stable 16-character Device ID (`SHA-256("sentinel-device:<host_machine_id>")[:16]`) that survives container rebuilds. Existing 2.x Docker production deployments must re-issue `config/license.key` for the new host-bound Device ID (7-day grace period applies).
+- **Live streaming configuration & WebRTC/InsightFace removal (breaking)**:
+  - Removed the non-functional WebRTC/WHEP stub (`POST/DELETE /api/stream/{id}/whep`, `WebRTCManager`, synthesized SDP) and the legacy InsightFace upload endpoints.
+  - Removed `inference.capture_workers`; new `streaming.live_*` settings replace `streaming.webrtc_*` and `streaming.mjpeg_fallback_enabled` (legacy keys are ignored).
+  - Live View and Dashboard previews no longer burn detection boxes into JPEGs; setup previews (zone editor, camera setup, setup wizard) read clean stills from `redis-transient` (5 fps while open, 1 fps idle). `GET /api/stream/config` describes the WebSocket live plane and viewer caps.
+- **Database migrations `011`–`013` (one-way additive)**: Upgrade from 2.x applies dual-control and per-tenant Merkle triggers (`011`, if upgrading from `< 2.4.0`), Face Recognition 3.0 tables plus `PRAGMA secure_delete=ON` zeroing of legacy plaintext 512-d embeddings and deferred `maintenance_flags` `VACUUM` (`012`, marking legacy rows `legacy_unverified` with 30-day watchlist expiry and Reporting `"pending vacuum"` in readiness until `alert_worker` completes the `2×`-free-space `VACUUM`), and Early Warning tables (`013`). **Mandatory backup required before upgrading:** 2.x binaries cannot read 3.0 face/pattern schemas.
 
 ### Security
 
-- The tenant data export is owner-only. It was previously available to any
-  signed-in user, including viewers.
-- Redis now requires a password (generated secret files, never environment
-  variables). nginx can no longer reach Redis (network split).
-- Production Compose no longer bind-mounts the host's `sentinel/` and `scripts/`
-  over the image, or the host's entire `/dev` into every service. Jetson-only
-  host paths moved to `docker-compose.jetson.yml`; they previously broke
-  `docker compose up` on x86 servers.
+- **Pre-roll tenant isolation & read-only buffer**: Enforced strict tenant ownership checks across pre-roll buffer reads and telemetry (`fix/preroll-tenant-isolation`) and removed `POST /api/preroll/cameras/{id}/push` and `/clear`.
+- **Footage immutability, owner dual control & hardened retention** (consolidated across `2.4.0`–`3.0.0`, migration `011`):
+  - Finalized clips and thumbnails are locked read-only (`0440`) with SHA-256 sealed in append-only per-tenant `merkle_audit_blocks`; `api` mounts `clips` and `timelapses` read-only (`volume.subpath` on Docker Engine 26+, `ReadOnlyPaths` in `systemd`).
+  - Destructive footage operations, retention reductions, coverage-reducing camera/zone/profile/schedule mutations, owner management, and biometric privacy relaxations require `owner` privilege with two-owner approval (`202` `/api/footage/changes`, 72-hour expiry).
+  - Hardened retention enforces a 7-day minimum floor, 7-day delay after approval before shorter retention takes effect, symlink refusal, dual `mtime` + `YYYY-MM-DD` folder age checks, and permanent protection for escalated or incident-linked evidence (`alerts.evidence_protected_at`).
+- **AI Vision WebSocket hardening**:
+  - Single-use `live` stream tickets consumed via atomic Redis `GETDEL` (refused when Redis is down; setup preview fallback tickets remain bounded and TTL-enforced).
+  - Strict browser `Origin` check (`Host` match or `streaming.live_allowed_origins`), 60 s continuous re-validation of user active state, role, `token_version`, `AuthSession`, and camera tenant, plus immediate socket revocation on sign-out, password rotation, role change, or deactivation across API workers.
+  - Hard viewer caps (`4` per camera, `12` per API process, `6` sockets per user; WebSocket close code `4429`), seamless access-token rollover up to a 12-hour session ceiling, and `live.connect` / `live.disconnect` audit events.
+  - Video frames never touch persistent `redis`; identity names never transit Redis and are resolved per socket from a strict packet whitelist only for `owner`/`admin` sessions in Analyst mode.
+- **Dual-Redis authentication, 3-tier network split & Compose hardening**:
+  - `data-init` provisions 32-byte random secret files in `/mnt/sentinel-data/redis-secrets/{redis,redis-transient}.password` (`0440`); both Redis services enforce `requirepass` without putting secrets in environment variables or `ps` argv (`redis-transient` writes a `0600` tmpfs config).
+  - Split Compose networks into `frontend` (`nginx` + `api` only), `backend`, and internal-only `transient` so `nginx` has no network path to either Redis broker or GPU containers.
+  - Removed host bind-mounts of `sentinel/`, `scripts/`, and `/dev` from production `docker-compose.yml` (moved to `docker-compose.camera.yml` and `docker-compose.jetson.yml`).
+- **Owner-only tenant export & honest capability reporting**:
+  - Restricted tenant data export to `owner` accounts (previously callable by any authenticated user including `viewer`).
+  - Removed `SENTINEL_ENV` (`development`, `demo`, `e2e`) fail-open shortcuts so optional capabilities (ALPR, parking, face recognition, early warning) never report ready without verified runtime artifacts; fixture mode exists only inside `pytest`.
+- **Zero-vulnerability dependency baseline**:
+  - Upgraded `PyJWT` `2.13.0 -> 2.15.0` (13 advisories), `urllib3` `2.7.0 -> 2.8.0`, `Pillow` `12.3.0 -> 13.0.0` (12 CVEs), `setuptools -> 84.2.1`, dashboard `axios` `1.18.1 -> 1.22.0` and `react-router-dom -> 7.18.7` (plus Vite, Vitest, PostCSS, `typescript-eslint`), and marketing `react-router-dom` and toolchain. `npm audit` reports **0 vulnerabilities** across both `frontend/` and `web/`.
+
+### Fixed
+
+- Eliminated ~7.5 fps live-video stutter, 0.27 s frame gaps, and drifting latency caused by publishing live frames from inside the inference loop.
+- Fixed Face Recognition `sighting_count` to count 10-minute deduplicated logged visits rather than raw recognition frames, fixed FastAPI WebSocket `HTTPConnection` database session resolution, removed full-quality live token-bucket throttling so catch-up bursts deliver cleanly (`14.0–14.4` of `15` fps, p95 `78–117 ms` measured on RTX 5060 host), and improved bottom-clipped close-up face attribution.
+- Fixed Smart Search local-day UTC timestamp comparisons so CI passes across timezones.
+- Repaired CI across all jobs: added PyTorch `cu130` wheel index with `--no-deps` in backend validation, freed runner disk space prior to multi-GB CUDA image builds, fixed alert clip preview lint issue, tracked `.env.example` in `.gitignore`, and deduplicated the `video` group in `docker-compose.camera.yml`.
 
 ---
 

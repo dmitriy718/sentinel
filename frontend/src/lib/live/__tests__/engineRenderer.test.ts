@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { LiveEngine } from '../engine'
+import { alignSkeletonToBoxes } from '../overlayMath'
 import { effectiveMode, renderOverlay, type OverlayOptions, type OverlayState } from '../renderer'
-import type { PerceptionPacket } from '../protocol'
+import type { PatternSkeleton, PerceptionPacket } from '../protocol'
 
 function packet(seq: number, ts: number, objs: PerceptionPacket['objs'], extra: Partial<PerceptionPacket> = {}): PerceptionPacket {
   return { t: 'p', seq, ts, w: 1280, h: 720, ms: 6.2, fps: 10, objs, zones: [], focus: [], ...extra }
@@ -197,5 +198,62 @@ describe('renderOverlay', () => {
       renderOverlay(ctx as unknown as CanvasRenderingContext2D, snapshot, options({ now: 2000 + i }), overlayState)
     }
     expect((performance.now() - started) / runs).toBeLessThan(2)
+  })
+
+  it('draws box-aligned COCO-17 skeletons and group halos without joining face identities or percentages', () => {
+    const kps: Array<[number, number, number]> = Array.from({ length: 17 }, (_, i) => [
+      110 + i * 3,
+      120 + i * 8,
+      i === 4 ? 2 : 7, // keypoint 4 has c=2 (<3), so it must be masked
+    ])
+    const sk: PatternSkeleton = { b: [100, 100, 200, 300], k: kps }
+    // Verify box-only alignment shifts keypoints when the current person box shifted +20px X
+    const aligned = alignSkeletonToBoxes(sk, [[120, 100, 220, 300]])
+    expect(aligned[0][0]).toBeCloseTo(130, 3)
+    expect(aligned[4]).toEqual([0, 0, 0]) // c < 3 masked
+
+    const engine = new LiveEngine<FakeImage>()
+    engine.addFrame(5, 10.0, new FakeImage(), 1280, 720, 0)
+    engine.addPacket(
+      packet(5, 10.0, [person(3, 120, [0, 0])], {
+        pt: {
+          sk: [sk],
+          inactive: ['contact_impulse'],
+          risk: 0.81,
+          stage: 'welfare',
+          groups: [{ b: [115, 95, 225, 310], pattern: 'person_down', level: 'high' }],
+        },
+      }),
+      10,
+    )
+    // Add an identified face on track 3; the pattern halo MUST NOT display "Dana Reyes" when faces toggle is off
+    engine.addPacket(
+      { t: 'f', seq: 5, ts: 10, id: 3, st: 'known', band: 'strong', fb: [0.3, 0.02, 0.4, 0.2], q: 0.9, n: '3/3', provisional: false, label: 'Dana Reyes' },
+      10,
+    )
+    const ctx = mockContext()
+    renderOverlay(
+      ctx as unknown as CanvasRenderingContext2D,
+      engine.snapshot(200),
+      options({ mode: 'guard', toggles: { boxes: false, trails: false, faces: false, patterns: true, zones: false } }),
+      state(engine),
+    )
+    const shown = texts(ctx)
+    expect(shown.some((t) => t.includes('Welfare check') && t.includes('Person down — welfare check'))).toBe(true)
+    expect(shown.join(' ')).not.toContain('Dana Reyes')
+    expect(shown.join(' ')).not.toMatch(/%/)
+    expect(ctx.calls.some((c) => c.name === 'arc')).toBe(true)
+    expect(ctx.calls.some((c) => c.name === 'lineTo')).toBe(true)
+
+    // Turning off the Patterns layer hides skeletons and pattern group halos
+    const ctxOff = mockContext()
+    renderOverlay(
+      ctxOff as unknown as CanvasRenderingContext2D,
+      engine.snapshot(200),
+      options({ mode: 'guard', toggles: { boxes: false, trails: false, faces: false, patterns: false, zones: false } }),
+      state(engine),
+    )
+    expect(texts(ctxOff)).toEqual([])
+    expect(ctxOff.calls.some((c) => c.name === 'arc')).toBe(false)
   })
 })

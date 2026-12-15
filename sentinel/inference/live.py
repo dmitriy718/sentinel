@@ -648,6 +648,7 @@ def build_perception_packet(
     ai_fps: float,
     tracks: Iterable[TrackView],
     zones: Iterable[dict] = (),
+    pt: dict | None = None,
     max_bytes: int = MAX_PACKET_BYTES,
 ) -> dict:
     """Build a perception packet (``t: "p"``) that fits in ``max_bytes``."""
@@ -676,7 +677,7 @@ def build_perception_packet(
     focus = sorted({track_id for ids in hits.values() for track_id in ids})
     focus_set = set(focus)
     objs.sort(key=lambda obj: (obj["id"] not in focus_set, -obj["p"], obj["id"]))
-    packet = {
+    packet: dict = {
         "t": "p",
         "seq": int(seq),
         "ts": round(float(ts), 3),
@@ -688,6 +689,16 @@ def build_perception_packet(
         "zones": [{"id": zone_id, "hit": sorted(ids)} for zone_id, ids in sorted(hits.items())],
         "focus": focus,
     }
+    if isinstance(pt, dict) and pt:
+        packet["pt"] = dict(pt)
+    if len(encode_packet(packet)) > max_bytes and "pt" in packet:
+        pt_copy = dict(packet["pt"])
+        if pt_copy.get("sk"):
+            pt_copy["sk"] = []
+        if not pt_copy.get("sk") and "risk" not in pt_copy and not pt_copy.get("inactive"):
+            packet.pop("pt", None)
+        else:
+            packet["pt"] = pt_copy
     while len(encode_packet(packet)) > max_bytes and packet["objs"]:
         removed = packet["objs"].pop()
         packet["zones"] = [

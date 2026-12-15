@@ -84,8 +84,26 @@ def ensure_gpu_session(session: SessionLike, model_path: Path | str = "") -> Ses
     return session
 
 
-def create_cuda_session(model_path: Path | str, *, device_id: int = 0) -> SessionLike:
-    """Create a CUDA-only ORT session (1 intra/inter thread, no spinning)."""
+def create_cuda_session(
+    model_path: Path | str,
+    *,
+    device_id: int = 0,
+    provider_options: dict | None = None,
+    allow_shape_ops_on_host: bool = False,
+) -> SessionLike:
+    """Create a CUDA-only ORT session (1 intra/inter thread, no spinning).
+
+    ``provider_options`` are merged into the CUDA provider options (for example
+    ``gpu_mem_limit`` / ``arena_extend_strategy`` for the pose model); the face
+    defaults are unchanged when it is ``None``.
+
+    Dynamic-batch models such as RTMPose contain scalar int64 ``Shape``/``Concat``
+    dimension-metadata ops that ORT intentionally keeps on host memory while
+    running all neural operators on ``CUDAExecutionProvider``. Passing
+    ``allow_shape_ops_on_host=True`` enables that ORT partitioning while still
+    verifying an active CUDA device and asserting ``CUDAExecutionProvider`` is
+    the primary active provider (never permitting CPU neural fallback).
+    """
     try:
         import onnxruntime as ort  # noqa: PLC0415 - optional inference dependency
     except ImportError as exc:  # pragma: no cover - depends on environment
@@ -111,14 +129,14 @@ def create_cuda_session(model_path: Path | str, *, device_id: int = 0) -> Sessio
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    if not allow_shape_ops_on_host:
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     options.log_severity_level = 3
-    providers = [
-        (
-            CUDA_PROVIDER,
-            {"device_id": int(device_id), "cudnn_conv_algo_search": "HEURISTIC"},
-        )
-    ]
+    cuda_options: dict[str, Any] = {"device_id": int(device_id), "cudnn_conv_algo_search": "HEURISTIC"}
+    if provider_options:
+        cuda_options.update(provider_options)
+        cuda_options["device_id"] = int(device_id)
+    providers = [(CUDA_PROVIDER, cuda_options)]
     try:
         session = ort.InferenceSession(str(model_path), options, providers=providers)
     except Exception as exc:  # ORT raises a variety of runtime errors

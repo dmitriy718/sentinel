@@ -46,6 +46,7 @@ from sentinel.api.footage_changes import owners_router as footage_owners_router
 from sentinel.api.footage_changes import router as footage_changes_router
 from sentinel.api.onvif import router as onvif_router
 from sentinel.api.parking import router as parking_router
+from sentinel.api.patterns import router as patterns_router
 from sentinel.api.plugins import router as plugins_router
 from sentinel.api.preroll import router as preroll_router
 from sentinel.api.privacy import router as privacy_router
@@ -244,6 +245,13 @@ tags_metadata = [
             "rapid navigation and actions in the Sentinel dashboard."
         ),
     },
+    {
+        "name": "patterns",
+        "description": (
+            "Early Warning physical-event patterns. Observable scene and pose "
+            "events, SOP playbooks, shadow mode, and site calibration."
+        ),
+    },
 ]
 
 
@@ -393,6 +401,7 @@ app.include_router(nl_search_router)
 app.include_router(onboarding_router)
 app.include_router(onvif_router)
 app.include_router(parking_router)
+app.include_router(patterns_router)
 app.include_router(plugins_router)
 app.include_router(preroll_router)
 app.include_router(privacy_router)

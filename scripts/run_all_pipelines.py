@@ -147,6 +147,8 @@ class SharedInferenceRuntime:
         self._throttle_level: str | None = None
         self.gpu = None
         self.face_stage = None
+        self.pattern_stage = None
+        self._pattern_status_at = 0.0
         self._status_at = 0.0
         import redis as redis_sync
 
@@ -245,6 +247,42 @@ class SharedInferenceRuntime:
         if self.face_stage.available:
             logger.info("Live face detection ready on GPU %s", self._device_label)
 
+    def _init_pattern_stage(self) -> None:
+        from sentinel.patterns.stage import PatternStage
+
+        self.pattern_stage = PatternStage.from_config(
+            self.config,
+            device_id=self.gpu.device_index if self.gpu else 0,
+            redis_client=self._status_redis,
+        )
+        if self.pattern_stage.available:
+            logger.info("Early Warning pattern stage ready on GPU %s", self._device_label)
+
+    def _refresh_pattern_settings(self) -> None:
+        if self.pattern_stage is None or not self.cameras:
+            return
+        from sentinel.models.base import get_session
+        from sentinel.patterns.policy import load_pattern_settings
+
+        async def load():
+            async for session in get_session(self._db_engine):
+                return await load_pattern_settings(
+                    session,
+                    patterns_enabled=self.config.patterns.enabled,
+                    camera_ids=set(self.cameras),
+                )
+            return {}
+
+        try:
+            resolved = self._db_loop.run_until_complete(load())
+        except Exception:
+            # Fail-safe per plan R1/F2: on reconcile error keep last-known state
+            # (a cold start has no settings, which fails closed to off).
+            logger.exception("Could not reconcile Early Warning settings; keeping last-known state")
+            return
+        for camera_id, runtime in self.cameras.items():
+            self.pattern_stage.set_settings(camera_id, resolved.get(camera_id), runtime.pipeline.trace)
+
     def _refresh_face_gates(self) -> None:
         if self.face_stage is None or not self.cameras:
             return
@@ -281,6 +319,8 @@ class SharedInferenceRuntime:
             self._close_camera(runtime)
             if self.face_stage is not None:
                 self.face_stage.forget(camera_id)
+            if self.pattern_stage is not None:
+                self.pattern_stage.forget(camera_id)
             logger.info("Stopped removed/disabled camera %s", camera_id)
         for camera_id, definition in definitions.items():
             runtime = self.cameras.get(camera_id)
@@ -321,7 +361,9 @@ class SharedInferenceRuntime:
             self._ensure_model()
         for runtime in self.cameras.values():
             runtime.pipeline.face_stage = self.face_stage
+            runtime.pipeline.pattern_stage = self.pattern_stage
         self._refresh_face_gates()
+        self._refresh_pattern_settings()
         if DetectionPipeline._cuda_available():
             try:
                 import torch
@@ -384,6 +426,7 @@ class SharedInferenceRuntime:
             return
         self.live_demand.start()
         self._init_face_stage()
+        self._init_pattern_stage()
         try:
             while self.running:
                 now = time.monotonic()
@@ -392,6 +435,10 @@ class SharedInferenceRuntime:
                     publish_status(self._status_redis, "running", gpu=self.gpu)
                     if self.face_stage is not None:
                         self.face_stage.publish_status(self._status_redis)
+                if self.pattern_stage is not None and now - self._pattern_status_at >= 5:
+                    self._pattern_status_at = now
+                    self.pattern_stage.poll_throttle(self._status_redis)
+                    self.pattern_stage.publish_status(self._status_redis)
                 if now - self.last_reconcile >= 5:
                     self._reconcile()
                     self.last_reconcile = now
@@ -444,7 +491,12 @@ class SharedInferenceRuntime:
                     "detail": 1,
                 }.get(resource_mode, 2)
                 divisor = max(thermal_divisor, mode_divisor)
-                if self._cycle % divisor:
+                skip_non_burst = bool(self._cycle % divisor)
+                burst_allowed = (
+                    self.pattern_stage is not None
+                    and self._throttle_level not in ("throttle", "pause")
+                )
+                if skip_non_burst and not burst_allowed:
                     time.sleep(0.03)
                     continue
                 # Take the newest frame from each reader; a camera whose reader
@@ -452,14 +504,24 @@ class SharedInferenceRuntime:
                 # the same or a stale frame is never inferred twice.
                 frames = []
                 for camera_id, runtime in list(self.cameras.items()):
+                    if skip_non_burst and not self.pattern_stage.wants_frames(camera_id):
+                        continue
                     captured = runtime.reader.take_new(runtime.last_seq)
                     if captured is not None:
                         frames.append((camera_id, captured))
                 if not frames or self.model is None:
-                    time.sleep(0.05)
+                    time.sleep(0.03 if skip_non_burst else 0.05)
                     continue
                 batch_size = min(
                     self.config.inference.batch_size, len(frames)
+                )
+                det_conf = (
+                    min(
+                        float(self.config.inference.tracker_low_threshold),
+                        float(self.config.inference.confidence_threshold),
+                    )
+                    if self.config.inference.tracker == "bytetrack"
+                    else float(self.config.inference.confidence_threshold)
                 )
                 for offset in range(0, len(frames), batch_size):
                     chunk = frames[offset : offset + batch_size]
@@ -467,7 +529,7 @@ class SharedInferenceRuntime:
                     results = self.model(
                         [captured.frame for _camera_id, captured in chunk],
                         verbose=False,
-                        conf=self.config.inference.confidence_threshold,
+                        conf=det_conf,
                         imgsz=self.config.inference.input_size,
                         quantize=16 if self.use_half else None,
                         device=self.gpu.device_index,
@@ -503,10 +565,14 @@ class SharedInferenceRuntime:
                     target_interval *= 1.5
 
                 elapsed = time.monotonic() - now
+                if self.pattern_stage is not None:
+                    self.pattern_stage.record_loop_ms(elapsed * 1000.0)
                 sleep_needed = target_interval - elapsed
                 if sleep_needed > 0.003:
                     time.sleep(sleep_needed)
         finally:
+            if self.pattern_stage is not None:
+                self.pattern_stage.stop()
             for runtime in self.cameras.values():
                 self._close_camera(runtime)
             self.cameras.clear()

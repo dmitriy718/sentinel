@@ -654,7 +654,15 @@ export const profiles = {
 export const zones = {
   list: (params?: { camera_id?: number; profile_id?: number }) =>
     api.get<Zone[]>('/zones', { params }),
-  create: (data: { profile_id: number; name: string; zone_type: string; polygon: [number, number][] }) =>
+  create: (data: {
+    profile_id: number;
+    camera_id?: number;
+    name: string;
+    zone_type: string;
+    polygon: [number, number][];
+    config?: Record<string, unknown> | null;
+    is_enabled?: boolean;
+  }) =>
     api.post<Zone>('/zones', data),
   update: (zoneId: number, data: Partial<Zone>) => api.patch<Zone>(`/zones/${zoneId}`, data),
   delete: (zoneId: number) => api.delete(`/zones/${zoneId}`),
@@ -1098,5 +1106,363 @@ export interface TenantUserRole {
   role: string;
   is_owner: boolean;
 }
+
+// --- Early Warning Patterns (/api/patterns) ---
+
+export interface PatternInferenceBreaker {
+  state: 'closed' | 'open' | 'half_open' | string;
+  backoff_s?: number;
+  retry_in_s?: number | null;
+  opened?: number;
+}
+
+export interface PatternInferenceStatus {
+  running: boolean;
+  reason: string | null;
+  provider: string | null;
+  model: string | null;
+  model_sha256: string | null;
+  breaker: PatternInferenceBreaker | null;
+  last_error: string | null;
+  updated_at: number | null;
+}
+
+export interface PatternPolicyState {
+  label: string;
+  owner_on: boolean;
+  effective: boolean;
+  enableable: boolean;
+  default_on: boolean;
+  reason_code: string | null;
+  reason: string | null;
+  calibrated: boolean;
+  calibration_stale: boolean;
+  inactive_low_fps?: boolean;
+  inactive_reason?: string | null;
+}
+
+export interface PatternStatusCamera {
+  camera_id: number;
+  name: string | null;
+  site_id: number | null;
+  jurisdiction: string;
+  enabled: boolean;
+  shadow: boolean;
+  sensitivity: 'low' | 'standard' | 'high';
+  notice_required: boolean;
+  notice_acknowledged: boolean;
+  dpia_on_file: boolean;
+  in_burst: boolean;
+  patterns: Record<string, PatternPolicyState>;
+}
+
+export interface PatternStatusCalibrationSummary {
+  id: number;
+  site_id: number;
+  pattern: string;
+  kind: 'platt' | 'full' | string;
+  self_approved: boolean;
+  current: boolean;
+  activated_at: string | null;
+  n_events: number;
+}
+
+export interface PatternStatusResponse {
+  kill_switch: boolean;
+  inference: PatternInferenceStatus;
+  provenance: 'signed_off' | 'pending_signoff' | string;
+  model_id: string;
+  scorer_version: string;
+  cameras: PatternStatusCamera[];
+  calibrations: PatternStatusCalibrationSummary[];
+}
+
+export interface PatternCameraSettingsResponse {
+  camera_id: number;
+  camera_name: string;
+  site_id: number | null;
+  jurisdiction: string;
+  restricted: boolean;
+  notice_required: boolean;
+  notice_acknowledged: boolean;
+  notice: {
+    version: string;
+    text: string;
+    cite: string | null;
+  } | null;
+  eu_notice_text: string | null;
+  dpia_on_file: boolean;
+  owner: {
+    enabled: boolean;
+    shadow: boolean;
+    sensitivity: 'low' | 'standard' | 'high';
+    patterns: Record<string, boolean>;
+    weapon_classes: {
+      knife: boolean;
+      scissors: boolean;
+      baseball_bat: boolean;
+    };
+    venue_crowd: boolean;
+  };
+  effective: Record<string, unknown> & {
+    enabled: boolean;
+    shadow: boolean;
+    sensitivity: 'low' | 'standard' | 'high';
+    patterns: Record<string, boolean>;
+    disabled_reasons: Record<string, string>;
+    venue_crowd: boolean;
+  };
+  patterns: Record<string, PatternPolicyState>;
+  sensitivities: Array<'low' | 'standard' | 'high'>;
+  shadow_pilot_suggested: boolean;
+  updated_at: string | null;
+  updated_by: number | null;
+}
+
+export interface PatternSettingsUpdateBody {
+  enabled?: boolean;
+  shadow?: boolean;
+  sensitivity?: 'low' | 'standard' | 'high';
+  patterns?: Record<string, boolean>;
+  weapon_classes?: {
+    knife?: boolean;
+    scissors?: boolean;
+    baseball_bat?: boolean;
+  };
+  venue_crowd?: boolean;
+}
+
+export interface PatternSignalItem {
+  name: string;
+  label: string;
+  level: 'low' | 'medium' | 'high' | string;
+}
+
+export interface PatternEventSummary {
+  id: number;
+  camera_id: number;
+  camera_name: string | null;
+  alert_id: number | null;
+  pattern: string;
+  label: string;
+  stage: 'early_warning' | 'alert' | 'critical' | 'welfare' | 'info';
+  severity: string;
+  score: number;
+  threshold: number;
+  calibrated: boolean;
+  shadow: boolean;
+  delayed: boolean;
+  timeline_only: boolean;
+  signals: PatternSignalItem[];
+  group_size: number;
+  effective_fps: number;
+  sop_version: number;
+  escalation_count: number;
+  created_at: string | null;
+  has_clip: boolean;
+  clip_url: string | null;
+  feedback: {
+    mine: string | null;
+    count: number;
+  };
+}
+
+export interface PatternFeedbackEntry {
+  label: string;
+  reason_code: string | null;
+  reviewer_role: string;
+  created_at: string | null;
+  mine: boolean;
+}
+
+export interface PatternEventDetail extends PatternEventSummary {
+  model: string;
+  scorer_version: string;
+  sop: {
+    stage: string;
+    text: string;
+    footer: string;
+    version: number;
+    current_version: number;
+  };
+  confirmed_rate: {
+    text: string;
+    n: number;
+    date: string | null;
+  } | null;
+  features?: Record<string, number>;
+  feedback_entries?: PatternFeedbackEntry[];
+  resolved_label?: string | null;
+}
+
+export interface PatternEventsListResponse {
+  events: PatternEventSummary[];
+  next_before_id: number | null;
+}
+
+export interface PatternFeedbackResponse {
+  event_id: number;
+  label: string;
+  reason_code: string | null;
+  reviewer_role: string;
+  resolved_label: string | null;
+}
+
+export interface PatternSopStageEntry {
+  text: string;
+  text_html: string;
+  default: boolean;
+}
+
+export interface PatternSopResponse {
+  site_id: number;
+  version: number;
+  stages: Record<string, PatternSopStageEntry>;
+  footer: string;
+  footer_editable: boolean;
+  max_bytes: number;
+  updated_at: string | null;
+}
+
+export interface PatternDpiaDocumentInfo {
+  id: number;
+  site_id: number;
+  sha256: string;
+  size: number;
+  uploaded_by: number;
+  uploaded_at: string | null;
+}
+
+export interface PatternSamplingResponse {
+  site_id: number;
+  sampling_opt_in: boolean;
+  dpia_required: boolean;
+  dpia_on_file: boolean;
+  dpia: PatternDpiaDocumentInfo | null;
+  samples_stored: number;
+  max_age_days: number;
+  policy_text: string | null;
+}
+
+export interface PatternFairnessResult {
+  eligible: boolean;
+  flag: boolean;
+  z: number | null;
+  p: number | null;
+  events: number;
+  exposure_hours: number;
+  expected?: number;
+}
+
+export interface PatternCameraStatistic {
+  camera_id: number;
+  camera_name: string;
+  n_labeled: number;
+  precision: number | null;
+  false_alerts_per_camera_day: number | null;
+  alert_events_7d: number;
+  noisy_camera_suggestion: boolean;
+  fairness: PatternFairnessResult | null;
+}
+
+export interface PatternCalibrationRow {
+  id: number;
+  site_id: number;
+  pattern: string;
+  label: string;
+  kind: 'platt' | 'full' | string;
+  status: 'proposed' | 'active' | 'rolled_back' | 'rejected' | 'stale' | string;
+  n_events: number;
+  n_pos: number;
+  n_neg: number;
+  bias: number;
+  scale: number | null;
+  weights: Record<string, number> | null;
+  model: string;
+  scorer_version: string;
+  current: boolean;
+  proposed_by: number | null;
+  approved_by: number | null;
+  self_approved: boolean;
+  created_at: string | null;
+  activated_at: string | null;
+}
+
+export interface PatternCalibrationOverview {
+  model_id: string;
+  scorer_version: string;
+  cameras: PatternCameraStatistic[];
+  calibrations: PatternCalibrationRow[];
+  last_refit_at: string | null;
+  requirements: {
+    min_events: number;
+    min_positives: number;
+    full_min_positives: number;
+    full_min_negatives: number;
+    fairness_min_camera_hours: number;
+  };
+  notes: string[];
+}
+
+export const patterns = {
+  status: () => api.get<PatternStatusResponse>('/patterns/status'),
+  getCameraSettings: (cameraId: number) =>
+    api.get<PatternCameraSettingsResponse>(`/patterns/cameras/${cameraId}/settings`),
+  putCameraSettings: (cameraId: number, data: PatternSettingsUpdateBody) =>
+    api.put<PatternCameraSettingsResponse>(`/patterns/cameras/${cameraId}/settings`, data),
+  acknowledgeNotice: (cameraId: number, noticeVersion: string) =>
+    api.post<PatternCameraSettingsResponse>(`/patterns/cameras/${cameraId}/notice-ack`, {
+      notice_version: noticeVersion,
+    }),
+  listEvents: (params?: {
+    camera_id?: number;
+    pattern?: string;
+    stage?: string;
+    since?: string;
+    shadow?: boolean;
+    before_id?: number;
+    limit?: number;
+  }) => api.get<PatternEventsListResponse>('/patterns/events', { params }),
+  getEvent: (eventId: number) => api.get<PatternEventDetail>(`/patterns/events/${eventId}`),
+  postFeedback: (
+    eventId: number,
+    data: {
+      label: 'true_escalated' | 'true_resolved' | 'false_benign' | 'unsure';
+      reason_code?:
+        | 'play'
+        | 'hug'
+        | 'sport'
+        | 'staff'
+        | 'dance'
+        | 'other'
+        | 'person_ok'
+        | 'assistance_given'
+        | 'exclusion_zone_missed'
+        | null;
+    },
+  ) => api.post<PatternFeedbackResponse>(`/patterns/events/${eventId}/feedback`, data),
+  getSop: (siteId: number) => api.get<PatternSopResponse>(`/patterns/sites/${siteId}/sop`),
+  putSop: (siteId: number, stages: Record<string, string | null>) =>
+    api.put<PatternSopResponse>(`/patterns/sites/${siteId}/sop`, { stages }),
+  getSampling: (siteId: number) => api.get<PatternSamplingResponse>(`/patterns/sites/${siteId}/sampling`),
+  putSampling: (siteId: number, optIn: boolean) =>
+    api.put<PatternSamplingResponse>(`/patterns/sites/${siteId}/sampling`, { opt_in: optIn }),
+  uploadDpia: (siteId: number, file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return api.post<PatternDpiaDocumentInfo>(`/patterns/sites/${siteId}/dpia`, form);
+  },
+  downloadDpia: (siteId: number) =>
+    api.get<Blob>(`/patterns/sites/${siteId}/dpia`, { responseType: 'blob' }),
+  getCalibration: () => api.get<PatternCalibrationOverview>('/patterns/calibration'),
+  proposeCalibration: (data: { site_id: number; pattern: string; use_samples?: boolean }) =>
+    api.post<PatternCalibrationRow>('/patterns/calibration/propose', data),
+  approveCalibration: (calibrationId: number) =>
+    api.post<PatternCalibrationRow>(`/patterns/calibration/${calibrationId}/approve`),
+  rejectCalibration: (calibrationId: number) =>
+    api.post<PatternCalibrationRow>(`/patterns/calibration/${calibrationId}/reject`),
+  rollbackCalibration: (calibrationId: number) =>
+    api.post<PatternCalibrationRow>(`/patterns/calibration/${calibrationId}/rollback`),
+};
 
 export default api;

@@ -1,146 +1,137 @@
-# ARM64 and NVIDIA Jetson Deployment
+# ARM64 and NVIDIA Jetson Deployment (Sentinel 3.0)
 
-## Support target
+## 1. Supported Jetson target
 
-Sentinel 2.2 has an ARM64 control plane and architecture-specific inference
-locks. The accelerated Jetson profile targets JetPack 6.1 with NVIDIA's
-`24.12-py3-igpu` PyTorch container pinned by digest. That base publishes an
-ARM64 image and supplies the CUDA-integrated Torch stack.
+Sentinel 3.0 runs a native `linux/arm64` Python 3.12 control plane (`Dockerfile`) alongside an accelerated Jetson GPU image (`Dockerfile.jetson` + `docker-compose.jetson.yml`) targeting **NVIDIA Jetson Orin on JetPack 6.1 / Jetson Linux (L4T) 36.4**.
 
-CI builds the ARM64 core image under emulation. There is no generic ARM64
-inference image: inference is GPU-only, and on ARM64 the only supported GPU path
-is the Jetson image, which emulation cannot execute or validate.
-Complete the on-device checklist before calling a Jetson release
-production-ready.
+- **Base image:** `nvcr.io/nvidia/pytorch:24.12-py3-igpu` (pinned by SHA-256 digest), NVIDIA's Python 3.12 iGPU container matched to JetPack 6.1.
+- **Strict GPU-only rule:** There is no generic ARM64 CPU inference image (`Dockerfile.inference` exits with code `2` on `arm64`). Every AI stage — YOLO detection, `YuNet` / `SFace` face recognition, and `RTMPose-t` Early Warning pose estimation — requires CUDA acceleration and refuses CPU execution.
+- **Shared image for `inference` and `faces`:** In `docker-compose.jetson.yml`, both `inference` and `faces` run `sentinel-inference-jetson:3.0.0-jp61` (`platform: linux/arm64`) with `runtime: nvidia` and L4T `nvhost`/`nvmap` device cgroup rules.
 
-## Host prerequisites
+CI validates the `linux/arm64` `sentinel-core` image under QEMU emulation and lints `docker-compose.jetson.yml`, but GPU kernels cannot be emulated; always execute the on-device validation checklist (§4) on physical Orin hardware before shipping a release.
 
-- Jetson Orin device with JetPack 6.1
-- NVIDIA Container Runtime working with a vendor sample container
-- Docker Engine and Compose v2
-- local SSD or high-endurance storage for the data volume
-- adequate active cooling and a selected power mode
-- UTC time synchronization
-- supported USB, CSI, or RTSP cameras
+---
 
-## Build and provision
+## 2. Host prerequisites
+
+- NVIDIA Jetson Orin (Orin Nano 8 GB, Orin NX 8/16 GB, or AGX Orin) flashed with **JetPack 6.1 (L4T 36.4)**
+- Working `nvidia-container-runtime` verified with NVIDIA's `l4t` / `pytorch:24.12-py3-igpu` container
+- **Docker Engine 26+** and Docker Compose v2 (`volume.subpath` support is required by `docker-compose.yml` for read-only `clips` and `timelapses` mounts in `api`)
+- NVMe SSD (strongly recommended over microSD) mounted for Docker volumes / `/mnt/sentinel-data`
+- Active cooling fan profile and verified `nvpmodel` power mode
+- Synchronized system clock (UTC / NTP) and intact `/etc/machine-id` (mounted read-only at `/host/machine-id:ro` for stable host-bound licensing)
+- TLS certificate and key in `nginx/ssl/sentinel.crt` and `nginx/ssl/sentinel.key`
+
+---
+
+## 3. Build, bootstrap, and model provisioning
 
 ```bash
 cp config/sentinel.yaml.example config/sentinel.yaml
-export SENTINEL_CONFIG_FILE=./config/sentinel.yaml
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml build
 ```
 
-Provision secrets and the administrator without exposing the password in process
-arguments:
+Bootstrap the database, migrations (`002`–`013`), and initial administrator via `--password-stdin`:
 
 ```bash
-read -rsp "Administrator password: " SENTINEL_BOOTSTRAP_PASSWORD
-printf '%s' "$SENTINEL_BOOTSTRAP_PASSWORD" |
+read -rsp "Administrator password: " SENTINEL_BOOTSTRAP_PASSWORD && echo
+printf '%s' "$SENTINEL_BOOTSTRAP_PASSWORD" | \
   docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
   run --rm -T api python scripts/init_db.py --password-stdin
 unset SENTINEL_BOOTSTRAP_PASSWORD
 ```
 
-Provision the portable model into the persistent volume before inference. For
-an offline site, stage the model, verified `.sha256` sidecar, and
-`.provenance.json` origin record together.
+Provision verified offline models into `/mnt/sentinel-data/models` (pass your actual planned camera count so `recommend_detector` accounts for Jetson shared memory):
 
 ```bash
+# 1. Hardware-aware YOLO detector recommendation:
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
   run --rm inference python scripts/download_models.py \
-  --recommended --camera-count 1 --apply
+  --recommended --camera-count 2 --apply
+
+# 2. Optional pinned face (YuNet + SFace) and Early Warning pose (RTMPose-t) ONNX models:
+docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
+  run --rm inference python scripts/download_models.py --face
+
+docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
+  run --rm inference python scripts/download_models.py --pose
 ```
 
-Use the planned enabled-camera count. An Orin Nano 8 GB recommendation is
-deliberately more conservative than a discrete workstation GPU recommendation.
-Do not override it with the largest artifact until the exact camera workload
-passes the sustained on-device soak below.
-
-Start services:
+Start the stack (append `-f docker-compose.camera.yml` with `SENTINEL_VIDEO_DEVICE=/dev/video0` if a USB V4L2 camera is plugged directly into the Jetson; networked RTSP cameras and remote `camera_bridge.py` hosts need no camera overlay):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml ps
 ```
 
-## On-device release validation
+---
 
-Record all results:
+## 4. Python 3.12 dependency boundary & ONNX Runtime CUDA on Jetson
+
+### `Dockerfile.jetson` and `requirements-jetson.lock`
+`Dockerfile.jetson` creates `/opt/sentinel/venv` with `python3 -m venv --system-site-packages` on Python 3.12 (the system Python inside `nvcr.io/nvidia/pytorch:24.12-py3-igpu`) and installs `requirements-jetson.lock` using `--no-deps --require-hashes`.
+
+- **Preserved vendor ABI packages:** `requirements-jetson.lock` intentionally omits `torch`, `torchvision`, `numpy`, `opencv-python`, and PyPI `nvidia-*` CUDA/Triton packages so NVIDIA's JetPack-matched iGPU builds remain untouched. **Never** run `pip install --upgrade torch numpy opencv-python` inside the Jetson container.
+- **ONNX Runtime (`CUDAExecutionProvider`) for Face Recognition & Early Warning:** Standard PyPI `onnxruntime-gpu` publishes `x86_64` wheels only and is therefore excluded from `requirements-jetson.lock`.
+  - To enable GPU `faces` (`YuNet` + `SFace`) and Early Warning pose bursts (`RTMPose-t`) on Jetson Orin, install NVIDIA's JetPack 6.1-matched `onnxruntime_gpu` ARM64 wheel (from NVIDIA's Jetson AI Lab / JetPack 6 wheel index, verified by SHA-256) into `/opt/sentinel/venv`.
+  - Because `create_cuda_session` strictly enforces `CUDAExecutionProvider` with CPU fallback disabled, if `onnxruntime_gpu` is not installed on a Jetson appliance, `LiveFaceStage` and `PatternStage` fail closed (`not_running` in `/api/faces/status` and `/api/patterns/status`) while **YOLO detection, ByteTrack, alerts, clips, and AI Vision Live View operate normally**. On 8 GB Orin Nano sites that do not use faces or pose, set `faces.enabled: false` and `patterns.enabled: false` in `config/sentinel.yaml`.
+
+---
+
+## 5. TensorRT engine compilation on target hardware
+
+TensorRT `.engine` files are tied to the exact Orin SoC, JetPack/L4T release, TensorRT version, precision, and input resolution. Compile them **on the target Jetson** (never copy `.engine` files across different GPU models or JetPack versions):
+
+```bash
+# Compile during provisioning:
+docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
+  run --rm inference python scripts/download_models.py \
+  --model yolo11n --build-engine --precision fp16
+
+# Or convert the currently configured detector in sentinel.yaml:
+docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
+  exec -T inference python scripts/convert_model.py
+```
+
+Platform administrators can also trigger asynchronous compilation via `POST /api/system/models/build-engine` and poll `GET /api/system/models/build-status/{job_id}`. Rebuild engines after any JetPack, container base, model, `precision`, or `input_size` change.
+
+---
+
+## 6. Unified-memory & thermal sizing (Orin Nano 8 GB vs. Orin NX / AGX)
+
+Jetson Orin shares physical DRAM between the Linux kernel, container processes, CPU decode buffers, and CUDA/TensorRT allocations (`mem_limit` ceilings in `docker-compose.yml` are safeguards, not reservations).
+
+Recommended starting baseline for **Jetson Orin Nano 8 GB**:
+- `inference.batch_size: 1`, compact TensorRT FP16 detector (`yolo11n` or `yolo11s`), `inference.resource_mode: balanced` (or `efficiency` in warm enclosures; note that `contact_impulse` and `multi_person_rapid_movement` require `>= 12` posed FPS during bursts).
+- `720p` (`1280×720`) 15 fps camera feeds (hardware `nvv4l2` decode preserved by `CaptureReader`).
+- `patterns.pose_gpu_mem_limit_mb: 512` (caps the ONNX Runtime CUDA arena with `kSameAsRequested`), `patterns.max_burst_cameras: 1`, and `patterns.pose_budget_per_s: 30`–`60` validated by an on-device soak test.
+- Watchdog reads `/sys/devices/virtual/thermal/thermal_zone{1,2}/temp` and writes `sentinel:control:throttle`:
+  - `> 80°C` -> `reduce` (`1.5×` loop interval)
+  - `> 85°C` -> `throttle` (`2.0×` loop interval; **`PatternStage` sheds all pose bursts** with `inactive_reason: "thermal"`)
+  - `> 90°C` -> `pause` (pauses `CaptureReader` and inference until cooled)
+
+---
+
+## 7. On-device 3.0 release validation checklist
+
+Execute and record on the physical Jetson Orin appliance:
 
 ```bash
 uname -m
 cat /etc/nv_tegra_release
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml config --quiet
-docker compose -f docker-compose.yml -f docker-compose.jetson.yml exec -T inference \
-  python -c "import torch, cv2; print(torch.__version__, torch.cuda.is_available(), cv2.__version__)"
+docker compose -f docker-compose.yml -f docker-compose.jetson.yml exec -T inference python -c "
+import torch, cv2
+from sentinel.inference.gpu import require_gpu
+print('Torch:', torch.__version__, 'CUDA:', torch.cuda.is_available(), 'OpenCV:', cv2.__version__)
+print('Verified GPU:', require_gpu(0))
+"
 ```
 
-Then verify:
-
-- one model load, not one per camera
-- CUDA is available and the selected artifact runs
-- each camera reconnects after unplug/network interruption
-- 60-minute sustained load does not exceed thermal or memory limits
-- alert stream lag returns to zero after a burst
-- clips survive FFmpeg absence/failure
-- reboot returns the stack to healthy state
-- database, secret, and model volumes persist
-- authenticated media cannot be retrieved by another tenant
-- storage retention and backup restore work
-- Settings > System reports the expected `aarch64` architecture and hardware
-- every readiness check and camera commissioning check is understood
-
-## Resource guidance
-
-An Orin Nano 8 GB shares memory between CPU and GPU. Start with:
-
-- batch size 1
-- one compact model
-- Efficiency or Balanced resource mode
-- optional biometric and natural-language features disabled
-- 720p camera feeds unless detail requirements demand more
-- a deliberately small camera count
-
-Increase load only when a representative soak test demonstrates headroom.
-Container limits are ceilings, not promised consumption. Avoid adding FFmpeg or
-desktop GUI libraries to the base inference image unless the site requires
-them; each package increases storage, update surface, and memory pressure.
-
-## TensorRT
-
-Export engines on the exact target software/hardware profile and retain their
-metadata, checksum, and provenance:
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.jetson.yml exec -T inference \
-  python scripts/export_model.py --model yolov8s --precision fp16 --imgsz 640
-```
-
-Rebuild after JetPack, CUDA, TensorRT, model, precision, or input-size changes.
-Never copy an engine between unlike GPU/runtime profiles and assume validity.
-
-## Dependency boundary
-
-`requirements-jetson.lock` is resolved for Python 3.12 (the Python in the `nvcr.io/nvidia/pytorch:24.12-py3-igpu` base image) and ARM64 manylinux
-wheels with hashes. It intentionally excludes Torch, TorchVision, NumPy,
-OpenCV, and the transitive PyPI CUDA/Triton packages because NVIDIA's base
-image owns those ABI-matched components. Ultralytics and its remaining
-dependencies are hash-locked and installed with `--no-deps`.
-
-Do not run a generic `pip install --upgrade torch numpy opencv` inside the
-Jetson image. Rebuild against a documented NVIDIA base when JetPack changes.
-
-## Existing model migration
-
-Sentinel 2.2 requires provenance in addition to the checksum. After verifying
-the existing artifact's source, create the record explicitly:
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
-  run --rm inference python scripts/download_models.py \
-  --model yolov8s --trust-existing \
-  --source-url https://github.com/ultralytics/assets/releases
-```
-
-Do not use `--trust-existing` merely to silence a startup failure.
+Verify all of the following before production sign-off:
+- [ ] `GET /api/system/info` reports `aarch64`, the Jetson device model, and unified RAM capacity.
+- [ ] `GET /api/system/readiness` reports `ready: true` across `database` (no stuck `pending vacuum`), `redis`, `model`, `gpu`, `faces` (if enabled), `cameras`, and `storage`.
+- [ ] `GET /api/system/license` shows the stable `/etc/machine-id`-derived Device ID persisting across `docker compose up -d --force-recreate`.
+- [ ] If ONNX Runtime CUDA is installed for faces/pose, `SENTINEL_FACE_MODELS_DIR=/mnt/sentinel-data/models/face SENTINEL_REQUIRE_REAL_MODEL=1 python -m pytest -m real_model --noconftest` passes on-device and `GET /api/patterns/status` shows `provider: "CUDAExecutionProvider"` and `breaker.state: "closed"`.
+- [ ] AI Vision Live View (`/ws/live/{camera_id}`) delivers smooth video without growing memory in `redis-transient`, and main `redis` contains zero JPEG frames.
+- [ ] A 60-minute multi-camera soak test stays below the `85°C` thermal throttle ceiling, keeps `loop_p95_ms < 120 ms`, drains `sentinel:alerts` and `sentinel:patterns` lag to `0`, and survives a host reboot cleanly.

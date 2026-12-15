@@ -3,6 +3,7 @@ import { cn } from '@/lib/utils';
 import {
   LayoutDashboard,
   Video,
+  Activity,
   Bell,
   BarChart3,
   Settings,
@@ -12,6 +13,7 @@ import {
 const mobileNavItems = [
   { path: '/', label: 'Home', icon: LayoutDashboard },
   { path: '/live', label: 'Live', icon: Video },
+  { path: '/early-warning', label: 'Patterns', icon: Activity },
   { path: '/alerts', label: 'Alerts', icon: Bell },
   { path: '/analytics', label: 'Stats', icon: BarChart3 },
   { path: '/settings', label: 'Settings', icon: Settings },

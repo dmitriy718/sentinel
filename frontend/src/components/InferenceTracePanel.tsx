@@ -33,8 +33,16 @@ function timeOf(ts: string | null): string {
 }
 
 function trackOf(entry: TraceEntry): number | null {
+  if (entry.stage === 'pattern') return null;
   const value = entry.data?.track;
   return typeof value === 'number' && Number.isInteger(value) ? value : null;
+}
+
+function lineStageStyle(entry: TraceEntry): string {
+  if (entry.stage === 'pattern' && (entry.data?.pattern === 'person_down' || entry.data?.stage === 'welfare')) {
+    return 'text-teal-300';
+  }
+  return STAGE_STYLE[entry.stage] ?? 'text-slate-300';
 }
 
 /** Reveals `text` progressively; renders it whole when `animate` is false. */
@@ -241,8 +249,8 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
                   role="img"
                 />
               )}
-              <span className="text-slate-500">[{line.stage.padEnd(6, ' ')}] </span>
-              <span className={STAGE_STYLE[line.stage] ?? 'text-slate-300'}>
+              <span className="text-slate-500">[{line.stage.padEnd(7, ' ')}] </span>
+              <span className={lineStageStyle(line)}>
                 <TypedText text={line.message} animate={animated.has(line.id)} />
               </span>
             </div>

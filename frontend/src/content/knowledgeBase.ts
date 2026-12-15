@@ -94,9 +94,11 @@ export const knowledgeArticles: KnowledgeArticle[] = [
     category: 'start',
     title: 'Sentinel at a Glance',
     description:
-      'Understand how cameras become live intelligence, evidence, alerts, and business insight.',
-    readTime: 7,
-    keywords: ['overview', 'getting started', 'workflow', 'edge', 'local', 'architecture'],
+      'Understand how cameras become live intelligence, immutable evidence, alerts, and business insight on local NVIDIA GPU hardware.',
+    readTime: 8,
+    keywords: [
+      'overview', 'getting started', 'workflow', 'edge', 'local', 'architecture', 'gpu', '3.0', 'setup wizard',
+    ],
     sections: [
       {
         id: 'purpose',
@@ -105,14 +107,14 @@ export const knowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'Sentinel is a local-first camera intelligence system. It turns approved camera streams into live views, detections, zone events, evidence clips, alerts, and operational analytics on hardware at your site. The edge computer performs the primary video processing, so ordinary live analysis does not require footage to be sent to a public cloud.',
+              'Sentinel 3.0 is a local-first camera intelligence appliance. It connects IP cameras, local V4L2 USB/CSI devices, and remote USB webcams shared via the Sentinel Camera Bridge, then runs GPU-only NVIDIA CUDA vision models locally to deliver frame-synchronized AI Vision Live View, zone detections, compliance-gated face recognition, identity-isolated Early Warning physical-event alerts, immutable evidence clips, and operational analytics without sending live footage to a public cloud.',
           },
           {
             type: 'callout',
             tone: 'info',
             title: 'A decision-support system',
             text:
-              'Sentinel helps people find and prioritize relevant activity. A detection is a machine-generated observation, not proof of intent, identity, criminal conduct, or policy violation. Keep a person in the final review process for consequential decisions.',
+              'Sentinel helps operators notice and prioritize observable physical activity. A detection or score is a machine-generated observation, never proof of motive, personal identity, criminal conduct, or policy violation. Keep a trained person in the loop for every consequential action.',
           },
         ],
       },
@@ -126,30 +128,30 @@ export const knowledgeArticles: KnowledgeArticle[] = [
             items: [
               {
                 title: '1. Capture',
-                description: 'Sentinel opens each enabled USB, CSI, or approved RTSP source.',
+                description: 'Per-camera reader threads ingest approved RTSP, Camera Bridge, USB, or CSI feeds at source rate.',
               },
               {
                 title: '2. Detect',
-                description: 'One verified model is shared across cameras to identify supported objects.',
+                description: 'NVIDIA CUDA models run YOLO11 detection, ByteTrack continuity, and gated specialist stages.',
               },
               {
                 title: '3. Interpret',
-                description: 'Tracking, profiles, schedules, lines, and zones turn detections into events.',
+                description: 'Profiles, schedules, lines, zones, and stage SOP playbooks turn observations into structured events.',
               },
               {
                 title: '4. Preserve',
-                description: 'Configured events can create metadata, thumbnails, and bounded evidence clips.',
+                description: 'Finalized clips lock read-only (0440) on disk and seal SHA-256 digests into the tenant Merkle chain.',
               },
               {
                 title: '5. Respond',
-                description: 'The dashboard, search, incidents, and approved channels bring events to people.',
+                description: 'AI Vision Live View, Alerts, Incidents, and budgeted notification channels bring events to staff.',
               },
             ],
           },
           {
             type: 'paragraph',
             text:
-              'Each layer answers a different question. A model asks “what object may be present?” A profile asks “what behavior matters here?” A zone asks “where does it matter?” A schedule asks “when does it matter?” The alert workflow asks “who needs to review or respond?” Keeping these concepts separate makes tuning safer and easier to explain.',
+              'Each layer answers a distinct operational question. YOLO11 and ByteTrack ask “what supported objects and tracks are present?” A profile and zone ask “where and when does movement matter?” Specialist compliance gates decide whether biometric face matching or identity-free Early Warning pose scoring is permitted on that camera. Dual-owner footage controls ensure recorded evidence cannot be weakened or erased unilaterally.',
           },
         ],
       },
@@ -160,27 +162,27 @@ export const knowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'steps',
             items: [
-              'Open Settings > Cameras, scan for local devices, and add the correct color camera.',
-              'Complete commissioning until broker, capture heartbeat, and first live frame are ready.',
-              'Choose a Ready profile, draw the smallest meaningful zone or line, and activate it.',
-              'Open Live View, enable the zone overlay, and confirm the geometry matches the scene.',
-              'Open Settings > System, review readiness and the hardware-aware model recommendation.',
-              'Create a controlled test event, then review its alert, evidence, and status workflow.',
+              'Run the First-Run Camera Wizard (/setup) or open Settings > Cameras to connect RTSP, USB Camera Bridge, or direct V4L2 cameras.',
+              'Confirm NVIDIA GPU readiness in Settings > System > Readiness Center and verify each camera passes Broker, Capture, and Live Frame commissioning.',
+              'Choose a Ready detection profile, draw tight floor zones (plus any Early Warning pattern_exclusion polygons), and activate it.',
+              'Open Live View, inspect the AI Vision overlay and Live Model Trace side terminal, and verify zone alignment.',
+              'If deploying People face recognition or an Early Warning 7-day shadow pilot, complete site jurisdiction and compliance onboarding first.',
+              'Stage a controlled walk-through, then verify its alert, SOP playbook, read-only clip receipt, and disposition workflow.',
             ],
           },
         ],
       },
     ],
-    related: ['status-language', 'dashboard', 'camera-commissioning'],
+    related: ['camera-wizard-and-bridge', 'live-view', 'footage-integrity'],
   },
   {
     id: 'status-language',
     category: 'start',
     title: 'Status Language & Capability Availability',
     description:
-      'Read online, ready, inactive, hardware-limited, and module-required states correctly.',
-    readTime: 6,
-    keywords: ['ready', 'offline', 'module required', 'hardware limited', 'grey', 'disabled'],
+      'Read online, ready, inactive, hardware-limited, module-required, and uncalibrated score states accurately.',
+    readTime: 7,
+    keywords: ['ready', 'offline', 'module required', 'hardware limited', 'grey', 'disabled', 'uncalibrated'],
     sections: [
       {
         id: 'operating-status',
@@ -190,11 +192,12 @@ export const knowledgeArticles: KnowledgeArticle[] = [
             type: 'table',
             columns: ['Label', 'What it confirms', 'What it does not confirm'],
             rows: [
-              ['Online / Live', 'A current stream or heartbeat is available.', 'That detections, zones, or alerts are configured.'],
-              ['Enabled', 'The configuration permits the item to run.', 'That its dependencies are currently healthy.'],
-              ['Ready', 'The checks required for the stated workflow pass.', 'A guaranteed accuracy or site capacity.'],
-              ['Inactive', 'The item is installed or configured but not currently active.', 'That it is broken or deleted.'],
-              ['Offline', 'A current capture or service signal is missing.', 'The exact root cause without further checks.'],
+              ['Online / Live', 'A current WebSocket video stream or capture heartbeat is active.', 'That profiles, zones, or GPU inference are active.'],
+              ['AI PAUSED – video only', 'Camera video is still live while GPU detection is paused or restarting.', 'That the camera itself disconnected.'],
+              ['Enabled', 'Configuration permits the camera, channel, or pattern to run.', 'That compliance gates or GPU budgets are currently satisfied.'],
+              ['Ready', 'Required database, Redis, GPU CUDA, model, and storage checks pass.', 'Guaranteed site accuracy without representative testing.'],
+              ['Inactive (low FPS)', 'An Early Warning pattern paused because posed FPS dropped below its floor.', 'A software crash; it prevents noisy low-rate scoring.'],
+              ['Offline', 'A current capture heartbeat or service signal is missing.', 'The exact network or cable root cause without commissioning checks.'],
             ],
           },
         ],
@@ -209,26 +212,26 @@ export const knowledgeArticles: KnowledgeArticle[] = [
               {
                 title: 'Ready',
                 kicker: 'Selectable now',
-                description: 'The current verified software and model support setup.',
-                points: ['Normal card', 'Creation allowed', 'Commission before relying on it'],
+                description: 'The verified NVIDIA CUDA runtime, model, and policy support setup.',
+                points: ['Normal card', 'Creation allowed', 'Commission on real scenes before relying on it'],
               },
               {
                 title: 'Upgrade Available',
                 kicker: 'Detector change',
-                description: 'The general workflow needs a stronger verified detector.',
+                description: 'The general workflow needs a stronger verified YOLO11 tier.',
                 points: ['Card remains visible', 'Exact upgrade is explained', 'Server blocks premature setup'],
               },
               {
                 title: 'Hardware Limited',
-                kicker: 'Measured capacity',
-                description: 'The workload exceeds the present accelerator or memory budget.',
-                points: ['Hardware reason shown', 'No false install promise', 'Re-evaluate on a stronger host'],
+                kicker: 'Measured GPU requirement',
+                description: 'The workload exceeds the present GPU VRAM budget or lacks an NVIDIA CUDA accelerator.',
+                points: ['Hardware reason shown', 'Sentinel 3.0 never runs CPU inference', 'Re-evaluate on an approved NVIDIA GPU host'],
               },
               {
                 title: 'Module Required',
                 kicker: 'Specialist dependency',
-                description: 'A dedicated model, pipeline, license, or policy decision is missing.',
-                points: ['Not blamed on hardware', 'General YOLO size cannot unlock it', 'Setup fails closed'],
+                description: 'A dedicated specialist model, compliance onboarding gate, or license is missing.',
+                points: ['Not blamed on general GPU size', 'Larger YOLO11 cannot unlock it', 'Setup fails closed'],
               },
             ],
           },
@@ -237,32 +240,32 @@ export const knowledgeArticles: KnowledgeArticle[] = [
             tone: 'warning',
             title: 'Greyed out does not mean defective',
             text:
-              'A subdued, struck-through card advertises a supported Sentinel workflow while making the current boundary clear. Read the reason on the card: adding GPU memory cannot solve a missing specialist model or an unapproved biometric policy.',
+              'A subdued card advertises a supported Sentinel workflow while making its prerequisite explicit. Adding VRAM or choosing YOLO11 Extra Large cannot substitute for a missing specialist ONNX model, an unacknowledged biometric policy, or a required EU/EEA/UK DPIA.',
           },
         ],
       },
       {
         id: 'confidence',
-        title: 'Confidence is not certainty',
+        title: 'Scores, match bands, and uncalibrated priors',
         blocks: [
           {
             type: 'paragraph',
             text:
-              'A confidence value expresses how strongly the active model matched its learned visual pattern. It is not the probability that an event truly occurred, and values from different model families or classes are not automatically comparable. Tune thresholds with representative day, night, weather, angle, crowding, and obstruction conditions.',
+              'Sentinel 3.0 separates three distinct model outputs so none is mistaken for a probability of truth: general object detections expose a detector score (uncalibrated) segmented bar in Analyst mode; Face Recognition displays qualitative similarity bands (Strong match, Possible match, Weak match) after 2-of-3 frame agreement; and Early Warning physical events display an event score (uncalibrated) meter without percentage signs until a tenant owner approves a site calibration.',
           },
         ],
       },
     ],
-    related: ['sentinel-overview', 'models-and-sizes', 'readiness-center'],
+    related: ['sentinel-overview', 'early-warning', 'readiness-center'],
   },
   {
     id: 'navigation-and-access',
     category: 'start',
     title: 'Navigation, Roles & Safe Access',
     description:
-      'Know where product areas live, why some links are absent, and how authorization affects controls.',
-    readTime: 5,
-    keywords: ['sidebar', 'navigation', 'role', 'admin', 'viewer', 'platform admin', 'access'],
+      'Know where Sentinel 3.0 routes live and how Owner, Admin, Viewer, and Platform Admin roles enforce least privilege.',
+    readTime: 6,
+    keywords: ['sidebar', 'navigation', 'role', 'owner', 'admin', 'viewer', 'platform admin', 'access', 'people'],
     sections: [
       {
         id: 'navigation',
@@ -272,39 +275,44 @@ export const knowledgeArticles: KnowledgeArticle[] = [
             type: 'table',
             columns: ['Group', 'Purpose', 'Typical destinations'],
             rows: [
-              ['Overview', 'Current operating picture', 'Dashboard, Live View, Daily Digest'],
-              ['Intelligence', 'Review and investigate activity', 'Alerts, Incidents, Search, Analytics, Heat Map'],
-              ['Operations', 'Run configured workflows', 'Parking, Plates, Faces, Schedules, Hotkeys, ROI'],
-              ['System', 'Configure and understand Sentinel', 'Settings and Knowledge Base'],
+              ['Overview', 'Current operating picture', 'Dashboard, Live View (/live), Daily Digest'],
+              ['Intelligence', 'Review and investigate activity', 'Alerts, Incidents, Smart Search, AI Video Search, Analytics, Heat Map'],
+              ['Operations', 'Run specialist & scheduled workflows', 'Parking, License Plates, People (/faces), Schedules, Hotkey Profiles, ROI Calculator'],
+              ['System', 'Configure, govern, and learn Sentinel', 'Settings, First-Run Setup (/setup), Knowledge Base'],
             ],
           },
           {
             type: 'paragraph',
             text:
-              'Desktop navigation can collapse to icons to create more workspace. On smaller screens, the bottom bar prioritizes common destinations and includes Knowledge Base access. Deep links remain protected by the same authenticated layout as the rest of the dashboard.',
+              'Desktop navigation collapses to icons for maximum video workspace, while mobile navigation keeps core routes and the Knowledge Base one tap away. Capability-gated routes appear automatically when their model and hardware prerequisites are ready.',
           },
         ],
       },
       {
         id: 'roles',
-        title: 'Roles and appliance authority',
+        title: 'Owner, Admin, Viewer, and Platform Admin authority',
         blocks: [
           {
-            type: 'paragraph',
-            text:
-              'Tenant roles control business data and configuration within one customer boundary. Platform-administrator authority is separate and is required for appliance-wide actions such as installing and applying a detector. A disabled or read-only control can therefore be an intentional authorization boundary rather than an interface fault.',
+            type: 'table',
+            columns: ['Role', 'Primary authority', 'Intentional restrictions'],
+            rows: [
+              ['Owner', 'Full tenant governance: Footage Changes sign-off (dual-owner quorum when 2+ owners exist), People jurisdiction/policy setup, owner-only Sightings timeline, US employee-notice & EU DPIA uploads, Early Warning calibration approval/rollback, and owner-only privacy export.', 'Cannot bypass 7-day retention floor/wait or act unilaterally when a second active Owner exists. SSO cannot sign into Owner accounts.'],
+              ['Admin', 'Day-to-day operations: camera setup, Live View Analyst mode (including linked face names), Release Roster & identity linking/merging/erasure, single-owner face expansion seconding, Early Warning event labeling, SOP editing, and calibration proposals.', 'Read-only for footage/coverage reductions; cannot view face Sightings, approve calibrations, or download tenant privacy exports.'],
+              ['Viewer', 'Shift monitoring: Live View Guard and Cinematic modes (generic Known/New face cards, no shadow-mode pattern scores), non-shadow Alerts, Incidents, and status.', 'No write access, no Analyst mode, no biometric roster/identities, and 404 on shadow Early Warning events.'],
+              ['Platform Admin', 'Appliance-level maintenance such as Hardware-Aware AI model installation and sanitized diagnostics.', 'Cannot delete tenant footage, disable clip saving, become a tenant Owner, or approve Early Warning calibrations.'],
+            ],
           },
           {
             type: 'callout',
             tone: 'security',
-            title: 'Least privilege is protective',
+            title: 'Least privilege is enforced by the API',
             text:
-              'Use the least powerful account that can complete the task. Do not share administrator credentials, and do not treat browser visibility as authorization—the API checks permissions independently.',
+              'Assign daily shift staff Viewer or Admin accounts rather than sharing Owner credentials. Every endpoint and WebSocket re-checks role, tenant, and session state server-side.',
           },
         ],
       },
     ],
-    related: ['account-and-security', 'settings-map', 'status-language'],
+    related: ['footage-integrity', 'face-recognition', 'account-and-security'],
   },
   ...monitorKnowledgeArticles,
   ...configureKnowledgeArticles,
@@ -321,7 +329,7 @@ export function articleSearchText(article: KnowledgeArticle): string {
           return [block.text];
         case 'bullets':
         case 'steps':
-          return block.items;
+          return [block.items].flat();
         case 'callout':
           return [block.title, block.text];
         case 'table':

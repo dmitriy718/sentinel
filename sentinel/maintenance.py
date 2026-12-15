@@ -225,6 +225,11 @@ async def _enforce_one_tenant(session, clips_root: Path, tenant_id: int, retenti
         changed = True
     if changed:
         await session.commit()
+    # Early Warning: shadow/timeline-only events and clips, samples, orphan DPIAs.
+    from sentinel.patterns.retention import apply_pattern_retention  # noqa: PLC0415
+    from sentinel.patterns.storage import dpia_root  # noqa: PLC0415
+
+    await apply_pattern_retention(session, tenant_id, retention_days, dpia_root=dpia_root())
     return tenant_deleted
 
 

@@ -1,47 +1,43 @@
-# Sentinel by Horizon — Sales One-Pager
+# Sentinel 3.0 by Horizon — Product One-Pager
 
-## Local camera intelligence without a cloud video-processing dependency
+## 100% on-premises GPU camera intelligence—zero cloud video fees, zero video leaks
 
-Sentinel adds an authenticated analytics and alerting layer to supported local,
-USB, CSI, and network cameras. Detection runs on the installed edge computer,
-while the dashboard helps a customer review live feeds, events, clips, traffic
-patterns, zones, and system health.
+Sentinel 3.0 turns existing IP, ONVIF, CSI, and USB cameras (including multi-room USB setups via the Sentinel Camera Bridge) into an authenticated, on-premises operations, welfare, and security review platform. Every neural model executes locally on dedicated NVIDIA CUDA GPUs—from compact ARM64 Jetson Orin edge appliances to rackmount GPU servers—so raw video never leaves your building for cloud inference and core monitoring continues throughout an internet outage.
 
-## What buyers can evaluate in a live demonstration
+---
 
-- Scan and add a laptop or USB camera with minimal manual setup.
-- See the product report the actual workstation or edge hardware.
-- Run a verified local object-detection model.
-- Draw camera-specific zones and tune confidence.
-- Review tenant-scoped alerts, clips, search, and analytics.
-- Test configured email, Telegram, SMS, or WhatsApp delivery.
-- Observe operational and storage health without uploading the live feed to a
-  cloud inference service.
+## Five pillars of Sentinel 3.0
 
-## Why edge deployment matters
+### 1. 100% On-Premises GPU Sovereignty
+- Object detection, trajectory tracking, facial matching, and body-pose kinematics run exclusively on local NVIDIA CUDA hardware.
+- Eliminates recurring per-camera cloud video-streaming charges and third-party cloud video exposure.
+- Footage and analytics remain strictly inside your site storage and role-scoped tenant boundaries unless an owner explicitly configures an outbound notification or archive integration.
 
-- Core video processing can continue during an Internet outage.
-- Camera footage stays under the site's storage and access policy unless an
-  operator configures an outbound integration.
-- Workloads can be placed on compact ARM64 Jetson hardware or a larger supported
-  workstation according to camera and model needs.
-- Storage retention and hardware can be sized for the installation instead of
-  hidden behind a universal performance promise.
+### 2. Smooth AI Vision Live HUD & Live Model Trace
+- Source-rate live streaming is decoupled from detector load, delivering fluid live video synchronized with a client-side canvas HUD (`Guard`, `Analyst`, and `Cinematic` operator views).
+- Side-by-side **Live Model Trace** streams real-time, metadata-only detector, tracker, zone, face, and physical-event reasoning steps with linked hover highlighting—making AI assistance transparent during live review.
 
-## Honest deployment fit
+### 3. Tamper-Proof Dual-Owner Footage Integrity
+- Finalized evidence clips are locked read-only on disk and sealed into an append-only, per-tenant cryptographic Merkle audit chain, while the web API mounts evidence storage read-only.
+- **Two-owner dual control** requires two active tenant owners to approve footage deletion, retention reductions (enforced 7-day minimum floor plus a mandatory 7-day post-approval waiting period), camera coverage reductions, or owner account changes.
 
-Camera compatibility, accuracy, latency, capacity, retention, and notification
-delivery are validated during commissioning with the buyer's actual sources and
-conditions. Optional biometric, natural-language, provider, and acceleration
-features require explicit dependencies, configuration, and policy review.
+### 4. Front-Line Consent-Gated Facial Recognition & People Directory
+- **Fail-closed compliance gate**: Facial detection stays off by default and runs only after site jurisdiction and biometric policy acknowledgements are completed on permitted camera audiences—public-facing and closed-gate cameras generate zero face crops.
+- **Encrypted People Directory**: Biometric templates and thumbnails are encrypted at rest with purpose-bound keys. Supports watchlists with mandatory human verification, qualitative match bands (`Strong`, `Possible`, `Weak`), a Signed Release Roster, and 7-day automatic expiry for unlinked provisional visitors at consented US sites.
 
-Pricing, warranty, support response, trial terms, remote-management scope, and
-service area belong in the customer's current written proposal. Do not copy
-historical prices or competitor claims into a proposal without current,
-source-backed review.
+### 5. Early Warning Physical-Event Assistance & Welfare Checks
+- **Observable physical kinematics**: Combines multi-person trajectory continuity and 17-keypoint body-pose kinematics to surface observable physical events—including **person-down welfare checks**, close-proximity rapid approaches, sudden contact impulses, multi-person rapid movement, knife-like objects near hands, crowd convergence or dispersal, and owner-zone extended dwell.
+- **Operator-first governance**: Paired with site-customizable Standard Operating Procedure (SOP) playbooks, exclusion zones for gyms or rest areas, non-disruptive shadow-mode commissioning, and owner-approved site calibration.
+- **Strict identity separation**: Physical-event scoring evaluates scene kinematics only—it never infers emotions or internal motives, never joins to facial identity, and always displays the site policy footer: *"No action is taken against an individual on this alert alone."*
 
-## Call to action
+---
 
-Book a site-specific demonstration. We will test a representative camera,
-measure the intended edge device, and provide a capability and sizing summary
-based on what was actually observed.
+## Honest deployment fit & commissioning
+
+Camera compatibility, detection behavior, frame throughput, storage retention, and optional capabilities are validated on your actual cameras, lighting, and target GPU hardware during site commissioning—never hidden behind universal hardware promises or unmeasured accuracy claims. Optional biometric, physical-event, license-plate, and outbound notification workflows require explicit site configuration and policy review.
+
+Pricing, hardware sizing, warranty, support response, and service scope are defined exclusively in your current written Horizon proposal.
+
+## Book a live on-premises demonstration
+
+Schedule a site-specific demonstration with Horizon. We will connect a representative camera (direct IP, local USB, or Camera Bridge), inspect the live GPU runtime and Live Model Trace together, walk through dual-owner evidence controls, and provide a measured sizing summary based on what we observe on your feeds.

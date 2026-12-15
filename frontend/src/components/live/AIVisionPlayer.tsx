@@ -9,11 +9,12 @@ import {
   TicketUnavailableError,
   type ConnectionStatus,
 } from '@/lib/live/liveConnection';
-import { frameJpeg, type LiveModeName } from '@/lib/live/protocol';
+import { frameJpeg, type LiveModeName, type PatternLayer } from '@/lib/live/protocol';
 import { effectiveMode, renderOverlay, type DrawnBox, type OverlayState } from '@/lib/live/renderer';
 import { hitTest, type RibbonBucket } from '@/lib/live/overlayMath';
 import { BAND_LABELS, LIVE_COPY } from '@/lib/live/copy';
 import LiveHUD, { type HudToggles } from './LiveHUD';
+import PatternOverlayHUD from './PatternOverlayHUD';
 import TimelineRibbon from './TimelineRibbon';
 import { useLiveLink, type WatchedTrack } from './liveLinkContext';
 
@@ -119,6 +120,7 @@ export default function AIVisionPlayer({
   const [stale, setStale] = useState(false);
   const [hasVideo, setHasVideo] = useState(false);
   const [banner, setBanner] = useState<{ text: string; severity: string } | null>(null);
+  const [patternLayer, setPatternLayer] = useState<PatternLayer | null>(null);
   const [ribbon, setRibbon] = useState<{ buckets: RibbonBucket[]; ticks: TimelineTick[]; now: number }>(() => ({
     buckets: [], ticks: [], now: Date.now() / 1000,
   }));
@@ -243,6 +245,7 @@ export default function AIVisionPlayer({
         setHasVideo(snapshot.frame !== null);
         const alert = snapshot.alerts[snapshot.alerts.length - 1];
         setBanner(alert ? { text: alert.text, severity: alert.severity } : null);
+        setPatternLayer(snapshot.pattern ?? null);
         setRibbon({ buckets: [...engine.ribbon], ticks: [...engine.ticks], now: Date.now() / 1000 });
         if (link) {
           const zoneNames = new Map(latest.current.zones.map((z) => [z.id, z.name]));
@@ -343,6 +346,9 @@ export default function AIVisionPlayer({
             stale={stale}
             compact={compact}
           />
+        )}
+        {(toggles.patterns ?? true) && (
+          <PatternOverlayHUD pattern={patternLayer} stale={stale} compact={compact} />
         )}
         {live && stale && (
           <div className="absolute inset-x-0 top-1/2 z-10 mx-auto w-fit -translate-y-1/2 rounded-md border border-amber-400/40 bg-slate-950/85 px-3 py-1.5 text-xs font-semibold tracking-wide text-amber-200" role="status">

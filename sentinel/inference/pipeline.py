@@ -41,6 +41,7 @@ from sentinel.inference.live import (
 )
 from sentinel.inference.recorder import ClipRecorder
 from sentinel.inference.trace import InferenceTrace
+from sentinel.inference.bytetrack import ByteTracker
 from sentinel.inference.tracker import CentroidTracker
 from sentinel.inference.zones import point_in_polygon
 from sentinel.services.heatmap import record_detection
@@ -99,7 +100,19 @@ class DetectionPipeline:
             camera_id=camera_id,
             completion_callback=self._clip_completed,
         )
-        self.tracker = CentroidTracker(max_disappeared=5.0, iou_threshold=0.15)
+        if config.inference.tracker == "centroid":
+            self.tracker = CentroidTracker(max_disappeared=5.0, iou_threshold=0.15)
+        else:
+            low_conf = min(
+                float(config.inference.tracker_low_threshold),
+                float(config.inference.confidence_threshold),
+            )
+            self.tracker = ByteTracker(
+                high_threshold=float(config.inference.confidence_threshold),
+                low_threshold=low_conf,
+                max_disappeared=5.0,
+                match_iou=0.15,
+            )
         self.people_counter = PeopleCounter()
         self._model = None
         self._model_name = model_name or config.inference.model_name
@@ -139,6 +152,18 @@ class DetectionPipeline:
         self._ai_fps = 0.0
         # Shared GPU face stage, attached by the inference runtime (None = off).
         self.face_stage = None
+        # Shared GPU Early Warning pattern stage, attached by the runtime (None = off).
+        self.pattern_stage = None
+        self._pattern_event_ids: set[str] = set()
+        self._pattern_clip_lock = threading.Lock()
+
+    def _detector_conf(self) -> float:
+        if self.config.inference.tracker == "bytetrack":
+            return min(
+                float(self.config.inference.tracker_low_threshold),
+                float(self.config.inference.confidence_threshold),
+            )
+        return float(self.config.inference.confidence_threshold)
 
     @staticmethod
     def _boxes_overlap(
@@ -169,6 +194,8 @@ class DetectionPipeline:
         new_screens: list[tuple[float, float, float, float]] = []
         if result.boxes is not None:
             for box in result.boxes:
+                if float(box.conf[0]) < self.config.inference.confidence_threshold:
+                    continue
                 cls_id = int(box.cls[0])
                 class_name = result.names.get(cls_id, "unknown")
                 if class_name in self.SCREEN_CLASSES:
@@ -296,7 +323,7 @@ class DetectionPipeline:
                 results = self._model(
                     captured.frame,
                     verbose=False,
-                    conf=self.config.inference.confidence_threshold,
+                    conf=self._detector_conf(),
                     imgsz=self.config.inference.input_size,
                     quantize=16 if self._use_half else None,
                     device=self._gpu.device_index,
@@ -369,13 +396,17 @@ class DetectionPipeline:
         self._process_detections(frame, result)
         if self.face_stage is not None:
             self._run_face_stage(frame, frame_started)
-        self._publish_perception(w, h, infer_ms)
+        pt_layer = self._run_pattern_stage(frame, result) if self.pattern_stage is not None else None
+        self._publish_perception(w, h, infer_ms, pt=pt_layer)
         self._publish_people_count()
         self._heartbeat()
 
-    def _publish_perception(self, width: int, height: int, infer_ms: float | None) -> None:
+    def _publish_perception(
+        self, width: int, height: int, infer_ms: float | None, *, pt: dict | None = None
+    ) -> None:
         """Publish the live perception packet for the current frame (if watched)."""
-        current = self.tracker.current()
+        min_conf = self.config.inference.confidence_threshold
+        current = [t for t in self.tracker.current() if t.confidence >= min_conf]
         now = time.monotonic()
         views = []
         for track in current:
@@ -405,6 +436,7 @@ class DetectionPipeline:
             ai_fps=self._ai_fps,
             tracks=views,
             zones=self.zones,
+            pt=pt,
         )
         self.live.publish_packet(self.camera_id, packet)
 
@@ -425,10 +457,13 @@ class DetectionPipeline:
     def _run_face_stage(self, frame: np.ndarray, frame_started: float) -> None:
         from sentinel.faces.live import PersonBox
 
+        min_conf = self.config.inference.confidence_threshold
         people = [
             PersonBox(track.track_id, *track.bbox, confidence=0.0)
             for track in self.tracker.tracks.values()
-            if track.class_name == "person" and track.last_seen >= frame_started
+            if track.class_name == "person"
+            and track.last_seen >= frame_started
+            and track.confidence >= min_conf
         ]
         try:
             self.face_stage.process(
@@ -437,14 +472,50 @@ class DetectionPipeline:
         except Exception:
             logger.exception("Face stage failed on camera %s", self.camera_id)
 
-    def _trace_detections(self, result, *, infer_ms: float | None, device: str) -> None:
-        detections: list[tuple[str, float]] = []
+    def _run_pattern_stage(self, frame: np.ndarray, result) -> dict | None:
+        from sentinel.patterns.catalog import WEAPON_CLASSES
+
+        weapons: list[tuple[str, tuple[float, float, float, float], float]] = []
         boxes = getattr(result, "boxes", None)
         if boxes is not None:
             for box in boxes:
-                detections.append(
-                    (result.names.get(int(box.cls[0]), "unknown"), float(box.conf[0]))
-                )
+                cls_name = result.names.get(int(box.cls[0]), "unknown")
+                if cls_name in WEAPON_CLASSES:
+                    x1, y1, x2, y2 = box.xyxy[0].tolist()
+                    weapons.append((cls_name, (x1, y1, x2, y2), float(box.conf[0])))
+        try:
+            pframe = self.pattern_stage.process(
+                self.camera_id,
+                self.trace,
+                frame,
+                self.tracker.current(),
+                weapons,
+                seq=self._frame_seq or 0,
+                capture_ts=self._frame_ts,
+            )
+        except Exception:
+            logger.exception("Pattern stage failed on camera %s", self.camera_id)
+            return None
+        if self.save_clips and pframe.events:
+            for ev in pframe.events:
+                msg_id = ev.get("msg_id") if isinstance(ev, dict) else None
+                if msg_id:
+                    with self._pattern_clip_lock:
+                        self._pattern_event_ids.add(str(msg_id))
+                    self.recorder.trigger_recording(frame, str(msg_id))
+        return pframe.pt
+
+    def _trace_detections(self, result, *, infer_ms: float | None, device: str) -> None:
+        detections: list[tuple[str, float]] = []
+        min_conf = self.config.inference.confidence_threshold
+        boxes = getattr(result, "boxes", None)
+        if boxes is not None:
+            for box in boxes:
+                conf = float(box.conf[0])
+                if conf >= min_conf:
+                    detections.append(
+                        (result.names.get(int(box.cls[0]), "unknown"), conf)
+                    )
         self.trace.detections(
             detections,
             model=self._model_name,
@@ -524,6 +595,8 @@ class DetectionPipeline:
         for box in result.boxes:
             cls_id = int(box.cls[0])
             conf = float(box.conf[0])
+            if conf < self.config.inference.confidence_threshold:
+                continue
             x1, y1, x2, y2 = box.xyxy[0].tolist()
 
             cx = ((x1 + x2) / 2) / w
@@ -622,7 +695,7 @@ class DetectionPipeline:
                 for tid, t in self.tracker.tracks.items()
             }
             prev_tracks = set(prev_info)
-            self.tracker.update([])
+            self.tracker.update([], capture_ts=self._frame_ts)
             # Check for disappeared person tracks
             for tid in prev_tracks - set(self.tracker.tracks.keys()):
                 cls, first_seen = prev_info[tid]
@@ -636,9 +709,12 @@ class DetectionPipeline:
         h, w = frame.shape[:2]
 
         detections = []
+        min_track_conf = self._detector_conf()
         for box in result.boxes:
             cls_id = int(box.cls[0])
             conf = float(box.conf[0])
+            if conf < min_track_conf:
+                continue
             x1, y1, x2, y2 = box.xyxy[0].tolist()
             class_name = result.names.get(cls_id, "unknown")
             cx = ((x1 + x2) / 2) / w
@@ -661,7 +737,14 @@ class DetectionPipeline:
             tid: (t.class_name, t.timestamps[0] if t.timestamps else None)
             for tid, t in self.tracker.tracks.items()
         }
-        tracks = self.tracker.update(detections)
+        tracks = self.tracker.update(detections, capture_ts=self._frame_ts)
+        if getattr(self.tracker, "last_greedy_fallbacks", 0) > 0:
+            self.trace.emit_throttled(
+                "track:greedy_fallback",
+                15.0,
+                "track",
+                f"tracker switched to greedy matching for {self.tracker.last_greedy_fallbacks} dense cluster(s)",
+            )
         curr_track_ids = set(self.tracker.tracks.keys())
         for track in tracks:
             if track.track_id not in prev_track_ids:
@@ -871,6 +954,20 @@ class DetectionPipeline:
                 )
                 error = "Evidence digest could not be calculated"
         for source_event_id in source_event_ids:
+            with self._pattern_clip_lock:
+                is_pattern_clip = source_event_id in self._pattern_event_ids
+                if is_pattern_clip:
+                    self._pattern_event_ids.discard(source_event_id)
+            if is_pattern_clip:
+                if self.pattern_stage is not None and error is None and digest is not None:
+                    self.pattern_stage.publish_clip(
+                        self.camera_id,
+                        source_event_id,
+                        clip_path,
+                        digest,
+                        duration_s,
+                    )
+                continue
             payload = json.dumps(
                 {
                     "event_kind": "clip_finalized",
