@@ -109,6 +109,16 @@ def get_device_id() -> str:
     override = os.getenv("SENTINEL_DEVICE_ID")
     if override:
         return override.strip().upper()
+    # Containers: the host's machine-id is mounted read-only. Container hostnames
+    # change on every re-create, so the host id alone identifies the device.
+    host_file = os.getenv("SENTINEL_HOST_MACHINE_ID_FILE")
+    if host_file:
+        try:
+            host_id = Path(host_file).read_text(encoding="utf-8").strip()
+        except OSError:
+            host_id = ""
+        if host_id:
+            return hashlib.sha256(f"sentinel-device:{host_id}".encode()).hexdigest()[:16].upper()
     try:
         with open("/etc/machine-id") as f:
             machine_id = f.read().strip()

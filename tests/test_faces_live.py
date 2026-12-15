@@ -296,3 +296,18 @@ def test_face_models_dir_defaults_under_models_dir(tmp_path):
     config = load_config()
     config.storage.models_dir = str(tmp_path)
     assert face_models_dir(config) == tmp_path / "face"
+
+
+def test_close_up_person_cut_off_by_frame_bottom_keeps_their_face():
+    from sentinel.faces.live import pick_face_for_person
+
+    # Live case from the Brio: person box is head+shoulders, cut at the frame bottom (720).
+    person = PersonBox(track_id=1, x1=520, y1=300, x2=860, y2=720, confidence=0.9)
+    region = head_region(person, 1280, 720)
+    rx1, ry1, _, _ = region
+    face = Face(box=(600 - rx1, 455 - ry1, 172, 227), landmarks=np.zeros((5, 2), np.float32), score=0.86)
+    best, why = pick_face_for_person([face], person, region, 720)
+    assert best is face, why
+    # The same box geometry not touching the frame bottom (a full person): face too low to be theirs.
+    tall = PersonBox(track_id=2, x1=520, y1=300, x2=860, y2=700, confidence=0.9)
+    assert pick_face_for_person([face], tall, region, 1400)[0] is None

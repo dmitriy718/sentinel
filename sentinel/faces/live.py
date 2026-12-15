@@ -54,11 +54,18 @@ class PersonBox:
 
 
 def head_region(box: PersonBox, width: int, height: int) -> tuple[int, int, int, int] | None:
-    """Upper part of a person box (where a face can be), padded and clipped."""
+    """Upper part of a person box (where a face can be), padded and clipped.
+
+    A box cut off by the bottom of the frame is a close-up, so its face can sit
+    lower in the box; the region then covers its upper 80%.
+    """
     bw, bh = box.x2 - box.x1, box.y2 - box.y1
     if bw < 8 or bh < 8:
         return None
-    head_h = min(bh, max(bw * 1.1, bh * 0.42))
+    if box.y2 >= height - 2:
+        head_h = bh * 0.80
+    else:
+        head_h = min(bh, max(bw * 1.1, bh * 0.42))
     pad_x = bw * 0.10
     x1 = int(max(0, box.x1 - pad_x))
     x2 = int(min(width, box.x2 + pad_x))
@@ -224,7 +231,7 @@ class LiveFaceStage:
                 trace.emit_throttled("face-error", 30.0, "face", f"face: detector error: {exc}"[:300])
                 continue
             ms = (time.perf_counter() - started) * 1000
-            best, why = pick_face_for_person(faces, person, region)
+            best, why = pick_face_for_person(faces, person, region, height)
             if best is None:
                 key = (camera_id, person.track_id)
                 if now - self._no_face.get(key, float("-inf")) >= NO_FACE_REPEAT_SECONDS:
@@ -387,24 +394,30 @@ def box_iou(a: PersonBox, b: PersonBox) -> float:
     return inter / union if union > 0 else 0.0
 
 
-def pick_face_for_person(faces, person: PersonBox, region) -> tuple[object | None, str]:
+def pick_face_for_person(
+    faces, person: PersonBox, region, frame_height: int | None = None
+) -> tuple[object | None, str]:
     """Attribute a detected face to this person, or explain why none is used.
 
-    The face centre must lie inside the person box horizontally and in its top
-    40%; the one closest to the expected head point wins. If two candidates
-    score within 0.1 of each other the crop is ambiguous and skipped.
+    The face centre must lie inside the person box horizontally and in its
+    upper part: the top 40% for a full-body box, or the top 80% when the box is
+    cut off by the bottom of the frame (a close-up of head and shoulders). The
+    candidate closest to the expected head point wins. If two candidates score
+    within 0.1 of each other the crop is ambiguous and skipped.
     """
     if not faces:
         return None, "no face visible in the head region (turned away, covered, or too small)"
     rx1, ry1, _rx2, _ry2 = region
     ph = person.y2 - person.y1
+    truncated = frame_height is not None and person.y2 >= frame_height - 2
+    upper = 0.80 if truncated else 0.40
     head_x = (person.x1 + person.x2) / 2
-    head_y = person.y1 + 0.12 * ph
+    head_y = person.y1 + (0.35 if truncated else 0.12) * ph
     candidates = []
     for face in faces:
         fx, fy, fw, fh = face.box
         cx, cy = rx1 + fx + fw / 2, ry1 + fy + fh / 2
-        if person.x1 <= cx <= person.x2 and person.y1 - 0.05 * ph <= cy <= person.y1 + 0.40 * ph:
+        if person.x1 <= cx <= person.x2 and person.y1 - 0.05 * ph <= cy <= person.y1 + upper * ph:
             candidates.append((face, (cx - head_x) ** 2 + (cy - head_y) ** 2))
     if not candidates:
         return None, "a face was found but it belongs to someone else"

@@ -24,6 +24,7 @@ x-core-service: &core-service
   volumes:
     - sentinel-data:/mnt/sentinel-data
     - ./config:/opt/sentinel/config:ro
+    - /etc/machine-id:/host/machine-id:ro
   environment: &core-environment
     SENTINEL_CONFIG_PATH: /opt/sentinel/config/sentinel.yaml
     SENTINEL_DATABASE_URL: sqlite+aiosqlite:////mnt/sentinel-data/analytics/sentinel.db
@@ -34,8 +35,10 @@ x-core-service: &core-service
     SENTINEL_SECURITY__SECRET_DIR: /mnt/sentinel-data/secrets
     SENTINEL_ENVIRONMENT: production
     PYTHONPATH: /opt/sentinel
-    SENTINEL_DEVICE_ID: "A0F0AB70726259D5"
+    # Device identity for licensing comes from the host machine-id (read-only).
+    SENTINEL_HOST_MACHINE_ID_FILE: /host/machine-id
     MPLCONFIGDIR: /tmp
+    XDG_CACHE_HOME: /tmp
     YOLO_CONFIG_DIR: /tmp
 
 services:
@@ -203,6 +206,7 @@ services:
         volume:
           subpath: timelapses
       - ./config:/opt/sentinel/config:ro
+      - /etc/machine-id:/host/machine-id:ro
     networks:
       - backend
       - frontend
@@ -246,6 +250,7 @@ services:
     volumes:
       - sentinel-data:/mnt/sentinel-data
       - ./config:/opt/sentinel/config:ro
+      - /etc/machine-id:/host/machine-id:ro
     environment:
       <<: *core-environment
       CUDA_VISIBLE_DEVICES: "0"
@@ -279,6 +284,7 @@ services:
     volumes:
       - sentinel-data:/mnt/sentinel-data
       - ./config:/opt/sentinel/config:ro
+      - /etc/machine-id:/host/machine-id:ro
     environment:
       <<: *core-environment
       CUDA_VISIBLE_DEVICES: "0"
