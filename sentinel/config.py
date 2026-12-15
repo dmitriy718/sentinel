@@ -107,6 +107,11 @@ class InferenceConfig(BaseModel):
     hardware_acceleration: Literal["auto", "deepstream", "gstreamer_nvmm", "cuda", "cpu"] = "auto"
     deepstream_enabled: bool = False
     deepstream_pipeline_override: str | None = None
+    # Multi-object tracker. ``centroid`` is the pre-3.0 tracker, kept as a rollback switch.
+    tracker: Literal["bytetrack", "centroid"] = "bytetrack"
+    # Detector floor fed to the tracker (ByteTrack's low-score stage). Rules, alerts,
+    # counting, faces and live boxes still use ``confidence_threshold``.
+    tracker_low_threshold: float = Field(default=0.1, ge=0.01, le=1.0)
 
 
 class SecurityConfig(BaseModel):
@@ -157,6 +162,31 @@ class FacesConfig(BaseModel):
     max_people_per_frame: int = 4
 
 
+class PatternsConfig(BaseModel):
+    """Early Warning (observable physical-event patterns).
+
+    ``enabled: false`` is the kill switch (no DB change needed). Per-camera
+    state still comes from the policy resolver, which fails closed.
+    """
+
+    enabled: bool = True
+    # Global pose budget (RTMPose crops per second across all cameras).
+    pose_budget_per_s: float = Field(default=60.0, ge=1.0, le=1000.0)
+    # Cameras allowed to burst (10–15 fps pose) at the same time.
+    max_burst_cameras: int = Field(default=1, ge=0, le=64)
+    burst_max_fps: float = Field(default=15.0, ge=1.0, le=30.0)
+    # Bursts are shed when the main-loop p95 exceeds this (with hysteresis).
+    loop_p95_target_ms: float = Field(default=120.0, ge=10.0, le=2000.0)
+    # Per camera + pattern family; escalation always bypasses it.
+    cooldown_s: float = Field(default=30.0, ge=1.0, le=3600.0)
+    shadow_events_per_camera_hour: int = Field(default=60, ge=1, le=10000)
+    # ORT CUDA arena cap for the pose model.
+    pose_gpu_mem_limit_mb: int = Field(default=512, ge=128, le=8192)
+    # US states whose employee-monitoring notice rules gate employee-only cameras
+    # (verify with counsel; see docs/EARLY_WARNING.md for cites and scope).
+    employee_notice_states: list[str] = Field(default_factory=lambda: ["CT", "NY", "DE", "CA"])
+
+
 class SentinelConfig(BaseSettings):
     """Root configuration.
 
@@ -173,6 +203,7 @@ class SentinelConfig(BaseSettings):
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     remote: RemoteConfig = Field(default_factory=RemoteConfig)
     faces: FacesConfig = Field(default_factory=FacesConfig)
+    patterns: PatternsConfig = Field(default_factory=PatternsConfig)
     environment: Literal["development", "production"] = "development"
     debug: bool = False
 
