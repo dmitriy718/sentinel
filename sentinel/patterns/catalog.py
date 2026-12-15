@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 SCORER_VERSION = "priors-2026-12-15"
+#: Running pose model id (name@sha256 prefix of end2end.onnx); calibrations go stale when it changes.
+MODEL_ID = "rtmpose-t-body7@a6c2f6a3"
 ENVELOPE_VERSION = 1
 
 # ── stages and severities ────────────────────────────────────────────────

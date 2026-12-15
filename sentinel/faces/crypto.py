@@ -33,6 +33,7 @@ PURPOSES = frozenset(
         "face-job-v1",
         "face-heartbeat-v1",
         "audit-subject-v1",
+        "pattern-event-v1",
     }
 )
 _VERSION = b"v1"
