@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
 import type { LucideIcon } from 'lucide-react';
 
 interface StatCardProps {
@@ -57,30 +58,36 @@ const colorMap = {
   },
 };
 
-function useCountUp(target: number, duration = 600) {
+function useCountUp(target: number, duration = 600, reducedMotion = false) {
   const [count, setCount] = useState(target);
   const prevTarget = useRef(target);
 
   useEffect(() => {
     const start = prevTarget.current;
     prevTarget.current = target;
-    if (start === target) return;
+    if (reducedMotion || start === target) {
+      setCount(target);
+      return;
+    }
 
+    let raf = 0;
     const startTime = performance.now();
     const step = (now: number) => {
       const progress = Math.min((now - startTime) / duration, 1);
       const eased = 1 - Math.pow(1 - progress, 3);
       setCount(Math.round(start + (target - start) * eased));
-      if (progress < 1) requestAnimationFrame(step);
+      if (progress < 1) raf = requestAnimationFrame(step);
     };
-    requestAnimationFrame(step);
-  }, [target, duration]);
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [target, duration, reducedMotion]);
 
-  return count;
+  return reducedMotion ? target : count;
 }
 
 export function StatCard({ title, value, icon: Icon, color = 'amber', subtitle, trend, className }: StatCardProps) {
-  const displayValue = useCountUp(value);
+  const reducedMotion = useReducedMotion();
+  const displayValue = useCountUp(value, 600, reducedMotion);
   const colors = colorMap[color];
 
   return (

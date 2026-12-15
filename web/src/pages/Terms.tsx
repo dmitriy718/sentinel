@@ -1,8 +1,15 @@
+import { SEO } from '@/components/SEO';
 import { COMPANY } from '@/lib/utils';
 
 export function Terms() {
   return (
-    <section className="pt-32 pb-20 bg-surface">
+    <>
+      <SEO
+        title="Terms of Service"
+        description="Terms of Service governing Sentinel AI edge camera operations software, hardware deployments, trials, open-source components, and support from Horizon Services."
+        path="/terms"
+      />
+      <section className="pt-32 pb-20 bg-surface">
       <div className="max-w-3xl mx-auto px-5">
         <h1 className="font-display text-4xl text-content mb-2">Terms of Service</h1>
         <p className="text-sm text-content-muted mb-10">Last updated: July 19, 2026</p>
@@ -69,8 +76,9 @@ export function Terms() {
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">4.4 Free Trial</h3>
             <p>
-              A trial is available only when confirmed in writing. Its equipment, enabled capabilities, duration,
-              responsibilities, removal, damage, and conversion terms are stated in the trial agreement.
+              Our 7-day on-site trial (with Standard-tier capabilities and zero obligation to purchase if returned
+              undamaged at trial end) is scheduled following site qualification and confirmed in a written trial
+              authorization specifying the equipment, enabled capabilities, duration, site access, and removal terms.
             </p>
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">4.5 Cancellation</h3>
@@ -79,19 +87,20 @@ export function Terms() {
               license, and law. Unless those documents state otherwise:
             </p>
             <ul className="list-disc pl-5 space-y-1 mt-2">
-              <li>Services continue only through the paid or agreed termination date.</li>
-              <li>Hardware ownership depends on the purchase, lease, or trial terms.</li>
-              <li>Licensed software functionality depends on the installed license and applicable agreement.</li>
-              <li>Updates and support may stop when the support or subscription term ends.</li>
+              <li>Subscription services, software updates, and support continue through the paid or agreed termination date.</li>
+              <li>Under a standard purchase deployment where the setup fee has been paid in full, you retain ownership of the purchased hardware and may continue operating local features licensed on the installed software release without future updates or support.</li>
+              <li>Unpaid 7-day trial hardware and leased hardware remain subject to return or purchase under the applicable trial or lease agreement.</li>
+              <li>Software updates, managed relays, and customer support stop when the support or subscription term ends.</li>
             </ul>
           </div>
 
           <div>
             <h2 className="font-heading text-lg font-semibold text-content mb-3">5. Hardware Ownership</h2>
             <p>
-              Hardware ownership and risk of loss are stated in the applicable written proposal or order. You are
-              responsible for the physical security, suitable power, environment, network, and storage of hardware
-              placed under your control unless a written agreement says otherwise.
+              Under a standard paid-setup purchase order, title to purchased appliance and camera hardware transfers
+              to you once the setup fee is paid in full, while trial or leased equipment is governed by the applicable
+              written trial or lease agreement. You are responsible for physical security, suitable power, environment,
+              network, and storage of hardware placed at your site unless a written agreement says otherwise.
             </p>
           </div>
 
@@ -117,7 +126,7 @@ export function Terms() {
               <li>Violate any applicable law, regulation, or third-party rights.</li>
               <li>Conduct surveillance in areas where individuals have a reasonable expectation of privacy (restrooms, changing rooms, private offices without notice).</li>
               <li>Use detection capabilities for discriminatory profiling based on race, ethnicity, gender, religion, or other protected characteristics.</li>
-              <li>Reverse-engineer, decompile, or disassemble the Sentinel software.</li>
+              <li>Reverse-engineer, decompile, or disassemble proprietary portions of the Service, except to the extent permitted by applicable law or by the open-source licenses governing included components.</li>
               <li>Remove or alter any proprietary notices or labels on the hardware or software.</li>
               <li>Share access credentials with unauthorized individuals.</li>
             </ul>
@@ -134,12 +143,21 @@ export function Terms() {
           </div>
 
           <div>
-            <h2 className="font-heading text-lg font-semibold text-content mb-3">9. Intellectual Property</h2>
+            <h2 className="font-heading text-lg font-semibold text-content mb-3">9. Intellectual Property and Open-Source Components</h2>
             <p>
-              The Sentinel software, AI models, algorithms, user interface, documentation, and all related intellectual
-              property are owned by {COMPANY.name} and are protected by copyright, trade secret, and other intellectual
-              property laws. Your subscription grants you a non-exclusive, non-transferable, revocable license to use
-              the software on the installed hardware for the duration of your subscription.
+              {COMPANY.name}&apos;s trademarks, branding, site-specific deployment materials, documentation, and original
+              managed-service deliverables are owned by {COMPANY.name} and protected by applicable intellectual property
+              laws. Subject to these Terms and any applicable written order, {COMPANY.name} grants you a non-exclusive
+              license to use our proprietary materials and configuration deliverables on your authorized installation.
+            </p>
+            <p className="mt-3">
+              <strong>Open-Source and Third-Party Notice Carve-Out:</strong> Sentinel incorporates open-source software
+              and third-party machine learning runtimes and model artifacts (including components licensed under
+              AGPL-3.0-or-later, Apache-2.0, MIT, BSD, PSF-2.0, and NVIDIA SDK/Container terms) as documented in{' '}
+              <code>THIRD_PARTY_NOTICES.md</code> distributed with the software. Each third-party or open-source
+              component remains the property of its respective copyright holders and is licensed directly under its
+              applicable license terms. Nothing in these Terms restricts your rights under, or supersedes the terms of,
+              any applicable open-source software license.
             </p>
           </div>
 
@@ -262,5 +280,6 @@ export function Terms() {
         </div>
       </div>
     </section>
+    </>
   );
 }

@@ -43,15 +43,23 @@ describe('LiveEngine', () => {
     expect(engine.jitterMs).toBe(40)
   })
 
-  it('enters the AI-stale state when metadata stops and when face heartbeats go stale', () => {
+  it('enters AI-stale state only when detector metadata stops, keeping facesStale and relayDown separate', () => {
     const engine = new LiveEngine<FakeImage>()
     engine.addPacket(packet(1, 1, [person(1)]), 1000)
     expect(engine.isStale(1500)).toBe(false)
     expect(engine.isStale(2100)).toBe(true)
     engine.addPacket(packet(2, 1.1, [person(1)]), 2100)
     expect(engine.isStale(2200)).toBe(false)
-    engine.addPacket({ t: 's', faces: 'stale' }, 2200)
-    expect(engine.isStale(2200)).toBe(true)
+    engine.addPacket({ t: 's', faces: 'stale', relay: 'down' }, 2200)
+    expect(engine.facesStale).toBe(true)
+    expect(engine.relayDown).toBe(true)
+    expect(engine.isStale(2200)).toBe(false)
+    const snap = engine.snapshot(2200)
+    expect(snap.stale).toBe(false)
+    expect(snap.facesStale).toBe(true)
+    expect(snap.relayDown).toBe(true)
+    engine.addPacket({ t: 's', detector: 'stale' }, 2210)
+    expect(engine.isStale(2210)).toBe(true)
   })
 
   it('fires each critical alert shockwave only once', () => {

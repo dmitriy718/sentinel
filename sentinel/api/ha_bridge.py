@@ -4,17 +4,39 @@ from __future__ import annotations
 
 from typing import Any
 
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner_or_admin,
+    require_write_access,
+)
 from sentinel.models.camera import Camera
+from sentinel.models.ha_bridge import HABridgeConfig
 from sentinel.models.user import User
 from sentinel.services.ha_bridge import HomeAssistantDiscoveryBuilder, global_ha_bridge
+from sentinel.utils.audit import log_audit
+from sentinel.utils.security import decrypt_value, encrypt_value, get_device_key
 
 router = APIRouter(prefix="/api/ha-bridge", tags=["ha-bridge"])
+
+
+def resolve_mqtt_password(config: HABridgeConfig) -> str | None:
+    """Decrypt ``mqtt_password_enc`` with legacy plaintext fallback."""
+    raw = config.mqtt_password_enc
+    if not raw:
+        return None
+    try:
+        return decrypt_value(raw, get_device_key())
+    except (InvalidToken, ValueError):
+        if raw.startswith("gAAAA"):
+            return None
+        return raw
 
 
 class UpdateHABridgeConfigRequest(BaseModel):
@@ -39,9 +61,12 @@ async def get_bridge_config(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Retrieve tenant's MQTT and bridge configuration."""
+    """Retrieve tenant's MQTT and bridge configuration (owner/admin only)."""
+    require_owner_or_admin(current_user)
     config = await global_ha_bridge.get_or_create_config(db, current_user.tenant_id)
-    return config.to_dict()
+    data = config.to_dict()
+    data["has_mqtt_password"] = resolve_mqtt_password(config) is not None
+    return data
 
 
 @router.put("/config", summary="Update bridge settings")
@@ -50,8 +75,8 @@ async def update_bridge_config(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Update MQTT connection settings and discovery prefixes (owner only)."""
-    require_owner(current_user)
+    """Update MQTT connection settings and discovery prefixes (owner/admin only)."""
+    require_owner_or_admin(current_user)
     config = await global_ha_bridge.get_or_create_config(db, current_user.tenant_id)
 
     config.mqtt_broker_host = payload.mqtt_broker_host
@@ -63,11 +88,26 @@ async def update_bridge_config(
     config.re_stream_base_url = payload.re_stream_base_url
 
     if payload.mqtt_password:
-        config.mqtt_password_enc = payload.mqtt_password
+        config.mqtt_password_enc = encrypt_value(payload.mqtt_password, get_device_key())
 
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="ha_bridge.update_config",
+        resource_type="ha_bridge_config",
+        resource_id=str(config.id),
+        details={
+            "mqtt_broker_host": payload.mqtt_broker_host,
+            "mqtt_broker_port": payload.mqtt_broker_port,
+            "is_enabled": payload.is_enabled,
+        },
+    )
     await db.commit()
     await db.refresh(config)
-    return config.to_dict()
+    data = config.to_dict()
+    data["has_mqtt_password"] = resolve_mqtt_password(config) is not None
+    return data
 
 
 @router.get("/discovery", summary="Get all Home Assistant auto-discovery payloads")
@@ -91,7 +131,11 @@ async def get_camera_discovery(
 ) -> dict[str, Any]:
     """Get Home Assistant MQTT entities for a specific camera."""
     res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == camera_id)
+        select(Camera).where(
+            Camera.tenant_id == current_user.tenant_id,
+            Camera.id == camera_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     camera = res.scalar_one_or_none()
     if not camera:
@@ -120,8 +164,13 @@ async def test_event(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Generate and verify Home Assistant and Frigate MQTT event packet."""
+    require_write_access(current_user)
     res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == payload.camera_id)
+        select(Camera).where(
+            Camera.tenant_id == current_user.tenant_id,
+            Camera.id == payload.camera_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     camera = res.scalar_one_or_none()
     if not camera:

@@ -67,7 +67,7 @@ Inspect `GET /api/patterns/status` and `/early-warning`:
 | `GET /api/patterns/status` observation | Meaning and remediation |
 |---|---|
 | `kill_switch: true` | `patterns.enabled` is `false` in `sentinel.yaml` or `SENTINEL_PATTERNS__ENABLED=false`. Set `true` and restart/reconcile. |
-| `inference.running: false`, reason `Pose model rtmpose-t-body7 is missing` or `SHA-256 mismatch` | Provision the pinned artifact: `docker compose run --rm inference python scripts/download_models.py --pose`. Never edit manifest hashes to bypass a mismatch. |
+| `inference.running: false`, reason `Pose model rtmpose-t-body7 is missing` or `SHA-256 mismatch` | Provision the pinned artifact: `docker compose run --rm --no-deps inference python scripts/download_models.py --pose`. Never edit manifest hashes to bypass a mismatch. |
 | `inference.breaker.state: "open"` (`opened > 0`, `retry_in_s`) | `PoseWorker` recorded **5 ORT/CUDA errors within 60 s** and tripped the circuit breaker (30 s initial backoff, doubling up to 600 s, then `half_open` single-batch probe). Check `inference.last_error` and `docker compose logs inference` for GPU OOM. Lower `patterns.pose_budget_per_s`, keep `patterns.max_burst_cameras: 1`, or adjust `patterns.pose_gpu_mem_limit_mb` (default `512`). |
 | `inactive_reason: "thermal"` | Watchdog set `sentinel:control:throttle` to `throttle` (`>85°C`) or `pause` (`>90°C`). Pose bursts automatically shed until GPU temperature drops `<= 85°C`. Clean fans/heatsinks, improve airflow, or switch `inference.resource_mode` to `efficiency`. |
 | `inactive_reason: "load"` | Main detection loop p95 exceeded `patterns.loop_p95_target_ms` (`120 ms`) for 10 s; bursts shed to protect core alerts and restore automatically after 30 s below `96 ms`. Reduce `inference.input_size`, compile a TensorRT `.engine`, or lower camera resolution. |
@@ -80,7 +80,7 @@ Inspect `GET /api/patterns/status` and `/early-warning`:
 ## 4. Face Recognition not matching or `faces` service not reporting
 
 1. **Check `GET /api/faces/status`:**
-   - `models_ready: false`: Run `docker compose run --rm inference python scripts/download_models.py --face` to install verified `YuNet` and `SFace` ONNX models into `/mnt/sentinel-data/models/face`.
+   - `models_ready: false`: Run `docker compose run --rm --no-deps inference python scripts/download_models.py --face` to install verified `YuNet` and `SFace` ONNX models into `/mnt/sentinel-data/models/face`.
    - `service: "not_reporting"`: Check `docker compose ps faces` and `docker compose logs --tail=100 faces`. The `faces` service requires `runtime: nvidia` and a fresh signed `sentinel:faces:heartbeat` every 10 s.
 2. **Check camera compliance gates (`GET /api/faces/onboarding`):**
    - Every camera reports `gate.open`, `gate.reason`, and `gate.hint`. If `onboarding_state != "active"`, an owner must set the site jurisdiction and acknowledge the current `BIOMETRIC_POLICY_TEXT` hash.
@@ -157,7 +157,7 @@ Full offline atomic restore (stop `api`, `worker`, `inference`, `faces`, and `wa
 
 ```bash
 docker compose stop api worker inference faces watchdog
-docker compose run --rm api python scripts/restore_backup.py \
+docker compose run --rm --no-deps api python scripts/restore_backup.py \
   /mnt/sentinel-data/backups/<timestamp> \
   --data-dir /mnt/sentinel-data --restore --confirm-services-stopped
 docker compose up -d

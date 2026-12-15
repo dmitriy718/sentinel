@@ -13,7 +13,7 @@ import { frameJpeg, type LiveModeName, type PatternLayer } from '@/lib/live/prot
 import { effectiveMode, renderOverlay, type DrawnBox, type OverlayState } from '@/lib/live/renderer';
 import { hitTest, type RibbonBucket } from '@/lib/live/overlayMath';
 import { BAND_LABELS, LIVE_COPY } from '@/lib/live/copy';
-import LiveHUD, { type HudToggles } from './LiveHUD';
+import LiveHUD, { type HudGpuTelemetry, type HudToggles } from './LiveHUD';
 import PatternOverlayHUD from './PatternOverlayHUD';
 import ProvenanceSealBadge, { type ProvenanceSealInfo } from './ProvenanceSealBadge';
 import TimelineRibbon from './TimelineRibbon';
@@ -80,6 +80,7 @@ export interface AIVisionPlayerProps {
   className?: string;
   onStatusChange?: (status: ConnectionStatus) => void;
   provenance?: ProvenanceSealInfo | null;
+  gpuTelemetry?: HudGpuTelemetry;
   /** Test seams. */
   getTicket?: (cameraId: number) => Promise<string>;
   createSocket?: (url: string) => WebSocket;
@@ -104,6 +105,7 @@ export default function AIVisionPlayer({
   className,
   onStatusChange,
   provenance = null,
+  gpuTelemetry,
   getTicket = defaultTicket,
   createSocket,
   decode = decodeJpeg,
@@ -121,6 +123,7 @@ export default function AIVisionPlayer({
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [stats, setStats] = useState<HudStats>(EMPTY_STATS);
   const [stale, setStale] = useState(false);
+  const [relayDown, setRelayDown] = useState(false);
   const [hasVideo, setHasVideo] = useState(false);
   const [banner, setBanner] = useState<{ text: string; severity: string } | null>(null);
   const [patternLayer, setPatternLayer] = useState<PatternLayer | null>(null);
@@ -245,6 +248,7 @@ export default function AIVisionPlayer({
         lastUi = now;
         setStats(engine.stats());
         setStale(snapshot.stale);
+        setRelayDown(snapshot.relayDown);
         setHasVideo(snapshot.frame !== null);
         const alert = snapshot.alerts[snapshot.alerts.length - 1];
         setBanner(alert ? { text: alert.text, severity: alert.severity } : null);
@@ -348,6 +352,7 @@ export default function AIVisionPlayer({
             live={live}
             stale={stale}
             compact={compact}
+            gpuTelemetry={gpuTelemetry}
           />
         )}
         {(toggles.patterns ?? true) && (
@@ -360,6 +365,11 @@ export default function AIVisionPlayer({
             compact={compact}
             elevated={Boolean(banner)}
           />
+        )}
+        {relayDown && (
+          <div className="absolute right-2 top-2 z-10 rounded-md border border-amber-400/50 bg-slate-950/90 px-2.5 py-1 text-[11px] font-semibold text-amber-200" role="status">
+            {LIVE_COPY.relayDown}
+          </div>
         )}
         {live && stale && (
           <div className="absolute inset-x-0 top-1/2 z-10 mx-auto w-fit -translate-y-1/2 rounded-md border border-amber-400/40 bg-slate-950/85 px-3 py-1.5 text-xs font-semibold tracking-wide text-amber-200" role="status">

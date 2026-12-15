@@ -128,6 +128,7 @@ export interface EnrollEventPacket {
 export interface StatusPacket {
   t: 's';
   relay?: 'up' | 'down';
+  detector?: 'ok' | 'stale';
   faces?: 'ok' | 'stale';
   faces_known?: number;
   faces_new?: number;

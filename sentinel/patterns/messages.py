@@ -2,7 +2,7 @@
 
 * Stream ``sentinel:patterns`` (approximate ``MAXLEN``), HKDF purpose key
   ``pattern-event-v1`` (never the face keys), signed with
-  :func:`sentinel.faces.messages.build_envelope`.
+  :func:`sentinel.utils.envelope.build_envelope`.
 * The stage creates an event with ``msg_id`` and ``capture_ts``. The unsigned
   payload is published, or spooled on Redis failure, and signed only at
   publish/drain time with a fresh ``ts`` (so a spooled event is not stale).
@@ -84,6 +84,10 @@ class PatternEventPayload(BaseModel):
     capture_ts: float
     seq: int = Field(ge=0)
     dedupe_cell: int = Field(ge=0, le=15)
+    e_value: float | None = Field(default=None, ge=0.0)
+    conformal_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    epistemic_sd: float | None = Field(default=None, ge=0.0)
+    window_features: list[dict[str, float]] | None = Field(default=None, max_length=8)
 
     @field_validator("msg_id")
     @classmethod
@@ -108,6 +112,28 @@ class PatternEventPayload(BaseModel):
             if not math.isfinite(float(number)):
                 raise ValueError(f"feature {key!r} is not finite")
         return {k: float(v) for k, v in value.items()}
+
+    @field_validator("window_features")
+    @classmethod
+    def _window_features(
+        cls,
+        value: list[dict[str, float]] | None,
+    ) -> list[dict[str, float]] | None:
+        if value is None:
+            return None
+        cleaned_window: list[dict[str, float]] = []
+        for frame_features in value:
+            if not isinstance(frame_features, dict):
+                raise ValueError("window_features entries must be dicts")
+            cleaned_frame: dict[str, float] = {}
+            for key, number in frame_features.items():
+                if key not in FEATURE_ALLOWLIST:
+                    raise ValueError(f"window feature {key!r} is not allowlisted")
+                if not math.isfinite(float(number)):
+                    raise ValueError(f"window feature {key!r} is not finite")
+                cleaned_frame[key] = float(number)
+            cleaned_window.append(cleaned_frame)
+        return cleaned_window
 
     @model_validator(mode="after")
     def _stage_matches_catalog(self) -> PatternEventPayload:

@@ -18,30 +18,55 @@ from pathlib import Path
 from typing import Any
 
 import redis.asyncio as redis_async
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.config import SentinelConfig
+from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
 from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
+from sentinel.models.cellular import DeferredClipRequest
 from sentinel.models.face import (
     FaceRecognitionLog,
+    FaceRelease,
+    FaceSettings,
+    FaceSubjectRequest,
     FaceSuppressionTemplate,
     KnownFace,
     KnownFaceSample,
+    Site,
 )
+from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.frame_embedding import FrameEmbedding
 from sentinel.models.heatmap import HeatmapData
 from sentinel.models.hotkey import HotkeyBinding
 from sentinel.models.incident import Incident, IncidentAlert
+from sentinel.models.mesh import MeshStreamLease
+from sentinel.models.motion_proposal import MotionProposalConfig
+from sentinel.models.pattern import (
+    PatternCalibration,
+    PatternCameraSettings,
+    PatternDpiaDocument,
+    PatternEvent,
+    PatternEventClip,
+    PatternFeatureSample,
+    PatternFeedback,
+    PatternSiteSettings,
+)
 from sentinel.models.plate_read import PlateRead, VehicleOfInterest
+from sentinel.models.reid import CameraHandover, CameraTopologyEdge, GlobalTrack
+from sentinel.models.rule_graph import VisualRuleGraph
+from sentinel.models.s3_archive import ArchivedClipMetadata
 from sentinel.models.schedule import ProfileSchedule
+from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
+from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.models.zone import Zone
+from sentinel.patterns.storage import dpia_root
 from sentinel.provenance.key_vault import crypto_shred_tenant_kek
 from sentinel.provenance.models import ProvenanceReceipt, ensure_provenance_tables
 
@@ -54,26 +79,30 @@ async def wipe_tenant_footage(
     """Delete all tenant footage and footage-derived data. Commits."""
 
     await ensure_provenance_tables(session)
-    alert_ids_result = await session.execute(
-        select(Alert.id).where(Alert.tenant_id == tenant_id)
+    alerts_deleted = int(
+        await session.scalar(
+            select(func.count()).select_from(Alert).where(Alert.tenant_id == tenant_id)
+        )
+        or 0
     )
-    alert_ids = [row[0] for row in alert_ids_result.all()]
 
     cam_ids_result = await session.execute(
         select(Camera.id).where(Camera.tenant_id == tenant_id)
     )
     cam_ids = [row[0] for row in cam_ids_result.all()]
-    user_ids_result = await session.execute(
-        select(User.id).where(User.tenant_id == tenant_id)
-    )
-    user_ids = [row[0] for row in user_ids_result.all()]
+
+    alert_id_subq = select(Alert.id).where(Alert.tenant_id == tenant_id)
+    cam_id_subq = select(Camera.id).where(Camera.tenant_id == tenant_id)
+    user_id_subq = select(User.id).where(User.tenant_id == tenant_id)
+    incident_id_subq = select(Incident.id).where(Incident.tenant_id == tenant_id)
+    pattern_event_subq = select(PatternEvent.id).where(PatternEvent.tenant_id == tenant_id)
 
     # Move tenant media aside before changing the database. A database failure
     # can then restore the original directories; a process crash leaves a
     # clearly named deletion staging directory rather than silently orphaning
     # personal data.
     staged_paths = await asyncio.to_thread(
-        _stage_tenant_media, config.storage.clips_dir, tenant_id
+        _stage_tenant_media, config, tenant_id
     )
     try:
         # O(1) tenant KEK crypto-shredding: zeroize and rotate salt_{tenant,v}
@@ -83,31 +112,148 @@ async def wipe_tenant_footage(
             delete(ProvenanceReceipt).where(ProvenanceReceipt.tenant_id == tenant_id)
         )
 
-        if alert_ids:
-            await session.execute(
-                delete(AlertNotification).where(
-                    AlertNotification.alert_id.in_(alert_ids)
+        # 1. Alert & clip & pattern-event dependents (SQL subqueries — no unbounded Python lists)
+        await session.execute(
+            delete(AlertNotification).where(AlertNotification.alert_id.in_(alert_id_subq))
+        )
+        await session.execute(
+            delete(AlertClip).where(AlertClip.alert_id.in_(alert_id_subq))
+        )
+        await session.execute(
+            delete(IncidentAlert).where(
+                or_(
+                    IncidentAlert.alert_id.in_(alert_id_subq),
+                    IncidentAlert.incident_id.in_(incident_id_subq),
                 )
             )
-            await session.execute(
-                delete(AlertClip).where(AlertClip.alert_id.in_(alert_ids))
+        )
+        await session.execute(
+            delete(DeferredClipRequest).where(DeferredClipRequest.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(ArchivedClipMetadata).where(ArchivedClipMetadata.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(PatternEventClip).where(
+                or_(
+                    PatternEventClip.tenant_id == tenant_id,
+                    PatternEventClip.event_id.in_(pattern_event_subq),
+                )
             )
-            await session.execute(
-                delete(IncidentAlert).where(IncidentAlert.alert_id.in_(alert_ids))
+        )
+        await session.execute(
+            delete(PatternFeedback).where(
+                or_(
+                    PatternFeedback.tenant_id == tenant_id,
+                    PatternFeedback.event_id.in_(pattern_event_subq),
+                )
             )
-
-        await session.execute(delete(Incident).where(Incident.tenant_id == tenant_id))
-        await session.execute(delete(Alert).where(Alert.tenant_id == tenant_id))
+        )
+        await session.execute(
+            delete(PatternEvent).where(PatternEvent.tenant_id == tenant_id)
+        )
         await session.execute(
             delete(FaceRecognitionLog).where(
                 FaceRecognitionLog.tenant_id == tenant_id
             )
         )
-        await session.execute(delete(KnownFaceSample).where(KnownFaceSample.tenant_id == tenant_id))
+        await session.execute(delete(Incident).where(Incident.tenant_id == tenant_id))
+        await session.execute(delete(Alert).where(Alert.tenant_id == tenant_id))
+
+        # 2. Face & consent records (children before FaceRelease)
         await session.execute(
-            delete(FaceSuppressionTemplate).where(FaceSuppressionTemplate.tenant_id == tenant_id)
+            delete(KnownFaceSample).where(KnownFaceSample.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(FaceSuppressionTemplate).where(
+                FaceSuppressionTemplate.tenant_id == tenant_id
+            )
         )
         await session.execute(delete(KnownFace).where(KnownFace.tenant_id == tenant_id))
+        await session.execute(
+            delete(FaceRelease).where(FaceRelease.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(FaceSubjectRequest).where(FaceSubjectRequest.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(FaceSettings).where(FaceSettings.tenant_id == tenant_id)
+        )
+
+        # 3. Pattern & camera & site dependents (children before FloorPlan, CameraProfile, Camera, Site)
+        await session.execute(
+            delete(PatternFeatureSample).where(PatternFeatureSample.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(PatternCameraSettings).where(PatternCameraSettings.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(PatternDpiaDocument).where(PatternDpiaDocument.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(PatternCalibration).where(PatternCalibration.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(PatternSiteSettings).where(PatternSiteSettings.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(CameraCalibration).where(
+                or_(
+                    CameraCalibration.tenant_id == tenant_id,
+                    CameraCalibration.camera_id.in_(cam_id_subq),
+                )
+            )
+        )
+        await session.execute(
+            delete(FloorPlan).where(FloorPlan.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(VirtualStreamConfig).where(
+                or_(
+                    VirtualStreamConfig.tenant_id == tenant_id,
+                    VirtualStreamConfig.camera_id.in_(cam_id_subq),
+                )
+            )
+        )
+        await session.execute(
+            delete(MotionProposalConfig).where(
+                or_(
+                    MotionProposalConfig.tenant_id == tenant_id,
+                    MotionProposalConfig.camera_id.in_(cam_id_subq),
+                )
+            )
+        )
+        await session.execute(
+            delete(AcousticEventLog).where(
+                or_(
+                    AcousticEventLog.tenant_id == tenant_id,
+                    AcousticEventLog.camera_id.in_(cam_id_subq),
+                )
+            )
+        )
+        await session.execute(
+            delete(AcousticConfig).where(
+                or_(
+                    AcousticConfig.tenant_id == tenant_id,
+                    AcousticConfig.camera_id.in_(cam_id_subq),
+                )
+            )
+        )
+        await session.execute(
+            delete(VisualRuleGraph).where(VisualRuleGraph.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(MeshStreamLease).where(MeshStreamLease.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(CameraHandover).where(CameraHandover.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(CameraTopologyEdge).where(CameraTopologyEdge.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(GlobalTrack).where(GlobalTrack.tenant_id == tenant_id)
+        )
         await session.execute(
             delete(FrameEmbedding).where(FrameEmbedding.tenant_id == tenant_id)
         )
@@ -121,26 +267,27 @@ async def wipe_tenant_footage(
             )
         )
         await session.execute(
-            delete(ProfileSchedule).where(ProfileSchedule.tenant_id == tenant_id)
+            delete(WebhookDelivery).where(WebhookDelivery.tenant_id == tenant_id)
         )
+        await session.execute(delete(Webhook).where(Webhook.tenant_id == tenant_id))
         await session.execute(
             delete(HotkeyBinding).where(HotkeyBinding.tenant_id == tenant_id)
         )
-        await session.execute(delete(Webhook).where(Webhook.tenant_id == tenant_id))
-
-        if cam_ids:
-            await session.execute(delete(Zone).where(Zone.camera_id.in_(cam_ids)))
-            await session.execute(
-                delete(CameraProfile).where(CameraProfile.camera_id.in_(cam_ids))
-            )
+        await session.execute(
+            delete(ProfileSchedule).where(ProfileSchedule.tenant_id == tenant_id)
+        )
+        await session.execute(delete(Zone).where(Zone.camera_id.in_(cam_id_subq)))
+        await session.execute(
+            delete(CameraProfile).where(CameraProfile.camera_id.in_(cam_id_subq))
+        )
         await session.execute(delete(Camera).where(Camera.tenant_id == tenant_id))
+        await session.execute(delete(Site).where(Site.tenant_id == tenant_id))
 
         # Tenant accounts remain usable, but personal notification settings and
         # every existing login session are removed.
-        if user_ids:
-            await session.execute(
-                delete(AuthSession).where(AuthSession.user_id.in_(user_ids))
-            )
+        await session.execute(
+            delete(AuthSession).where(AuthSession.user_id.in_(user_id_subq))
+        )
         await session.execute(
             update(User)
             .where(User.tenant_id == tenant_id)
@@ -165,13 +312,13 @@ async def wipe_tenant_footage(
         await asyncio.to_thread(_destroy_staged_media, staged_paths)
         # A still-running capture process can recreate a tenant directory during
         # deletion. Sweep it once more after the cameras and runtime keys are gone.
-        await asyncio.to_thread(_remove_live_tenant_media, config.storage.clips_dir, tenant_id)
+        await asyncio.to_thread(_remove_live_tenant_media, config, tenant_id)
     except Exception:
         logger.exception("Tenant %s media cleanup incomplete after wipe", tenant_id)
         media_removed = False
 
     return {
-        "alerts_deleted": len(alert_ids),
+        "alerts_deleted": alerts_deleted,
         "cameras_deleted": len(cam_ids),
         "media_removed": media_removed,
         "audit_log_preserved": True,
@@ -180,27 +327,45 @@ async def wipe_tenant_footage(
     }
 
 
-def _tenant_media_paths(clips_dir: str, tenant_id: int) -> list[Path]:
-    storage_root = Path(clips_dir).resolve().parent
-    paths = [
-        Path(clips_dir).resolve() / str(tenant_id),
-        storage_root / "timelapses" / str(tenant_id),
-        storage_root / "false_positives" / str(tenant_id),
-        storage_root / "faces" / str(tenant_id),
+def _tenant_media_paths(
+    config_or_clips_dir: SentinelConfig | str | Path, tenant_id: int
+) -> list[Path]:
+    if isinstance(config_or_clips_dir, SentinelConfig):
+        clips_path = Path(config_or_clips_dir.storage.clips_dir).resolve()
+        faces_path = Path(config_or_clips_dir.storage.faces_dir).resolve()
+    else:
+        clips_path = Path(config_or_clips_dir).resolve()
+        faces_path = clips_path.parent / "faces"
+
+    storage_root = clips_path.parent
+    tid = str(tenant_id)
+    candidates = [
+        clips_path / tid,
+        storage_root / "timelapses" / tid,
+        storage_root / "false_positives" / tid,
+        storage_root / "faces" / tid,
+        storage_root / "pattern-dpia" / tid,
+        faces_path / tid,
+        faces_path.parent / "pattern-dpia" / tid,
+        dpia_root().resolve() / tid,
     ]
-    for path in paths:
-        expected_name = str(tenant_id)
-        if path.name != expected_name:
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        if path.name != tid:
             raise ValueError("Unsafe tenant media path")
+        if path not in seen:
+            seen.add(path)
+            paths.append(path)
     return paths
 
 
 def _stage_tenant_media(
-    clips_dir: str, tenant_id: int
+    config_or_clips_dir: SentinelConfig | str | Path, tenant_id: int
 ) -> list[tuple[Path, Path]]:
     staged: list[tuple[Path, Path]] = []
     try:
-        for source in _tenant_media_paths(clips_dir, tenant_id):
+        for source in _tenant_media_paths(config_or_clips_dir, tenant_id):
             if not source.exists():
                 continue
             target = source.parent / (
@@ -226,8 +391,10 @@ def _destroy_staged_media(staged: list[tuple[Path, Path]]) -> None:
             shutil.rmtree(target)
 
 
-def _remove_live_tenant_media(clips_dir: str, tenant_id: int) -> None:
-    for path in _tenant_media_paths(clips_dir, tenant_id):
+def _remove_live_tenant_media(
+    config_or_clips_dir: SentinelConfig | str | Path, tenant_id: int
+) -> None:
+    for path in _tenant_media_paths(config_or_clips_dir, tenant_id):
         if path.exists():
             shutil.rmtree(path)
 

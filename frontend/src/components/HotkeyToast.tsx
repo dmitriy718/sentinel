@@ -15,7 +15,11 @@ export default function HotkeyToast({ notifications, onDismiss }: HotkeyToastPro
   if (notifications.length === 0) return null;
 
   return (
-    <div className="fixed top-4 right-4 z-50 space-y-2 max-w-sm">
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-20 md:bottom-6 md:top-4 md:bottom-auto right-4 z-50 space-y-2 max-w-sm"
+    >
       {notifications.map((n) => (
         <div
           key={n.id}
@@ -26,16 +30,18 @@ export default function HotkeyToast({ notifications, onDismiss }: HotkeyToastPro
           }`}
         >
           {n.type === 'success' ? (
-            <Keyboard className="w-5 h-5 text-emerald-400 flex-shrink-0 mt-0.5" />
+            <Keyboard className="w-5 h-5 text-emerald-400 flex-shrink-0 mt-0.5" aria-hidden="true" />
           ) : (
-            <AlertTriangle className="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5" />
+            <AlertTriangle className="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5" aria-hidden="true" />
           )}
           <p className="text-sm text-slate-200 flex-1">{n.message}</p>
           <button
+            type="button"
+            aria-label="Dismiss hotkey notification"
             onClick={() => onDismiss(n.id)}
             className="p-0.5 rounded hover:bg-white/10 text-slate-400 flex-shrink-0"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
       ))}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 
 import httpx
@@ -11,6 +12,15 @@ import httpx
 from sentinel.utils.network import validate_slack_webhook_destination
 
 logger = logging.getLogger("sentinel.notifications.slack")
+
+_SLACK_WEBHOOK_RE = re.compile(r"https?://hooks\.slack\.com/\S+", re.IGNORECASE)
+
+
+def _redact_slack_error(exc: BaseException, webhook_url: str) -> str:
+    msg = str(exc)
+    if webhook_url:
+        msg = msg.replace(webhook_url, "https://hooks.slack.com/services/<redacted>")
+    return _SLACK_WEBHOOK_RE.sub("https://hooks.slack.com/services/<redacted>", msg)
 
 # Severity-to-color mapping for Slack attachment sidebar
 _SEVERITY_COLORS = {
@@ -120,6 +130,13 @@ async def send_slack_alert(
             else:
                 logger.error("Slack webhook returned HTTP %s", response.status_code)
                 return False
+    except httpx.HTTPError as exc:
+        logger.error("Slack send failed (%s)", type(exc).__name__)
+        return False
     except Exception as exc:
-        logger.error("Slack send failed: %s", exc)
+        logger.error(
+            "Slack send failed (%s): %s",
+            type(exc).__name__,
+            _redact_slack_error(exc, webhook_url),
+        )
         return False

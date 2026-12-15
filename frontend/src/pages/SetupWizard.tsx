@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useOutletContext } from 'react-router-dom';
 import {
   Network, Usb, Monitor, Link2, Search, CheckCircle, AlertTriangle, Loader2, Download, ArrowLeft, Cpu,
 } from 'lucide-react';
 import { useToast } from '@/components/ToastContext';
 import {
-  cameraBridge, cameras as camerasApi, onboarding, stream, systemApi,
+  cameraBridge, cameras as camerasApi, onboarding, SETUP_DISMISSED_EVENT, stream, systemApi,
   type BridgeStream, type DetectedDevice,
 } from '@/lib/api';
 
@@ -110,6 +110,7 @@ function CameraPreview({ camera }: { camera: AddedCamera }) {
 
 export default function SetupWizard() {
   const navigate = useNavigate();
+  const outletContext = useOutletContext<{ clearNeedsSetup?: () => void } | null>();
   const { addToast } = useToast();
   const [step, setStep] = useState<Step>('welcome');
   const [connection, setConnection] = useState<Connection | null>(null);
@@ -217,19 +218,25 @@ export default function SetupWizard() {
     }
   };
 
+  const dismissSetupGuard = () => {
+    sessionStorage.setItem('sentinel-setup-dismissed', '1');
+    outletContext?.clearNeedsSetup?.();
+    window.dispatchEvent(new Event(SETUP_DISMISSED_EVENT));
+  };
+
   const finish = async () => {
     try {
       await onboarding.complete();
     } catch {
       // Admins may not complete the tenant wizard; the cameras are saved either way.
     }
-    sessionStorage.setItem('sentinel-setup-dismissed', '1');
+    dismissSetupGuard();
     addToast('Setup complete', 'success');
     navigate('/live');
   };
 
   const skip = () => {
-    sessionStorage.setItem('sentinel-setup-dismissed', '1');
+    dismissSetupGuard();
     navigate('/');
   };
 
@@ -391,8 +398,23 @@ export default function SetupWizard() {
             <button type="button" className="btn-secondary text-xs" onClick={scanDevices} disabled={busy}>Scan again</button>
           </div>
           {busy && <p className="text-sm text-slate-400 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Scanning…</p>}
-          {devices && devices.length === 0 && (
-            <p className="text-sm text-slate-400">No cameras found. Check the cable, then scan again. If the cameras are on another computer, go back and choose Networked.</p>
+          {!busy && (!devices || devices.length === 0) && (
+            <div className="space-y-2">
+              <p className="text-sm text-slate-400">
+                No cameras found. Check the cable, then scan again. If the cameras are plugged into another computer, share them over the network with Camera Bridge.
+              </p>
+              <button
+                type="button"
+                className="btn-secondary text-xs"
+                onClick={() => {
+                  setConnection('networked');
+                  setMethod('bridge');
+                  setError(null);
+                }}
+              >
+                Use Camera Bridge instead
+              </button>
+            </div>
           )}
           {devices?.map((d) => (
             <div key={d.path} className="flex items-center gap-3" data-testid="local-device">

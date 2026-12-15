@@ -120,12 +120,25 @@ def _try_munlock(buf: bytearray) -> None:
         pass
 
 
+def default_key_vault_dir() -> Path:
+    """Resolve shared persistent KeyVault directory across multi-container deployments."""
+    env_dir = os.environ.get("SENTINEL_KEY_VAULT_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    from sentinel.utils.security import _default_secret_dir  # noqa: PLC0415
+
+    return Path(_default_secret_dir()) / "key_vault"
+
+
 def _read_machine_binding() -> bytes:
     """Read host machine-id material used in machine-bound HKDF wrapping key derivation."""
     override = os.environ.get("SENTINEL_VAULT_MACHINE_ID")
     if override:
         return override.encode("utf-8")
-    for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+    host_machine_id = os.environ.get("SENTINEL_HOST_MACHINE_ID_FILE", "/host/machine-id")
+    for candidate in (host_machine_id, "/etc/machine-id", "/var/lib/dbus/machine-id"):
+        if not candidate:
+            continue
         path = Path(candidate)
         if path.is_file():
             try:
@@ -185,16 +198,14 @@ def _atomic_write_private(path: Path, content: bytes) -> None:
 
 
 def probe_tpm2_capability() -> tuple[bool, bool]:
-    """Return ``(device_node_present, pytss_operational)``."""
-    dev_present = any(os.path.exists(p) for p in ("/dev/tpmrm0", "/dev/tpm0"))
-    if not dev_present or os.environ.get("SENTINEL_DISABLE_TPM") == "1":
-        return dev_present, False
-    try:
-        import tpm2_pytss  # type: ignore[import-not-found]  # noqa: PLC0415
+    """Return ``(device_node_present, tpm_esapi_sealing_active)``.
 
-        return dev_present, hasattr(tpm2_pytss, "ESAPI")
-    except Exception:
-        return dev_present, False
+    Until hardware TPM 2.0 ESAPI NV/PCR seal+unseal is wired end-to-end, KeyVault
+    seals seeds via software HKDF+AES-256-GCM and reports ``tpm_sealed_active=False``
+    honestly even when ``/dev/tpm0`` or ``/dev/tpmrm0`` is present on the host.
+    """
+    dev_present = any(os.path.exists(p) for p in ("/dev/tpmrm0", "/dev/tpm0"))
+    return dev_present, False
 
 
 def _public_record_from_pub(
@@ -231,17 +242,26 @@ class KeyVault:
     """Forward-secure ratcheted Ed25519 key vault with capability-probed TPM/AEAD sealing."""
 
     def __init__(self, key_dir: str | Path | None = None) -> None:
-        env_dir = os.environ.get("SENTINEL_KEY_VAULT_DIR")
-        resolved_dir = Path(key_dir) if key_dir is not None else Path(env_dir or "/var/lib/sentinel/.keys")
+        resolved_dir = Path(key_dir) if key_dir is not None else default_key_vault_dir()
         self.key_dir = resolved_dir
         self._lock = threading.RLock()
 
-        tpm_dev, tpm_pytss = probe_tpm2_capability()
+        tpm_dev, _tpm_esapi_active = probe_tpm2_capability()
         self.tpm_device_present = tpm_dev
-        self.tpm_sealed_active = tpm_pytss
-        self.backend_type = "tpm2_pcr_mlock" if tpm_pytss else "software_forward_ratchet"
+        # Honest attestation: KeyVault currently executes software HKDF + AES-256-GCM sealing.
+        self.tpm_sealed_active = False
+        self.backend_type = "software_forward_ratchet"
 
         self._persistent = self._ensure_dir()
+        env_mode = (
+            os.environ.get("SENTINEL_ENVIRONMENT")
+            or os.environ.get("SENTINEL_ENV")
+            or ""
+        ).strip().lower()
+        if env_mode == "production" and not self._persistent:
+            raise KeyVaultError(
+                f"KeyVault persistence is required in production, but {self.key_dir} is not writable"
+            )
         self._vault_salt = self._load_or_create_salt()
         self.vault_id = hashlib.sha256(self._vault_salt).hexdigest()[:16]
         self._wrap_key = _hkdf_sha256(
@@ -494,13 +514,79 @@ class KeyVault:
         """Return direct reference to the active mutable seed buffer (for zeroization tests)."""
         return self._epoch_seed
 
+    def _refresh_ledger_from_disk_locked(self) -> None:
+        """Reload public epoch ledger from disk so cross-container rotations are visible."""
+        if not self._persistent:
+            return
+        try:
+            disk_epochs = self._load_ledger_disk()
+        except KeyVaultError:
+            return
+        for eid, rec in disk_epochs.items():
+            self._epoch_ledger[eid] = rec
+
     def get_epoch_record(self, epoch_id: int | None = None) -> EpochPublicRecord | None:
         with self._lock:
-            target = self._epoch_id if epoch_id is None else epoch_id
-            return self._epoch_ledger.get(target)
+            target = self._epoch_id if epoch_id is None else int(epoch_id)
+            rec = self._epoch_ledger.get(target)
+            if rec is None:
+                self._refresh_ledger_from_disk_locked()
+                rec = self._epoch_ledger.get(target)
+            return rec
+
+    def get_epoch_public_key_pem(self, epoch_id: int | None = None) -> str | None:
+        rec = self.get_epoch_record(epoch_id)
+        return rec.public_key_pem if rec is not None else None
+
+    def is_enrolled_public_key_pem(
+        self,
+        public_key_pem: str,
+        *,
+        epoch_id: int | None = None,
+        expected_fingerprint: str | None = None,
+    ) -> bool:
+        """Confirm ``public_key_pem`` matches an enrolled epoch in this appliance's ledger."""
+        try:
+            loaded = serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
+            if not isinstance(loaded, ed25519.Ed25519PublicKey):
+                return False
+            canonical_pem = loaded.public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            ).decode("utf-8")
+            fp = hashlib.sha256(canonical_pem.encode("utf-8")).hexdigest()
+        except Exception:
+            return False
+
+        if expected_fingerprint is not None and not hmac.compare_digest(
+            fp, expected_fingerprint.lower()
+        ):
+            return False
+
+        with self._lock:
+            if epoch_id is not None:
+                rec = self._epoch_ledger.get(int(epoch_id))
+                if rec is None:
+                    self._refresh_ledger_from_disk_locked()
+                    rec = self._epoch_ledger.get(int(epoch_id))
+                return rec is not None and hmac.compare_digest(
+                    rec.public_key_fingerprint.lower(), fp
+                )
+
+            if any(
+                hmac.compare_digest(r.public_key_fingerprint.lower(), fp)
+                for r in self._epoch_ledger.values()
+            ):
+                return True
+            self._refresh_ledger_from_disk_locked()
+            return any(
+                hmac.compare_digest(r.public_key_fingerprint.lower(), fp)
+                for r in self._epoch_ledger.values()
+            )
 
     def list_epochs(self) -> list[EpochPublicRecord]:
         with self._lock:
+            self._refresh_ledger_from_disk_locked()
             return [self._epoch_ledger[eid] for eid in sorted(self._epoch_ledger)]
 
     def rotate_epoch(self) -> EpochPublicRecord:
@@ -571,28 +657,55 @@ class KeyVault:
                 pub.verify(signature, data)
                 return True
 
+            def _verify_candidates(records: list[EpochPublicRecord]) -> bool:
+                for rec in records:
+                    raw_pub = base64.b64decode(rec.public_key_b64)
+                    pub = ed25519.Ed25519PublicKey.from_public_bytes(raw_pub)
+                    try:
+                        pub.verify(signature, data)
+                        return True
+                    except InvalidSignature:
+                        continue
+                return False
+
             with self._lock:
                 candidates: list[EpochPublicRecord] = []
                 if epoch_id is not None:
-                    rec = self._epoch_ledger.get(epoch_id)
+                    rec = self._epoch_ledger.get(int(epoch_id))
+                    if rec is None:
+                        self._refresh_ledger_from_disk_locked()
+                        rec = self._epoch_ledger.get(int(epoch_id))
                     if rec is not None:
                         candidates.append(rec)
                 elif fingerprint is not None:
                     candidates.extend(
                         r for r in self._epoch_ledger.values() if r.public_key_fingerprint == fingerprint
                     )
+                    if not candidates:
+                        self._refresh_ledger_from_disk_locked()
+                        candidates.extend(
+                            r
+                            for r in self._epoch_ledger.values()
+                            if r.public_key_fingerprint == fingerprint
+                        )
                 else:
                     for eid in sorted(self._epoch_ledger, reverse=True):
                         candidates.append(self._epoch_ledger[eid])
 
-            for rec in candidates:
-                raw_pub = base64.b64decode(rec.public_key_b64)
-                pub = ed25519.Ed25519PublicKey.from_public_bytes(raw_pub)
-                try:
-                    pub.verify(signature, data)
+            if _verify_candidates(candidates):
+                return True
+
+            if epoch_id is None and fingerprint is None and self._persistent:
+                known_ids = {r.epoch_id for r in candidates}
+                with self._lock:
+                    self._refresh_ledger_from_disk_locked()
+                    extra = [
+                        self._epoch_ledger[eid]
+                        for eid in sorted(self._epoch_ledger, reverse=True)
+                        if eid not in known_ids
+                    ]
+                if extra and _verify_candidates(extra):
                     return True
-                except InvalidSignature:
-                    continue
             return False
         except Exception:
             return False

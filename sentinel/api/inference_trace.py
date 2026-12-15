@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from typing import Literal
 
 import redis as redis_lib
+import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +25,40 @@ from sentinel.services.live_identity import present_trace_entries
 router = APIRouter(prefix="/api/inference", tags=["inference"])
 
 _STREAM_ID = r"^\d{1,20}-\d{1,20}$"
+_PATTERNS_STATUS_KEY = "sentinel:patterns:status"
+_PATTERNS_MAX_AGE_S = 120.0
+
+
+async def _check_pattern_stage_available(redis_url: str, patterns_enabled: bool) -> bool:
+    """Probe ``sentinel:patterns:status`` in Redis with a strict 0.2s timeout."""
+    if not patterns_enabled:
+        return False
+    r = redis_async.Redis.from_url(
+        redis_url, socket_connect_timeout=0.2, socket_timeout=0.2
+    )
+    try:
+        raw = await asyncio.wait_for(r.get(_PATTERNS_STATUS_KEY), timeout=0.2)
+    except Exception:
+        return False
+    finally:
+        try:
+            await r.aclose()
+        except Exception:
+            pass
+    if not raw:
+        return False
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    ts = payload.get("updated_at") if "updated_at" in payload else payload.get("ts")
+    if isinstance(ts, (int, float)) and (time.time() - float(ts) > _PATTERNS_MAX_AGE_S):
+        return False
+    if "running" in payload:
+        return bool(payload["running"])
+    return str(payload.get("state") or "") == "running"
 
 
 @router.get("/trace/{camera_id}")
@@ -60,6 +97,10 @@ async def get_inference_trace(
     finally:
         client.close()
 
+    pattern_available = await _check_pattern_stage_available(
+        config.redis.url, config.patterns.enabled
+    )
+
     entries = await present_trace_entries(
         entries, tenant_id=user.tenant_id, role=user.role, mode=mode, session=session
     )
@@ -80,6 +121,10 @@ async def get_inference_trace(
                 "available": bool(face_status.get("available"))
                 and camera_id in (face_status.get("open_cameras") or []),
             },
-            {"stage": "pattern", "name": "precursor patterns", "available": False},
+            {
+                "stage": "pattern",
+                "name": "precursor patterns",
+                "available": pattern_available,
+            },
         ],
     }

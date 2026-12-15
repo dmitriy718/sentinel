@@ -11,6 +11,7 @@ from email.utils import parseaddr
 import aiosmtplib
 
 from sentinel.notifications.media import resolve_attachment
+from sentinel.utils.network import UnsafeURL, validate_smtp_destination
 
 logger = logging.getLogger("sentinel.notifications.email")
 
@@ -83,6 +84,12 @@ async def send_email_alert(
             img.add_header("Content-ID", "<alert-thumbnail>")
             img.add_header("Content-Disposition", "inline", filename="alert.jpg")
             msg.attach(img)
+
+    try:
+        await validate_smtp_destination(smtp_host, smtp_port)
+    except UnsafeURL as exc:
+        logger.error("Email SMTP destination rejected: %s", exc)
+        return False
 
     try:
         implicit_tls = use_tls and smtp_port == 465

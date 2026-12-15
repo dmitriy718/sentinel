@@ -202,11 +202,30 @@ class FaceEventPersister:
                               gallery_changed=bool(added))
 
     async def _next_visitor_number(self, session, tenant_id: int) -> int:
-        names = (
-            await session.execute(select(KnownFace.name).where(KnownFace.tenant_id == tenant_id))
+        recent_names = (
+            await session.execute(
+                select(KnownFace.name)
+                .where(
+                    KnownFace.tenant_id == tenant_id,
+                    KnownFace.name.like("Visitor %"),
+                )
+                .order_by(KnownFace.id.desc())
+                .limit(1024)
+            )
         ).scalars()
-        numbers = [int(m.group(1)) for n in names if (m := _VISITOR.match(n or ""))]
-        return max(numbers, default=0) + 1
+        numbers = [int(m.group(1)) for n in recent_names if (m := _VISITOR.match(n or ""))]
+        total_visitors = int(
+            (
+                await session.execute(
+                    select(func.count(KnownFace.id)).where(
+                        KnownFace.tenant_id == tenant_id,
+                        KnownFace.name.like("Visitor %"),
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        return max(max(numbers, default=0), total_visitors) + 1
 
     async def _enroll(self, session, env, tenant_id: int) -> PersistOutcome:
         payload = env.payload

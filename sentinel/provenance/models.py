@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from datetime import datetime, timezone
+import sys
+import threading
 from typing import Any
+import weakref
 
 from sqlalchemy import (
     JSON,
@@ -164,6 +167,14 @@ class TenantKeyEpoch(Base):
     )
 
 
+PROVENANCE_MODELS = (
+    ProvenanceReceipt,
+    RatchetEpochPublicKey,
+    OwnerApprovalKey,
+    DetachedApprovalSignature,
+    TenantKeyEpoch,
+)
+
 PROVENANCE_TABLES = [
     ProvenanceReceipt.__table__,
     RatchetEpochPublicKey.__table__,
@@ -171,6 +182,50 @@ PROVENANCE_TABLES = [
     DetachedApprovalSignature.__table__,
     TenantKeyEpoch.__table__,
 ]
+
+_INIT_ENGINES_LOCK = threading.Lock()
+_INITIALIZED_SYNC_ENGINES: weakref.WeakSet[Engine] = weakref.WeakSet()
+
+
+def reset_provenance_table_cache() -> None:
+    """Clear the per-engine ``ensure_provenance_tables`` cache."""
+    with _INIT_ENGINES_LOCK:
+        _INITIALIZED_SYNC_ENGINES.clear()
+
+
+def _extract_sync_engine(handle: Any) -> Engine | None:
+    if isinstance(handle, Engine):
+        return handle
+    if isinstance(handle, Connection):
+        return handle.engine
+    if isinstance(handle, AsyncEngine):
+        return handle.sync_engine
+    if isinstance(handle, AsyncConnection):
+        return handle.sync_engine
+    if isinstance(handle, AsyncSession):
+        bind = getattr(handle, "bind", None)
+        if isinstance(bind, AsyncEngine):
+            return bind.sync_engine
+        if isinstance(bind, AsyncConnection):
+            return bind.sync_engine
+        return None
+    if isinstance(handle, Session):
+        try:
+            bind = handle.get_bind()
+        except Exception:
+            return None
+        if isinstance(bind, Engine):
+            return bind
+        if isinstance(bind, Connection):
+            return bind.engine
+    return None
+
+
+def _is_engine_initialized(eng: Engine | None) -> bool:
+    if eng is None:
+        return False
+    with _INIT_ENGINES_LOCK:
+        return eng in _INITIALIZED_SYNC_ENGINES
 
 
 class _ImmediateResult:
@@ -188,7 +243,12 @@ class _ImmediateResult:
 
 
 def _create_all_sync(sync_bind: Engine | Connection) -> None:
+    eng = sync_bind.engine if isinstance(sync_bind, Connection) else sync_bind
+    if _is_engine_initialized(eng):
+        return
     Base.metadata.create_all(sync_bind, tables=PROVENANCE_TABLES, checkfirst=True)
+    with _INIT_ENGINES_LOCK:
+        _INITIALIZED_SYNC_ENGINES.add(eng)
 
 
 async def _ensure_async_session(session: AsyncSession) -> bool:
@@ -223,6 +283,10 @@ def ensure_provenance_tables(
     Accepts either async (`AsyncSession`, `AsyncEngine`, `AsyncConnection` — awaitable)
     or sync (`Session`, `Engine`, `Connection` — executes immediately and is also awaitable).
     """
+    sync_eng = _extract_sync_engine(session_or_engine)
+    if _is_engine_initialized(sync_eng):
+        return _ImmediateResult()
+
     if isinstance(session_or_engine, AsyncSession):
         return _ensure_async_session(session_or_engine)
     if isinstance(session_or_engine, AsyncEngine):
@@ -237,3 +301,16 @@ def ensure_provenance_tables(
         _create_all_sync(session_or_engine)
         return _ImmediateResult()
     raise TypeError(f"Unsupported database handle: {type(session_or_engine)!r}")
+
+
+_models_pkg = sys.modules.get("sentinel.models")
+if _models_pkg is not None:
+    for _export_name, _export_val in (
+        ("PROVENANCE_MODELS", PROVENANCE_MODELS),
+        ("DetachedApprovalSignature", DetachedApprovalSignature),
+        ("OwnerApprovalKey", OwnerApprovalKey),
+        ("ProvenanceReceipt", ProvenanceReceipt),
+        ("RatchetEpochPublicKey", RatchetEpochPublicKey),
+        ("TenantKeyEpoch", TenantKeyEpoch),
+    ):
+        setattr(_models_pkg, _export_name, _export_val)

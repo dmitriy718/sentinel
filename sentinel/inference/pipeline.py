@@ -555,8 +555,8 @@ class DetectionPipeline:
             return
         self._last_heartbeat = now
         try:
-            self.redis_client.setex(
-                f"sentinel:heartbeat:{self.camera_id}", 30, "1"
+            self.redis_client.set(
+                f"sentinel:heartbeat:{self.camera_id}", "1", ex=30
             )
             self._drain_alert_spool()
         except Exception:

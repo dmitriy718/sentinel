@@ -146,6 +146,17 @@ class ClipRecorder:
         )
         return encoded.tobytes() if ok else None
 
+    @property
+    def active(self) -> bool:
+        """True while any alert clip recording or background clip write is active."""
+        with self._lock:
+            return (
+                self._active is not None
+                or bool(self._concurrent_active)
+                or self._writes_in_flight > 0
+                or bool(self._pending_queue)
+            )
+
     def get_clip_provenance(self, clip_path: str) -> ClipProvenanceSummary | None:
         with self._lock:
             return self._provenance_by_clip.get(clip_path)

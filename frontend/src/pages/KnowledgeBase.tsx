@@ -223,7 +223,7 @@ function ArticleView({
           <Clock3 className="h-3.5 w-3.5" />
           {article.readTime} minute read
           <span className="text-slate-700">•</span>
-          Reviewed for Sentinel 2.3
+          Reviewed for Sentinel 3.0
         </div>
       </div>
 
@@ -438,9 +438,13 @@ export default function KnowledgeBase() {
           </div>
         </aside>
 
-        <main className="min-w-0 rounded-2xl border border-slate-800 bg-slate-950/20 p-5 md:p-8">
+        <div
+          role="region"
+          aria-label="Article content"
+          className="min-w-0 rounded-2xl border border-slate-800 bg-slate-950/20 p-5 md:p-8"
+        >
           <ArticleView article={selected} onSelect={selectArticle} />
-        </main>
+        </div>
       </div>
     </div>
   );

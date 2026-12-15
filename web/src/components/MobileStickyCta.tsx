@@ -9,10 +9,14 @@ const HIDDEN_PATHS = ['/demo', '/contact', '/privacy', '/terms', '/cookies'];
  * Appears after scrolling past the hero section (300px).
  * Provides a persistent conversion action that stays within thumb reach.
  */
-export function MobileStickyCta() {
+interface MobileStickyCtaProps {
+  suppressed?: boolean;
+}
+
+export function MobileStickyCta({ suppressed = false }: MobileStickyCtaProps = {}) {
   const [visible, setVisible] = useState(false);
   const { pathname } = useLocation();
-  const hidden = HIDDEN_PATHS.includes(pathname);
+  const hidden = HIDDEN_PATHS.includes(pathname) || suppressed;
 
   useEffect(() => {
     if (hidden) return;

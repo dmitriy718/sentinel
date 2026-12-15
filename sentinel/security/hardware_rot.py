@@ -13,7 +13,11 @@ from pathlib import Path
 import secrets
 from typing import Any
 
-from sentinel.provenance.key_vault import EpochPublicRecord, KeyVault
+from sentinel.provenance.key_vault import (
+    EpochPublicRecord,
+    KeyVault,
+    default_key_vault_dir,
+)
 
 logger = logging.getLogger("sentinel.security.trust")
 
@@ -25,12 +29,7 @@ class HardwareRootOfTrust:
     """
 
     def __init__(self, key_dir: str | Path | None = None) -> None:
-        env_dir = os.environ.get("SENTINEL_KEY_VAULT_DIR")
-        self.key_dir = (
-            Path(key_dir)
-            if key_dir is not None
-            else Path(env_dir or "/var/lib/sentinel/.keys")
-        )
+        self.key_dir = Path(key_dir) if key_dir is not None else default_key_vault_dir()
         self._tpm_present = self._check_tpm()
         self._fuse_secure_boot = self._check_tegra_fuses()
         self.vault = KeyVault(key_dir=self.key_dir)
@@ -75,11 +74,12 @@ class HardwareRootOfTrust:
         """Hardware root of trust telemetry."""
         return {
             "tpm_2_0_present": self._tpm_present,
+            "tpm_sealed_active": bool(self.vault.tpm_sealed_active),
             "tegra_secure_boot_fused": self._fuse_secure_boot,
             "key_algorithm": "Ed25519",
             "key_type": (
                 "Hardware-Bound HSM"
-                if self.vault.tpm_sealed_active or self._tpm_present
+                if self.vault.tpm_sealed_active
                 else "Forward-Secure Ratcheted RoT"
             ),
             "vault_backend": self.vault.backend_type,
@@ -210,13 +210,44 @@ class EvidenceSigner:
             canonical_bytes = json.dumps(evidence, sort_keys=True).encode("utf-8")
             sig_raw = base64.b64decode(sig_info.get("signature_base64", ""))
             pub_pem = sig_info.get("public_key_pem") or None
-            epoch_id = evidence.get("epoch_id")
+            ev_epoch = evidence.get("epoch_id")
+            sig_epoch = sig_info.get("epoch_id")
+            ev_fp = evidence.get("public_key_fingerprint")
+
+            if (
+                isinstance(ev_epoch, int)
+                and not isinstance(ev_epoch, bool)
+                and isinstance(sig_epoch, int)
+                and not isinstance(sig_epoch, bool)
+                and ev_epoch != sig_epoch
+            ):
+                return False, "Epoch mismatch between evidence and signature blocks"
+
+            resolved_epoch: int | None = None
+            if isinstance(ev_epoch, int) and not isinstance(ev_epoch, bool):
+                resolved_epoch = int(ev_epoch)
+            elif isinstance(sig_epoch, int) and not isinstance(sig_epoch, bool):
+                resolved_epoch = int(sig_epoch)
+
+            resolved_fp = ev_fp if isinstance(ev_fp, str) and ev_fp else None
+
+            if pub_pem is not None:
+                if not isinstance(pub_pem, str) or not self.rot.vault.is_enrolled_public_key_pem(
+                    pub_pem,
+                    epoch_id=resolved_epoch,
+                    expected_fingerprint=resolved_fp,
+                ):
+                    return (
+                        False,
+                        "Untrusted public_key_pem is not enrolled in appliance KeyVault ledger",
+                    )
 
             valid = self.rot.verify_bytes(
                 canonical_bytes,
                 sig_raw,
-                public_key_pem=pub_pem,
-                epoch_id=int(epoch_id) if isinstance(epoch_id, int) else None,
+                public_key_pem=None,
+                epoch_id=resolved_epoch,
+                fingerprint=resolved_fp,
             )
             if not valid:
                 return False, "Cryptographic digital signature verification failed"

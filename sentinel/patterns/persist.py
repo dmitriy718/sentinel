@@ -26,25 +26,26 @@ labelled "delayed". Pattern alerts carry ``bbox=NULL``.
 
 from __future__ import annotations
 
-import logging
-import time
+import asyncio
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
+import time
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.config import SentinelConfig
-from sentinel.faces import messages as envelopes
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.camera import Camera
 from sentinel.models.pattern import PatternEvent, PatternEventClip, PatternSiteSettings
 from sentinel.patterns import catalog, messages
 from sentinel.patterns.notify import queue_pattern_notifications
 from sentinel.patterns.policy import load_camera_policies
+from sentinel.utils import envelope as envelopes
 
 logger = logging.getLogger("sentinel.patterns.persist")
 
@@ -242,6 +243,15 @@ class PatternEventPersister:
             if site_settings is not None and site_settings.tenant_id == tenant_id:
                 sop_version = int(site_settings.sop_version or 0)
 
+        stored_features: dict[str, object] = {
+            k: v for k, v in payload.features.items() if k in catalog.FEATURE_ALLOWLIST
+        }
+        if payload.window_features:
+            stored_features["window_features"] = [
+                {k: float(v) for k, v in wf.items() if k in catalog.FEATURE_ALLOWLIST}
+                for wf in payload.window_features
+            ]
+
         created_at = datetime.now(timezone.utc).replace(tzinfo=None)
         insert = _insert_ignore(session)
         statement = (
@@ -260,13 +270,16 @@ class PatternEventPersister:
                 shadow=shadow,
                 delayed=delayed,
                 signals_json=[s.model_dump() for s in payload.signals],
-                features_json={k: v for k, v in payload.features.items() if k in catalog.FEATURE_ALLOWLIST},
+                features_json=stored_features,
                 group_size=payload.group_size,
                 effective_fps=payload.effective_fps,
                 model=payload.model,
                 scorer_version=payload.scorer_version,
                 sop_version=sop_version,
                 escalation_count=0,
+                e_value=payload.e_value,
+                conformal_p=payload.conformal_p,
+                epistemic_sd=payload.epistemic_sd,
                 capture_ts=float(payload.capture_ts),
                 created_at=created_at,
             )
@@ -454,4 +467,8 @@ class PatternEventPersister:
             return PersistResult("duplicate", "clip already linked", event_id=event.id)
         session.add(PatternEventClip(tenant_id=camera.tenant_id, event_id=event.id, path=path, sha256=payload.sha256))
         await session.commit()
+        if Path(path).is_file():
+            from sentinel.alert_worker import _lock_media_files  # noqa: PLC0415
+
+            await asyncio.to_thread(_lock_media_files, (path,))
         return PersistResult("persisted", "clip linked to event", event_id=event.id)

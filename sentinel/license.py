@@ -206,14 +206,14 @@ def validate_license(license_path: Path | None = None) -> LicenseInfo:
     try:
         from sentinel.config import load_config
 
-        development_mode = load_config().environment == "development"
+        development_mode = load_config().environment in {"development", "test"}
     except Exception:
         # Invalid configuration must never accidentally disable production
         # license enforcement.
-        development_mode = (
-            os.getenv("SENTINEL_ENVIRONMENT", "production").lower()
-            == "development"
-        )
+        raw_env = os.getenv(
+            "SENTINEL_ENVIRONMENT", os.getenv("SENTINEL_ENV", "production")
+        ).lower()
+        development_mode = raw_env in {"development", "test"}
     if not license_path.exists() and development_mode:
         return LicenseInfo(
             valid=True, customer_name="Development", device_id=get_device_id(),

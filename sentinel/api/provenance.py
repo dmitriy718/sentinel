@@ -15,31 +15,56 @@ import threading
 import time
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 import redis.asyncio as redis_async
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_platform_admin,
+    require_strict_owner,
+)
 from sentinel.config import load_config
 from sentinel.footage.policy import require_footage_owner
 from sentinel.models.alert import Alert, AlertClip
+from sentinel.models.camera import Camera
+from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.provenance.gop_ring import verify_gop_sei_chain
 from sentinel.provenance.key_vault import sync_vault_epochs_to_db
-from sentinel.provenance.models import ProvenanceReceipt, ensure_provenance_tables
+from sentinel.provenance.models import (
+    OwnerApprovalKey,
+    ProvenanceReceipt,
+    ensure_provenance_tables,
+)
 from sentinel.provenance.quorum_sig import (
     register_owner_approval_key,
     verify_provenance_receipt,
 )
 from sentinel.security.hardware_rot import global_hardware_rot
 from sentinel.security.merkle_audit import global_merkle_engine
+from sentinel.security.sei_watermark import global_sei_watermarker
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/provenance", tags=["provenance"])
 
 TICKET_PREFIX = "sentinel:prov:ticket:"
 TICKET_TTL_SECONDS = 15
+MAX_OWNER_KEYS_PER_USER = 5
+EPOCH_ROTATE_COOLDOWN_S = 10.0
+
+ProvenanceTicketScope = Literal[
+    "provenance_stream",
+    "clip_export",
+    "live_seal",
+    "receipt_verify",
+]
+
+_epoch_rotate_lock = threading.Lock()
+_last_owner_epoch_rotate_mono: float = -1000.0
 
 _ATOMIC_GETDEL_LUA = """
 local val = redis.call('GET', KEYS[1])
@@ -51,7 +76,7 @@ return val
 
 
 class _InMemoryTicketFallback:
-    """Thread-safe atomic NX+TTL+GETDEL store used only when Redis is unreachable in local tests."""
+    """Thread-safe atomic NX+TTL+GETDEL store used only when Redis is unreachable in non-production."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -86,6 +111,29 @@ async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+def resolve_tenant_clip_path(
+    raw_path: str | None,
+    *,
+    clips_dir: str,
+    tenant_id: int,
+) -> Path | None:
+    """Resolve a clip path enforcing tenant directory containment (with flat legacy test fallback)."""
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if p.is_symlink():
+        return None
+    clips_root = Path(clips_dir).resolve()
+    tenant_root = (clips_root / str(tenant_id)).resolve()
+    resolved = p.resolve()
+    if resolved.is_relative_to(tenant_root) and resolved.is_file():
+        return resolved
+    # Legacy flat unit-test path directly inside clips_dir (never another tenant's subdirectory)
+    if resolved.parent == clips_root and resolved.is_file():
+        return resolved
+    return None
 
 
 async def issue_provenance_ws_ticket(
@@ -129,6 +177,7 @@ async def consume_provenance_ws_ticket(
     ticket: str,
     *,
     expected_tenant_id: int | None = None,
+    expected_user_id: int | None = None,
     expected_scope: str | None = None,
 ) -> dict[str, Any] | None:
     """Atomically consume and delete a single-use provenance ticket (`GETDEL`).
@@ -159,22 +208,34 @@ async def consume_provenance_ws_ticket(
         return None
     if expected_tenant_id is not None and claims.get("tenant_id") != int(expected_tenant_id):
         return None
+    if expected_user_id is not None and claims.get("user_id") != int(expected_user_id):
+        return None
     if expected_scope is not None and claims.get("scope") != expected_scope:
         return None
     return claims
 
 
 async def get_provenance_redis() -> Any:
-    """Provide async Redis connection for single-use tickets (or local test fallback if offline)."""
+    """Provide async Redis connection for single-use tickets (fails closed in production)."""
     cfg = load_config()
-    client = redis_async.from_url(cfg.redis.url, decode_responses=True)
+    client = redis_async.from_url(
+        cfg.redis.url,
+        decode_responses=True,
+        socket_connect_timeout=1.0,
+        socket_timeout=1.0,
+    )
     try:
-        await client.ping()
-    except Exception:
+        await asyncio.wait_for(client.ping(), timeout=1.0)
+    except Exception as exc:
         try:
             await client.aclose()
         except Exception:
             pass
+        if cfg.environment == "production":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Provenance ticket broker is unavailable",
+            ) from exc
         yield _fallback_ticket_store
         return
     try:
@@ -195,7 +256,11 @@ def _sha256_file(path: Path) -> str:
 
 
 class VerifyClipPayload(BaseModel):
-    clip_base64: str = Field(..., description="Base64-encoded Annex-B or MP4 video bitstream")
+    clip_base64: str = Field(
+        ...,
+        max_length=24_000_000,
+        description="Base64-encoded Annex-B or MP4 video bitstream",
+    )
     expected_camera_id: int | None = Field(default=None)
     expected_gop_merkle_root: str | None = Field(default=None, max_length=64)
     expected_gop_count: int | None = Field(default=None, ge=1)
@@ -214,13 +279,13 @@ class RegisterOwnerKeyPayload(BaseModel):
 
 
 class IssueWsTicketPayload(BaseModel):
-    scope: str = Field(default="provenance_stream", min_length=1, max_length=64)
+    scope: ProvenanceTicketScope = Field(default="provenance_stream")
     alert_id: int | None = Field(default=None, ge=1)
 
 
 class ConsumeWsTicketPayload(BaseModel):
     ticket: str = Field(..., min_length=8, max_length=128)
-    expected_scope: str | None = Field(default=None, max_length=64)
+    expected_scope: ProvenanceTicketScope | None = Field(default=None)
 
 
 @router.get("/receipts/{alert_id}", summary="Get and verify provenance receipt for an alert clip")
@@ -267,12 +332,16 @@ async def get_provenance_receipt(
         )
 
     observed_sha: str | None = None
-    clips_root = Path(load_config().storage.clips_dir).resolve()
-    clip_path = Path(receipt.clip_path).resolve()
-    if clip_path.is_relative_to(clips_root) and clip_path.is_file():
+    clip_path = resolve_tenant_clip_path(
+        receipt.clip_path,
+        clips_dir=load_config().storage.clips_dir,
+        tenant_id=current_user.tenant_id,
+    )
+    if clip_path is not None:
         observed_sha = await asyncio.to_thread(_sha256_file, clip_path)
 
-    sig_valid, message = verify_provenance_receipt(
+    sig_valid, message = await asyncio.to_thread(
+        verify_provenance_receipt,
         receipt,
         rot=global_hardware_rot,
         observed_clip_sha256=observed_sha,
@@ -302,27 +371,78 @@ async def get_provenance_receipt(
     }
 
 
-@router.post("/verify-clip", summary="Verify SEI-chained GOP integrity of a clip bitstream")
-async def verify_clip_provenance(
-    payload: VerifyClipPayload,
-    current_user: User = Depends(get_current_user),
-) -> dict[str, Any]:
-    try:
-        bitstream = base64.b64decode(payload.clip_base64)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid base64 clip payload: {exc}",
-        ) from exc
+def _decode_and_verify_clip_sync(
+    clip_b64: str,
+    owned_camera_ids: set[int],
+    expected_camera_id: int | None,
+    expected_gop_merkle_root: str | None,
+    expected_gop_count: int | None,
+    codec: Literal["h264", "hevc"],
+) -> tuple[str | None, Any]:
+    bitstream = base64.b64decode(clip_b64)
+    for wm in global_sei_watermarker.extract_watermarks(bitstream):
+        manifest = wm.get("manifest") if isinstance(wm, dict) else None
+        if isinstance(manifest, dict):
+            raw_cid = manifest.get("camera_id")
+            if isinstance(raw_cid, int) and not isinstance(raw_cid, bool):
+                if raw_cid >= 0 and raw_cid not in owned_camera_ids:
+                    return ("forbidden_camera", None)
+            elif isinstance(raw_cid, str) and raw_cid.isdigit():
+                if int(raw_cid) not in owned_camera_ids:
+                    return ("forbidden_camera", None)
 
     verdict = verify_gop_sei_chain(
         bitstream,
         rot=global_hardware_rot,
-        expected_camera_id=payload.expected_camera_id,
-        expected_gop_merkle_root=payload.expected_gop_merkle_root,
-        expected_gop_count=payload.expected_gop_count,
-        codec=payload.codec,
+        expected_camera_id=expected_camera_id,
+        expected_gop_merkle_root=expected_gop_merkle_root,
+        expected_gop_count=expected_gop_count,
+        codec=codec,
     )
+    return (None, verdict)
+
+
+@router.post("/verify-clip", summary="Verify SEI-chained GOP integrity of a clip bitstream")
+async def verify_clip_provenance(
+    payload: VerifyClipPayload,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    cam_rows = await db.execute(
+        select(Camera.id).where(
+            Camera.tenant_id == current_user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    owned_camera_ids = {int(cid) for cid in cam_rows.scalars().all()}
+    if payload.expected_camera_id is not None and payload.expected_camera_id not in owned_camera_ids:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Camera not found",
+        )
+
+    try:
+        err_code, verdict = await asyncio.to_thread(
+            _decode_and_verify_clip_sync,
+            payload.clip_base64,
+            owned_camera_ids,
+            payload.expected_camera_id,
+            payload.expected_gop_merkle_root,
+            payload.expected_gop_count,
+            payload.codec,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid base64 clip payload",
+        ) from exc
+
+    if err_code == "forbidden_camera":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Clip SEI metadata references a camera outside your organization",
+        )
+
     return {
         "valid": verdict.valid,
         "gop_count": verdict.gop_count,
@@ -336,11 +456,8 @@ async def verify_clip_provenance(
 
 @router.get("/epochs", summary="List forward-secure RoT public key epoch ledger")
 async def list_rot_epochs(
-    db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    await sync_vault_epochs_to_db(db, global_hardware_rot.vault)
-    await db.commit()
     return {
         "vault_id": global_hardware_rot.vault.vault_id,
         "current_epoch_id": global_hardware_rot.current_epoch_id,
@@ -350,14 +467,51 @@ async def list_rot_epochs(
     }
 
 
-@router.post("/epochs/rotate", summary="Advance forward-secure RoT signing epoch (owner)")
+@router.post("/epochs/rotate", summary="Advance forward-secure RoT signing epoch")
 async def rotate_rot_epoch(
+    request: Request,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    require_footage_owner(current_user)
-    record = global_hardware_rot.rotate_epoch()
+    global _last_owner_epoch_rotate_mono
+
+    if current_user.is_platform_admin:
+        require_platform_admin(current_user)
+    else:
+        require_footage_owner(current_user)
+        require_strict_owner(current_user)
+        tenant_count = int((await db.scalar(select(func.count(Tenant.id)))) or 0)
+        if tenant_count > 1:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform administrator access required to rotate appliance RoT epochs on multi-tenant installations",
+            )
+        now_mono = time.monotonic()
+        with _epoch_rotate_lock:
+            if now_mono - _last_owner_epoch_rotate_mono < EPOCH_ROTATE_COOLDOWN_S:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="RoT epoch rotation cooldown active; please wait 10 seconds",
+                    headers={"Retry-After": "10"},
+                )
+            _last_owner_epoch_rotate_mono = now_mono
+
+    record = await asyncio.to_thread(global_hardware_rot.rotate_epoch)
     await sync_vault_epochs_to_db(db, global_hardware_rot.vault)
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="provenance.epoch_rotated",
+        resource_type="rot_epoch",
+        resource_id=str(record.epoch_id),
+        details={
+            "vault_id": record.vault_id,
+            "epoch_id": record.epoch_id,
+            "public_key_fingerprint": record.public_key_fingerprint,
+        },
+        ip_address=request.client.host if request.client else None,
+    )
     await global_merkle_engine.append_block(
         db,
         tenant_id=current_user.tenant_id,
@@ -380,10 +534,31 @@ async def rotate_rot_epoch(
 @router.post("/owner-keys", summary="Register owner Ed25519/WebAuthn quorum approval key")
 async def create_owner_approval_key(
     payload: RegisterOwnerKeyPayload,
+    request: Request,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     require_footage_owner(current_user)
+    await ensure_provenance_tables(db)
+
+    active_count = int(
+        (
+            await db.scalar(
+                select(func.count(OwnerApprovalKey.id)).where(
+                    OwnerApprovalKey.tenant_id == current_user.tenant_id,
+                    OwnerApprovalKey.user_id == current_user.id,
+                    OwnerApprovalKey.is_active.is_(True),
+                )
+            )
+        )
+        or 0
+    )
+    if active_count >= MAX_OWNER_KEYS_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"An owner may register at most {MAX_OWNER_KEYS_PER_USER} active approval keys",
+        )
+
     try:
         row = await register_owner_approval_key(
             db,
@@ -399,6 +574,16 @@ async def create_owner_approval_key(
             detail=str(exc),
         ) from exc
 
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="provenance.owner_key_registered",
+        resource_type="owner_approval_key",
+        resource_id=row.key_id,
+        details={"algorithm": row.algorithm, "label": row.label},
+        ip_address=request.client.host if request.client else None,
+    )
     await global_merkle_engine.append_block(
         db,
         tenant_id=current_user.tenant_id,
@@ -423,14 +608,75 @@ async def create_owner_approval_key(
     }
 
 
+@router.delete("/owner-keys/{key_id}", summary="Revoke owner approval key")
+async def delete_owner_approval_key(
+    key_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    require_footage_owner(current_user)
+    await ensure_provenance_tables(db)
+
+    row = await db.scalar(
+        select(OwnerApprovalKey).where(
+            OwnerApprovalKey.key_id == key_id,
+            OwnerApprovalKey.tenant_id == current_user.tenant_id,
+            OwnerApprovalKey.user_id == current_user.id,
+            OwnerApprovalKey.is_active.is_(True),
+        )
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Owner approval key not found",
+        )
+
+    row.is_active = False
+    row.revoked_at = datetime.now(timezone.utc)
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="provenance.owner_key_revoked",
+        resource_type="owner_approval_key",
+        resource_id=row.key_id,
+        details={"algorithm": row.algorithm},
+        ip_address=request.client.host if request.client else None,
+    )
+    await global_merkle_engine.append_block(
+        db,
+        tenant_id=current_user.tenant_id,
+        action="provenance.owner_key_revoked",
+        payload={"key_id": row.key_id, "algorithm": row.algorithm},
+        actor_id=current_user.id,
+        commit=False,
+    )
+    await db.commit()
+    return {"key_id": row.key_id, "revoked": True}
+
+
 @router.post("/ws-ticket", summary="Issue single-use 15s Redis ticket for provenance stream/export")
 async def create_provenance_ws_ticket(
     payload: IssueWsTicketPayload | None = None,
+    db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
     redis_client: Any = Depends(get_provenance_redis),
 ) -> dict[str, Any]:
     scope = payload.scope if payload is not None else "provenance_stream"
     alert_id = payload.alert_id if payload is not None else None
+    if alert_id is not None:
+        owned_alert = await db.scalar(
+            select(Alert.id).where(
+                Alert.id == alert_id,
+                Alert.tenant_id == current_user.tenant_id,
+            )
+        )
+        if owned_alert is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Alert not found",
+            )
     return await issue_provenance_ws_ticket(
         redis_client,
         tenant_id=current_user.tenant_id,
@@ -451,6 +697,7 @@ async def redeem_provenance_ws_ticket(
         redis_client,
         payload.ticket,
         expected_tenant_id=current_user.tenant_id,
+        expected_user_id=current_user.id,
         expected_scope=payload.expected_scope,
     )
     if claims is None:

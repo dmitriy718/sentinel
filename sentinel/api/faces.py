@@ -457,11 +457,18 @@ async def add_release(body: ReleaseBody, user: User = Depends(get_current_user),
 
 
 @router.get("/releases")
-async def list_releases(user: User = Depends(get_current_user), session: AsyncSession = Depends(get_db_session)):
+async def list_releases(
+    limit: int = Query(200, ge=1, le=1000),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
     _owner_or_admin(user)
     rows = (
         await session.execute(
-            select(FaceRelease).where(FaceRelease.tenant_id == user.tenant_id).order_by(FaceRelease.id)
+            select(FaceRelease)
+            .where(FaceRelease.tenant_id == user.tenant_id)
+            .order_by(FaceRelease.id)
+            .limit(limit)
         )
     ).scalars().all()
     return [_release_out(r) for r in rows]
@@ -534,6 +541,7 @@ async def _tenant_face(session: AsyncSession, user: User, face_id: int) -> Known
 @router.get("/identities")
 async def list_identities(
     status_filter: str | None = Query(None, alias="status", pattern="^(provisional|linked)$"),
+    limit: int = Query(200, ge=1, le=1000),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -543,7 +551,9 @@ async def list_identities(
         query = query.where(KnownFace.provisional.is_(True))
     elif status_filter == "linked":
         query = query.where(KnownFace.provisional.is_(False))
-    faces = (await session.execute(query.order_by(KnownFace.id.desc()))).scalars().all()
+    faces = (
+        await session.execute(query.order_by(KnownFace.id.desc()).limit(limit))
+    ).scalars().all()
     await log_audit(session, user.tenant_id, user.id, "faces.identities_viewed", "known_face", None,
                     {"count": len(faces)})
     await session.commit()

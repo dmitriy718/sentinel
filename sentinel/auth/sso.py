@@ -3,22 +3,124 @@
 from __future__ import annotations
 
 import base64
+import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import logging
 import secrets
+import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any
 
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.sso import SSOIdentityLink, SSOProvider
 from sentinel.models.user import User
-from sentinel.utils.security import hash_password
+from sentinel.utils.security import decrypt_value, get_device_key, hash_password
 
 logger = logging.getLogger("sentinel.auth.sso")
+
+MAX_SAML_RESPONSE_LEN = 131_072
+SAML_CLOCK_SKEW_SECONDS = 60
+_MAX_REPLAY_CACHE = 10_000
+_replay_lock = threading.Lock()
+_seen_saml_assertions: dict[str, float] = {}
+
+
+class SSOAuthenticationError(ValueError):
+    """Raised when OIDC or SAML 2.0 IdP verification fails."""
+
+
+def resolve_provider_secret(provider: SSOProvider) -> str:
+    """Decrypt ``SSOProvider.client_secret`` with legacy plaintext fallback."""
+    raw = provider.client_secret
+    if not raw:
+        return ""
+    try:
+        return decrypt_value(raw, get_device_key())
+    except Exception:
+        return raw
+
+
+def clear_saml_replay_cache() -> None:
+    """Clear the in-memory SAML assertion ID replay cache (test helper)."""
+    with _replay_lock:
+        _seen_saml_assertions.clear()
+
+
+def _parse_saml_timestamp(value: str) -> datetime:
+    cleaned = value.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _local_tag(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _canonical_assertion_without_signature(assertion_elem: ET.Element) -> bytes:
+    cloned = copy.deepcopy(assertion_elem)
+    for child in list(cloned):
+        if _local_tag(child.tag) == "Signature":
+            cloned.remove(child)
+    raw_xml = ET.tostring(cloned, encoding="unicode")
+    canonical = ET.canonicalize(raw_xml, strip_text=False)
+    return canonical.encode("utf-8")
+
+
+def _verify_asymmetric_or_hmac_signature(
+    payload_bytes: bytes,
+    sig_bytes: bytes,
+    idp_secret_or_pem: str,
+) -> bool:
+    key_material = idp_secret_or_pem.strip()
+    if not key_material:
+        return False
+
+    if key_material.startswith("-----BEGIN"):
+        pem_bytes = key_material.encode("utf-8")
+        if b"BEGIN CERTIFICATE" in pem_bytes:
+            pub_key = x509.load_pem_x509_certificate(pem_bytes).public_key()
+        else:
+            pub_key = serialization.load_pem_public_key(pem_bytes)
+        try:
+            if isinstance(pub_key, ed25519.Ed25519PublicKey):
+                pub_key.verify(sig_bytes, payload_bytes)
+                return True
+            if isinstance(pub_key, rsa.RSAPublicKey):
+                pub_key.verify(
+                    sig_bytes,
+                    payload_bytes,
+                    padding.PKCS1v15(),
+                    hashes.SHA256(),
+                )
+                return True
+            if isinstance(pub_key, ec.EllipticCurvePublicKey):
+                pub_key.verify(sig_bytes, payload_bytes, ec.ECDSA(hashes.SHA256()))
+                return True
+        except InvalidSignature:
+            return False
+        return False
+
+    expected = hmac.new(
+        key_material.encode("utf-8"),
+        payload_bytes,
+        hashlib.sha256,
+    ).digest()
+    return hmac.compare_digest(sig_bytes, expected)
 
 
 class OIDCClient:
@@ -59,12 +161,17 @@ class OIDCClient:
         redirect_uri: str,
         code_verifier: str,
     ) -> dict[str, Any]:
-        """Exchange authorization code for access_token and id_token."""
-        endpoint = provider.token_endpoint or f"{provider.issuer_url}/v1/token"
+        """Exchange authorization code for access_token and id_token (fails closed)."""
+        endpoint = provider.token_endpoint or (
+            f"{provider.issuer_url}/v1/token" if provider.issuer_url else ""
+        )
+        if not endpoint:
+            raise SSOAuthenticationError("OIDC token endpoint is not configured")
+
         data = {
             "grant_type": "authorization_code",
             "client_id": provider.client_id or "",
-            "client_secret": provider.client_secret or "",
+            "client_secret": resolve_provider_secret(provider),
             "code": code,
             "redirect_uri": redirect_uri,
             "code_verifier": code_verifier,
@@ -72,46 +179,66 @@ class OIDCClient:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 res = await client.post(endpoint, data=data)
-                if res.status_code == 200:
-                    return res.json()
-        except Exception as e:
-            logger.warning("OIDC token exchange network call failed: %s; using mock tokens for test/offline", e)
+        except Exception as exc:
+            logger.warning("OIDC token exchange transport error for provider %s", provider.id)
+            raise SSOAuthenticationError("OIDC token exchange failed") from exc
 
-        # Mock fallback for test/offline environments
-        return {
-            "access_token": f"mock_at_{secrets.token_hex(16)}",
-            "id_token": f"mock_id_{secrets.token_hex(16)}",
-            "token_type": "Bearer",
-            "expires_in": 3600,
-        }
+        if res.status_code != 200:
+            logger.warning(
+                "OIDC token endpoint returned HTTP %d for provider %s",
+                res.status_code,
+                provider.id,
+            )
+            raise SSOAuthenticationError("OIDC token exchange rejected by identity provider")
+
+        try:
+            payload = res.json()
+        except ValueError as exc:
+            raise SSOAuthenticationError("OIDC token response was not valid JSON") from exc
+
+        if not isinstance(payload, dict) or not str(payload.get("access_token") or "").strip():
+            raise SSOAuthenticationError("OIDC token response did not include an access_token")
+        return payload
 
     @staticmethod
     async def fetch_userinfo(
         provider: SSOProvider,
         access_token: str,
     ) -> dict[str, Any]:
-        """Fetch claims from OIDC userinfo endpoint."""
-        if provider.userinfo_endpoint:
-            try:
-                headers = {"Authorization": f"Bearer {access_token}"}
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    res = await client.get(provider.userinfo_endpoint, headers=headers)
-                    if res.status_code == 200:
-                        return res.json()
-            except Exception as e:
-                logger.warning("Userinfo fetch error: %s", e)
+        """Fetch claims from OIDC userinfo endpoint (fails closed)."""
+        if not provider.userinfo_endpoint:
+            raise SSOAuthenticationError("OIDC userinfo endpoint is not configured")
+        if not access_token:
+            raise SSOAuthenticationError("Missing OIDC access token")
 
-        # Fallback profile
-        return {
-            "sub": "oidc_user_12345",
-            "email": "corp.user@enterprise.com",
-            "name": "Enterprise Corporate User",
-            "email_verified": True,
-        }
+        headers = {"Authorization": f"Bearer {access_token}"}
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                res = await client.get(provider.userinfo_endpoint, headers=headers)
+        except Exception as exc:
+            logger.warning("OIDC userinfo transport error for provider %s", provider.id)
+            raise SSOAuthenticationError("OIDC userinfo request failed") from exc
+
+        if res.status_code != 200:
+            logger.warning(
+                "OIDC userinfo endpoint returned HTTP %d for provider %s",
+                res.status_code,
+                provider.id,
+            )
+            raise SSOAuthenticationError("OIDC userinfo rejected by identity provider")
+
+        try:
+            claims = res.json()
+        except ValueError as exc:
+            raise SSOAuthenticationError("OIDC userinfo response was not valid JSON") from exc
+
+        if not isinstance(claims, dict):
+            raise SSOAuthenticationError("OIDC userinfo payload must be a JSON object")
+        return claims
 
 
 class SAMLClient:
-    """Handles SAML 2.0 Service Provider (SP) metadata and assertion parsing."""
+    """Handles SAML 2.0 Service Provider (SP) metadata and signed assertion verification."""
 
     @staticmethod
     def generate_sp_metadata(entity_id: str, acs_url: str) -> str:
@@ -125,19 +252,201 @@ class SAMLClient:
 </md:EntityDescriptor>"""
 
     @staticmethod
-    def parse_saml_response(saml_response_b64: str) -> dict[str, Any]:
-        """Decode and extract subject and attributes from a SAMLResponse XML payload."""
-        xml_bytes = base64.b64decode(saml_response_b64)
-        xml_str = xml_bytes.decode("utf-8", errors="ignore")
-
-        # Parse XML
+    def sign_saml_xml(
+        xml_str: str,
+        secret_or_private_key: str
+        | ed25519.Ed25519PrivateKey
+        | rsa.RSAPrivateKey
+        | ec.EllipticCurvePrivateKey,
+    ) -> str:
+        """Sign a SAML 2.0 Response/Assertion XML document for federation or testing."""
         root = ET.fromstring(xml_str)
-        email = None
-        subject = None
+        assertion = next(
+            (el for el in root.iter() if _local_tag(el.tag) == "Assertion"),
+            None,
+        )
+        if assertion is None:
+            raise ValueError("SAML XML has no Assertion element")
+        if not assertion.attrib.get("ID"):
+            assertion.set("ID", f"_assert_{secrets.token_hex(16)}")
+
+        canonical_bytes = _canonical_assertion_without_signature(assertion)
+        digest_b64 = base64.b64encode(hashlib.sha256(canonical_bytes).digest()).decode("ascii")
+
+        if isinstance(secret_or_private_key, str):
+            raw_sig = hmac.new(
+                secret_or_private_key.strip().encode("utf-8"),
+                canonical_bytes,
+                hashlib.sha256,
+            ).digest()
+        elif isinstance(secret_or_private_key, ed25519.Ed25519PrivateKey):
+            raw_sig = secret_or_private_key.sign(canonical_bytes)
+        elif isinstance(secret_or_private_key, rsa.RSAPrivateKey):
+            raw_sig = secret_or_private_key.sign(
+                canonical_bytes,
+                padding.PKCS1v15(),
+                hashes.SHA256(),
+            )
+        elif isinstance(secret_or_private_key, ec.EllipticCurvePrivateKey):
+            raw_sig = secret_or_private_key.sign(canonical_bytes, ec.ECDSA(hashes.SHA256()))
+        else:
+            raise TypeError("Unsupported SAML signing key")
+
+        sig_b64 = base64.b64encode(raw_sig).decode("ascii")
+        ds_ns = "http://www.w3.org/2000/09/xmldsig#"
+        sig_elem = ET.Element(f"{{{ds_ns}}}Signature")
+        signed_info = ET.SubElement(sig_elem, f"{{{ds_ns}}}SignedInfo")
+        ref_elem = ET.SubElement(
+            signed_info,
+            f"{{{ds_ns}}}Reference",
+            {"URI": f"#{assertion.attrib['ID']}"},
+        )
+        dig_val = ET.SubElement(ref_elem, f"{{{ds_ns}}}DigestValue")
+        dig_val.text = digest_b64
+        sig_val = ET.SubElement(sig_elem, f"{{{ds_ns}}}SignatureValue")
+        sig_val.text = sig_b64
+        assertion.insert(0, sig_elem)
+        return ET.tostring(root, encoding="unicode")
+
+    @staticmethod
+    def parse_saml_response(
+        saml_response_b64: str,
+        *,
+        idp_secret_or_pem: str | None = None,
+        check_replay: bool = True,
+    ) -> dict[str, Any]:
+        """Verify and extract subject and attributes from a signed SAMLResponse XML payload."""
+        if not saml_response_b64 or len(saml_response_b64) > MAX_SAML_RESPONSE_LEN:
+            raise SSOAuthenticationError("SAML response exceeds maximum allowed size")
+
+        try:
+            xml_bytes = base64.b64decode(saml_response_b64, validate=True)
+        except Exception as exc:
+            raise SSOAuthenticationError("Invalid base64 SAML response") from exc
+
+        if not xml_bytes or len(xml_bytes) > MAX_SAML_RESPONSE_LEN:
+            raise SSOAuthenticationError("Decoded SAML XML exceeds maximum allowed size")
+
+        try:
+            xml_str = xml_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SSOAuthenticationError("SAML XML must be valid UTF-8") from exc
+
+        lowered = xml_str.lower()
+        if "<!doctype" in lowered or "<!entity" in lowered:
+            raise SSOAuthenticationError("SAML XML DTD and ENTITY declarations are forbidden")
+
+        try:
+            root = ET.fromstring(xml_str)
+        except ET.ParseError as exc:
+            raise SSOAuthenticationError("Malformed SAML XML") from exc
+
+        assertion = next(
+            (el for el in root.iter() if _local_tag(el.tag) == "Assertion"),
+            None,
+        )
+        if assertion is None:
+            raise SSOAuthenticationError("SAML response does not contain an Assertion")
+
+        sig_elem = next(
+            (el for el in assertion if _local_tag(el.tag) == "Signature"),
+            None,
+        )
+        if sig_elem is None:
+            sig_elem = next(
+                (el for el in root if _local_tag(el.tag) == "Signature"),
+                None,
+            )
+        if sig_elem is None:
+            raise SSOAuthenticationError("Unsigned SAML assertion rejected")
+        if not idp_secret_or_pem or not idp_secret_or_pem.strip():
+            raise SSOAuthenticationError("SAML provider verification certificate/secret is not configured")
+
+        sig_value_elem = next(
+            (el for el in sig_elem.iter() if _local_tag(el.tag) == "SignatureValue"),
+            None,
+        )
+        if sig_value_elem is None or not (sig_value_elem.text or "").strip():
+            raise SSOAuthenticationError("SAML Signature element has no SignatureValue")
+
+        try:
+            sig_bytes = base64.b64decode("".join(sig_value_elem.text.split()), validate=True)
+        except Exception as exc:
+            raise SSOAuthenticationError("Malformed SAML SignatureValue") from exc
+
+        canonical_bytes = _canonical_assertion_without_signature(assertion)
+
+        digest_elem = next(
+            (el for el in sig_elem.iter() if _local_tag(el.tag) == "DigestValue"),
+            None,
+        )
+        if digest_elem is not None and (digest_elem.text or "").strip():
+            try:
+                expected_digest = base64.b64decode(
+                    "".join(digest_elem.text.split()), validate=True
+                )
+            except Exception as exc:
+                raise SSOAuthenticationError("Malformed SAML DigestValue") from exc
+            actual_digest = hashlib.sha256(canonical_bytes).digest()
+            if not hmac.compare_digest(expected_digest, actual_digest):
+                raise SSOAuthenticationError("SAML XML reference digest mismatch")
+
+        if not _verify_asymmetric_or_hmac_signature(
+            canonical_bytes, sig_bytes, idp_secret_or_pem
+        ):
+            raise SSOAuthenticationError("SAML XML signature verification failed")
+
+        now_utc = datetime.now(timezone.utc)
+        skew = timedelta(seconds=SAML_CLOCK_SKEW_SECONDS)
+        expiry_epoch = time.monotonic() + 3600.0
+
+        for elem in assertion.iter():
+            tag = _local_tag(elem.tag)
+            if tag in ("Conditions", "SubjectConfirmationData"):
+                not_before = elem.attrib.get("NotBefore")
+                not_on_or_after = elem.attrib.get("NotOnOrAfter")
+                if not_before:
+                    try:
+                        nb_dt = _parse_saml_timestamp(not_before)
+                    except ValueError as exc:
+                        raise SSOAuthenticationError("Invalid SAML NotBefore timestamp") from exc
+                    if now_utc + skew < nb_dt:
+                        raise SSOAuthenticationError("SAML assertion is not yet valid (NotBefore)")
+                if not_on_or_after:
+                    try:
+                        noa_dt = _parse_saml_timestamp(not_on_or_after)
+                    except ValueError as exc:
+                        raise SSOAuthenticationError("Invalid SAML NotOnOrAfter timestamp") from exc
+                    if now_utc - skew >= noa_dt:
+                        raise SSOAuthenticationError("SAML assertion has expired (NotOnOrAfter)")
+                    ttl = max(60.0, (noa_dt - now_utc).total_seconds() + SAML_CLOCK_SKEW_SECONDS)
+                    expiry_epoch = min(expiry_epoch, time.monotonic() + ttl)
+
+        assertion_id = (assertion.attrib.get("ID") or root.attrib.get("ID") or "").strip()
+        if not assertion_id:
+            raise SSOAuthenticationError("SAML assertion is missing required ID attribute")
+
+        if check_replay:
+            now_mono = time.monotonic()
+            with _replay_lock:
+                expired_ids = [
+                    aid for aid, exp in _seen_saml_assertions.items() if exp <= now_mono
+                ]
+                for aid in expired_ids:
+                    _seen_saml_assertions.pop(aid, None)
+                if assertion_id in _seen_saml_assertions:
+                    raise SSOAuthenticationError("SAML assertion replay detected")
+                if len(_seen_saml_assertions) >= _MAX_REPLAY_CACHE:
+                    oldest_id = min(_seen_saml_assertions, key=_seen_saml_assertions.get)
+                    _seen_saml_assertions.pop(oldest_id, None)
+                _seen_saml_assertions[assertion_id] = expiry_epoch
+
+        email: str | None = None
+        subject: str | None = None
         attributes: dict[str, str] = {}
 
-        for elem in root.iter():
-            tag = elem.tag.split("}")[-1]
+        for elem in assertion.iter():
+            tag = _local_tag(elem.tag)
             if tag == "NameID" and elem.text:
                 subject = elem.text.strip()
                 if "@" in subject:
@@ -147,17 +456,16 @@ class SAMLClient:
                 val_elem = elem.find("{*}AttributeValue")
                 if val_elem is not None and val_elem.text:
                     attributes[name] = val_elem.text.strip()
-                    if "email" in name.lower():
+                    if "email" in name.lower() and "@" in val_elem.text:
                         email = val_elem.text.strip()
 
-        if not email and subject:
-            email = subject if "@" in subject else f"{subject}@enterprise.local"
-        if not email:
-            email = "saml.user@enterprise.com"
+        if not email or "@" not in email:
+            raise SSOAuthenticationError("SAML assertion did not include a valid email address")
         if not subject:
             subject = email
 
         return {
+            "assertion_id": assertion_id,
             "subject": subject,
             "email": email,
             "attributes": attributes,
@@ -183,12 +491,14 @@ class SSOManager:
         tokens = await self.oidc.exchange_code_for_tokens(
             provider, code, redirect_uri, code_verifier
         )
-        userinfo = await self.oidc.fetch_userinfo(provider, tokens["access_token"])
+        userinfo = await self.oidc.fetch_userinfo(provider, str(tokens["access_token"]))
 
-        external_sub = userinfo.get("sub", f"sub_{secrets.token_hex(8)}")
-        email = userinfo.get("email", "").lower().strip()
-        if not email:
-            raise ValueError("OIDC identity provider did not return an email address")
+        external_sub = str(userinfo.get("sub") or "").strip()
+        if not external_sub:
+            raise SSOAuthenticationError("OIDC identity provider did not return a subject identifier")
+        email = str(userinfo.get("email") or "").lower().strip()
+        if not email or "@" not in email:
+            raise SSOAuthenticationError("OIDC identity provider did not return a valid email address")
 
         return await self._provision_or_link_user(db, provider, external_sub, email, userinfo)
 
@@ -199,11 +509,17 @@ class SSOManager:
         saml_response_b64: str,
     ) -> tuple[User, SSOIdentityLink]:
         """Authenticate or JIT provision user via SAML 2.0."""
-        parsed = self.saml.parse_saml_response(saml_response_b64)
+        idp_key = resolve_provider_secret(provider)
+        parsed = self.saml.parse_saml_response(
+            saml_response_b64,
+            idp_secret_or_pem=idp_key,
+        )
         external_sub = parsed["subject"]
         email = parsed["email"].lower().strip()
 
-        return await self._provision_or_link_user(db, provider, external_sub, email, parsed["attributes"])
+        return await self._provision_or_link_user(
+            db, provider, external_sub, email, parsed["attributes"]
+        )
 
     async def _provision_or_link_user(
         self,
@@ -214,13 +530,13 @@ class SSOManager:
         idp_attributes: dict[str, Any],
     ) -> tuple[User, SSOIdentityLink]:
         """Verify allowed domain, link existing user, or JIT provision new user."""
-        # 1. Allowed domain validation
         if provider.allowed_domains:
             domain = email.split("@")[-1].lower()
             if domain not in [d.lower() for d in provider.allowed_domains]:
-                raise ValueError(f"Domain '{domain}' is not authorized for this SSO provider")
+                raise SSOAuthenticationError(
+                    f"Domain '{domain}' is not authorized for this SSO provider"
+                )
 
-        # 2. Check if identity link exists
         link_res = await db.execute(
             select(SSOIdentityLink).where(
                 SSOIdentityLink.provider_id == provider.id,
@@ -233,13 +549,14 @@ class SSOManager:
             user_res = await db.execute(select(User).where(User.id == link.user_id))
             user = user_res.scalar_one_or_none()
             if user:
+                if not user.is_active:
+                    raise SSOAuthenticationError("User account is inactive")
                 if user.role == "owner" or user.is_platform_admin:
-                    raise ValueError(
+                    raise SSOAuthenticationError(
                         "SSO cannot sign in to owner or platform administrator accounts"
                     )
                 return user, link
 
-        # 3. Check if user exists by email
         user_res = await db.execute(
             select(User).where(
                 User.tenant_id == provider.tenant_id,
@@ -248,21 +565,26 @@ class SSOManager:
         )
         user = user_res.scalar_one_or_none()
 
-        # Never let a tenant-configured identity provider take over an existing
-        # owner (or platform admin) account by asserting its email: owners
-        # control footage and must authenticate with their own credentials.
-        if user is not None and (user.role == "owner" or user.is_platform_admin):
-            raise ValueError("SSO cannot sign in to owner or platform administrator accounts")
+        if user is not None:
+            if not user.is_active:
+                raise SSOAuthenticationError("User account is inactive")
+            if user.role == "owner" or user.is_platform_admin:
+                raise SSOAuthenticationError(
+                    "SSO cannot sign in to owner or platform administrator accounts"
+                )
 
         if user is None:
             if not provider.jit_provisioning_enabled:
-                raise ValueError("User not found and JIT provisioning is disabled for this SSO provider")
+                raise SSOAuthenticationError(
+                    "User not found and JIT provisioning is disabled for this SSO provider"
+                )
 
-            # Validate role adheres to constraint
-            # Owners are never created through SSO.
-            valid_role = provider.default_role if provider.default_role in {"admin", "viewer"} else "viewer"
+            valid_role = (
+                provider.default_role
+                if provider.default_role in {"admin", "viewer"}
+                else "viewer"
+            )
 
-            # JIT provision user
             random_pw = secrets.token_urlsafe(32)
             user = User(
                 tenant_id=provider.tenant_id,
@@ -274,7 +596,6 @@ class SSOManager:
             db.add(user)
             await db.flush()
 
-        # 4. Create identity link
         if link is None:
             link = SSOIdentityLink(
                 tenant_id=provider.tenant_id,
@@ -292,5 +613,4 @@ class SSOManager:
         return user, link
 
 
-# Global SSO Manager Singleton
 global_sso_manager = SSOManager()

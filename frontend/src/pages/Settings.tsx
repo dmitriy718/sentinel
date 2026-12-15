@@ -104,27 +104,38 @@ export default function Settings() {
       </div>
 
       {/* Tab Navigation */}
-      <div className="flex gap-1 p-1 rounded-xl" style={{ background: 'rgba(15, 22, 35, 0.6)', border: '1px solid rgba(42, 53, 72, 0.4)' }}>
+      <div
+        role="tablist"
+        aria-label="Settings sections"
+        className="flex gap-1 p-1 rounded-xl"
+        style={{ background: 'rgba(15, 22, 35, 0.6)', border: '1px solid rgba(42, 53, 72, 0.4)' }}
+      >
         {tabs.map((tab) => (
           <button
             key={tab.key}
+            id={`settings-tab-${tab.key}`}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.key}
+            aria-controls={`settings-panel-${tab.key}`}
+            aria-label={tab.label}
             onClick={() => selectTab(tab.key)}
             aria-disabled={hasUnsavedChanges && activeTab !== tab.key}
             className={cn(
               'flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-all duration-200 flex-1 justify-center',
               activeTab === tab.key
                 ? 'text-horizon-400'
-                : 'text-slate-500 hover:text-slate-300'
+                : 'text-slate-400 hover:text-slate-200'
             )}
             style={activeTab === tab.key ? {
               background: 'rgba(245, 158, 11, 0.08)',
               boxShadow: 'inset 0 0 0 1px rgba(245, 158, 11, 0.12)',
             } : {}}
           >
-            <tab.icon className="w-4 h-4" />
+            <tab.icon className="w-4 h-4" aria-hidden="true" />
             <span className="hidden sm:inline">{tab.label}</span>
             {hasUnsavedChanges && activeTab !== tab.key && (
-              <Lock className="w-3 h-3 text-slate-600" aria-hidden="true" />
+              <Lock className="w-3 h-3 text-slate-400" aria-hidden="true" />
             )}
           </button>
         ))}
@@ -152,7 +163,13 @@ export default function Settings() {
       )}
 
       {/* Tab Content */}
-      <div className="animate-fade-in" key={`${activeTab}-${resetVersion}`}>
+      <div
+        id={`settings-panel-${activeTab}`}
+        role="tabpanel"
+        aria-labelledby={`settings-tab-${activeTab}`}
+        className="animate-fade-in"
+        key={`${activeTab}-${resetVersion}`}
+      >
         {activeTab === 'cameras' && <CamerasTab onDirtyChange={setHasUnsavedChanges} />}
         {activeTab === 'notifications' && <NotificationsTab onDirtyChange={setHasUnsavedChanges} />}
         {activeTab === 'preferences' && <NotificationPreferencesTab onDirtyChange={setHasUnsavedChanges} />}
@@ -640,6 +657,14 @@ function CommissioningModal({
   const [result, setResult] = useState<CameraCommissioning | null>(null);
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
     let active = true;
     const refresh = () => {
       camerasApi.commissioning(cameraId)
@@ -660,8 +685,11 @@ function CommissioningModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center" onClick={onClose}>
-      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" aria-hidden="true" />
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="commissioning-modal-title"
         className="relative rounded-xl p-6 max-w-md w-full mx-4 animate-slide-in-up"
         style={{ background: 'rgba(15, 22, 35, 0.95)', border: '1px solid rgba(42, 53, 72, 0.6)' }}
         onClick={(event) => event.stopPropagation()}
@@ -670,7 +698,7 @@ function CommissioningModal({
           {result?.status === 'ready'
             ? <CheckCircle className="w-10 h-10 text-emerald-400 mx-auto mb-3" />
             : <Loader2 className="w-10 h-10 text-horizon-400 mx-auto mb-3 animate-spin" />}
-          <h3 className="text-lg font-display font-bold text-white">
+          <h3 id="commissioning-modal-title" className="text-lg font-display font-bold text-white">
             {result?.status === 'ready' ? 'Camera Ready' : 'Commissioning Camera'}
           </h3>
           <p className="text-sm text-slate-400 mt-1">
@@ -842,26 +870,28 @@ function NotificationsTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler
 
         return (
           <Card key={channel.key} variant="glass" className={cn(isEnabled && 'glow-amber')}>
-            <div
-              className="px-5 py-4 flex items-center justify-between cursor-pointer"
+            <button
+              type="button"
+              aria-expanded={isExpanded}
+              className="w-full text-left px-5 py-4 flex items-center justify-between cursor-pointer"
               onClick={() => setExpandedChannel(isExpanded ? null : channel.key)}
             >
               <div className="flex items-center gap-3">
                 <div className="p-2 rounded-lg" style={{ background: isEnabled ? 'rgba(245, 158, 11, 0.08)' : 'rgba(42, 53, 72, 0.5)' }}>
-                  <channel.icon className={cn('w-4 h-4', isEnabled ? 'text-horizon-400' : 'text-slate-500')} />
+                  <channel.icon className={cn('w-4 h-4', isEnabled ? 'text-horizon-400' : 'text-slate-500')} aria-hidden="true" />
                 </div>
                 <div>
                   <p className="text-sm font-medium text-slate-200">{channel.label}</p>
-                  <p className="text-xs text-slate-500">{channel.desc}</p>
+                  <p className="text-xs text-slate-400">{channel.desc}</p>
                 </div>
               </div>
               <div className="flex items-center gap-3">
                 <Badge variant={isEnabled ? 'success' : 'info'}>
                   {isEnabled ? 'Active' : 'Inactive'}
                 </Badge>
-                {isExpanded ? <ChevronUp className="w-4 h-4 text-slate-500" /> : <ChevronDown className="w-4 h-4 text-slate-500" />}
+                {isExpanded ? <ChevronUp className="w-4 h-4 text-slate-400" aria-hidden="true" /> : <ChevronDown className="w-4 h-4 text-slate-400" aria-hidden="true" />}
               </div>
-            </div>
+            </button>
 
             {isExpanded && (
               <CardContent className="pt-0 animate-slide-in-up">
@@ -871,6 +901,7 @@ function NotificationsTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler
                     <span className="text-sm font-medium text-slate-300">Enable {channel.label}</span>
                     <ToggleSwitch
                       enabled={isEnabled}
+                      label={`Enable ${channel.label}`}
                       onToggle={() => updateChannel(channel.key, 'enabled', !isEnabled)}
                     />
                   </div>
@@ -1227,7 +1258,7 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
             </div>
             <div className="text-xs text-slate-400 space-y-1">
               <p>
-                {modelRecommendation.hardware.gpu_name || modelRecommendation.hardware.device_model || 'CPU inference'}
+                {modelRecommendation.hardware.gpu_name || modelRecommendation.hardware.device_model || 'No compatible NVIDIA CUDA GPU detected (inference paused)'}
                 {modelRecommendation.hardware.gpu_memory_mb
                   ? ` · ${(modelRecommendation.hardware.gpu_memory_mb / 1024).toFixed(1)} GB VRAM`
                   : ''}
@@ -1340,7 +1371,7 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
                 disabled={!config.can_manage_appliance}
                 className="input-field"
               >
-                <option value="yolo11n">YOLO11n (Edge / CPU)</option>
+                <option value="yolo11n">YOLO11n (Compact CUDA / Jetson Edge)</option>
                 <option value="yolo11s">YOLO11s (Lightweight)</option>
                 <option value="yolo11m">YOLO11m (Performance)</option>
                 <option value="yolo11l">YOLO11l (High accuracy)</option>
@@ -1737,7 +1768,7 @@ function NotificationPreferencesTab({ onDirtyChange }: { onDirtyChange: DirtyCha
       desc: 'Choose which alert severity levels trigger notifications',
       icon: Bell,
       items: [
-        { key: 'alert_critical' as const, label: 'Critical Alerts', desc: 'Immediate threats requiring urgent response' },
+        { key: 'alert_critical' as const, label: 'Critical Alerts', desc: 'Critical safety or security events requiring immediate review' },
         { key: 'alert_high' as const, label: 'High Alerts', desc: 'Significant events requiring attention' },
         { key: 'alert_medium' as const, label: 'Medium Alerts', desc: 'Notable events, delayed notification (30s)' },
         { key: 'alert_low' as const, label: 'Low Alerts', desc: 'Minor events for review' },
@@ -1795,7 +1826,7 @@ function NotificationPreferencesTab({ onDirtyChange }: { onDirtyChange: DirtyCha
                   <span className="text-sm font-medium text-slate-200">{item.label}</span>
                   <p className="text-xs text-slate-500 mt-0.5">{item.desc}</p>
                 </div>
-                <ToggleSwitch enabled={prefs[item.key]} onToggle={() => toggle(item.key)} />
+                <ToggleSwitch enabled={prefs[item.key]} label={item.label} onToggle={() => toggle(item.key)} />
               </div>
             ))}
           </CardContent>
@@ -1834,15 +1865,27 @@ function ToggleItem({ title, description, enabled, onToggle, loading }: {
       {loading ? (
         <Loader2 className="w-5 h-5 text-horizon-400 animate-spin" />
       ) : (
-        <ToggleSwitch enabled={enabled} onToggle={onToggle} />
+        <ToggleSwitch enabled={enabled} label={title} onToggle={onToggle} />
       )}
     </div>
   );
 }
 
-function ToggleSwitch({ enabled, onToggle }: { enabled: boolean; onToggle: () => void }) {
+function ToggleSwitch({
+  enabled,
+  onToggle,
+  label,
+}: {
+  enabled: boolean;
+  onToggle: () => void;
+  label: string;
+}) {
   return (
     <button
+      type="button"
+      role="switch"
+      aria-checked={enabled}
+      aria-label={label}
       onClick={onToggle}
       className={cn(
         'w-11 h-6 rounded-full transition-all duration-200 relative flex-shrink-0',

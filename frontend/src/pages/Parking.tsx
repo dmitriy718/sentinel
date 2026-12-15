@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ParkingCircle, Car, CheckCircle, AlertCircle, Clock } from 'lucide-react';
+import { ParkingCircle, Car, CheckCircle, AlertCircle, Clock, AlertTriangle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { StatCard } from '@/components/ui/StatCard';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
@@ -24,16 +24,26 @@ export default function Parking() {
   const [summary, setSummary] = useState<ParkingSummary | null>(null);
   const [spots, setSpots] = useState<ParkingSpot[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     Promise.all([
       parking.summary().then(({ data }) => setSummary(data)),
-      parking.status().then(({ data }) => setSpots(data)),
-    ]).finally(() => setLoading(false));
+      parking.status().then(({ data }) => setSpots(Array.isArray(data) ? data : [])),
+    ])
+      .catch(() => {
+        setError('Could not load parking telemetry. Verify that the parking pipeline is running.');
+      })
+      .finally(() => setLoading(false));
 
     const interval = setInterval(() => {
-      parking.summary().then(({ data }) => setSummary(data)).catch(() => {});
-      parking.status().then(({ data }) => setSpots(data)).catch(() => {});
+      parking.summary().then(({ data }) => {
+        setSummary(data);
+        setError(null);
+      }).catch(() => {});
+      parking.status().then(({ data }) => {
+        if (Array.isArray(data)) setSpots(data);
+      }).catch(() => {});
     }, 5000);
 
     return () => clearInterval(interval);
@@ -56,6 +66,16 @@ export default function Parking() {
         <h1 className="text-2xl font-bold text-white">Parking</h1>
         <p className="text-sm text-slate-400 mt-1">Real-time parking lot status</p>
       </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {/* Summary Stats */}
       {summary && (

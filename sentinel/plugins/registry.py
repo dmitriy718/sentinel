@@ -6,6 +6,8 @@ import ast
 import importlib.util
 import inspect
 import logging
+import os
+import tempfile
 import textwrap
 import time
 from dataclasses import dataclass
@@ -56,6 +58,7 @@ class PluginSandboxState:
     latency_sla_ms: float
     execution_provider: str = CUDA_EP
     max_sla_breaches: int = DEFAULT_MAX_SLA_BREACHES
+    tenant_id: int | None = None
     sla_breaches: int = 0
     errors: int = 0
     executions: int = 0
@@ -84,6 +87,7 @@ class PluginSandboxState:
     def to_dict(self) -> dict[str, Any]:
         return {
             "plugin_id": self.plugin_id,
+            "tenant_id": self.tenant_id,
             "vram_mb": self.vram_mb,
             "latency_sla_ms": self.latency_sla_ms,
             "execution_provider": self.execution_provider,
@@ -97,6 +101,36 @@ class PluginSandboxState:
             "trip_reason": self.trip_reason,
             "tripped_at": self.tripped_at,
         }
+
+
+def _scope_key(plugin_id: str, tenant_id: int | None) -> str:
+    return plugin_id if tenant_id is None else f"tenant:{int(tenant_id)}:{plugin_id}"
+
+
+def _allowed_plugin_roots() -> list[Path]:
+    roots: list[Path] = [
+        Path(__file__).resolve().parent,
+        (Path(__file__).resolve().parents[2] / "plugins").resolve(),
+    ]
+    custom_dir = (os.environ.get("SENTINEL_PLUGINS_DIR") or "").strip()
+    if custom_dir:
+        roots.append(Path(custom_dir).resolve())
+    env = (
+        os.environ.get("SENTINEL_ENVIRONMENT")
+        or os.environ.get("SENTINEL_ENV")
+        or "development"
+    ).strip().lower()
+    if env != "production":
+        roots.append(Path(tempfile.gettempdir()).resolve())
+    return roots
+
+
+def _is_under_allowed_plugin_root(path: Path) -> bool:
+    resolved = path.resolve()
+    return any(
+        resolved == root or root in resolved.parents
+        for root in _allowed_plugin_roots()
+    )
 
 
 def _is_forbidden_faces_module(module_name: str | None) -> bool:
@@ -159,19 +193,65 @@ def _extract_entrypoint_sources(
 
     entrypoint = (manifest.entrypoint or "").strip()
     if entrypoint:
+        if "\x00" in entrypoint:
+            raise PluginSandboxError("Plugin entrypoint contains invalid NUL byte")
         file_part = entrypoint.split(":", 1)[0].strip()
-        cand_path = Path(file_part)
-        if cand_path.suffix == ".py" and cand_path.is_file():
-            sources.append((str(cand_path), cand_path.read_text(encoding="utf-8")))
-        elif "." in file_part or file_part.isidentifier():
+        if (
+            not file_part
+            or ".." in Path(file_part).parts
+            or ".." in file_part.split("/")
+            or ".." in file_part.split("\\")
+        ):
+            raise PluginSandboxError(
+                f"Plugin entrypoint {entrypoint!r} contains forbidden path traversal"
+            )
+
+        is_path_like = (
+            "/" in file_part or "\\" in file_part or file_part.endswith(".py")
+        )
+        if is_path_like:
+            cand_path = Path(file_part)
+            if cand_path.suffix != ".py":
+                raise PluginSandboxError(
+                    f"Plugin entrypoint path {file_part!r} must target a .py file"
+                )
+            if not _is_under_allowed_plugin_root(cand_path):
+                raise PluginSandboxError(
+                    f"Plugin entrypoint path {file_part!r} is outside allowed plugin directories"
+                )
+            if cand_path.is_file():
+                sources.append((str(cand_path), cand_path.read_text(encoding="utf-8")))
+        else:
+            segments = file_part.split(".")
+            if not all(seg.isidentifier() for seg in segments):
+                raise PluginSandboxError(
+                    f"Plugin entrypoint module {file_part!r} is not a valid module identifier"
+                )
+            if _is_forbidden_faces_module(file_part):
+                raise PluginSandboxError(
+                    f"Plugin {manifest.plugin_id!r} violates biometric isolation: entrypoint {file_part!r} is forbidden"
+                )
+            if not (
+                file_part.startswith("sentinel.plugins.")
+                or file_part.startswith("plugins.")
+            ):
+                raise PluginSandboxError(
+                    f"Plugin entrypoint module {file_part!r} is outside allowed plugin namespaces"
+                )
             try:
                 spec = importlib.util.find_spec(file_part)
-                if spec is not None and spec.origin and spec.origin.endswith(".py"):
-                    origin_path = Path(spec.origin)
-                    if origin_path.is_file():
-                        sources.append((str(origin_path), origin_path.read_text(encoding="utf-8")))
-            except Exception:
-                pass
+            except Exception as exc:
+                raise PluginSandboxError(
+                    f"Plugin entrypoint module {file_part!r} could not be resolved"
+                ) from exc
+            if spec is not None and spec.origin and spec.origin.endswith(".py"):
+                origin_path = Path(spec.origin)
+                if not _is_under_allowed_plugin_root(origin_path):
+                    raise PluginSandboxError(
+                        f"Plugin entrypoint module {file_part!r} resolves outside allowed plugin directories"
+                    )
+                if origin_path.is_file():
+                    sources.append((str(origin_path), origin_path.read_text(encoding="utf-8")))
 
     if plugin_instance is not None and type(plugin_instance) is not ExamplePPEDetector:
         try:
@@ -205,6 +285,26 @@ class PluginRegistry:
     @property
     def vram_ledger(self) -> VRAMLedger:
         return self._vram_ledger
+
+    def _resolve_key(self, plugin_id: str, tenant_id: int | None = None) -> str:
+        if tenant_id is not None:
+            scoped = _scope_key(plugin_id, tenant_id)
+            if scoped in self._manifests:
+                return scoped
+            if plugin_id == "sentinel-ppe-compliance" and plugin_id in self._manifests:
+                return plugin_id
+            return scoped
+        if plugin_id in self._manifests:
+            return plugin_id
+        suffix = f":{plugin_id}"
+        matches = [
+            key
+            for key in self._manifests
+            if key.startswith("tenant:") and key.endswith(suffix)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        return plugin_id
 
     def _register_builtins(self) -> None:
         """Register built-in reference plugins inside the deterministic plugin VRAM slot."""
@@ -302,42 +402,72 @@ class PluginRegistry:
         max_breaches = max(1, int(cfg.get("max_sla_breaches", self._max_sla_breaches)))
         return vram_mb, sla_ms, provider, max_breaches
 
-    def list_loaded_plugins(self) -> list[dict[str, Any]]:
-        """List all currently loaded in-memory plugins and their GPU sandbox state."""
-        return [
-            {
-                "plugin_id": pid,
-                "manifest": m.to_dict(),
-                "is_initialized": self._instances.get(pid, None) is not None,
-                "sandbox": self._sandbox[pid].to_dict() if pid in self._sandbox else None,
-            }
-            for pid, m in self._manifests.items()
-        ]
+    def list_loaded_plugins(self, *, tenant_id: int | None = None) -> list[dict[str, Any]]:
+        """List currently loaded in-memory plugins and their GPU sandbox state."""
+        items: list[dict[str, Any]] = []
+        for key, m in self._manifests.items():
+            sandbox_state = self._sandbox.get(key)
+            entry_tid = sandbox_state.tenant_id if sandbox_state is not None else None
+            if tenant_id is not None and entry_tid not in (None, int(tenant_id)):
+                continue
+            items.append(
+                {
+                    "plugin_id": m.plugin_id,
+                    "tenant_id": entry_tid,
+                    "manifest": m.to_dict(),
+                    "is_initialized": self._instances.get(key, None) is not None,
+                    "sandbox": sandbox_state.to_dict() if sandbox_state is not None else None,
+                }
+            )
+        return items
 
-    def get_plugin_health(self, plugin_id: str) -> dict[str, Any]:
-        state = self._sandbox.get(plugin_id)
+    def get_plugin_health(
+        self, plugin_id: str, *, tenant_id: int | None = None
+    ) -> dict[str, Any]:
+        key = self._resolve_key(plugin_id, tenant_id)
+        state = self._sandbox.get(key)
         if state is None:
             raise KeyError(f"Plugin '{plugin_id}' not found")
         return state.to_dict()
 
-    def reset_circuit_breaker(self, plugin_id: str) -> None:
-        state = self._sandbox.get(plugin_id)
+    def reset_circuit_breaker(
+        self, plugin_id: str, *, tenant_id: int | None = None
+    ) -> None:
+        key = self._resolve_key(plugin_id, tenant_id)
+        state = self._sandbox.get(key)
         if state is None:
             raise KeyError(f"Plugin '{plugin_id}' not found")
         state.reset()
 
-    def unregister_plugin(self, plugin_id: str) -> bool:
+    def unregister_plugin(
+        self, plugin_id: str, *, tenant_id: int | None = None
+    ) -> bool:
         """Shutdown, release VRAM ledger reservation, and remove ``plugin_id``."""
-        inst = self._instances.pop(plugin_id, None)
-        if inst is not None:
-            try:
-                inst.shutdown()
-            except Exception:
-                pass
-        self._manifests.pop(plugin_id, None)
-        self._sandbox.pop(plugin_id, None)
-        freed = self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, plugin_id)
-        return inst is not None or freed > 0
+        if tenant_id is not None:
+            keys = [_scope_key(plugin_id, tenant_id)]
+        elif plugin_id in self._manifests or plugin_id in self._instances:
+            keys = [plugin_id]
+        else:
+            suffix = f":{plugin_id}"
+            keys = [
+                k
+                for k in list(self._manifests.keys())
+                if k.startswith("tenant:") and k.endswith(suffix)
+            ] or [plugin_id]
+
+        removed_any = False
+        for key in keys:
+            inst = self._instances.pop(key, None)
+            if inst is not None:
+                try:
+                    inst.shutdown()
+                except Exception:
+                    pass
+            self._manifests.pop(key, None)
+            self._sandbox.pop(key, None)
+            freed = self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
+            removed_any = removed_any or inst is not None or freed > 0
+        return removed_any
 
     def register_manifest(
         self,
@@ -345,6 +475,7 @@ class PluginRegistry:
         *,
         plugin_instance: BasePlugin | None = None,
         strict_gpu_manifest: bool | None = None,
+        tenant_id: int | None = None,
     ) -> BasePlugin:
         """Validate GPU sandbox contract, reserve VRAM, and instantiate plugin."""
         strict = self._strict_gpu_manifest if strict_gpu_manifest is None else bool(strict_gpu_manifest)
@@ -356,9 +487,13 @@ class PluginRegistry:
         for origin, src in _extract_entrypoint_sources(manifest, plugin_instance):
             validate_plugin_ast_no_faces(src, origin=origin)
 
+        key = _scope_key(manifest.plugin_id, tenant_id)
+        prev_inst = self._instances.get(key)
+        prev_state = self._sandbox.get(key)
+
         # Deterministic 1,024 MB plugin sandbox reservation in VRAMLedger.
         try:
-            self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, manifest.plugin_id, vram_mb)
+            self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, vram_mb)
         except VRAMAllocationError as exc:
             raise PluginSandboxError(str(exc)) from exc
 
@@ -387,13 +522,23 @@ class PluginRegistry:
         try:
             plugin_instance.initialize(manifest.runtime_config)
         except Exception:
-            self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, manifest.plugin_id)
+            if prev_state is not None:
+                self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, prev_state.vram_mb)
+            else:
+                self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
             raise
 
-        self._manifests[manifest.plugin_id] = manifest
-        self._instances[manifest.plugin_id] = plugin_instance
-        self._sandbox[manifest.plugin_id] = PluginSandboxState(
+        if prev_inst is not None and prev_inst is not plugin_instance:
+            try:
+                prev_inst.shutdown()
+            except Exception:
+                pass
+
+        self._manifests[key] = manifest
+        self._instances[key] = plugin_instance
+        self._sandbox[key] = PluginSandboxState(
             plugin_id=manifest.plugin_id,
+            tenant_id=tenant_id,
             vram_mb=vram_mb,
             latency_sla_ms=sla_ms,
             execution_provider=provider,
@@ -406,13 +551,16 @@ class PluginRegistry:
         plugin_id: str,
         frame: Any,
         confidence_threshold: float = 0.4,
+        *,
+        tenant_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Safely invoke custom vision detector plugin behind an SLA/VRAM circuit breaker."""
-        plugin = self._instances.get(plugin_id)
+        key = self._resolve_key(plugin_id, tenant_id)
+        plugin = self._instances.get(key)
         if not plugin or not isinstance(plugin, VisionDetectorPlugin):
             raise KeyError(f"Vision detector plugin '{plugin_id}' not found or not active")
 
-        state = self._sandbox.get(plugin_id)
+        state = self._sandbox.get(key)
         if state is not None and state.is_open:
             state.skipped_open += 1
             logger.warning(
@@ -468,7 +616,7 @@ class PluginRegistry:
         return detections
 
     async def sync_installed_plugins_from_db(self, db: AsyncSession, tenant_id: int) -> None:
-        """Load and instantiate all active plugins configured in the database."""
+        """Load and instantiate all active plugins configured in the database for ``tenant_id``."""
         res = await db.execute(
             select(InstalledPlugin).where(
                 InstalledPlugin.tenant_id == tenant_id,
@@ -476,8 +624,19 @@ class PluginRegistry:
             )
         )
         db_plugins = res.scalars().all()
+        active_ids = {p.plugin_id for p in db_plugins}
+
+        # Release any previously loaded tenant-scoped plugins that were deactivated or removed.
+        prefix = f"tenant:{int(tenant_id)}:"
+        for existing_key in list(self._manifests.keys()):
+            if existing_key.startswith(prefix):
+                pid = existing_key[len(prefix):]
+                if pid not in active_ids:
+                    self.unregister_plugin(pid, tenant_id=tenant_id)
+
         for p in db_plugins:
-            if p.plugin_id not in self._manifests:
+            scoped_key = _scope_key(p.plugin_id, tenant_id)
+            if scoped_key not in self._manifests and p.plugin_id != "sentinel-ppe-compliance":
                 manifest = PluginManifest(
                     plugin_id=p.plugin_id,
                     name=p.name,
@@ -490,7 +649,7 @@ class PluginRegistry:
                     runtime_config=p.config_json or {},
                 )
                 try:
-                    self.register_manifest(manifest)
+                    self.register_manifest(manifest, tenant_id=tenant_id)
                 except PluginSandboxError as exc:
                     logger.error("Refused unsafe DB plugin '%s': %s", p.plugin_id, exc)
 

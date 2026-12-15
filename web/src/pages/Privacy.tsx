@@ -1,8 +1,15 @@
+import { SEO } from '@/components/SEO';
 import { COMPANY } from '@/lib/utils';
 
 export function Privacy() {
   return (
-    <section className="pt-32 pb-20 bg-surface">
+    <>
+      <SEO
+        title="Privacy Policy"
+        description="How Horizon Services collects, uses, and protects personal information on horizonsvc.com and how Sentinel edge appliances handle local camera data."
+        path="/privacy"
+      />
+      <section className="pt-32 pb-20 bg-surface">
       <div className="max-w-3xl mx-auto px-5">
         <h1 className="font-display text-4xl text-content mb-2">Privacy Policy</h1>
         <p className="text-sm text-content-muted mb-10">Last updated: July 19, 2026</p>
@@ -35,16 +42,16 @@ export function Privacy() {
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">2.2 Information Collected Automatically</h3>
             <ul className="list-disc pl-5 space-y-1">
-              <li><strong>Usage data:</strong> When you consent and an analytics provider is configured, pages visited, referring URL, and website interactions.</li>
+              <li><strong>Usage data:</strong> Only when an analytics or marketing provider is configured by the site operator, you opt in via Cookie Preferences, and neither Do Not Track nor Global Privacy Control is enabled — pages visited, referring URL, campaign parameters, and website interactions.</li>
               <li><strong>Device data:</strong> Browser type, operating system, screen resolution, and language preference.</li>
-              <li><strong>IP address:</strong> Used for security, fraud prevention, and approximate geographic location (country/region level only).</li>
+              <li><strong>IP address:</strong> Used for security, rate limiting, fraud prevention, and approximate geographic location (country/region level only).</li>
             </ul>
 
             <h3 className="font-heading text-base font-medium text-content mt-4 mb-2">2.3 Information We Do NOT Collect</h3>
             <ul className="list-disc pl-5 space-y-1">
               <li><strong>Marketing-site video:</strong> This website does not collect camera footage from Sentinel appliances.</li>
               <li><strong>Marketing-site biometric data:</strong> This website does not request facial templates, fingerprints, or other biometric identifiers.</li>
-              <li><strong>Third-party tracking:</strong> We do not sell, rent, or share your personal information with data brokers, advertisers, or marketing platforms.</li>
+              <li><strong>Unconsented tracking or data-broker sales:</strong> We do not sell or rent your personal information to data brokers, and optional analytics or marketing tags (see our Cookie Policy) remain disabled unless you explicitly opt in and have not enabled Do Not Track or Global Privacy Control.</li>
             </ul>
           </div>
 
@@ -57,11 +64,13 @@ export function Privacy() {
               <li>To prepare proposals, coordinate installations, provide support, and administer customer relationships</li>
               <li>To send service-related communications (system updates, security notices, billing)</li>
               <li>To detect and prevent fraud, abuse, and security incidents</li>
+              <li>To measure campaign performance on this website only if you explicitly opt in to optional analytics or marketing cookies</li>
               <li>To comply with legal obligations</li>
             </ul>
             <p className="mt-3">
-              We do not use your information for behavioral advertising, profiling, or automated decision-making
-              that produces legal or similarly significant effects.
+              Unless you explicitly opt in to optional marketing cookies on this website (and have not enabled Do Not Track
+              or Global Privacy Control), we do not share website interaction data with advertising or marketing platforms.
+              We never use personal information for automated decision-making that produces legal or similarly significant effects.
             </p>
           </div>
 
@@ -131,7 +140,7 @@ export function Privacy() {
             <ul className="list-disc pl-5 space-y-1 mt-2">
               <li>Right to know what personal information is collected, used, shared, or sold.</li>
               <li>Right to delete personal information held by us and our service providers.</li>
-              <li>Right to opt out of the sale or sharing of personal information. Note: we do not sell personal information.</li>
+              <li>Right to opt out of the sale or sharing of personal information. We do not sell personal information. Optional marketing cookies (which, if configured and opted into, could constitute cross-context behavioral advertising "sharing" under CPRA) are off by default, can be revoked via Cookie Settings, and automatically honor Global Privacy Control and Do Not Track signals.</li>
               <li>Right to non-discrimination for exercising your privacy rights.</li>
               <li>Right to correct inaccurate personal information.</li>
               <li>Right to limit use and disclosure of sensitive personal information.</li>
@@ -198,5 +207,6 @@ export function Privacy() {
         </div>
       </div>
     </section>
+    </>
   );
 }

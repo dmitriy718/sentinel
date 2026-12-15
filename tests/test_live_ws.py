@@ -114,7 +114,9 @@ def env(tmp_path, monkeypatch):
     from sentinel.main import app
     from sentinel.services import live_relay, session_revocation
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'live.db'}", poolclass=NullPool)
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'live.db'}"
+    monkeypatch.setenv("SENTINEL_DATABASE__URL", db_url)
+    engine = create_async_engine(db_url, poolclass=NullPool)
     ids = asyncio.run(_seed(engine))
     factory = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -137,13 +139,19 @@ def env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(session_revocation, "_publish_remote", lambda _ids: None)
     stream.local_tickets.clear()
+    from sentinel.services.live_identity import reset_identity_engine, set_identity_engine
+
+    set_identity_engine(engine)
     config = load_config()
     monkeypatch.setattr(live_api, "load_config", lambda: config)
-    client = TestClient(app)
-    yield Env(client, factory, main_server, transient_server, config=config, **ids)
-    app.dependency_overrides.clear()
-    live_relay.reset_hub()
-    asyncio.run(engine.dispose())
+    try:
+        with TestClient(app) as client:
+            yield Env(client, factory, main_server, transient_server, config=config, **ids)
+    finally:
+        reset_identity_engine()
+        app.dependency_overrides.clear()
+        live_relay.reset_hub()
+        asyncio.run(engine.dispose())
 
 
 def _receive_until(ws, predicate, limit: int = 20):

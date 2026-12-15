@@ -431,7 +431,7 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
     from sentinel.faces.model_manifest import EMBEDDER_MODEL, face_models_dir, resolve_face_models
     from sentinel.inference.gpu import GPUUnavailableError, require_gpu
     from sentinel.inference.trace import InferenceTrace
-    from sentinel.models.base import get_engine, get_session
+    from sentinel.models.base import get_engine
     from sentinel.utils.logging import setup_logging
     from sentinel.utils.transient_redis import get_transient_redis
 
@@ -455,12 +455,18 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
 
     def run_db(fn):
         async def go():
-            async for session in get_session(engine):
+            from sqlalchemy.ext.asyncio import async_sessionmaker  # noqa: PLC0415
+
+            async with async_sessionmaker(engine, expire_on_commit=False)() as session:
                 return await fn(session)
         return loop.run_until_complete(go())
 
-    main_redis = redis.Redis.from_url(config.redis.url, socket_timeout=5)
-    transient = get_transient_redis(socket_timeout=5)
+    main_redis = redis.Redis.from_url(
+        config.redis.url,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
+    transient = get_transient_redis(config, socket_timeout=5)
     service = FacesService(
         embedder=embedder,
         transient=transient,

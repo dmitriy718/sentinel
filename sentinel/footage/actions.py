@@ -11,17 +11,41 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.config import SentinelConfig
 from sentinel.footage.policy import RETENTION_MIN_DAYS, active_owner_ids
 from sentinel.footage.wipe import wipe_tenant_footage
+from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
+from sentinel.models.alert import Alert
 from sentinel.models.camera import Camera
+from sentinel.models.camera_profile import CameraProfile
+from sentinel.models.cellular import DeferredClipRequest
+from sentinel.models.face import FaceRecognitionLog
+from sentinel.models.floor_plan import CameraCalibration
 from sentinel.models.footage_change import FootageChangeRequest
+from sentinel.models.frame_embedding import FrameEmbedding
+from sentinel.models.heatmap import HeatmapData
+from sentinel.models.hotkey import HotkeyBinding
 from sentinel.models.incident import Incident
+from sentinel.models.mesh import MeshStreamLease
+from sentinel.models.motion_proposal import MotionProposalConfig
+from sentinel.models.pattern import (
+    PatternCameraSettings,
+    PatternEvent,
+    PatternEventClip,
+    PatternFeatureSample,
+    PatternFeedback,
+)
+from sentinel.models.plate_read import PlateRead
+from sentinel.models.reid import CameraHandover, CameraTopologyEdge, GlobalTrack
+from sentinel.models.rule_graph import VisualRuleGraph
+from sentinel.models.schedule import ProfileSchedule
+from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
+from sentinel.models.zone import Zone
 from sentinel.storage.s3_archiver import global_s3_archiver
 from sentinel.utils.audit import log_audit
 from sentinel.utils.runtime_flags import set_runtime_flag
@@ -89,21 +113,139 @@ async def _delete_incident(
 async def _purge_cameras(
     session: AsyncSession, request: FootageChangeRequest, _config: SentinelConfig
 ) -> dict[str, Any]:
-    result = await session.execute(
-        select(Camera).where(
-            Camera.tenant_id == request.tenant_id, Camera.deleted_at.isnot(None)
+    rows = (
+        await session.execute(
+            select(Camera.id, Camera.name).where(
+                Camera.tenant_id == request.tenant_id, Camera.deleted_at.isnot(None)
+            )
         )
-    )
-    cameras = result.scalars().all()
-    for camera in cameras:
+    ).all()
+    if not rows:
+        return {"purged": 0}
+
+    for cam_id, cam_name in rows:
         await log_audit(
             session, request.tenant_id, None,
             action="camera.purge", resource_type="camera",
-            resource_id=str(camera.id),
-            details={"name": camera.name, "change_request_id": request.id},
+            resource_id=str(cam_id),
+            details={"name": cam_name, "change_request_id": request.id},
         )
-        await session.delete(camera)
-    return {"purged": len(cameras)}
+
+    cam_id_subq = select(Camera.id).where(
+        Camera.tenant_id == request.tenant_id, Camera.deleted_at.isnot(None)
+    )
+    zone_id_subq = select(Zone.id).where(Zone.camera_id.in_(cam_id_subq))
+    pattern_event_subq = select(PatternEvent.id).where(
+        PatternEvent.camera_id.in_(cam_id_subq)
+    )
+
+    # Detach preserved alerts (including evidence-protected alerts) from purged cameras/zones.
+    await session.execute(
+        update(Alert)
+        .where(
+            Alert.tenant_id == request.tenant_id,
+            or_(Alert.camera_id.in_(cam_id_subq), Alert.zone_id.in_(zone_id_subq)),
+        )
+        .values(camera_id=None, zone_id=None)
+    )
+
+    # Remove non-nullable camera-dependent FK rows before deleting Camera rows.
+    await session.execute(
+        delete(DeferredClipRequest).where(
+            DeferredClipRequest.tenant_id == request.tenant_id,
+            DeferredClipRequest.camera_id.in_(cam_id_subq),
+        )
+    )
+    await session.execute(
+        delete(PatternEventClip).where(PatternEventClip.event_id.in_(pattern_event_subq))
+    )
+    await session.execute(
+        delete(PatternFeedback).where(PatternFeedback.event_id.in_(pattern_event_subq))
+    )
+    await session.execute(
+        delete(PatternEvent).where(PatternEvent.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(PatternFeatureSample).where(PatternFeatureSample.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(PatternCameraSettings).where(PatternCameraSettings.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(FaceRecognitionLog).where(FaceRecognitionLog.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(CameraCalibration).where(CameraCalibration.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(VirtualStreamConfig).where(VirtualStreamConfig.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(MotionProposalConfig).where(MotionProposalConfig.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(AcousticEventLog).where(AcousticEventLog.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(AcousticConfig).where(AcousticConfig.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(VisualRuleGraph).where(VisualRuleGraph.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(MeshStreamLease).where(MeshStreamLease.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(CameraHandover).where(
+            or_(
+                CameraHandover.from_camera_id.in_(cam_id_subq),
+                CameraHandover.to_camera_id.in_(cam_id_subq),
+            )
+        )
+    )
+    await session.execute(
+        delete(CameraTopologyEdge).where(
+            or_(
+                CameraTopologyEdge.from_camera_id.in_(cam_id_subq),
+                CameraTopologyEdge.to_camera_id.in_(cam_id_subq),
+            )
+        )
+    )
+    await session.execute(
+        delete(GlobalTrack).where(
+            or_(
+                GlobalTrack.first_seen_camera_id.in_(cam_id_subq),
+                GlobalTrack.last_seen_camera_id.in_(cam_id_subq),
+            )
+        )
+    )
+    await session.execute(
+        delete(FrameEmbedding).where(FrameEmbedding.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(HeatmapData).where(HeatmapData.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(PlateRead).where(PlateRead.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(HotkeyBinding).where(HotkeyBinding.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(ProfileSchedule).where(ProfileSchedule.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(Zone).where(Zone.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(CameraProfile).where(CameraProfile.camera_id.in_(cam_id_subq))
+    )
+    await session.execute(
+        delete(Camera).where(
+            Camera.tenant_id == request.tenant_id, Camera.deleted_at.isnot(None)
+        )
+    )
+    return {"purged": len(rows)}
 
 
 async def _reclaim_archived(

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 
+from sentinel.api.deps import get_current_user
+from sentinel.models.user import User
 from sentinel.sdk.generator import global_sdk_generator
 
 router = APIRouter(prefix="/api/sdk", tags=["sdk"])
 
 
 @router.get("/stats", summary="Get SDK generation telemetry and supported languages")
-async def get_sdk_stats() -> dict[str, Any]:
+async def get_sdk_stats(
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
     """Retrieve supported SDK languages and features."""
     return {
         "supported_languages": ["python", "typescript", "go"],
@@ -27,7 +31,10 @@ async def get_sdk_stats() -> dict[str, Any]:
 
 
 @router.get("/bundle/{language}", summary="Download client SDK zip bundle")
-async def download_sdk_bundle(language: str) -> Response:
+async def download_sdk_bundle(
+    language: str,
+    current_user: User = Depends(get_current_user),
+) -> Response:
     """Download zipped SDK package for Python, TypeScript, or Go."""
     lang = language.lower()
     try:
@@ -46,7 +53,10 @@ async def download_sdk_bundle(language: str) -> Response:
 
 
 @router.get("/manifest/{language}", summary="Preview generated SDK files")
-async def preview_sdk_manifest(language: str) -> dict[str, Any]:
+async def preview_sdk_manifest(
+    language: str,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
     """Preview file structure and contents of generated SDK."""
     lang = language.lower()
     if lang == "python":

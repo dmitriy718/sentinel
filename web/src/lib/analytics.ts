@@ -166,10 +166,19 @@ export function getUtmParams(): Record<string, string> {
 
 let initialized = false;
 
+export function isPrivacySignalEnabled(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    navigator.doNotTrack === '1' ||
+    (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true
+  );
+}
+
 export function initAnalytics(): void {
   if (initialized) return;
   initialized = true;
   captureUtmParams();
+  if (isPrivacySignalEnabled()) return;
   const consent = getConsent();
   if (!consent) return;
   const env = import.meta.env;
@@ -196,12 +205,19 @@ export function refreshAnalytics(): void {
   initAnalytics();
 }
 
+export function resetAnalyticsForTests(): void {
+  initialized = false;
+  loaded.clear();
+  document.querySelectorAll(`script[${SCRIPT_ATTRIBUTE}]`).forEach((el) => el.remove());
+}
+
 export function analyticsWereLoaded(): boolean {
   return document.querySelector(`script[${SCRIPT_ATTRIBUTE}]`) !== null;
 }
 
 export function trackEvent(name: string, params?: EventParams): void {
   if (!/^[a-z][a-z0-9_]{0,39}$/.test(name)) return;
+  if (isPrivacySignalEnabled()) return;
   const consent = getConsent();
   const enriched = { ...getUtmParams(), ...params };
   if (consent?.analytics) window.gtag?.('event', name, enriched);
@@ -212,6 +228,7 @@ export function trackEvent(name: string, params?: EventParams): void {
 }
 
 export function trackPageView(path: string): void {
+  if (isPrivacySignalEnabled()) return;
   const consent = getConsent();
   if (consent?.analytics) {
     window.gtag?.('event', 'page_view', { page_path: path.slice(0, 500) });

@@ -178,6 +178,13 @@ class SharedInferenceRuntime:
         self._status_redis = redis_sync.Redis.from_url(
             self.config.redis.url, socket_connect_timeout=2, socket_timeout=2
         )
+        self._transient_redis = None
+        try:
+            self._transient_redis = get_transient_redis(self.config, socket_timeout=0.1)
+        except Exception:
+            self._transient_redis = None
+        self._loaded_model_sha256: str | None = None
+        self._loaded_trt_hmac: str | None = None
         # Reuse one loop and engine for periodic reconciliation. Creating an
         # asyncio loop every five seconds can close it before aiosqlite worker
         # callbacks settle, producing tracebacks and unbounded edge-device logs.
@@ -215,6 +222,13 @@ class SharedInferenceRuntime:
             self.config.inference.model_name,
             self.config.inference.precision,
         )
+        self._loaded_model_sha256 = manager.calculate_sha256(artifact)
+        self._loaded_trt_hmac = None
+        if artifact.suffix == ".engine":
+            from sentinel.inference.tensorrt_builder import verify_engine_hmac  # noqa: PLC0415
+
+            hmac_record = verify_engine_hmac(artifact)
+            self._loaded_trt_hmac = str(hmac_record["hmac_sha256"])
         self.model = YOLO(str(artifact), task="detect")
         # A GPU is guaranteed here (wait_for_gpu ran first); never CPU.
         self.use_half = artifact.suffix == ".pt" and self.config.inference.precision == "fp16"
@@ -276,7 +290,7 @@ class SharedInferenceRuntime:
             live_fps=faces.live_fps,
             max_people=faces.max_people_per_frame,
             device_id=self.gpu.device_index if self.gpu else 0,
-            transient=get_transient_redis(socket_timeout=0.5),
+            transient=get_transient_redis(self.config, socket_timeout=0.5),
         )
         if self.face_stage.available:
             logger.info("Live face detection ready on GPU %s", self._device_label)
@@ -288,6 +302,8 @@ class SharedInferenceRuntime:
             self.config,
             device_id=self.gpu.device_index if self.gpu else 0,
             redis_client=self._status_redis,
+            gpu_bus=self.gpu_bus,
+            vram_ledger=self.vram_ledger,
         )
         if self.pattern_stage.available:
             logger.info("Early Warning pattern stage ready on GPU %s", self._device_label)
@@ -295,17 +311,15 @@ class SharedInferenceRuntime:
     def _refresh_pattern_settings(self) -> None:
         if self.pattern_stage is None or not self.cameras:
             return
-        from sentinel.models.base import get_session
         from sentinel.patterns.policy import load_pattern_settings
 
         async def load():
-            async for session in get_session(self._db_engine):
+            async with async_sessionmaker(self._db_engine, expire_on_commit=False)() as session:
                 return await load_pattern_settings(
                     session,
                     patterns_enabled=self.config.patterns.enabled,
                     camera_ids=set(self.cameras),
                 )
-            return {}
 
         try:
             resolved = self._db_loop.run_until_complete(load())
@@ -321,16 +335,14 @@ class SharedInferenceRuntime:
         if self.face_stage is None or not self.cameras:
             return
         from sentinel.faces.gates import load_camera_gates
-        from sentinel.models.base import get_session
 
         async def load():
-            async for session in get_session(self._db_engine):
+            async with async_sessionmaker(self._db_engine, expire_on_commit=False)() as session:
                 return await load_camera_gates(
                     session,
                     faces_enabled=self.config.faces.enabled,
                     camera_ids=set(self.cameras),
                 )
-            return {}
 
         try:
             decisions = self._db_loop.run_until_complete(load())
@@ -405,6 +417,10 @@ class SharedInferenceRuntime:
         for runtime in self.cameras.values():
             runtime.pipeline.face_stage = self.face_stage
             runtime.pipeline.pattern_stage = self.pattern_stage
+            if self._loaded_model_sha256 is not None:
+                runtime.pipeline._loaded_model_sha256 = self._loaded_model_sha256
+            if self._loaded_trt_hmac is not None:
+                runtime.pipeline._loaded_trt_hmac = self._loaded_trt_hmac
         self._refresh_face_gates()
         self._refresh_pattern_settings()
         # Deterministic VRAMLedger slot caps and ORT kSameAsRequested arenas
@@ -477,8 +493,7 @@ class SharedInferenceRuntime:
                         1.0,
                         self.live_settings.encode_budget_fps * nvml_ctrl.encode_fps_scale,
                     )
-                    if hasattr(self.encode_budget, "fps"):
-                        self.encode_budget.fps = scaled_fps
+                    self.encode_budget.total_fps = float(scaled_fps)
                 if now - self._ledger_publish_at >= 5.0:
                     self._ledger_publish_at = now
                     self.vram_ledger.publish(self._status_redis)
@@ -565,13 +580,17 @@ class SharedInferenceRuntime:
                 nvml_cutoff = bool(nvml_last.emergency_cutoff) if nvml_last is not None else False
                 effective_budget_ms = min(mode_budget_ms, nvml_budget_ms)
 
-                transient_client = None
-                try:
-                    transient_client = get_transient_redis(self.config, socket_timeout=0.1)
-                except Exception:
-                    transient_client = None
+                if self._transient_redis is None:
+                    try:
+                        self._transient_redis = get_transient_redis(
+                            self.config, socket_timeout=0.1
+                        )
+                    except Exception:
+                        self._transient_redis = None
+                transient_client = self._transient_redis
 
                 voi_inputs: list[CameraVoIInput] = []
+                camera_epi_sd: dict[int, float] = {}
                 for camera_id, runtime in list(self.cameras.items()):
                     wants_burst = bool(
                         self.pattern_stage is not None
@@ -585,6 +604,7 @@ class SharedInferenceRuntime:
                         transient_redis=transient_client,
                         pattern_stage=self.pattern_stage,
                     )
+                    camera_epi_sd[camera_id] = epi_sd
                     zone_risk = min(1.0, 0.25 * len(runtime.definition.zones))
                     kin_entropy = 0.85 if wants_burst else 0.10
                     voi_inputs.append(
@@ -678,12 +698,13 @@ class SharedInferenceRuntime:
                         cam_action = voi_plan.actions.get(camera_id, 1)
                         self.voi_scheduler.record_trajectory(
                             kinematic_entropy=0.85 if cam_action == ACTION_DETECT_POSE_BURST else 0.15,
-                            epistemic_sd=0.0,
+                            epistemic_sd=camera_epi_sd.get(camera_id, 0.0),
                             zone_risk=min(1.0, 0.25 * len(runtime.definition.zones)),
                             nvml_headroom=voi_plan.nvml_headroom,
                             action_a=cam_action,
                             gpu_ms=infer_ms,
                             alert_info_gain=1.0 if camera_id in voi_plan.pinned_cameras else 0.0,
+                            tenant_id=runtime.definition.tenant_id,
                         )
                         runtime.pipeline.trace.gpu_bus(
                             voi_lambda=voi_plan.lambda_shadow_price,
@@ -727,6 +748,16 @@ class SharedInferenceRuntime:
                 self._close_camera(runtime)
             self.cameras.clear()
             self.live_demand.stop()
+            if self._transient_redis is not None:
+                try:
+                    self._transient_redis.close()
+                except Exception:
+                    pass
+                self._transient_redis = None
+            try:
+                self._status_redis.close()
+            except Exception:
+                pass
             self._db_loop.run_until_complete(self._db_engine.dispose())
             self._db_loop.run_until_complete(self._db_loop.shutdown_asyncgens())
             self._db_loop.close()

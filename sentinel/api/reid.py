@@ -6,18 +6,42 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.config import load_config
+from sentinel.models.alert import Alert
+from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.patterns.catalog import is_pattern_alert_type
 from sentinel.patterns.exclusions import EXCLUDED_DETAIL, ensure_not_pattern_alert
 from sentinel.services.reid import (
     global_cross_camera_tracker,
 )
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/reid", tags=["reid"])
+
+_tenant_topology: dict[int, dict[tuple[int, int], tuple[float, float]]] = {}
+
+
+async def _require_tenant_camera(
+    session: AsyncSession, tenant_id: int, camera_id: int
+) -> Camera:
+    res = await session.execute(
+        select(Camera).where(
+            Camera.id == camera_id,
+            Camera.tenant_id == tenant_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    cam = res.scalar_one_or_none()
+    if cam is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found"
+        )
+    return cam
 
 
 class TopologyEdgeRequest(BaseModel):
@@ -28,15 +52,19 @@ class TopologyEdgeRequest(BaseModel):
 
 
 class FeatureMatchRequest(BaseModel):
-    feature_vector: list[float] = Field(..., description="512-dim visual feature vector")
+    feature_vector: list[float] = Field(
+        ..., min_length=1, max_length=1024, description="Visual feature vector (<=1024-dim)"
+    )
     label: str | None = Field(None, description="Optional class filter (e.g. person, vehicle)")
     top_k: int = Field(5, ge=1, le=50, description="Number of matches to return")
 
 
 class IngestDetectionRequest(BaseModel):
     camera_id: int = Field(..., description="Camera ID reporting the detection")
-    label: str = Field("person", description="Object class label")
-    feature_vector: list[float] = Field(..., description="512-dim visual feature vector")
+    label: str = Field("person", max_length=64, description="Object class label")
+    feature_vector: list[float] = Field(
+        ..., min_length=1, max_length=1024, description="Visual feature vector (<=1024-dim)"
+    )
     metadata: dict[str, Any] | None = Field(None, description="Optional detection metadata (bbox, confidence)")
 
 
@@ -102,7 +130,7 @@ async def match_feature(
     payload: FeatureMatchRequest,
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Query active global tracks using a 512-dim visual Re-ID embedding."""
+    """Query active global tracks using a visual Re-ID embedding."""
     try:
         import numpy as np
         vector = np.array(payload.feature_vector, dtype=np.float32)
@@ -124,13 +152,30 @@ async def ingest_detection(
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Process a single camera detection into the multi-camera tracking engine."""
+    require_write_access(current_user)
+    await _require_tenant_camera(session, current_user.tenant_id, payload.camera_id)
+
     metadata = payload.metadata or {}
     if is_pattern_alert_type(str(metadata.get("alert_type") or "")) or any(
         key in metadata for key in ("pattern", "pattern_event_id")
     ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=EXCLUDED_DETAIL)
     alert_id = metadata.get("alert_id")
-    if isinstance(alert_id, int):
+    if alert_id is not None:
+        if not isinstance(alert_id, int) or isinstance(alert_id, bool):
+            raise HTTPException(
+                status_code=422,
+                detail="alert_id must be an integer",
+            )
+        alert_res = await session.execute(
+            select(Alert).where(
+                Alert.id == alert_id, Alert.tenant_id == current_user.tenant_id
+            )
+        )
+        if alert_res.scalar_one_or_none() is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
+            )
         await ensure_not_pattern_alert(session, current_user.tenant_id, alert_id)
     try:
         import numpy as np
@@ -145,6 +190,16 @@ async def ingest_detection(
         feature_vector=vector,
         metadata=payload.metadata,
     )
+    await log_audit(
+        session,
+        current_user.tenant_id,
+        current_user.id,
+        action="reid.ingest",
+        resource_type="camera",
+        resource_id=str(payload.camera_id),
+        details={"global_id": track.global_id, "is_new_track": is_new},
+    )
+    await session.commit()
     return {
         "global_id": track.global_id,
         "is_new_track": is_new,
@@ -158,14 +213,44 @@ async def ingest_detection(
 async def set_topology(
     payload: TopologyEdgeRequest,
     current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Define adjacency and transit duration bounds between two cameras."""
+    require_write_access(current_user)
+    await _require_tenant_camera(session, current_user.tenant_id, payload.from_camera_id)
+
+    to_cam = await session.get(Camera, payload.to_camera_id)
+    if to_cam is not None:
+        if to_cam.tenant_id != current_user.tenant_id or to_cam.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found"
+            )
+    elif load_config().environment == "production":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found"
+        )
+
+    tenant_edges = _tenant_topology.setdefault(current_user.tenant_id, {})
+    tenant_edges[(payload.from_camera_id, payload.to_camera_id)] = (
+        payload.min_transit_seconds,
+        payload.max_transit_seconds,
+    )
     global_cross_camera_tracker.handover_manager.set_topology_edge(
         from_camera_id=payload.from_camera_id,
         to_camera_id=payload.to_camera_id,
         min_transit_seconds=payload.min_transit_seconds,
         max_transit_seconds=payload.max_transit_seconds,
     )
+    await log_audit(
+        session,
+        current_user.tenant_id,
+        current_user.id,
+        action="reid.set_topology",
+        resource_type="reid_topology",
+        resource_id=f"{payload.from_camera_id}->{payload.to_camera_id}",
+        details=payload.model_dump(),
+    )
+    await session.commit()
     return {
         "status": "configured",
         "from_camera_id": payload.from_camera_id,
@@ -179,23 +264,17 @@ async def set_topology(
 async def list_topology(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """List all configured camera handover adjacency edges."""
-    edges = []
-    for (
-        from_cam,
-        to_cam,
-    ), (
-        min_sec,
-        max_sec,
-    ) in global_cross_camera_tracker.handover_manager._topology.items():
-        edges.append(
-            {
-                "from_camera_id": from_cam,
-                "to_camera_id": to_cam,
-                "min_transit_seconds": min_sec,
-                "max_transit_seconds": max_sec,
-            }
-        )
+    """List configured camera handover adjacency edges for this tenant."""
+    tenant_edges = _tenant_topology.get(current_user.tenant_id, {})
+    edges = [
+        {
+            "from_camera_id": from_cam,
+            "to_camera_id": to_cam,
+            "min_transit_seconds": min_sec,
+            "max_transit_seconds": max_sec,
+        }
+        for (from_cam, to_cam), (min_sec, max_sec) in tenant_edges.items()
+    ]
     return {"total": len(edges), "edges": edges}
 
 

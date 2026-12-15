@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 import psutil
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 import redis.asyncio as redis_async
@@ -30,6 +30,7 @@ import redis.asyncio as redis_async
 from sentinel.api.deps import (
     get_current_user,
     get_db_session,
+    require_owner_or_admin,
     require_platform_admin,
     require_write_access,
 )
@@ -371,12 +372,41 @@ async def apply_model_recommendation(
 
 
 class BuildEngineRequest(BaseModel):
-    model_name: str = "yolo11s"
+    model_name: str = Field(
+        default="yolo11s",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[a-zA-Z0-9_\-\.]+$",
+    )
     precision: Literal["fp32", "fp16", "int8"] = "fp16"
-    input_size: int = 640
-    batch_size: int = 1
-    calibration_data: str | None = None
-    workspace_mb: int = 2048
+    input_size: int = Field(default=640, ge=160, le=1280)
+    batch_size: int = Field(default=1, ge=1, le=16)
+    calibration_data: str | None = Field(default=None, max_length=512)
+    workspace_mb: int = Field(default=2048, ge=64, le=4096)
+
+
+def _confine_calibration_data(raw_path: str | None, models_dir: str) -> str | None:
+    """Confine TensorRT calibration_data strictly inside ``models_dir`` (no traversal or symlinks)."""
+    if raw_path is None:
+        return None
+    cleaned = raw_path.strip()
+    if not cleaned or "\x00" in cleaned:
+        raise HTTPException(status_code=400, detail="Invalid calibration_data path")
+    models_root = Path(models_dir).resolve()
+    cand = Path(cleaned)
+    full_cand = cand if cand.is_absolute() else (models_root / cand)
+    if full_cand.is_symlink():
+        raise HTTPException(
+            status_code=400,
+            detail="calibration_data must not be a symlink",
+        )
+    resolved = full_cand.resolve()
+    if resolved != models_root and not resolved.is_relative_to(models_root):
+        raise HTTPException(
+            status_code=400,
+            detail="calibration_data must reside inside models_dir",
+        )
+    return str(resolved)
 
 
 @router.post("/models/build-engine")
@@ -389,6 +419,9 @@ async def build_tensorrt_engine(
     require_write_access(user)
     require_platform_admin(user)
     config = load_config()
+    confined_calibration = _confine_calibration_data(
+        body.calibration_data, config.storage.models_dir
+    )
 
     from sentinel.inference.tensorrt_builder import TensorRTBuilder
     builder = TensorRTBuilder(config.storage.models_dir)
@@ -397,7 +430,7 @@ async def build_tensorrt_engine(
         precision=body.precision,
         input_size=body.input_size,
         batch_size=body.batch_size,
-        calibration_data=body.calibration_data,
+        calibration_data=confined_calibration,
         workspace_mb=body.workspace_mb,
     )
     await log_audit(
@@ -420,6 +453,7 @@ async def get_engine_build_status(
     user: User = Depends(get_current_user),
 ):
     """Get real-time build status and logs of a TensorRT compilation job."""
+    require_owner_or_admin(user)
     config = load_config()
     from sentinel.inference.tensorrt_builder import TensorRTBuilder
     from dataclasses import asdict
@@ -436,6 +470,7 @@ async def list_tensorrt_engines(
     user: User = Depends(get_current_user),
 ):
     """List compiled TensorRT execution engines in the appliance storage."""
+    require_owner_or_admin(user)
     config = load_config()
     from sentinel.inference.tensorrt_builder import TensorRTBuilder
 

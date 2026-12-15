@@ -11,7 +11,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       python3-venv python3-opencv libglib2.0-0 libgl1 v4l-utils \
+       python3-venv python3-opencv libglib2.0-0 libgl1 v4l-utils ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv --system-site-packages /opt/sentinel/venv
 

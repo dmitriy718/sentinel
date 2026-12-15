@@ -24,11 +24,11 @@ thread-safe; use one instance per thread.**
 
 from __future__ import annotations
 
-import math
-import struct
 from dataclasses import dataclass, field, replace
+import math
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
+import struct
+from typing import Any, Literal, Mapping
 
 import cv2
 import numpy as np
@@ -38,14 +38,18 @@ from sentinel.faces.model_manifest import (
     EMBEDDER_MODEL,
     resolve_face_models,
 )
+from sentinel.inference.ort_cuda import (
+    CUDA_PROVIDER as CUDA_PROVIDER,
+    GPUUnavailableError as GPUUnavailableError,
+    SessionFactory as SessionFactory,
+    SessionLike as SessionLike,
+    create_cuda_session as create_cuda_session,
+    ensure_gpu_session as ensure_gpu_session,
+)
 
 # --------------------------------------------------------------------------
 # Errors
 # --------------------------------------------------------------------------
-
-
-class GPUUnavailableError(RuntimeError):
-    """CUDA execution is required for face inference but is not available."""
 
 
 class ImageDecodeError(ValueError):
@@ -53,98 +57,8 @@ class ImageDecodeError(ValueError):
 
 
 # --------------------------------------------------------------------------
-# ORT session creation (CUDA only)
+# ORT session creation (CUDA only — re-exported from sentinel.inference.ort_cuda)
 # --------------------------------------------------------------------------
-
-CUDA_PROVIDER = "CUDAExecutionProvider"
-
-
-class SessionLike(Protocol):  # pragma: no cover - typing only
-    def get_inputs(self) -> Sequence[Any]: ...
-
-    def get_outputs(self) -> Sequence[Any]: ...
-
-    def get_providers(self) -> list[str]: ...
-
-    def run(self, output_names: Any, input_feed: Mapping[str, np.ndarray]) -> list: ...
-
-
-SessionFactory = Callable[[Path], SessionLike]
-
-
-def ensure_gpu_session(session: SessionLike, model_path: Path | str = "") -> SessionLike:
-    """Raise :class:`GPUUnavailableError` unless CUDA is the primary provider."""
-    providers = list(session.get_providers() or [])
-    if not providers or providers[0] != CUDA_PROVIDER:
-        raise GPUUnavailableError(
-            f"Face model {Path(model_path).name or '<session>'} is not running on "
-            f"{CUDA_PROVIDER} (active providers: {providers}). CPU inference is not "
-            "permitted."
-        )
-    return session
-
-
-def create_cuda_session(
-    model_path: Path | str,
-    *,
-    device_id: int = 0,
-    provider_options: dict | None = None,
-    allow_shape_ops_on_host: bool = False,
-) -> SessionLike:
-    """Create a CUDA-only ORT session (1 intra/inter thread, no spinning).
-
-    ``provider_options`` are merged into the CUDA provider options (for example
-    ``gpu_mem_limit`` / ``arena_extend_strategy`` for the pose model); the face
-    defaults are unchanged when it is ``None``.
-
-    Dynamic-batch models such as RTMPose contain scalar int64 ``Shape``/``Concat``
-    dimension-metadata ops that ORT intentionally keeps on host memory while
-    running all neural operators on ``CUDAExecutionProvider``. Passing
-    ``allow_shape_ops_on_host=True`` enables that ORT partitioning while still
-    verifying an active CUDA device and asserting ``CUDAExecutionProvider`` is
-    the primary active provider (never permitting CPU neural fallback).
-    """
-    try:
-        import onnxruntime as ort  # noqa: PLC0415 - optional inference dependency
-    except ImportError as exc:  # pragma: no cover - depends on environment
-        raise GPUUnavailableError(
-            "onnxruntime-gpu is not installed; face inference requires CUDA"
-        ) from exc
-
-    available = ort.get_available_providers()
-    if CUDA_PROVIDER not in available:
-        raise GPUUnavailableError(
-            f"{CUDA_PROVIDER} is not available in this onnxruntime build "
-            f"(available: {available}); install onnxruntime-gpu"
-        )
-    # The CUDA/cuDNN libraries ship as nvidia-* wheels (shared with torch), not
-    # on the system loader path; load them before building a CUDA session.
-    preload = getattr(ort, "preload_dlls", None)
-    if preload is not None:
-        try:
-            preload()
-        except Exception:  # pragma: no cover - session creation reports the real error
-            pass
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
-    options.inter_op_num_threads = 1
-    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-    if not allow_shape_ops_on_host:
-        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-    options.log_severity_level = 3
-    cuda_options: dict[str, Any] = {"device_id": int(device_id), "cudnn_conv_algo_search": "HEURISTIC"}
-    if provider_options:
-        cuda_options.update(provider_options)
-        if "device_id" not in provider_options:
-            cuda_options["device_id"] = int(device_id)
-    providers = [(CUDA_PROVIDER, cuda_options)]
-    try:
-        session = ort.InferenceSession(str(model_path), options, providers=providers)
-    except Exception as exc:  # ORT raises a variety of runtime errors
-        raise GPUUnavailableError(
-            f"Could not create a CUDA session for {Path(model_path).name}: {exc}"
-        ) from exc
-    return ensure_gpu_session(session, model_path)
 
 
 def face_ort_provider_options(
@@ -152,6 +66,7 @@ def face_ort_provider_options(
     *,
     gpu_mem_limit_mb: int = 384,
     vram_ledger: Any | None = None,
+    reservation_tag: str | None = None,
 ) -> dict[str, str]:
     """Return deterministic P2 VRAM ledger ORT provider options for face models."""
     from sentinel.gpu_runtime.vram_ledger import (  # noqa: PLC0415
@@ -160,7 +75,13 @@ def face_ort_provider_options(
     )
 
     ledger = vram_ledger or get_default_vram_ledger(device_index=int(device_id))
-    effective_mb = min(int(gpu_mem_limit_mb), ledger.slot_cap_mb(SLOT_FACE_ORT_P2))
+    slot = ledger.slot(SLOT_FACE_ORT_P2)
+    if vram_ledger is not None and reservation_tag is not None:
+        avail = slot.free_mb + slot.allocations.get(reservation_tag, 0)
+        effective_mb = min(int(gpu_mem_limit_mb), max(1, avail))
+        vram_ledger.reserve(SLOT_FACE_ORT_P2, reservation_tag, effective_mb)
+    else:
+        effective_mb = min(int(gpu_mem_limit_mb), ledger.slot_cap_mb(SLOT_FACE_ORT_P2))
     return ledger.ort_provider_options(SLOT_FACE_ORT_P2, limit_mb=effective_mb)
 
 
@@ -357,35 +278,44 @@ class FaceDetector:
         self.score_threshold = float(score_threshold)
         self.nms_threshold = float(nms_threshold)
         self.top_k = int(top_k)
+        reserve_tag = "face_detector" if (vram_ledger is not None and session_factory is None) else None
         self.provider_options = face_ort_provider_options(
             device_id=device_id,
             gpu_mem_limit_mb=gpu_mem_limit_mb,
             vram_ledger=vram_ledger,
+            reservation_tag=reserve_tag,
         )
-        if session_factory is None:
-            raw_session = create_cuda_session(
-                Path(model_path),
-                device_id=device_id,
-                provider_options=self.provider_options,
-            )
-        else:
-            raw_session = session_factory(Path(model_path))
-        self._session = ensure_gpu_session(raw_session, model_path)
-        inputs = self._session.get_inputs()
-        if len(inputs) != 1:
-            raise ValueError("YuNet model must have exactly one input")
-        self._input_name = inputs[0].name
-        self.input_shape = list(inputs[0].shape)
-        self.dynamic_input = not all(isinstance(d, int) for d in self.input_shape[2:4])
-        if not self.accepts(self.input_size, self.input_size):
-            raise ValueError(
-                f"Model input shape {self.input_shape} cannot accept "
-                f"{self.input_size}x{self.input_size}"
-            )
-        names = {o.name for o in self._session.get_outputs()}
-        missing = [n for n in YUNET_OUTPUT_NAMES if n not in names]
-        if missing:
-            raise ValueError(f"YuNet model is missing outputs: {missing}")
+        try:
+            if session_factory is None:
+                raw_session = create_cuda_session(
+                    Path(model_path),
+                    device_id=device_id,
+                    provider_options=self.provider_options,
+                )
+            else:
+                raw_session = session_factory(Path(model_path))
+            self._session = ensure_gpu_session(raw_session, model_path)
+            inputs = self._session.get_inputs()
+            if len(inputs) != 1:
+                raise ValueError("YuNet model must have exactly one input")
+            self._input_name = inputs[0].name
+            self.input_shape = list(inputs[0].shape)
+            self.dynamic_input = not all(isinstance(d, int) for d in self.input_shape[2:4])
+            if not self.accepts(self.input_size, self.input_size):
+                raise ValueError(
+                    f"Model input shape {self.input_shape} cannot accept "
+                    f"{self.input_size}x{self.input_size}"
+                )
+            names = {o.name for o in self._session.get_outputs()}
+            missing = [n for n in YUNET_OUTPUT_NAMES if n not in names]
+            if missing:
+                raise ValueError(f"YuNet model is missing outputs: {missing}")
+        except Exception:
+            if vram_ledger is not None and reserve_tag is not None:
+                from sentinel.gpu_runtime.vram_ledger import SLOT_FACE_ORT_P2  # noqa: PLC0415
+
+                vram_ledger.release(SLOT_FACE_ORT_P2, reserve_tag)
+            raise
 
     def accepts(self, pad_w: int, pad_h: int) -> bool:
         shape = self.input_shape
@@ -512,29 +442,38 @@ class FaceEmbedder:
         vram_ledger: Any | None = None,
         session_factory: SessionFactory | None = None,
     ) -> None:
+        reserve_tag = "face_embedder" if (vram_ledger is not None and session_factory is None) else None
         self.provider_options = face_ort_provider_options(
             device_id=device_id,
             gpu_mem_limit_mb=gpu_mem_limit_mb,
             vram_ledger=vram_ledger,
+            reservation_tag=reserve_tag,
         )
-        if session_factory is None:
-            raw_session = create_cuda_session(
-                Path(model_path),
-                device_id=device_id,
-                provider_options=self.provider_options,
-            )
-        else:
-            raw_session = session_factory(Path(model_path))
-        self._session = ensure_gpu_session(raw_session, model_path)
-        inputs = self._session.get_inputs()
-        if len(inputs) != 1:
-            raise ValueError("SFace model must have exactly one input")
-        self._input_name = inputs[0].name
-        shape = list(inputs[0].shape)
-        fixed = [d for d in shape[2:4] if isinstance(d, int)]
-        if len(shape) != 4 or any(d != ALIGNED_SIZE for d in fixed):
-            raise ValueError(f"Unexpected SFace input shape {shape}")
-        self._output_name = self._session.get_outputs()[0].name
+        try:
+            if session_factory is None:
+                raw_session = create_cuda_session(
+                    Path(model_path),
+                    device_id=device_id,
+                    provider_options=self.provider_options,
+                )
+            else:
+                raw_session = session_factory(Path(model_path))
+            self._session = ensure_gpu_session(raw_session, model_path)
+            inputs = self._session.get_inputs()
+            if len(inputs) != 1:
+                raise ValueError("SFace model must have exactly one input")
+            self._input_name = inputs[0].name
+            shape = list(inputs[0].shape)
+            fixed = [d for d in shape[2:4] if isinstance(d, int)]
+            if len(shape) != 4 or any(d != ALIGNED_SIZE for d in fixed):
+                raise ValueError(f"Unexpected SFace input shape {shape}")
+            self._output_name = self._session.get_outputs()[0].name
+        except Exception:
+            if vram_ledger is not None and reserve_tag is not None:
+                from sentinel.gpu_runtime.vram_ledger import SLOT_FACE_ORT_P2  # noqa: PLC0415
+
+                vram_ledger.release(SLOT_FACE_ORT_P2, reserve_tag)
+            raise
 
     def embed(self, aligned_bgr: np.ndarray) -> np.ndarray:
         if aligned_bgr.shape != (ALIGNED_SIZE, ALIGNED_SIZE, 3):
@@ -713,19 +652,24 @@ class FaceEngine:
         input_size: int = DEFAULT_INPUT_SIZE,
     ) -> "FaceEngine":
         paths = resolve_face_models(models_dir)
+        half_cap_mb = 192
+        if vram_ledger is not None:
+            from sentinel.gpu_runtime.vram_ledger import SLOT_FACE_ORT_P2  # noqa: PLC0415
+
+            half_cap_mb = min(192, max(32, vram_ledger.slot_cap_mb(SLOT_FACE_ORT_P2) // 2))
         return cls(
             FaceDetector(
                 paths[DETECTOR_MODEL],
                 input_size=input_size,
                 device_id=device_id,
-                gpu_mem_limit_mb=192,
+                gpu_mem_limit_mb=half_cap_mb,
                 vram_ledger=vram_ledger,
                 session_factory=session_factory,
             ),
             FaceEmbedder(
                 paths[EMBEDDER_MODEL],
                 device_id=device_id,
-                gpu_mem_limit_mb=192,
+                gpu_mem_limit_mb=half_cap_mb,
                 vram_ledger=vram_ledger,
                 session_factory=session_factory,
             ),

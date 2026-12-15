@@ -27,6 +27,7 @@ interface ZoneCanvasProps {
   zoneType: string;
   zoneConfig?: Record<string, unknown> | null;
   onZonesChange: (zones: ZoneShape[]) => void;
+  onWarning?: (message: string) => void;
 }
 
 // ── Geometry helpers ──────────────────────────────────────────────────────────
@@ -143,6 +144,7 @@ export default function ZoneCanvas({
   zoneType,
   zoneConfig,
   onZonesChange,
+  onWarning,
 }: ZoneCanvasProps) {
   // ── Refs ──
   const containerRef = useRef<HTMLDivElement>(null);
@@ -167,9 +169,23 @@ export default function ZoneCanvas({
   const [zones, setZones] = useState<ZoneShape[]>([]);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [drawing, setDrawing] = useState<DrawingState>(null);
+  const [warning, setWarning] = useState<string | null>(null);
 
-  // Track whether we're currently mouse-dragging (rectangle tool)
+  // Track last emitted normalized array & canvas dimensions to avoid drift during drag while
+  // immediately syncing external changes (sidebar deletes to [], sidebar renames, step navigation).
+  const lastEmittedRef = useRef<ZoneShape[] | null>(null);
+  const lastCanvasSizeRef = useRef<{ w: number; h: number }>({ w: 640, h: 360 });
+
+  // Track whether we're currently pointer-dragging (rectangle tool)
   const isDragging = useRef(false);
+
+  const reportWarning = useCallback(
+    (msg: string) => {
+      setWarning(msg);
+      onWarning?.(msg);
+    },
+    [onWarning],
+  );
 
   // ── Coordinate helpers ──
   const normalize = useCallback(
@@ -191,24 +207,36 @@ export default function ZoneCanvas({
         ...z,
         points: normalize(z.points) as [number, number][],
       }));
+      lastEmittedRef.current = normalised;
       onZonesChange(normalised);
     },
     [normalize, onZonesChange],
   );
 
-  // ── Load existing zones (denormalize on mount / resize) ──
+  // ── Synchronize existingZones prop (including clearing to [] and sidebar renames) ──
   useEffect(() => {
-    if (!existingZones || existingZones.length === 0) return;
+    const sizeChanged =
+      lastCanvasSizeRef.current.w !== canvasSize.w ||
+      lastCanvasSizeRef.current.h !== canvasSize.h;
+    lastCanvasSizeRef.current = { w: canvasSize.w, h: canvasSize.h };
+
+    if (existingZones === undefined) return;
+    if (!sizeChanged && existingZones === lastEmittedRef.current) return;
+
+    if (existingZones.length === 0) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setZones([]);
+      setSelectedIdx(null);
+      return;
+    }
+
     const pixel = existingZones.map((z) => ({
       ...z,
       points: denormalize(z.points) as [number, number][],
     }));
-    // Prop-to-editor synchronization is intentional when the canvas size changes.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     setZones(pixel);
-    // We intentionally only re-run when canvasSize or existingZones change
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [existingZones, canvasSize.w, canvasSize.h]);
+    setSelectedIdx((prev) => (prev !== null && prev < pixel.length ? prev : null));
+  }, [existingZones, canvasSize.w, canvasSize.h, denormalize]);
 
   // ── Measure container & maintain aspect ratio ──
   useEffect(() => {
@@ -259,14 +287,15 @@ export default function ZoneCanvas({
     [],
   );
 
-  // ── Rectangle tool handlers ──
+  // ── Rectangle tool handlers (mouse & touch) ──
   const handleMouseDown = useCallback(
-    (e: Konva.KonvaEventObject<MouseEvent>) => {
+    (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
       if (drawingTool !== "rectangle") return;
       // Ignore if clicking on a shape / handle
       if (e.target !== e.target.getStage()) return;
       const pos = getPos(e.target.getStage()!);
       if (!pos) return;
+      setWarning(null);
       isDragging.current = true;
       setDrawing({ tool: "rectangle", start: pos, current: pos });
       setSelectedIdx(null);
@@ -275,7 +304,7 @@ export default function ZoneCanvas({
   );
 
   const handleMouseMove = useCallback(
-    (e: Konva.KonvaEventObject<MouseEvent>) => {
+    (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
       const stage = e.target.getStage();
       if (!stage) return;
       const pos = getPos(stage);
@@ -319,9 +348,8 @@ export default function ZoneCanvas({
         const zoneH = (maxY - minY) / canvasSize.h;
         const zoneArea = zoneW * zoneH;
         if (zoneArea > 0.80) {
-          alert(
-            `Zone covers ${Math.round(zoneArea * 100)}% of the frame — too large.\n\n` +
-            `Draw a smaller zone over just the area you want to monitor (max 80%).`
+          reportWarning(
+            `Zone covers ${Math.round(zoneArea * 100)}% of the frame — too large. Draw a smaller zone over just the area you want to monitor (max 80%).`,
           );
           return null;
         }
@@ -352,12 +380,12 @@ export default function ZoneCanvas({
         return null;
       });
     },
-    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, canvasSize.h, canvasSize.w],
+    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, reportWarning, canvasSize.h, canvasSize.w],
   );
 
-  // ── Click handler (polygon & line tools) ──
+  // ── Click/tap handler (polygon & line tools) ──
   const handleClick = useCallback(
-    (e: Konva.KonvaEventObject<MouseEvent>) => {
+    (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
       if (drawingTool === "rectangle") return;
       // Only respond to clicks on the Stage background
       if (e.target !== e.target.getStage()) return;
@@ -365,6 +393,7 @@ export default function ZoneCanvas({
       if (!stage) return;
       const pos = getPos(stage);
       if (!pos) return;
+      setWarning(null);
 
       if (drawingTool === "line") {
         setDrawing((prev) => {
@@ -408,9 +437,8 @@ export default function ZoneCanvas({
             // Area check — reject zones covering >80% of frame
             const area = polygonAreaNormalized(verts, canvasSize.w, canvasSize.h);
             if (area > MAX_ZONE_AREA) {
-              alert(
-                `Zone covers ${Math.round(area * 100)}% of the frame — too large.\n\n` +
-                `Draw a smaller zone over just the area you want to monitor (max 80%).`
+              reportWarning(
+                `Zone covers ${Math.round(area * 100)}% of the frame — too large. Draw a smaller zone over just the area you want to monitor (max 80%).`,
               );
               return null;
             }
@@ -435,10 +463,10 @@ export default function ZoneCanvas({
         });
       }
     },
-    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, getPos, canvasSize.h, canvasSize.w],
+    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, getPos, reportWarning, canvasSize.h, canvasSize.w],
   );
 
-  // ── Double-click to close polygon ──
+  // ── Double-click / double-tap to close polygon ──
   const handleDblClick = useCallback(
     () => {
       if (drawingTool !== "polygon") return;
@@ -451,9 +479,8 @@ export default function ZoneCanvas({
         }
         const area = polygonAreaNormalized(verts, canvasSize.w, canvasSize.h);
         if (area > MAX_ZONE_AREA) {
-          alert(
-            `Zone covers ${Math.round(area * 100)}% of the frame — too large.\n\n` +
-            `Draw a smaller zone over just the area you want to monitor (max 80%).`
+          reportWarning(
+            `Zone covers ${Math.round(area * 100)}% of the frame — too large. Draw a smaller zone over just the area you want to monitor (max 80%).`,
           );
           return null;
         }
@@ -474,7 +501,7 @@ export default function ZoneCanvas({
         return null;
       });
     },
-    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, canvasSize.h, canvasSize.w],
+    [drawingTool, zoneType, zoneConfig, colorFor, emitZones, reportWarning, canvasSize.h, canvasSize.w],
   );
 
   // ── Handle drag on zone vertices ──
@@ -497,18 +524,29 @@ export default function ZoneCanvas({
     [canvasSize, emitZones],
   );
 
-  // ── Select a zone by clicking its shape ──
+  // ── Select a zone by clicking/tapping its shape ──
   const handleShapeClick = useCallback(
-    (idx: number, e: Konva.KonvaEventObject<MouseEvent>) => {
+    (idx: number, e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
       e.cancelBubble = true; // prevent Stage click
       setSelectedIdx(idx);
     },
     [],
   );
 
-  // ── Delete selected zone with keyboard ──
+  // ── Delete selected zone with keyboard (never while typing in form fields) ──
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable ||
+          Boolean(target.closest?.('[contenteditable="true"]')))
+      ) {
+        return;
+      }
       if ((e.key === "Delete" || e.key === "Backspace") && selectedIdx !== null) {
         setZones((prev) => {
           const next = prev.filter((_, i) => i !== selectedIdx);
@@ -570,17 +608,45 @@ export default function ZoneCanvas({
         </div>
       )}
 
+      {/* Non-blocking inline canvas warning (replaces window.alert) */}
+      {warning && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="absolute top-2 right-2 left-2 z-20 flex items-center justify-between gap-2 rounded-lg border border-amber-400/40 bg-slate-950/90 px-3 py-2 text-xs text-amber-200 shadow-lg"
+        >
+          <span>{warning}</span>
+          <button
+            type="button"
+            onClick={() => setWarning(null)}
+            aria-label="Dismiss zone warning"
+            className="rounded px-1.5 py-0.5 text-amber-300 hover:bg-amber-500/20"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Konva stage overlay — transparent canvas on top of camera feed */}
       <Stage
         width={canvasSize.w}
         height={canvasSize.h}
         className="absolute inset-0"
-        style={{ background: "transparent", cursor: drawingTool === "rectangle" ? "crosshair" : "default" }}
+        style={{
+          background: "transparent",
+          cursor: drawingTool === "rectangle" ? "crosshair" : "default",
+          touchAction: "none",
+        }}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
+        onTouchStart={handleMouseDown}
+        onTouchMove={handleMouseMove}
+        onTouchEnd={handleMouseUp}
         onClick={handleClick}
+        onTap={handleClick}
         onDblClick={handleDblClick}
+        onDblTap={handleDblClick}
       >
         {/* Drawing layer — completed shapes */}
         <Layer>
@@ -601,6 +667,7 @@ export default function ZoneCanvas({
                   stroke={color}
                   strokeWidth={strokeWidth}
                   onClick={(e) => handleShapeClick(zIdx, e)}
+                  onTap={(e) => handleShapeClick(zIdx, e)}
                   hitStrokeWidth={12}
                 />
                 {/* Zone name label */}

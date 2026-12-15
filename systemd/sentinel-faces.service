@@ -1,0 +1,40 @@
+[Unit]
+Description=Sentinel AI GPU Identity Matching (Faces Service)
+After=network.target redis-server.service sentinel-redis-transient.service sentinel-api.service
+Wants=redis-server.service sentinel-redis-transient.service
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+SupplementaryGroups=video
+WorkingDirectory=/opt/sentinel
+ExecStart=/opt/sentinel/venv/bin/python scripts/run_faces_service.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal+console
+StandardError=journal+console
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=ONNXRUNTIME_LOG_SEVERITY_LEVEL=3
+Environment=SENTINEL_CONFIG_PATH=/opt/sentinel/config/sentinel.yaml
+
+# GPU device access via the video group (never runs on CPU)
+DevicePolicy=auto
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+ReadWritePaths=/mnt/sentinel-data /var/lib/sentinel
+TasksMax=256
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

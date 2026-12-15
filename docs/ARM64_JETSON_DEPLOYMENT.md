@@ -8,7 +8,7 @@ Sentinel 3.0 runs a native `linux/arm64` Python 3.12 control plane (`Dockerfile`
 - **Strict GPU-only rule:** There is no generic ARM64 CPU inference image (`Dockerfile.inference` exits with code `2` on `arm64`). Every AI stage — YOLO detection, `YuNet` / `SFace` face recognition, and `RTMPose-t` Early Warning pose estimation — requires CUDA acceleration and refuses CPU execution.
 - **Shared image for `inference` and `faces`:** In `docker-compose.jetson.yml`, both `inference` and `faces` run `sentinel-inference-jetson:3.0.0-jp61` (`platform: linux/arm64`) with `runtime: nvidia` and L4T `nvhost`/`nvmap` device cgroup rules.
 
-CI validates the `linux/arm64` `sentinel-core` image under QEMU emulation and lints `docker-compose.jetson.yml`, but GPU kernels cannot be emulated; always execute the on-device validation checklist (§4) on physical Orin hardware before shipping a release.
+CI validates the `linux/arm64` `sentinel-core` image under QEMU emulation and lints `docker-compose.jetson.yml`, but GPU kernels cannot be emulated; always execute the on-device validation checklist (§7) on physical Orin hardware before shipping a release.
 
 ---
 
@@ -27,8 +27,9 @@ CI validates the `linux/arm64` `sentinel-core` image under QEMU emulation and li
 ## 3. Build, bootstrap, and model provisioning
 
 ```bash
-cp config/sentinel.yaml.example config/sentinel.yaml
+cp -n config/sentinel.yaml.example config/sentinel.yaml
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml build
+docker compose -f docker-compose.yml -f docker-compose.jetson.yml up data-init
 ```
 
 Bootstrap the database, migrations (`002`–`013`), and initial administrator via `--password-stdin`:
@@ -37,24 +38,24 @@ Bootstrap the database, migrations (`002`–`013`), and initial administrator vi
 read -rsp "Administrator password: " SENTINEL_BOOTSTRAP_PASSWORD && echo
 printf '%s' "$SENTINEL_BOOTSTRAP_PASSWORD" | \
   docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
-  run --rm -T api python scripts/init_db.py --password-stdin
+  run --rm --no-deps -T api python scripts/init_db.py --password-stdin
 unset SENTINEL_BOOTSTRAP_PASSWORD
 ```
 
-Provision verified offline models into `/mnt/sentinel-data/models` (pass your actual planned camera count so `recommend_detector` accounts for Jetson shared memory):
+Provision verified offline models into `/mnt/sentinel-data/models` (pass your actual planned camera count so `recommend_detector` accounts for Jetson shared memory; `--no-deps` runs the download container without prematurely starting `redis` or `api`):
 
 ```bash
 # 1. Hardware-aware YOLO detector recommendation:
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
-  run --rm inference python scripts/download_models.py \
+  run --rm --no-deps inference python scripts/download_models.py \
   --recommended --camera-count 2 --apply
 
 # 2. Optional pinned face (YuNet + SFace) and Early Warning pose (RTMPose-t) ONNX models:
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
-  run --rm inference python scripts/download_models.py --face
+  run --rm --no-deps inference python scripts/download_models.py --face
 
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
-  run --rm inference python scripts/download_models.py --pose
+  run --rm --no-deps inference python scripts/download_models.py --pose
 ```
 
 Start the stack (append `-f docker-compose.camera.yml` with `SENTINEL_VIDEO_DEVICE=/dev/video0` if a USB V4L2 camera is plugged directly into the Jetson; networked RTSP cameras and remote `camera_bridge.py` hosts need no camera overlay):
@@ -85,7 +86,7 @@ TensorRT `.engine` files are tied to the exact Orin SoC, JetPack/L4T release, Te
 ```bash
 # Compile during provisioning:
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
-  run --rm inference python scripts/download_models.py \
+  run --rm --no-deps inference python scripts/download_models.py \
   --model yolo11n --build-engine --precision fp16
 
 # Or convert the currently configured detector in sentinel.yaml:

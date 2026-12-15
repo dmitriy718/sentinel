@@ -44,12 +44,12 @@ async def identity_sightings_today(tenant_id: int, ids: Iterable[int]) -> dict[i
     from datetime import datetime, timezone  # noqa: PLC0415
 
     from sqlalchemy import func, select  # noqa: PLC0415
+    from sqlalchemy.ext.asyncio import async_sessionmaker  # noqa: PLC0415
 
-    from sentinel.models.base import get_session  # noqa: PLC0415
     from sentinel.models.face import FaceRecognitionLog  # noqa: PLC0415
 
     start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
-    async for db in get_session(_engine()):
+    async with async_sessionmaker(_engine(), expire_on_commit=False)() as db:
         rows = (
             await db.execute(
                 select(FaceRecognitionLog.known_face_id, func.count(FaceRecognitionLog.id))
@@ -62,7 +62,6 @@ async def identity_sightings_today(tenant_id: int, ids: Iterable[int]) -> dict[i
             )
         ).all()
         return {int(fid): int(n) for fid, n in rows}
-    return {}
 
 
 async def resolve_identity_names(tenant_id: int, ids: Iterable[int], session=None) -> dict[int, str]:
@@ -79,12 +78,11 @@ async def resolve_identity_names(tenant_id: int, ids: Iterable[int], session=Non
 
     from sentinel.models.face import KnownFace  # noqa: PLC0415
 
-
-    async def query(db) -> dict[int, str]:
+    async def query(db, target_ids: set[int]) -> dict[int, str]:
         rows = (
             await db.execute(
                 select(KnownFace.id, KnownFace.name, KnownFace.provisional).where(
-                    KnownFace.tenant_id == tenant_id, KnownFace.id.in_(wanted)
+                    KnownFace.tenant_id == tenant_id, KnownFace.id.in_(target_ids)
                 )
             )
         ).all()
@@ -94,22 +92,22 @@ async def resolve_identity_names(tenant_id: int, ids: Iterable[int], session=Non
         }
 
     if session is not None:
-        return await query(session)
+        return await query(session, wanted)
     import time  # noqa: PLC0415
 
     now = time.monotonic()
-    cached = {i: _NAME_CACHE[(tenant_id, i)][1] for i in wanted
-              if (tenant_id, i) in _NAME_CACHE and now - _NAME_CACHE[(tenant_id, i)][0] < _NAME_TTL_S}
+    cached = {
+        i: _NAME_CACHE[(tenant_id, i)][1]
+        for i in wanted
+        if (tenant_id, i) in _NAME_CACHE and now - _NAME_CACHE[(tenant_id, i)][0] < _NAME_TTL_S
+    }
     missing = wanted - set(cached)
     if not missing:
         return cached
-    from sentinel.models.base import get_session  # noqa: PLC0415
+    from sqlalchemy.ext.asyncio import async_sessionmaker  # noqa: PLC0415
 
-    async for db in get_session(_engine()):
-        fresh = await query(db)
-        break
-    else:
-        fresh = {}
+    async with async_sessionmaker(_engine(), expire_on_commit=False)() as db:
+        fresh = await query(db, missing)
     if len(_NAME_CACHE) > 4096:
         _NAME_CACHE.clear()
     for face_id, name in fresh.items():
@@ -118,15 +116,60 @@ async def resolve_identity_names(tenant_id: int, ids: Iterable[int], session=Non
 
 
 _ENGINE = None
+_ENGINE_OWNED = False
+
+
+def _dispose_owned_engine(engine) -> None:
+    if engine is None:
+        return
+    import asyncio  # noqa: PLC0415
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and not loop.is_closed():
+        loop.create_task(engine.dispose())
+        return
+    try:
+        asyncio.run(engine.dispose())
+    except Exception:
+        try:
+            engine.sync_engine.dispose()
+        except Exception:
+            pass
+
+
+def set_identity_engine(engine) -> None:
+    """Bind an explicit AsyncEngine for live identity queries and dispose any owned engine."""
+    global _ENGINE, _ENGINE_OWNED
+    old_owned = _ENGINE if (_ENGINE_OWNED and _ENGINE is not engine) else None
+    _ENGINE = engine
+    _ENGINE_OWNED = False
+    _NAME_CACHE.clear()
+    if old_owned is not None:
+        _dispose_owned_engine(old_owned)
+
+
+def reset_identity_engine() -> None:
+    """Clear cached identity engine and name cache, disposing any owned lazy engine."""
+    global _ENGINE, _ENGINE_OWNED
+    old_owned = _ENGINE if _ENGINE_OWNED else None
+    _ENGINE = None
+    _ENGINE_OWNED = False
+    _NAME_CACHE.clear()
+    if old_owned is not None:
+        _dispose_owned_engine(old_owned)
 
 
 def _engine():
-    global _ENGINE
+    global _ENGINE, _ENGINE_OWNED
     if _ENGINE is None:
         from sentinel.config import load_config  # noqa: PLC0415
         from sentinel.models.base import get_engine  # noqa: PLC0415
 
         _ENGINE = get_engine(load_config().database.url)
+        _ENGINE_OWNED = True
     return _ENGINE
 
 

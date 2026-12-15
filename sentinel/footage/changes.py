@@ -153,8 +153,10 @@ ACTIONS: dict[str, ActionSpec] = {
     "owner.promote": ActionSpec("Make a user an owner", _user_params, inline=True),
     "owner.remove": ActionSpec("Remove an owner", _user_params, OWNER_REMOVAL_DELAY, inline=True),
     "detect_all.disable": ActionSpec("Turn off detect-all alerts", _no_params, inline=True),
+    "zone.create": ActionSpec("Add an exclusion zone", _coverage_params, inline=True),
     "zone.update": ActionSpec("Change a detection zone", _coverage_params, inline=True),
     "zone.delete": ActionSpec("Delete a detection zone", _coverage_params, inline=True),
+    "s3.update_config": ActionSpec("Enable local deletion after S3 upload", _coverage_params, inline=True),
     "profile.update": ActionSpec("Change a camera profile", _coverage_params, inline=True),
     "profile.activate": ActionSpec("Switch a camera's active profile", _coverage_params, inline=True),
     "profile.apply": ActionSpec("Apply a profile template to a camera", _coverage_params, inline=True),
@@ -254,6 +256,26 @@ async def approval_user_ids(session: AsyncSession, request_id: int) -> list[int]
         .order_by(FootageChangeApproval.id)
     )
     return list(result.scalars().all())
+
+
+async def approval_user_ids_for_requests(
+    session: AsyncSession, request_ids: list[int]
+) -> dict[int, list[int]]:
+    """Batch-load approval user IDs for multiple requests in a single query."""
+    if not request_ids:
+        return {}
+    result = await session.execute(
+        select(FootageChangeApproval.request_id, FootageChangeApproval.user_id)
+        .where(
+            FootageChangeApproval.request_id.in_(request_ids),
+            FootageChangeApproval.decision == "approve",
+        )
+        .order_by(FootageChangeApproval.id)
+    )
+    grouped: dict[int, list[int]] = {req_id: [] for req_id in request_ids}
+    for req_id, uid in result.all():
+        grouped.setdefault(req_id, []).append(uid)
+    return grouped
 
 
 async def active_admin_ids(session: AsyncSession, tenant_id: int) -> set[int]:
@@ -573,7 +595,10 @@ def _iso(value: datetime | None) -> str | None:
 
 
 async def serialize_change_request(
-    session: AsyncSession, request: FootageChangeRequest
+    session: AsyncSession,
+    request: FootageChangeRequest,
+    *,
+    approved_by: list[int] | None = None,
 ) -> dict[str, Any]:
     return {
         "id": request.id,
@@ -583,7 +608,11 @@ async def serialize_change_request(
         "status": request.status,
         "requested_by": request.requested_by,
         "required_approvals": request.required_approvals,
-        "approved_by": await approval_user_ids(session, request.id),
+        "approved_by": (
+            approved_by
+            if approved_by is not None
+            else await approval_user_ids(session, request.id)
+        ),
         "created_at": _iso(request.created_at),
         "expires_at": _iso(request.expires_at),
         "approved_at": _iso(request.approved_at),

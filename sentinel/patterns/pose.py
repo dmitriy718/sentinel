@@ -12,7 +12,7 @@ golden fixture in ``tests/fixtures/pose``):
 
 Runtime (plan R1/F2): crops are batched per frame and padded to fixed buckets
 1/2/4/8/16 (more than 16 crops are chunked). The ORT session comes from
-:func:`sentinel.faces.engine.create_cuda_session` with ``gpu_mem_limit`` and
+:func:`sentinel.inference.ort_cuda.create_cuda_session` with ``gpu_mem_limit`` and
 ``arena_extend_strategy=kSameAsRequested``; the CPU fallback is disabled and
 CUDA is asserted. At load the file hash is checked against the manifest and
 the output shapes must be (N,17,384)/(N,17,512); otherwise the stage refuses to
@@ -166,15 +166,24 @@ class PoseEngine:
             SLOT_RTMPOSE_ORT,
             get_default_vram_ledger,
         )
+        from sentinel.inference.ort_cuda import (  # noqa: PLC0415
+            create_cuda_session,
+            ensure_gpu_session,
+        )
 
         ledger = vram_ledger or get_default_vram_ledger(device_index=self.device_id)
-        effective_mb = min(int(gpu_mem_limit_mb), ledger.slot_cap_mb(SLOT_RTMPOSE_ORT))
+        slot = ledger.slot(SLOT_RTMPOSE_ORT)
+        reserved_on_ledger = vram_ledger is not None and session_factory is None
+        if reserved_on_ledger:
+            avail_mb = slot.free_mb + slot.allocations.get("rtmpose_ort", 0)
+            effective_mb = min(int(gpu_mem_limit_mb), max(1, avail_mb))
+            vram_ledger.reserve(SLOT_RTMPOSE_ORT, "rtmpose_ort", effective_mb)
+        else:
+            effective_mb = min(int(gpu_mem_limit_mb), ledger.slot_cap_mb(SLOT_RTMPOSE_ORT))
         options = ledger.ort_provider_options(SLOT_RTMPOSE_ORT, limit_mb=effective_mb)
         self.provider_options = dict(options)
         try:
             if session_factory is None:
-                from sentinel.faces.engine import create_cuda_session  # noqa: PLC0415 - engine helpers only
-
                 self.session = create_cuda_session(
                     model_path,
                     device_id=self.device_id,
@@ -183,17 +192,19 @@ class PoseEngine:
                 )
             else:
                 self.session = session_factory(model_path)
-            from sentinel.faces.engine import ensure_gpu_session  # noqa: PLC0415
-
             ensure_gpu_session(self.session, model_path)
+            self.provider = list(self.session.get_providers())[0]
+            self.input_name = self.session.get_inputs()[0].name
+            self.output_names = [o.name for o in self.session.get_outputs()][:2]
+            self._check_outputs()
         except PoseEngineError:
+            if reserved_on_ledger and vram_ledger is not None:
+                vram_ledger.release(SLOT_RTMPOSE_ORT, "rtmpose_ort")
             raise
         except Exception as exc:
+            if reserved_on_ledger and vram_ledger is not None:
+                vram_ledger.release(SLOT_RTMPOSE_ORT, "rtmpose_ort")
             raise PoseEngineError(f"pose model is not running on CUDA: {str(exc).splitlines()[0][:200]}") from exc
-        self.provider = list(self.session.get_providers())[0]
-        self.input_name = self.session.get_inputs()[0].name
-        self.output_names = [o.name for o in self.session.get_outputs()][:2]
-        self._check_outputs()
 
     def _check_outputs(self) -> None:
         if len(self.output_names) < 2:
@@ -370,23 +381,59 @@ class PoseCounters:
     posed_at: deque = field(default_factory=lambda: deque(maxlen=4096))
 
 
-def build_job(camera_id: int, seq: int, capture_ts: float, frame_bgr: np.ndarray, items) -> PoseJob | None:
-    """Crop ``items`` (key, box) from ``frame_bgr`` into a job (crops are copies)."""
+def build_job(
+    camera_id: int,
+    seq: int,
+    capture_ts: float,
+    frame_bgr: np.ndarray | None,
+    items,
+    *,
+    use_gpu_bus: bool = False,
+) -> PoseJob | None:
+    """Build a PoseJob; skips CPU ``crop_input`` (``cv2.warpAffine``) when ``use_gpu_bus=True``."""
     keys, boxes, inputs, centers, scales = [], [], [], [], []
     for key, box in items:
         x1, y1, x2, y2 = box
         if x2 - x1 < 4 or y2 - y1 < 4:
             continue
-        crop, center, scale = crop_input(frame_bgr, box)
         keys.append(key)
-        boxes.append(tuple(float(v) for v in box))
-        inputs.append(crop)
-        centers.append(center)
-        scales.append(scale)
+        boxes.append((float(x1), float(y1), float(x2), float(y2)))
+        if use_gpu_bus:
+            center, scale = bbox_center_scale(box)
+            centers.append(center)
+            scales.append(scale)
+        else:
+            if frame_bgr is None:
+                raise ValueError("frame_bgr is required when use_gpu_bus=False")
+            crop, center, scale = crop_input(frame_bgr, box)
+            inputs.append(crop)
+            centers.append(center)
+            scales.append(scale)
     if not keys:
         return None
-    return PoseJob(camera_id, int(seq), float(capture_ts), keys, boxes, np.stack(inputs),
-                   np.stack(centers), np.stack(scales))
+    if use_gpu_bus:
+        empty_inputs = np.empty((0, INPUT_H, INPUT_W, 3), dtype=np.float32)
+        return PoseJob(
+            camera_id,
+            int(seq),
+            float(capture_ts),
+            keys,
+            boxes,
+            empty_inputs,
+            np.stack(centers),
+            np.stack(scales),
+            frame_bgr=frame_bgr,
+        )
+    return PoseJob(
+        camera_id,
+        int(seq),
+        float(capture_ts),
+        keys,
+        boxes,
+        np.stack(inputs),
+        np.stack(centers),
+        np.stack(scales),
+    )
 
 
 class PoseWorker:

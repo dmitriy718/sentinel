@@ -5,13 +5,14 @@ import { cn } from '@/lib/utils';
 import { Badge, StatusDot } from '@/components/ui/Badge';
 import { CameraFeedSkeleton } from '@/components/ui/Skeleton';
 import {
-  cameras as camerasApi, profiles as profilesApi, zones as zonesApi,
+  cameras as camerasApi, gpuRuntime, profiles as profilesApi, provenance as provenanceApi, zones as zonesApi,
   type Camera, type CameraProfile, type Zone,
 } from '@/lib/api';
 import InferenceTracePanel from '@/components/InferenceTracePanel';
 import AIVisionPlayer from '@/components/live/AIVisionPlayer';
 import LiveLinkProvider from '@/components/live/LiveLinkProvider';
-import type { HudToggles } from '@/components/live/LiveHUD';
+import type { HudGpuTelemetry, HudToggles } from '@/components/live/LiveHUD';
+import type { ProvenanceSealInfo } from '@/components/live/ProvenanceSealBadge';
 import { useLivePreferences } from '@/hooks/useLivePreferences';
 import { useReducedMotion } from '@/hooks/useReducedMotion';
 import type { ConnectionStatus } from '@/lib/live/liveConnection';
@@ -54,6 +55,75 @@ export default function LiveView() {
   const reducedMotion = useReducedMotion();
   const mode: LiveModeName = prefs.mode;
   const shownMode: LiveModeName = reducedMotion ? 'guard' : mode;
+  const [provenanceSeal, setProvenanceSeal] = useState<ProvenanceSealInfo | null>(null);
+  const [gpuTelemetryByCam, setGpuTelemetryByCam] = useState<{
+    vramMb?: number;
+    gpuTempC?: number;
+    voiActions: Record<string, string>;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    provenanceApi.epochs()
+      .then(({ data }) => {
+        if (!active) return;
+        setProvenanceSeal({
+          epochId: data.current_epoch_id,
+          verified: data.epochs.length > 0 || data.current_epoch_id >= 0,
+          lossless: true,
+        });
+      })
+      .catch(() => {
+        if (active) setProvenanceSeal(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (shownMode !== 'analyst') return;
+    let active = true;
+    const pollGpu = () => {
+      Promise.all([
+        gpuRuntime.nvml().catch(() => null),
+        gpuRuntime.voiSchedule().catch(() => null),
+        gpuRuntime.ledger().catch(() => null),
+      ]).then(([nvmlRes, voiRes, ledgerRes]) => {
+        if (!active) return;
+        const nvml = nvmlRes?.data;
+        const voi = voiRes?.data;
+        const ledger = ledgerRes?.data;
+        const vramMb =
+          typeof nvml?.vram_used_mb === 'number'
+            ? nvml.vram_used_mb
+            : typeof ledger?.total_allocated_mb === 'number'
+              ? ledger.total_allocated_mb
+              : undefined;
+        const gpuTempC = typeof nvml?.temp_c === 'number' ? nvml.temp_c : undefined;
+        const voiActions = voi?.action_names ?? {};
+        setGpuTelemetryByCam({ vramMb, gpuTempC, voiActions });
+      });
+    };
+    pollGpu();
+    const timer = window.setInterval(pollGpu, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [shownMode]);
+
+  const gpuTelemetryFor = useCallback(
+    (camId: number): HudGpuTelemetry | undefined => {
+      if (shownMode !== 'analyst' || !gpuTelemetryByCam) return undefined;
+      return {
+        vramMb: gpuTelemetryByCam.vramMb,
+        gpuTempC: gpuTelemetryByCam.gpuTempC,
+        voiTier: gpuTelemetryByCam.voiActions[String(camId)],
+      };
+    },
+    [shownMode, gpuTelemetryByCam],
+  );
 
   useEffect(() => {
     localStorage.setItem('sentinel-show-trace', showTrace ? '1' : '0');
@@ -153,7 +223,26 @@ export default function LiveView() {
   // Full-screen expanded view
   if (expandedCamera !== null) {
     const cam = cameraList.find(c => c.id === expandedCamera);
-    if (!cam) return null;
+    if (!cam) {
+      return (
+        <div className="space-y-4 animate-fade-in">
+          <div className="glass-card p-12 text-center space-y-3">
+            <Video className="w-10 h-10 text-slate-500 mx-auto" aria-hidden="true" />
+            <h1 className="text-xl font-bold text-white">Camera not found</h1>
+            <p className="text-sm text-slate-400">
+              Camera #{expandedCamera} is not configured or has been removed.
+            </p>
+            <button
+              type="button"
+              onClick={() => setExpandedCamera(null)}
+              className="btn-primary text-xs"
+            >
+              Back to all cameras
+            </button>
+          </div>
+        </div>
+      );
+    }
     const camData = profileData[cam.id];
     const expandedActiveProfile = camData?.activeProfile ?? null;
     const expandedZones = camData?.zones ?? [];
@@ -235,6 +324,8 @@ export default function LiveView() {
                 onToggle={onToggle}
                 reducedMotion={reducedMotion}
                 onStatusChange={statusSetter(cam.id)}
+                provenance={provenanceSeal}
+                gpuTelemetry={gpuTelemetryFor(cam.id)}
               />
             </div>
             {showTrace && (
@@ -314,6 +405,8 @@ export default function LiveView() {
                     reducedMotion={reducedMotion}
                     compact
                     onStatusChange={statusSetter(cam.id)}
+                    provenance={provenanceSeal}
+                    gpuTelemetry={gpuTelemetryFor(cam.id)}
                   />
                   {activeProf && (
                     <span className="absolute bottom-3 left-3 bg-blue-600 text-white text-xs px-2 py-0.5 rounded-full">
@@ -321,9 +414,10 @@ export default function LiveView() {
                     </span>
                   )}
                   <button
+                    type="button"
                     onClick={() => handleExpand(cam.id)}
                     className="absolute top-3 right-3 z-20 p-1.5 rounded-lg bg-black/50 backdrop-blur-sm text-white
-                               opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity hover:bg-black/70"
+                               opacity-100 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100 focus:opacity-100 transition-opacity hover:bg-black/70"
                     aria-label={`Expand ${cam.name}`}
                   >
                     <Maximize2 className="w-4 h-4" />

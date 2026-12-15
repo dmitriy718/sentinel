@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
-import { X, ShieldCheck, Loader2 } from 'lucide-react';
+import { X, ShieldCheck, Loader2, Download } from 'lucide-react';
 import { COMPANY } from '@/lib/utils';
 import { trackEvent } from '@/lib/analytics';
 import { validateField, formatApiError, RULES } from '@/lib/validation';
@@ -16,24 +17,29 @@ const PAGEVIEW_KEY = 'sentinel-pageview-count';
 /** Pages where the exit-intent popup is allowed */
 const ALLOWED_PATHS = ['/pricing', '/demo', '/contact', '/compare', '/'];
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 /**
  * Exit-intent popup that offers a lead magnet to recover abandoning visitors.
  * Only shows once per session, after 2+ page views, on high-value pages.
  * Respects marketing cookie consent.
  */
 export function ExitIntent() {
+  const { pathname } = useLocation();
   const [visible, setVisible] = useState(false);
   const [status, setStatus] = useState<'idle' | 'loading' | 'success'>('idle');
   const [error, setError] = useState('');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [consent, setConsent] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
-  // Track page views
+  // Track SPA page views across route changes
   useEffect(() => {
     const count = parseInt(sessionStorage.getItem(PAGEVIEW_KEY) ?? '0', 10) + 1;
     sessionStorage.setItem(PAGEVIEW_KEY, String(count));
-  }, []);
+  }, [pathname]);
 
   // Register exit-intent listener
   useEffect(() => {
@@ -56,6 +62,8 @@ export function ExitIntent() {
         return; // Don't show if consent state is corrupted
       }
 
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
       sessionStorage.setItem(SESSION_KEY, 'true');
       setVisible(true);
       trackEvent('exit_intent_shown', { path: window.location.pathname });
@@ -63,19 +71,51 @@ export function ExitIntent() {
 
     document.addEventListener('mouseleave', handleMouseLeave);
     return () => document.removeEventListener('mouseleave', handleMouseLeave);
-  }, []);
+  }, [pathname]);
 
   // Focus trap and escape key handler
   useEffect(() => {
     if (!visible) return;
 
-    // Focus the dialog when it opens
-    dialogRef.current?.focus();
+    const dialog = dialogRef.current;
+    const initialFocus =
+      dialog?.querySelector<HTMLElement>('input:not([disabled]), a[href], button:not([disabled])') ??
+      dialog;
+    initialFocus?.focus();
 
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
+        e.preventDefault();
         setVisible(false);
         trackEvent('exit_intent_dismissed');
+        previousFocusRef.current?.focus();
+        return;
+      }
+
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+
+        if (focusable.length === 0) {
+          e.preventDefault();
+          dialogRef.current.focus();
+          return;
+        }
+
+        const first = focusable[0]!;
+        const last = focusable[focusable.length - 1]!;
+        const active = document.activeElement;
+
+        if (e.shiftKey) {
+          if (active === first || !dialogRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialogRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     }
 
@@ -86,6 +126,7 @@ export function ExitIntent() {
   const handleClose = useCallback(() => {
     setVisible(false);
     trackEvent('exit_intent_dismissed');
+    previousFocusRef.current?.focus();
   }, []);
 
   const handleSubmit = useCallback(async (e: React.FormEvent<HTMLFormElement>) => {
@@ -159,15 +200,24 @@ export function ExitIntent() {
               <ShieldCheck size={28} className="text-emerald-600" />
             </div>
             <h3 className="font-heading text-xl font-semibold text-slate-900 mb-2">
-              Check your inbox!
+              Your checklist is ready!
             </h3>
             <p className="text-sm text-slate-600 mb-4">
-              We'll send the Security Assessment Checklist to your email shortly.
+              Download your copy immediately below — we&apos;ve also logged your request for email delivery.
             </p>
+            <a
+              href="/security-assessment-checklist.pdf"
+              download="Horizon-Security-Assessment-Checklist.pdf"
+              className="inline-flex items-center justify-center gap-2 w-full py-3 px-5 mb-4 rounded-xl bg-accent-blue text-white font-heading text-sm font-semibold hover:bg-accent-blue-light transition-colors no-underline"
+            >
+              <Download size={16} />
+              Download Security Checklist (PDF)
+            </a>
             <p className="text-xs text-slate-500 mb-4">
               Need to talk now? Call {COMPANY.phone} or email {COMPANY.email}.
             </p>
             <button
+              type="button"
               onClick={handleClose}
               className="text-sm text-blue-600 hover:underline"
             >
@@ -178,6 +228,7 @@ export function ExitIntent() {
           <>
             <div className="relative bg-gradient-to-br from-slate-900 to-slate-800 px-8 py-6 text-white">
               <button
+                type="button"
                 onClick={handleClose}
                 className="absolute top-4 right-4 text-white/60 hover:text-white transition-colors"
                 aria-label="Close dialog"
@@ -186,7 +237,7 @@ export function ExitIntent() {
               </button>
               <ShieldCheck size={32} className="text-blue-400 mb-3" />
               <h3 className="font-heading text-xl font-semibold mb-1">
-                Wait &mdash; don't leave empty-handed.
+                Wait &mdash; don&apos;t leave empty-handed.
               </h3>
               <p className="text-sm text-slate-300 leading-relaxed">
                 Get our free <strong>Security Assessment Checklist</strong> &mdash; the same one our team uses
@@ -199,16 +250,22 @@ export function ExitIntent() {
                 <p className="text-xs text-red-600 bg-red-50 p-3 rounded-lg" role="alert">{error}</p>
               )}
               <Input
+                id="exit-intent-name"
+                label="Your name"
                 name="name"
-                placeholder="Your name"
+                placeholder="Jane Smith"
+                autoComplete="name"
                 required
                 error={fieldErrors['name'] ?? null}
                 onChange={() => setFieldErrors(prev => { const n = { ...prev }; delete n['name']; return n; })}
               />
               <Input
+                id="exit-intent-email"
+                label="Work email"
                 name="email"
                 type="email"
-                placeholder="Work email"
+                placeholder="name@company.com"
+                autoComplete="email"
                 required
                 error={fieldErrors['email'] ?? null}
                 onChange={() => setFieldErrors(prev => { const n = { ...prev }; delete n['email']; return n; })}

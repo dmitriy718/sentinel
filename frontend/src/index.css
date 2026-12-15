@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -274,5 +272,28 @@
 }
 .live-heartbeat { animation-name: liveHeartbeat; animation-iteration-count: infinite; animation-timing-function: ease-out; }
 @media (prefers-reduced-motion: reduce) {
-  .live-heartbeat { animation: none; }
+  html {
+    scroll-behavior: auto;
+  }
+
+  .live-heartbeat,
+  .animate-fade-in,
+  .animate-slide-in-right,
+  .animate-slide-in-up,
+  .animate-count-up,
+  .animate-pulse-dot,
+  .animate-float,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce,
+  .stat-value,
+  .skeleton-block {
+    animation: none !important;
+  }
+
+  .glass-card-hover,
+  .btn-primary,
+  .btn-secondary {
+    transition-property: color, background-color, border-color, opacity;
+  }
 }

@@ -77,14 +77,41 @@ class NVMLControlState:
         return asdict(self)
 
 
+_NVML_CACHE_LOCK = threading.Lock()
+_PYNVML_INITIALIZED = False
+_PYNVML_HANDLES: dict[int, Any] = {}
+_CTYPES_NVML_LIB: Any = None
+_CTYPES_NVML_INITIALIZED = False
+_CTYPES_NVML_HANDLES: dict[int, Any] = {}
+
+
+def reset_nvml_cache() -> None:
+    """Reset cached NVML initialization and device handles (for unit tests)."""
+    global _PYNVML_INITIALIZED, _CTYPES_NVML_LIB, _CTYPES_NVML_INITIALIZED
+    with _NVML_CACHE_LOCK:
+        _PYNVML_INITIALIZED = False
+        _PYNVML_HANDLES.clear()
+        _CTYPES_NVML_LIB = None
+        _CTYPES_NVML_INITIALIZED = False
+        _CTYPES_NVML_HANDLES.clear()
+
+
 def _probe_via_pynvml(device_index: int = 0) -> GPUMetricsSnapshot | None:
+    global _PYNVML_INITIALIZED
     try:
         import pynvml  # noqa: PLC0415
     except ImportError:
         return None
+    idx = int(device_index)
     try:
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(int(device_index))
+        with _NVML_CACHE_LOCK:
+            if not _PYNVML_INITIALIZED:
+                pynvml.nvmlInit()
+                _PYNVML_INITIALIZED = True
+            handle = _PYNVML_HANDLES.get(idx)
+            if handle is None:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+                _PYNVML_HANDLES[idx] = handle
         temp_raw = float(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU))
         temp_c = temp_raw if 0.0 < temp_raw < 130.0 else None
         power_w: float | None = None
@@ -122,21 +149,31 @@ class _NvmlMemoryStruct(ctypes.Structure):
 
 
 def _probe_via_ctypes_nvml(device_index: int = 0) -> GPUMetricsSnapshot | None:
+    global _CTYPES_NVML_LIB, _CTYPES_NVML_INITIALIZED
+    idx = int(device_index)
     try:
-        lib = ctypes.CDLL("libnvidia-ml.so.1")
-    except OSError:
+        with _NVML_CACHE_LOCK:
+            if _CTYPES_NVML_LIB is None:
+                _CTYPES_NVML_LIB = ctypes.CDLL("libnvidia-ml.so.1")
+            lib = _CTYPES_NVML_LIB
+            if not _CTYPES_NVML_INITIALIZED:
+                init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit")
+                if init_fn() != 0:
+                    return None
+                _CTYPES_NVML_INITIALIZED = True
+            handle = _CTYPES_NVML_HANDLES.get(idx)
+            if handle is None:
+                get_handle = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
+                    lib, "nvmlDeviceGetHandleByIndex"
+                )
+                new_handle = ctypes.c_void_p()
+                if get_handle(ctypes.c_uint(idx), ctypes.byref(new_handle)) != 0:
+                    return None
+                _CTYPES_NVML_HANDLES[idx] = new_handle
+                handle = new_handle
+    except (OSError, Exception):
         return None
     try:
-        init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit")
-        if init_fn() != 0:
-            return None
-        get_handle = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
-            lib, "nvmlDeviceGetHandleByIndex"
-        )
-        handle = ctypes.c_void_p()
-        if get_handle(ctypes.c_uint(int(device_index)), ctypes.byref(handle)) != 0:
-            return None
-
         temp_val = ctypes.c_uint(0)
         temp_c: float | None = None
         if (

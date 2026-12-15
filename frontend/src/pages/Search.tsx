@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Search as SearchIcon, SlidersHorizontal, X, AlertTriangle } from 'lucide-react';
+import { Search as SearchIcon, SlidersHorizontal, X, AlertTriangle, Download } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
+import StageBadge from '@/components/patterns/StageBadge';
 import { AlertThumbnailPreview } from '@/components/AlertThumbnailPreview';
+import {
+  buildSearchResultsCsv,
+  formatAlertScore,
+  formatAlertTypeLabel,
+  isPatternAlertType,
+  patternStageForAlert,
+} from '@/lib/patterns';
 import {
   detectionSearch,
   cameras as camerasApi,
@@ -37,9 +45,12 @@ function SearchResultCard({
   onSelect: () => void;
 }) {
   const [isHovered, setIsHovered] = useState(false);
+  const isPattern = isPatternAlertType(alert.alert_type);
+  const patStage = patternStageForAlert(alert);
 
   return (
     <button
+      type="button"
       onClick={onSelect}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
@@ -57,14 +68,23 @@ function SearchResultCard({
       </div>
       <div className="p-3">
         <div className="flex items-center justify-between gap-1">
-          <span className="text-xs font-semibold text-slate-200 capitalize truncate">
-            {alert.alert_type.replace(/_/g, ' ')}
+          <span className={cn('text-xs font-semibold text-slate-200 truncate', !isPattern && 'capitalize')}>
+            {formatAlertTypeLabel(alert.alert_type)}
           </span>
-          <Badge variant={alert.severity === 'critical' ? 'critical' : alert.severity === 'high' ? 'high' : 'info'}>
-            {(alert.confidence * 100).toFixed(0)}%
-          </Badge>
+          {patStage ? (
+            <StageBadge stage={patStage} size="xs" />
+          ) : (
+            <Badge variant={alert.severity === 'critical' ? 'critical' : alert.severity === 'high' ? 'high' : 'info'}>
+              {formatAlertScore(alert, { short: true })}
+            </Badge>
+          )}
         </div>
-        <p className="text-[11px] text-slate-500 mt-1">
+        {isPattern && (
+          <p className="text-[11px] text-slate-400 mt-0.5 font-mono">
+            {formatAlertScore(alert, { short: true })}
+          </p>
+        )}
+        <p className="text-[11px] text-slate-400 mt-1">
           {new Date(alert.created_at).toLocaleString()}
         </p>
       </div>
@@ -119,6 +139,20 @@ export default function Search() {
     setDateFrom('');
     setDateTo('');
     setMinConfidence(50);
+  };
+
+  const handleExportCsv = () => {
+    if (alertList.length === 0) return;
+    const csv = buildSearchResultsCsv(alertList, cameraList);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `sentinel_search_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -241,6 +275,16 @@ export default function Search() {
             <p className="text-xs text-slate-400">
               {loading ? 'Searching...' : `${alertList.length} results found`}
             </p>
+            {alertList.length > 0 && (
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="btn-ghost text-xs py-1.5 px-2.5 inline-flex items-center gap-1.5 text-slate-300"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                Export CSV
+              </button>
+            )}
           </div>
 
           {loading ? (
@@ -302,34 +346,50 @@ export default function Search() {
                 )}
               </div>
               <div className="p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-semibold text-lg text-white capitalize">
-                    {selectedAlert.alert_type.replace(/_/g, ' ')}
-                  </h3>
-                  <Badge variant={selectedAlert.severity === 'critical' ? 'critical' : selectedAlert.severity === 'high' ? 'high' : 'info'}>
-                    {selectedAlert.severity}
-                  </Badge>
-                </div>
-                <div className="grid grid-cols-2 gap-3 text-sm">
-                  <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Confidence</p>
-                    <p className="text-slate-200 font-medium">{(selectedAlert.confidence * 100).toFixed(0)}%</p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Status</p>
-                    <p className="text-slate-200 font-medium capitalize">{selectedAlert.status}</p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Camera</p>
-                    <p className="text-slate-200">
-                      {cameraList.find(c => c.id === selectedAlert.camera_id)?.name || `Camera ${selectedAlert.camera_id ?? '?'}`}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-500 mb-0.5">Time</p>
-                    <p className="text-slate-200">{new Date(selectedAlert.created_at).toLocaleString()}</p>
-                  </div>
-                </div>
+                {(() => {
+                  const selIsPattern = isPatternAlertType(selectedAlert.alert_type);
+                  const selStage = patternStageForAlert(selectedAlert);
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className={cn('font-semibold text-lg text-white', !selIsPattern && 'capitalize')}>
+                          {formatAlertTypeLabel(selectedAlert.alert_type)}
+                        </h3>
+                        {selStage ? (
+                          <StageBadge stage={selStage} />
+                        ) : (
+                          <Badge variant={selectedAlert.severity === 'critical' ? 'critical' : selectedAlert.severity === 'high' ? 'high' : 'info'}>
+                            {selectedAlert.severity}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-3 text-sm">
+                        <div>
+                          <p className="text-xs text-slate-500 mb-0.5">
+                            {selIsPattern ? 'Event score' : 'Confidence'}
+                          </p>
+                          <p className="text-slate-200 font-medium">
+                            {formatAlertScore(selectedAlert, { short: true })}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-xs text-slate-500 mb-0.5">Status</p>
+                          <p className="text-slate-200 font-medium capitalize">{selectedAlert.status}</p>
+                        </div>
+                        <div>
+                          <p className="text-xs text-slate-500 mb-0.5">Camera</p>
+                          <p className="text-slate-200">
+                            {cameraList.find(c => c.id === selectedAlert.camera_id)?.name || `Camera ${selectedAlert.camera_id ?? '?'}`}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-xs text-slate-500 mb-0.5">Time</p>
+                          <p className="text-slate-200">{new Date(selectedAlert.created_at).toLocaleString()}</p>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </div>
           ) : (

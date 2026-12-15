@@ -101,7 +101,7 @@ describe('Settings About panel', () => {
 
     const user = userEvent.setup()
     renderSettings()
-    await user.click(screen.getByRole('button', { name: 'Account' }))
+    await user.click(screen.getByRole('tab', { name: 'Account' }))
 
     expect(await screen.findByText('Sentinel by Horizon v1.3.0')).toBeInTheDocument()
     expect(screen.getByText(/Intel Core Ultra 9 275HX.*RTX 5090.*64 GB RAM/)).toBeInTheDocument()
@@ -114,7 +114,7 @@ describe('Settings hardware-aware model recommendation', () => {
     const user = userEvent.setup()
     renderSettings()
 
-    await user.click(screen.getByRole('button', { name: 'System' }))
+    await user.click(screen.getByRole('tab', { name: 'System' }))
 
     expect(await screen.findByText('Hardware-Aware AI')).toBeInTheDocument()
     expect(screen.getByText(/YOLO11 Extra Large/)).toBeInTheDocument()
@@ -137,7 +137,7 @@ describe('Settings hardware-aware model recommendation', () => {
     const user = userEvent.setup()
     renderSettings()
 
-    await user.click(screen.getByRole('button', { name: 'System' }))
+    await user.click(screen.getByRole('tab', { name: 'System' }))
     const confidence = await screen.findByLabelText('Confidence Threshold')
     const retention = screen.getByLabelText('Clip Retention (Days)')
     fireEvent.change(confidence, { target: { value: '0.55' } })
@@ -156,17 +156,17 @@ describe('Settings unsaved-change protection', () => {
     const user = userEvent.setup()
     renderSettings()
 
-    await user.click(screen.getByRole('button', { name: 'System' }))
+    await user.click(screen.getByRole('tab', { name: 'System' }))
     const confidence = await screen.findByLabelText('Confidence Threshold')
     fireEvent.change(confidence, { target: { value: '0.55' } })
 
     expect(await screen.findByText('Unsaved System changes')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Account' }))
+    await user.click(screen.getByRole('tab', { name: 'Account' }))
     expect(screen.getByText('AI inference and storage configuration')).toBeInTheDocument()
     expect(screen.queryByText('Account Information')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Discard changes' }))
-    await user.click(screen.getByRole('button', { name: 'Account' }))
+    await user.click(screen.getByRole('tab', { name: 'Account' }))
     expect(await screen.findByText('Account Information')).toBeInTheDocument()
   })
 
@@ -178,19 +178,19 @@ describe('Settings unsaved-change protection', () => {
     await user.type(screen.getByPlaceholderText('Front Door'), 'Warehouse Door')
     expect(await screen.findByText('Unsaved Cameras changes')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'System' }))
+    await user.click(screen.getByRole('tab', { name: 'System' }))
     expect(screen.getByDisplayValue('Warehouse Door')).toBeInTheDocument()
     expect(screen.queryByText('AI inference and storage configuration')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
-    await user.click(screen.getByRole('button', { name: 'System' }))
+    await user.click(screen.getByRole('tab', { name: 'System' }))
     expect(await screen.findByText('AI inference and storage configuration')).toBeInTheDocument()
   })
 
   it('warns the browser and blocks dashboard links while a subsection is dirty', async () => {
     const user = userEvent.setup()
     renderSettings()
-    await user.click(screen.getByRole('button', { name: 'System' }))
+    await user.click(screen.getByRole('tab', { name: 'System' }))
     fireEvent.change(await screen.findByLabelText('Confidence Threshold'), {
       target: { value: '0.55' },
     })

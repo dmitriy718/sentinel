@@ -376,7 +376,7 @@ def test_perception_packet_budget_and_shadow_viewer_stripping():
     owner_pkt = sanitize_packet(pkt, role="owner", mode="analyst")
     assert viewer_pkt is not None and owner_pkt is not None
     assert "risk" not in viewer_pkt["pt"] and "stage" not in viewer_pkt["pt"] and "groups" not in viewer_pkt["pt"]
-    assert len(viewer_pkt["pt"]["sk"]) == 4
+    assert viewer_pkt["pt"]["sk"] == []
     assert owner_pkt["pt"]["stage"] == "alert" and owner_pkt["pt"]["risk"] == 0.82 and owner_pkt["pt"]["sh"] is True
 
 

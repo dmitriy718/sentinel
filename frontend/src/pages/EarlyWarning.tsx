@@ -156,6 +156,7 @@ export default function EarlyWarning() {
                     type="button"
                     role="tab"
                     aria-selected={selected}
+                    aria-controls={`ew-panel-${tab.key}`}
                     tabIndex={selected ? 0 : -1}
                     onClick={() => setActiveTab(tab.key)}
                     className={cn(
@@ -173,6 +174,7 @@ export default function EarlyWarning() {
             </div>
 
             <div
+              id="ew-panel-events"
               role="tabpanel"
               aria-labelledby="ew-tab-events"
               hidden={activeTab !== 'events'}
@@ -186,6 +188,7 @@ export default function EarlyWarning() {
 
             {(role === 'owner' || role === 'admin') && (
               <div
+                id="ew-panel-cameras"
                 role="tabpanel"
                 aria-labelledby="ew-tab-cameras"
                 hidden={activeTab !== 'cameras'}
@@ -203,6 +206,7 @@ export default function EarlyWarning() {
             )}
 
             <div
+              id="ew-panel-governance"
               role="tabpanel"
               aria-labelledby="ew-tab-governance"
               hidden={activeTab !== 'governance'}

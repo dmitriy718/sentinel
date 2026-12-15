@@ -4,8 +4,8 @@ Headers applied:
   - X-Content-Type-Options: nosniff — prevents MIME type sniffing
   - X-Frame-Options: DENY — prevents clickjacking via iframes
   - Strict-Transport-Security — enforces HTTPS for 1 year with subdomains
-  - X-XSS-Protection: 1; mode=block — legacy XSS filter (still useful for older browsers)
-  - Referrer-Policy: strict-origin-when-cross-origin — limits referrer leakage
+  - Content-Security-Policy — strictly self-hosted fonts/styles and same-origin connect-src
+  - Referrer-Policy: no-referrer — prevents referrer leakage
   - Permissions-Policy — restricts browser feature access
 """
 
@@ -14,6 +14,15 @@ from __future__ import annotations
 from fastapi import Request
 from fastapi.responses import Response
 from starlette.middleware.base import BaseHTTPMiddleware
+
+DEFAULT_CSP = (
+    "default-src 'self'; script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "font-src 'self' data:; "
+    "img-src 'self' data: blob:; connect-src 'self'; "
+    "media-src 'self' blob:; object-src 'none'; base-uri 'self'; "
+    "form-action 'self'; frame-ancestors 'none'"
+)
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -27,14 +36,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["Strict-Transport-Security"] = (
             "max-age=31536000; includeSubDomains"
         )
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; "
-            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-            "font-src 'self' data: https://fonts.gstatic.com; "
-            "img-src 'self' data: blob:; connect-src 'self' ws: wss:; "
-            "media-src 'self' blob:; object-src 'none'; base-uri 'self'; "
-            "form-action 'self'; frame-ancestors 'none'"
-        )
+        if "Content-Security-Policy" not in response.headers:
+            response.headers["Content-Security-Policy"] = DEFAULT_CSP
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = (
             "camera=(self), microphone=(), geolocation=()"

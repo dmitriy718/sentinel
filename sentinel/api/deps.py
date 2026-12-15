@@ -160,7 +160,6 @@ async def get_authenticated_user(
         credentials.credentials
         if credentials is not None
         else request.cookies.get("sentinel_access")
-        or request.query_params.get("token")
     )
     if token is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
@@ -247,6 +246,28 @@ def require_owner(user: User) -> User:
     if user.role not in {"owner", "admin"} and not user.is_platform_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Owner access required"
+        )
+    return user
+
+
+def require_owner_or_admin(user: User) -> User:
+    """Require an active tenant owner, tenant admin, or platform administrator."""
+    if not user.is_active or (
+        user.role not in {"owner", "admin"} and not user.is_platform_admin
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Owner or administrator access required",
+        )
+    return user
+
+
+def require_strict_owner(user: User) -> User:
+    """Require an active tenant owner (explicitly excludes tenant/platform admins)."""
+    if user.role != "owner" or not user.is_active or user.is_platform_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Strict tenant owner access required",
         )
     return user
 

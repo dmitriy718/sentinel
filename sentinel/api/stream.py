@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import threading
 import time
@@ -281,8 +282,34 @@ async def _get_owned_camera(
     return camera
 
 
+_UNSAFE_SVG_PATTERN = re.compile(
+    rb"(<\s*script\b|<\s*foreignobject\b|javascript\s*:|\bon[a-z]+\s*=)",
+    re.IGNORECASE,
+)
+_SVG_SANDBOX_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, no-store",
+}
+
+
+def _is_svg_frame(frame: bytes) -> bool:
+    stripped = frame.lstrip()
+    return stripped.startswith(b"<svg") or (
+        stripped.startswith(b"<?xml") and b"<svg" in stripped[:512].lower()
+    )
+
+
+def _validate_frame_safety(frame: bytes) -> None:
+    if _is_svg_frame(frame) and _UNSAFE_SVG_PATTERN.search(frame):
+        raise HTTPException(
+            status_code=415,
+            detail="Unsafe SVG preview frame rejected",
+        )
+
+
 def _media_type(frame: bytes) -> str:
-    return "image/svg+xml" if frame.lstrip().startswith(b"<svg") else "image/jpeg"
+    return "image/svg+xml" if _is_svg_frame(frame) else "image/jpeg"
 
 
 async def _latest_still(camera_id: int) -> bytes | None:
@@ -324,6 +351,9 @@ async def _mjpeg_generator(camera_id: int) -> AsyncGenerator[bytes, None]:
             if frame_data and (
                 frame_data != last_frame or now - last_sent >= _MJPEG_KEEPALIVE_S
             ):
+                if _is_svg_frame(frame_data) and _UNSAFE_SVG_PATTERN.search(frame_data):
+                    await asyncio.sleep(_MJPEG_POLL_S)
+                    continue
                 last_frame = frame_data
                 last_sent = now
                 yield (
@@ -352,6 +382,7 @@ async def _require_still(camera_id: int) -> bytes:
                 "camera device permissions."
             ),
         )
+    _validate_frame_safety(frame)
     return frame
 
 
@@ -368,6 +399,7 @@ async def stream_camera(
     return StreamingResponse(
         _mjpeg_generator(camera_id),
         media_type="multipart/x-mixed-replace; boundary=frame",
+        headers=_SVG_SANDBOX_HEADERS,
     )
 
 
@@ -381,7 +413,13 @@ async def preview_camera(
     tenant_id = await asyncio.to_thread(_consume_ticket, ticket, camera_id, "preview")
     await _get_owned_camera(session, camera_id, tenant_id)
     frame_bytes = await _require_still(camera_id)
-    return Response(content=frame_bytes, media_type=_media_type(frame_bytes))
+    media = _media_type(frame_bytes)
+    headers = (
+        dict(_SVG_SANDBOX_HEADERS)
+        if media == "image/svg+xml"
+        else {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
+    )
+    return Response(content=frame_bytes, media_type=media, headers=headers)
 
 
 @router.get("/{camera_id}/preview/stream")
@@ -397,4 +435,5 @@ async def preview_stream(
     return StreamingResponse(
         _mjpeg_generator(camera_id),
         media_type="multipart/x-mixed-replace; boundary=frame",
+        headers=_SVG_SANDBOX_HEADERS,
     )

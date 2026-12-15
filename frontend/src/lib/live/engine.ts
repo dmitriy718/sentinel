@@ -84,6 +84,8 @@ export interface RenderSnapshot<I extends DrawableImage = DrawableImage> {
   faces: Map<number, FaceInfo>;
   occupiedZones: Set<number>;
   stale: boolean;
+  facesStale: boolean;
+  relayDown: boolean;
   alerts: AlertInfo[];
   pattern?: PatternLayer | null;
 }
@@ -116,6 +118,7 @@ export class LiveEngine<I extends DrawableImage = DrawableImage> {
   ribbon: RibbonBucket[] = [];
   ticks: TimelineTick[] = [];
   relayDown = false;
+  detectorStale = false;
   facesStale = false;
 
   addFrame(seq: number, ts: number, image: I, width: number, height: number, arrival: number): void {
@@ -148,6 +151,7 @@ export class LiveEngine<I extends DrawableImage = DrawableImage> {
         break;
       case 's':
         if (packet.relay) this.relayDown = packet.relay === 'down';
+        if (packet.detector) this.detectorStale = packet.detector === 'stale';
         if (packet.faces) this.facesStale = packet.faces === 'stale';
         if (packet.faces_known !== undefined || packet.faces_new !== undefined) {
           this.facesStatus = { ...this.facesStatus, ...packet };
@@ -160,6 +164,7 @@ export class LiveEngine<I extends DrawableImage = DrawableImage> {
 
   private addPerception(packet: PerceptionPacket, arrival: number): void {
     if (packet.ts === null) return;
+    this.detectorStale = false;
     this.lastPacketArrival = arrival;
     this.packets.push(packet);
     this.packets.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
@@ -224,7 +229,7 @@ export class LiveEngine<I extends DrawableImage = DrawableImage> {
   }
 
   isStale(now: number): boolean {
-    return this.facesStale || isAiStale(now, this.lastPacketArrival, this.packetIntervalMs);
+    return this.detectorStale || isAiStale(now, this.lastPacketArrival, this.packetIntervalMs);
   }
 
   /** Pick the newest frame whose jitter-buffer delay has elapsed. */
@@ -317,7 +322,19 @@ export class LiveEngine<I extends DrawableImage = DrawableImage> {
         };
       }
     }
-    return { frame, packetW, packetH, tracks, faces: this.faces, occupiedZones, stale, alerts: this.alerts, pattern };
+    return {
+      frame,
+      packetW,
+      packetH,
+      tracks,
+      faces: this.faces,
+      occupiedZones,
+      stale,
+      facesStale: this.facesStale,
+      relayDown: this.relayDown,
+      alerts: this.alerts,
+      pattern,
+    };
   }
 
   stats(): HudStats {
@@ -352,6 +369,9 @@ export class LiveEngine<I extends DrawableImage = DrawableImage> {
     this.current = null;
     this.packets = [];
     this.lastPacketArrival = null;
+    this.relayDown = false;
+    this.detectorStale = false;
+    this.facesStale = false;
     this.faces.clear();
     this.trails.clear();
     this.firstSeen.clear();

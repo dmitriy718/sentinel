@@ -32,14 +32,16 @@ Verify every requirement **before** scheduling a customer deployment or upgrade 
 Sentinel runtime services **never** download weights on startup. Provision all required detector, face, and pose artifacts into `/mnt/sentinel-data/models` during commissioning while maintenance egress is permitted (or copy pre-verified artifacts into the volume):
 
 ```bash
+docker compose up data-init
+
 # 1. Recommended or explicit YOLO detector artifact (+ optional target-local TensorRT engine)
-docker compose run --rm inference python scripts/download_models.py --recommended --camera-count 4
+docker compose run --rm --no-deps inference python scripts/download_models.py --recommended --camera-count 4
 
 # 2. Pinned Face Recognition ONNX artifacts (YuNet 2026may + SFace 2021dec -> models/face/)
-docker compose run --rm inference python scripts/download_models.py --face
+docker compose run --rm --no-deps inference python scripts/download_models.py --face
 
 # 3. Pinned Early Warning pose ONNX artifact (RTMPose-t -> models/pose/)
-docker compose run --rm inference python scripts/download_models.py --pose
+docker compose run --rm --no-deps inference python scripts/download_models.py --pose
 ```
 
 ## 4. Deploy commands

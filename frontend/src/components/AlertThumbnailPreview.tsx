@@ -15,22 +15,18 @@ export function AlertThumbnailPreview({
   isParentHovered = false,
 }: AlertThumbnailPreviewProps) {
   const [isSelfHovered, setIsSelfHovered] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
   const [playbackStarted, setIsPlaying] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [videoError, setVideoError] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  const isHovered = isSelfHovered || isParentHovered;
+  const isHovered = isSelfHovered || isFocused || isParentHovered;
   const shouldPlay = isHovered && Boolean(alert.clip_path) && !videoError;
 
-  // Append token to media URLs if available for auth resilience
-  const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
-  const clipUrl = alert.clip_path
-    ? (token && !alert.clip_path.includes('token=') ? `${alert.clip_path}?token=${encodeURIComponent(token)}` : alert.clip_path)
-    : null;
-  const thumbnailUrl = alert.thumbnail_path
-    ? (token && !alert.thumbnail_path.includes('token=') ? `${alert.thumbnail_path}?token=${encodeURIComponent(token)}` : alert.thumbnail_path)
-    : null;
+  // Same-origin HttpOnly cookie auth handles media requests; never leak JWTs into URLs.
+  const clipUrl = alert.clip_path ?? null;
+  const thumbnailUrl = alert.thumbnail_path ?? null;
 
   useEffect(() => {
     const video = videoRef.current;
@@ -68,7 +64,15 @@ export function AlertThumbnailPreview({
   return (
     <div
       onMouseEnter={() => setIsSelfHovered(true)}
-      onMouseLeave={() => setIsSelfHovered(false)}
+      onMouseLeave={() => {
+        setIsSelfHovered(false);
+        setIsPlaying(false);
+      }}
+      onFocus={() => setIsFocused(true)}
+      onBlur={() => {
+        setIsFocused(false);
+        setIsPlaying(false);
+      }}
       className={cn(
         'relative overflow-hidden rounded-lg bg-slate-900 border border-slate-700/60 flex-shrink-0 group/preview transition-all duration-200 select-none shadow-xs',
         isHovered && 'border-horizon-500/80 shadow-md shadow-horizon-500/10 ring-1 ring-horizon-500/40',
@@ -80,6 +84,7 @@ export function AlertThumbnailPreview({
         <img
           src={thumbnailUrl}
           alt={alert.alert_type}
+          loading="lazy"
           onError={() => setImgError(true)}
           className={cn(
             'w-full h-full object-cover transition-all duration-300',
@@ -89,8 +94,8 @@ export function AlertThumbnailPreview({
         />
       ) : null}
 
-      {/* 2. Mini Video Clip (Plays on Hover) */}
-      {clipUrl && !videoError ? (
+      {/* 2. Mini Video Clip (Mounted & loaded ONLY on hover/focus to prevent video stampedes) */}
+      {shouldPlay && clipUrl && !videoError ? (
         <video
           ref={videoRef}
           src={clipUrl}
@@ -98,7 +103,7 @@ export function AlertThumbnailPreview({
           autoPlay={false}
           loop
           playsInline
-          preload="auto"
+          preload="none"
           onError={() => setVideoError(true)}
           className={cn(
             'absolute inset-0 w-full h-full object-cover transition-opacity duration-200',

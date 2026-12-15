@@ -32,11 +32,19 @@ function getStored(): Consent | null {
   }
 }
 
-export function CookieBanner() {
+interface CookieBannerProps {
+  onVisibilityChange?: (visible: boolean) => void;
+}
+
+export function CookieBanner({ onVisibilityChange }: CookieBannerProps = {}) {
   const [visible, setVisible] = useState(false);
   const [showPrefs, setShowPrefs] = useState(false);
   const [analytics, setAnalytics] = useState(false);
   const [marketing, setMarketing] = useState(false);
+
+  useEffect(() => {
+    onVisibilityChange?.(visible);
+  }, [visible, onVisibilityChange]);
 
   useEffect(() => {
     if (!getStored()) {

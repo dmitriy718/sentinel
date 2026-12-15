@@ -20,29 +20,49 @@ def _package_version(path: str) -> str:
 
 def main() -> int:
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    versions = {
-        "backend": __version__,
-        "dashboard": _package_version("frontend/package.json"),
-        "marketing": _package_version("web/package.json"),
+    jetson_compose = (ROOT / "docker-compose.jetson.yml").read_text(encoding="utf-8")
+    expected_jetson = f"{__version__}-jp61"
+
+    versions: dict[str, tuple[str, str]] = {
+        "backend": (__version__, __version__),
+        "dashboard": (_package_version("frontend/package.json"), __version__),
+        "marketing": (_package_version("web/package.json"), __version__),
     }
     for image in ("sentinel-core", "sentinel-inference"):
-        match = re.search(rf"image:\s*{re.escape(image)}:([^\s]+)", compose)
-        if match is None:
+        matches = re.findall(rf"image:\s*{re.escape(image)}:([^\s]+)", compose)
+        if not matches:
             raise RuntimeError(f"{image} release tag is missing from Compose")
-        versions[image] = match.group(1)
+        for idx, tag in enumerate(matches):
+            key = image if idx == 0 else f"{image}[{idx}]"
+            versions[key] = (tag, __version__)
+
+    jetson_matches = re.findall(
+        r"image:\s*sentinel-inference-jetson:([^\s]+)", jetson_compose
+    )
+    if not jetson_matches:
+        raise RuntimeError(
+            "sentinel-inference-jetson release tag is missing from docker-compose.jetson.yml"
+        )
+    for idx, tag in enumerate(jetson_matches):
+        key = (
+            "sentinel-inference-jetson"
+            if idx == 0
+            else f"sentinel-inference-jetson[{idx}]"
+        )
+        versions[key] = (tag, expected_jetson)
 
     mismatches = {
-        component: version
-        for component, version in versions.items()
-        if version != __version__
+        component: f"{actual} (expected {expected})"
+        for component, (actual, expected) in versions.items()
+        if actual != expected
     }
     if mismatches:
         details = ", ".join(
-            f"{component}={version}"
-            for component, version in sorted(mismatches.items())
+            f"{component}={detail}"
+            for component, detail in sorted(mismatches.items())
         )
         raise RuntimeError(
-            f"Release version drift: expected {__version__}; {details}"
+            f"Release version drift at {__version__}: {details}"
         )
     print(f"Sentinel release versions synchronized at {__version__}")
     return 0

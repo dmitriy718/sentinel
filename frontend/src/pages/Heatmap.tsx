@@ -2,36 +2,56 @@ import { useCallback, useEffect, useState } from 'react';
 import { Flame, RefreshCw } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { cameras as camerasApi, heatmap as heatmapApi, type Camera, type HeatmapData } from '@/lib/api';
+import { useStreamTicket, getPreviewStreamUrl } from '@/hooks/useStreamTicket';
 import { cn } from '@/lib/utils';
 
-function HeatmapGrid({ data }: { data: HeatmapData }) {
+function HeatmapGrid({
+  data,
+  backdropUrl,
+}: {
+  data: HeatmapData;
+  backdropUrl?: string;
+}) {
   const max = Math.max(...data.grid_data.flat(), 1);
+  const [imgBroken, setImgBroken] = useState(false);
 
   return (
-    <div className="space-y-0.5">
-      {data.grid_data.map((row, rowIdx) => (
-        <div key={rowIdx} className="flex gap-0.5">
-          {row.map((value, colIdx) => {
-            const intensity = value / max;
-            let bg = 'bg-slate-800/40';
-            if (intensity > 0 && intensity < 0.15) bg = 'bg-blue-900/30';
-            else if (intensity < 0.3) bg = 'bg-blue-800/40';
-            else if (intensity < 0.45) bg = 'bg-cyan-700/50';
-            else if (intensity < 0.6) bg = 'bg-green-600/50';
-            else if (intensity < 0.75) bg = 'bg-yellow-500/50';
-            else if (intensity < 0.9) bg = 'bg-orange-500/60';
-            else if (intensity >= 0.9) bg = 'bg-red-500/70';
+    <div>
+      <div className="relative rounded-lg overflow-hidden bg-slate-950/70 p-0.5">
+        {backdropUrl && !imgBroken && (
+          <img
+            src={backdropUrl}
+            alt={`Camera ${data.camera_id} reference frame`}
+            onError={() => setImgBroken(true)}
+            className="absolute inset-0 w-full h-full object-cover opacity-35 pointer-events-none"
+          />
+        )}
+        <div className="relative space-y-0.5">
+          {data.grid_data.map((row, rowIdx) => (
+            <div key={rowIdx} className="flex gap-0.5">
+              {row.map((value, colIdx) => {
+                const intensity = value / max;
+                let bg = 'bg-slate-800/40';
+                if (intensity > 0 && intensity < 0.15) bg = 'bg-blue-900/30';
+                else if (intensity < 0.3) bg = 'bg-blue-800/40';
+                else if (intensity < 0.45) bg = 'bg-cyan-700/50';
+                else if (intensity < 0.6) bg = 'bg-green-600/50';
+                else if (intensity < 0.75) bg = 'bg-yellow-500/50';
+                else if (intensity < 0.9) bg = 'bg-orange-500/60';
+                else if (intensity >= 0.9) bg = 'bg-red-500/70';
 
-            return (
-              <div
-                key={colIdx}
-                className={cn('flex-1 aspect-square rounded-sm transition-colors', bg)}
-                title={`${value} detections`}
-              />
-            );
-          })}
+                return (
+                  <div
+                    key={colIdx}
+                    className={cn('flex-1 aspect-square rounded-sm transition-colors', bg)}
+                    title={`${value} detections`}
+                  />
+                );
+              })}
+            </div>
+          ))}
         </div>
-      ))}
+      </div>
       {/* Legend */}
       <div className="flex items-center justify-end gap-1 mt-3">
         <span className="text-[9px] text-slate-500">Low</span>
@@ -53,6 +73,9 @@ export default function Heatmap() {
   const [selectedCamera, setSelectedCamera] = useState<number | null>(null);
   const [heatmapData, setHeatmapData] = useState<HeatmapData | null>(null);
   const [loading, setLoading] = useState(true);
+  const previewTicket = useStreamTicket(selectedCamera ?? 0, 'preview');
+  const previewUrl =
+    selectedCamera !== null ? getPreviewStreamUrl(selectedCamera, previewTicket) : '';
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => {
@@ -128,7 +151,7 @@ export default function Heatmap() {
         <CardContent>
           {heatmapData && heatmapData.total_detections > 0 ? (
             <div className="max-w-2xl mx-auto">
-              <HeatmapGrid data={heatmapData} />
+              <HeatmapGrid key={selectedCamera ?? 'none'} data={heatmapData} backdropUrl={previewUrl} />
             </div>
           ) : (
             <div className="text-center py-16">

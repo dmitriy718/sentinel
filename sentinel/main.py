@@ -7,6 +7,7 @@ available.
 
 from __future__ import annotations
 
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -37,6 +38,7 @@ from sentinel.api.heatmap import router as heatmap_router
 from sentinel.api.hotkeys import router as hotkeys_router
 from sentinel.api.incidents import router as incidents_router
 from sentinel.api.live import router as live_router
+from sentinel.api.marketing_leads import router as marketing_leads_router
 from sentinel.api.mesh import router as mesh_router
 from sentinel.api.metrics import router as metrics_router
 from sentinel.api.motion_proposal import router as motion_proposal_router
@@ -73,6 +75,7 @@ from sentinel.middleware.request_id import RequestIDMiddleware
 from sentinel.middleware.rate_limit import RateLimitMiddleware
 from sentinel.middleware.security_headers import SecurityHeadersMiddleware
 from sentinel.services import session_revocation
+from sentinel.services.live_relay import origin_allowed
 from sentinel.migrations import run_migrations
 from sentinel.models.base import Base, get_engine
 import sentinel.models  # noqa: F401 -- registers all tables with Base.metadata
@@ -354,21 +357,59 @@ app.add_middleware(SecurityHeadersMiddleware)
 # API version header — sourced from sentinel.version.API_VERSION
 app.add_middleware(APIVersionMiddleware)
 
+def _configured_cors_origins() -> list[str]:
+    cfg = load_config()
+    origins: list[str] = []
+    if cfg.environment != "production":
+        origins.extend(
+            [
+                "https://localhost:8443",
+                "https://127.0.0.1:8443",
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+            ]
+        )
+    for item in cfg.streaming.live_allowed_origins:
+        if item and item.strip():
+            origins.append(item.strip().rstrip("/"))
+    env_extra = os.environ.get("SENTINEL_CORS_ALLOWED_ORIGINS", "")
+    for item in env_extra.split(","):
+        if item and item.strip():
+            origins.append(item.strip().rstrip("/"))
+    return list(dict.fromkeys(origins))
+
+
+class CSRFOriginMiddleware(BaseHTTPMiddleware):
+    """Reject cross-origin cookie-authenticated state-changing requests (CSRF defense)."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            has_auth_cookie = (
+                "sentinel_access" in request.cookies
+                or "sentinel_refresh" in request.cookies
+            )
+            origin = request.headers.get("origin")
+            if has_auth_cookie and origin:
+                allowed = _configured_cors_origins()
+                if not origin_allowed(origin, request.headers.get("host"), allowed):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": "Cross-origin cookie request rejected (Origin mismatch)"
+                        },
+                    )
+        return await call_next(request)
+
+
 # Request ID tracking — UUID per request, X-Request-ID header
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(RateLimitMiddleware)
+app.add_middleware(CSRFOriginMiddleware)
 
-# CORS: only allow requests from the same origin (Nginx serves both API and SPA)
-# In development, also allow localhost:5173 (Vite dev server)
+# CORS: explicit configured origins + localhost dev servers in non-production (never broad LAN regex)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://localhost:8443",
-        "https://127.0.0.1:8443",
-        "http://localhost:5173",  # Vite dev server
-        "http://127.0.0.1:5173",
-    ],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|[a-zA-Z0-9.\-]+\.local)(:\d+)?$",
+    allow_origins=_configured_cors_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-API-Version", "Accept"],
@@ -394,6 +435,7 @@ app.include_router(heatmap_router)
 app.include_router(hotkeys_router)
 app.include_router(incidents_router)
 app.include_router(live_router)
+app.include_router(marketing_leads_router)
 app.include_router(mesh_router)
 app.include_router(metrics_router)
 app.include_router(motion_proposal_router)

@@ -16,7 +16,8 @@ Never commit, log, echo on CLI arguments, or paste into tickets:
 Bootstrap a **new** database installation once:
 
 ```bash
-docker compose run --rm api python scripts/init_db.py --password-stdin < /run/secrets/bootstrap_pw
+docker compose up data-init
+docker compose run --rm --no-deps -T api python scripts/init_db.py --password-stdin < /run/secrets/bootstrap_pw
 ```
 
 Re-running `init_db.py` will not overwrite an existing account password. Never rewrite password hashes or `role` columns directly in SQLite.

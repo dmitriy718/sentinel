@@ -171,7 +171,7 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
       {meta && (
         <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-slate-800 px-3 py-1.5 text-[10px]">
           {meta.models.map((m) => (
-            <span key={m.stage} className={m.available ? STAGE_STYLE[m.stage] : 'text-slate-600'}>
+            <span key={m.stage} className={m.available ? STAGE_STYLE[m.stage] : 'text-slate-400'}>
               {m.available ? '●' : '○'} {m.name}
               {!m.available && ' (not running)'}
             </span>
@@ -183,7 +183,7 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
         <div className="border-b border-slate-800 px-3 py-1.5" aria-label={LIVE_COPY.nowWatching}>
           <p className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">{LIVE_COPY.nowWatching}</p>
           {link.watching.length === 0 ? (
-            <p className="text-slate-600">{LIVE_COPY.nothingTracked}</p>
+            <p className="text-slate-400">{LIVE_COPY.nothingTracked}</p>
           ) : (
             <ul className="flex gap-1.5 overflow-x-auto pb-1">
               {link.watching.map((track) => (
@@ -209,7 +209,7 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
             onClick={() => toggleStage(stage)}
             className={cn(
               'rounded px-1.5 py-0.5 text-[10px]',
-              hidden.has(stage) ? 'text-slate-600 line-through' : cn('bg-slate-800/80', STAGE_STYLE[stage]),
+              hidden.has(stage) ? 'text-slate-400 line-through' : cn('bg-slate-800/80', STAGE_STYLE[stage]),
             )}
           >
             {STAGE_LABELS[stage]}
@@ -240,7 +240,7 @@ export default function InferenceTracePanel({ cameraId, className }: { cameraId:
               onMouseEnter={track !== null && link ? () => link.setHoveredTrack(track) : undefined}
               onMouseLeave={track !== null && link ? () => link.setHoveredTrack(null) : undefined}
             >
-              <span className="text-slate-600">{timeOf(line.ts)} </span>
+              <span className="text-slate-400">{timeOf(line.ts)} </span>
               {track !== null && (
                 <span
                   className="mr-1 inline-block h-2 w-2 rounded-sm align-middle"

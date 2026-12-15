@@ -1,8 +1,15 @@
+import { SEO } from '@/components/SEO';
 import { COMPANY } from '@/lib/utils';
 
 export function Cookies() {
   return (
-    <section className="pt-32 pb-20 bg-surface">
+    <>
+      <SEO
+        title="Cookie Policy"
+        description="Browser storage, Do Not Track and Global Privacy Control handling, and consent-gated analytics on horizonsvc.com."
+        path="/cookies"
+      />
+      <section className="pt-32 pb-20 bg-surface">
       <div className="max-w-3xl mx-auto px-5">
         <h1 className="font-display text-4xl text-content mb-2">Cookie and Local Storage Policy</h1>
         <p className="text-sm text-content-muted mb-10">Last updated: July 19, 2026</p>
@@ -37,8 +44,9 @@ export function Cookies() {
               interaction data under their published terms.
             </p>
             <p className="mt-3">
-              Do Not Track disables optional analytics loading. Marketing features additionally require explicit
-              marketing consent.
+              Do Not Track (<code>navigator.doNotTrack === &apos;1&apos;</code>) and Global Privacy Control
+              (<code>navigator.globalPrivacyControl === true</code>) automatically suppress all optional analytics
+              and marketing tag loading, even if cookie preferences were previously saved.
             </p>
           </div>
 
@@ -65,5 +73,6 @@ export function Cookies() {
         </div>
       </div>
     </section>
+    </>
   );
 }

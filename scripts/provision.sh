@@ -40,8 +40,9 @@ done
 }
 SLUG="$(printf '%s' "$CUSTOMER_NAME" |
   tr '[:upper:]' '[:lower:]' |
-  sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' |
-  cut -c1-64)"
+  sed -E 's/[^a-z0-9]+/-/g; s/^-+//' |
+  cut -c1-63 |
+  sed -E 's/-+$//')"
 [[ -n "$SLUG" ]] || { echo "Invalid tenant slug." >&2; exit 2; }
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -55,23 +56,44 @@ else
   ADMIN_PASSWORD="S!$(openssl rand -hex 12)A1"
 fi
 
+if [[ ! -e config/sentinel.yaml ]]; then
+  cp -n config/sentinel.yaml.example config/sentinel.yaml
+fi
+
 install -d -o 10001 -g 10001 -m 0750 \
   /mnt/sentinel-data/analytics /mnt/sentinel-data/clips \
   /mnt/sentinel-data/models /mnt/sentinel-data/logs \
   /mnt/sentinel-data/backups /mnt/sentinel-data/exports \
   /mnt/sentinel-data/secrets /mnt/sentinel-data/timelapses \
-  /mnt/sentinel-data/faces
+  /mnt/sentinel-data/faces /mnt/sentinel-data/false_positives
+install -d -o 10001 -g 10001 -m 0700 /mnt/sentinel-data/secrets/key_vault
 install -d -m 0700 nginx/ssl
 if [[ ! -s nginx/ssl/sentinel.crt || ! -s nginx/ssl/sentinel.key ]]; then
   openssl req -x509 -nodes -days 825 -newkey rsa:3072 \
     -keyout nginx/ssl/sentinel.key \
     -out nginx/ssl/sentinel.crt \
-    -subj "/O=Sentinel/CN=sentinel.local" >/dev/null 2>&1
+    -subj "/O=Sentinel/CN=sentinel.local" \
+    -addext "subjectAltName=DNS:sentinel.local,DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
   chmod 0600 nginx/ssl/sentinel.key
 fi
 
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml build --pull
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d
+
+API_READY=0
+for _ in $(seq 1 30); do
+  if docker compose -f docker-compose.yml -f docker-compose.jetson.yml exec -T api \
+    python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=3)" >/dev/null 2>&1; then
+    API_READY=1
+    break
+  fi
+  sleep 2
+done
+[[ "$API_READY" -eq 1 ]] || {
+  echo "Timed out waiting for Sentinel API readiness (/api/ready)." >&2
+  exit 1
+}
+
 printf '%s' "$ADMIN_PASSWORD" |
   docker compose -f docker-compose.yml -f docker-compose.jetson.yml exec -T api \
     python scripts/init_db.py --password-stdin \

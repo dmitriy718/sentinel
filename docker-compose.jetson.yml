@@ -4,7 +4,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.jetson
-    image: sentinel-inference-jetson:2.4.0-jp61
+    image: sentinel-inference-jetson:3.0.0-jp61
     runtime: nvidia
     # Jetson host paths and device nodes (nvhost/nvmap) that only exist on L4T.
     device_cgroup_rules:
@@ -37,4 +37,4 @@ services:
 
   faces:
     platform: linux/arm64
-    image: sentinel-inference-jetson:2.4.0-jp61
+    image: sentinel-inference-jetson:3.0.0-jp61

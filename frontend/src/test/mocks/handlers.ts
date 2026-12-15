@@ -123,8 +123,98 @@ export const handlers = [
       architecture: 'amd64',
       resource_mode: 'balanced',
       checks: [
+        { key: 'database', ready: true, detail: 'Database query completed', action: null },
+        { key: 'redis', ready: true, detail: 'Connected', action: null },
         { key: 'model', ready: true, detail: 'yolov8s (fp16)', action: null },
+        { key: 'gpu', ready: true, detail: 'NVIDIA CUDA', action: null },
       ],
+    })
+  }),
+
+  http.get('/api/system/capabilities', () => {
+    return HttpResponse.json({
+      architecture: 'amd64',
+      model: 'yolov8s',
+      precision: 'fp16',
+      model_ready: true,
+      capabilities: [
+        { key: 'digest', available: true, ready: true, label: 'Digest', reason: null },
+        { key: 'analytics', available: true, ready: true, label: 'Analytics', reason: null },
+        { key: 'schedules', available: true, ready: true, label: 'Schedules', reason: null },
+      ],
+      profile_templates: ['restricted_area'],
+    })
+  }),
+
+  http.get('/api/onboarding/status', () => {
+    return HttpResponse.json({
+      is_completed: true,
+      current_step: 4,
+      completed_steps: [1, 2, 3, 4],
+      step_data: {},
+    })
+  }),
+
+  http.post('/api/onboarding/complete', () => {
+    return HttpResponse.json({ is_completed: true })
+  }),
+
+  http.get('/api/trust/provenance/epochs', () => {
+    return HttpResponse.json({
+      vault_id: 'vault-local',
+      current_epoch_id: 1,
+      backend_type: 'file_vault',
+      tpm_2_0_present: false,
+      epochs: [{ vault_id: 'vault-local', epoch_id: 1, public_key_fingerprint: 'abcd1234' }],
+    })
+  }),
+
+  http.get('/api/system/gpu/nvml', () => {
+    return HttpResponse.json({
+      source: 'local_governor',
+      temp_c: 58,
+      power_w: 95,
+      vram_used_mb: 3120,
+      vram_total_mb: 8192,
+      setpoint_c: 82,
+      cutoff_c: 93,
+      error_c: 0,
+      integral_c_s: 0,
+      derivative_c_per_s: 0,
+      budget_ms: 28,
+      max_budget_ms: 28,
+      emergency_floor_ms: 6.5,
+      encode_fps_scale: 1,
+      tier: 'nominal',
+      emergency_cutoff: false,
+      updated_at: Date.now() / 1000,
+    })
+  }),
+
+  http.get('/api/system/gpu/voi-schedule', () => {
+    return HttpResponse.json({
+      source: 'local_scheduler',
+      actions: { '1': 3 },
+      action_names: { '1': 'full_30fps' },
+      pinned_cameras: [],
+      lambda_shadow_price: 0,
+      budget_ms: 28,
+      total_cost_ms: 6.4,
+      nvml_headroom: 1,
+      solve_ms: 0.1,
+      bandit_active: false,
+      device: 'cuda:0',
+      updated_at: Date.now() / 1000,
+    })
+  }),
+
+  http.get('/api/system/gpu/ledger', () => {
+    return HttpResponse.json({
+      source: 'local_ledger',
+      total_memory_mb: 8192,
+      guard_headroom_mb: 2960,
+      total_allocated_mb: 3120,
+      slots: {},
     })
   }),
 
@@ -359,6 +449,24 @@ export const handlers = [
     return new HttpResponse(null, { status: 204 })
   }),
 
+  http.post('/api/incidents/:id/alerts', async ({ params, request }) => {
+    const body = (await request.json()) as { alert_ids?: number[] }
+    const ids = body.alert_ids ?? []
+    return HttpResponse.json({
+      id: Number(params.id),
+      title: 'Break-in Attempt',
+      description: 'Suspicious activity',
+      status: 'open',
+      severity: 'critical',
+      alert_ids: [1, 2, ...ids],
+      camera_ids: [1],
+      alert_count: 2 + ids.length,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      closed_at: null,
+    })
+  }),
+
   // ALPR
   http.get('/api/alpr/reads', () => {
     return HttpResponse.json([
@@ -396,6 +504,10 @@ export const handlers = [
       alerts_by_type: { intrusion: 7, person: 8 }, alerts_by_camera: {},
       busiest_hour: { hour: 14, count: 6 }, total_cameras: 2,
     })
+  }),
+
+  http.get('/api/digest/preview/text', () => {
+    return HttpResponse.json({ text: 'Sentinel Daily Digest Summary' })
   }),
 
   // Heatmap

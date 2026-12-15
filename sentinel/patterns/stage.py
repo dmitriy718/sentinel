@@ -1,5 +1,5 @@
 """Early Warning pattern stage: shared by all cameras of one inference process
-(one GPU session), like :class:`sentinel.faces.live.LiveFaceStage`.
+(one GPU session).
 
 Per inference frame and camera (main loop, cheap):
 
@@ -202,7 +202,7 @@ class PatternPublisher:
         return self.spool_dir / f"camera-{int(camera_id)}.jsonl"
 
     def _xadd(self, kind: str, camera_id: int, payload: dict) -> None:
-        from sentinel.faces.messages import build_envelope  # noqa: PLC0415 - signing primitives only
+        from sentinel.utils.envelope import build_envelope  # noqa: PLC0415
 
         fields = build_envelope(
             messages.PURPOSE, kind, camera_id, payload, msg_id=payload["msg_id"], ts=self._clock()
@@ -416,6 +416,8 @@ class PatternStage:
         redis_client=None,
         session_factory=None,
         start_worker: bool = True,
+        gpu_bus=None,
+        vram_ledger=None,
     ) -> PatternStage:
         """Build the CUDA pose engine, or a stage that explains why it is not running."""
         patterns = config.patterns
@@ -445,7 +447,11 @@ class PatternStage:
             from sentinel.risk.manifest import ENET_FILENAME, enet_model_provisioned, risk_models_dir  # noqa: PLC0415
 
             if enet_model_provisioned(config):
-                enet_sess = ENetSession(risk_models_dir(config) / ENET_FILENAME, device_id=device_id)
+                enet_sess = ENetSession(
+                    risk_models_dir(config) / ENET_FILENAME,
+                    device_id=device_id,
+                    vram_ledger=vram_ledger,
+                )
         except Exception as exc:
             logger.info("Optional E-Net CUDA session not loaded (%s); running analytical e-process", redact(str(exc)))
             enet_sess = None
@@ -459,9 +465,10 @@ class PatternStage:
                 path,
                 device_id=device_id,
                 gpu_mem_limit_mb=patterns.pose_gpu_mem_limit_mb,
+                vram_ledger=vram_ledger,
                 session_factory=session_factory,
             )
-            return cls(worker=PoseWorker(engine, start=start_worker), **common)
+            return cls(worker=PoseWorker(engine, gpu_bus=gpu_bus, start=start_worker), **common)
         except Exception as exc:  # missing model, no onnxruntime-gpu, no CUDA, bad outputs
             reason = redact(str(exc)) or exc.__class__.__name__
             logger.warning("Early Warning pattern stage not running: %s", reason)
@@ -492,6 +499,29 @@ class PatternStage:
             self.forget(camera_id)
             return
         self._settings[camera_id] = settings
+        if settings.enabled and settings.calibration:
+            for pat_key, cal_params in settings.calibration.items():
+                if (
+                    cal_params.hessian_diag is not None
+                    or cal_params.conformal_q is not None
+                    or cal_params.eprocess_cfg is not None
+                ):
+                    self.set_risk_calibration(
+                        camera_id,
+                        pat_key,
+                        hessian_inv=cal_params.hessian_diag,
+                        conformal_q=cal_params.conformal_q,
+                        eprocess_cfg=cal_params.eprocess_cfg,
+                    )
+            cam = self._cams.get(camera_id)
+            if cam is not None and isinstance(cam.events, SequentialRiskGate):
+                for existing_pat in list(cam.events.risk_metadata):
+                    if existing_pat not in settings.calibration:
+                        cam.events.risk_metadata.pop(existing_pat, None)
+        else:
+            cam = self._cams.get(camera_id)
+            if cam is not None and isinstance(cam.events, SequentialRiskGate):
+                cam.events.risk_metadata.clear()
         if trace is not None and (previous is None or previous.to_dict() != settings.to_dict()):
             on = [PATTERNS[k].label for k in PATTERNS if settings.pattern_on(k)]
             if not settings.enabled or not on:
@@ -661,7 +691,21 @@ class PatternStage:
         if decision.pose_now and pose_keys:
             from sentinel.patterns.pose import build_job  # noqa: PLC0415
 
-            job = build_job(camera_id, seq, ts, frame, [(k, by_key[k].box) for k in pose_keys])
+            worker_gpu_bus = getattr(self.worker, "gpu_bus", None)
+            use_gpu_bus = worker_gpu_bus is not None
+            frame_for_job: np.ndarray | None = frame
+            if use_gpu_bus:
+                get_gpu_frame = getattr(worker_gpu_bus, "get_frame_rgb_gpu", None)
+                if callable(get_gpu_frame) and get_gpu_frame(camera_id) is not None:
+                    frame_for_job = None
+            job = build_job(
+                camera_id,
+                seq,
+                ts,
+                frame_for_job,
+                [(k, by_key[k].box) for k in pose_keys],
+                use_gpu_bus=use_gpu_bus,
+            )
             if job is not None:
                 self.worker.submit(job)
         self._trace_burst(cam, trace, decision, wanted, now)
@@ -732,9 +776,31 @@ class PatternStage:
                     frame_best_thresh = decision_fire.threshold_log_e or frame_best_thresh
                 self._trace_crossing(cam, trace, pattern, result, group_key, decision_fire, risk_ms)
                 if decision_fire.fire:
-                    payload = self._fire(camera_id, settings, result, stage, union, len(group_key),
-                                         ts, seq, width, height, cam, trace, decision_fire.escalation,
-                                         decision_fire)
+                    causal_window: list[dict[str, float]] | None = None
+                    if isinstance(cam.events, SequentialRiskGate):
+                        raw_hist = cam.events.eprocess.state_history((pattern, group_key))
+                        if raw_hist:
+                            causal_window = [
+                                {k: round(float(v), 4) for k, v in wf.items()}
+                                for wf in raw_hist[-8:]
+                            ]
+                    payload = self._fire(
+                        camera_id,
+                        settings,
+                        result,
+                        stage,
+                        union,
+                        len(group_key),
+                        ts,
+                        seq,
+                        width,
+                        height,
+                        cam,
+                        trace,
+                        decision_fire.escalation,
+                        decision_fire,
+                        window_features=causal_window,
+                    )
                     if payload is not None:
                         fired.append(payload)
                     if pattern == "person_down":
@@ -1062,9 +1128,26 @@ class PatternStage:
             del cam.dwell[k]
         return out
 
-    def _fire(self, camera_id, settings, result: ScoreResult, stage, union, group_size, ts, seq,
-              width, height, cam, trace, escalation, decision: FireDecision | None = None) -> dict | None:
-        from sentinel.faces.messages import new_msg_id  # noqa: PLC0415 - id helper only
+    def _fire(
+        self,
+        camera_id,
+        settings,
+        result: ScoreResult,
+        stage,
+        union,
+        group_size,
+        ts,
+        seq,
+        width,
+        height,
+        cam,
+        trace,
+        escalation,
+        decision: FireDecision | None = None,
+        *,
+        window_features: list[dict[str, float]] | None = None,
+    ) -> dict | None:
+        from sentinel.utils.envelope import new_msg_id  # noqa: PLC0415
 
         spec = PATTERNS[result.pattern]
         fps = cam.effective_fps if spec.keypoint_based else cam.inference_fps
@@ -1087,7 +1170,23 @@ class PatternStage:
                 capture_ts=float(ts),
                 seq=max(0, int(seq)),
                 dedupe_cell=dedupe_cell(union, width, height),
-            ).model_dump()
+                e_value=(
+                    round(max(0.0, float(decision.e_value)), 6)
+                    if decision is not None
+                    else None
+                ),
+                conformal_p=(
+                    round(min(1.0, max(0.0, float(decision.conformal_p))), 6)
+                    if decision is not None
+                    else None
+                ),
+                epistemic_sd=(
+                    round(max(0.0, float(decision.epistemic_sd)), 6)
+                    if decision is not None
+                    else None
+                ),
+                window_features=window_features,
+            ).model_dump(exclude_none=True)
         except Exception:
             logger.exception("Could not build pattern event payload")
             return None
@@ -1267,7 +1366,7 @@ class PatternStage:
 
     def publish_clip(self, camera_id: int, event_msg_id: str, path: str, sha256: str,
                      duration_s: float | None) -> bool:
-        from sentinel.faces.messages import new_msg_id  # noqa: PLC0415
+        from sentinel.utils.envelope import new_msg_id  # noqa: PLC0415
 
         try:
             payload = messages.PatternClipPayload(

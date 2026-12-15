@@ -1,10 +1,23 @@
 import { useCallback, useEffect, useState } from 'react';
-import { FileStack, Plus, ChevronRight, AlertTriangle, Clock, X } from 'lucide-react';
+import { Activity, FileStack, Plus, ChevronRight, AlertTriangle, Clock, X, Link2 } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
+import StageBadge from '@/components/patterns/StageBadge';
 import { useToast } from '@/components/ToastContext';
-import { formatTimeAgo } from '@/lib/utils';
-import { incidents as incidentsApi, type Incident, type IncidentDetail } from '@/lib/api';
+import {
+  formatAlertScore,
+  formatAlertTypeLabel,
+  isPatternAlertType,
+  patternStageForAlert,
+} from '@/lib/patterns';
+import { cn, formatTimeAgo } from '@/lib/utils';
+import {
+  alerts as alertsApi,
+  incidents as incidentsApi,
+  type Alert,
+  type Incident,
+  type IncidentDetail,
+} from '@/lib/api';
 
 const STATUS_COLORS: Record<string, 'live' | 'high' | 'medium' | 'offline'> = {
   open: 'high',
@@ -21,6 +34,10 @@ export default function Incidents() {
   const [newTitle, setNewTitle] = useState('');
   const [newDescription, setNewDescription] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [showAttachPicker, setShowAttachPicker] = useState(false);
+  const [candidateAlerts, setCandidateAlerts] = useState<Alert[]>([]);
+  const [selectedAlertIds, setSelectedAlertIds] = useState<number[]>([]);
+  const [attaching, setAttaching] = useState(false);
 
   const loadIncidents = useCallback(async () => {
     setLoading(true);
@@ -59,9 +76,40 @@ export default function Incidents() {
     try {
       const res = await incidentsApi.get(id);
       setSelectedIncident(res.data);
+      setShowAttachPicker(false);
+      setSelectedAlertIds([]);
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
       addToast(e.response?.data?.detail || e.message || 'Failed to load incident', 'error');
+    }
+  }
+
+  async function openAttachPicker() {
+    setShowAttachPicker((open) => !open);
+    setSelectedAlertIds([]);
+    try {
+      const { data } = await alertsApi.list({ limit: 50 });
+      setCandidateAlerts(data);
+    } catch {
+      setCandidateAlerts([]);
+    }
+  }
+
+  async function handleAttachAlerts() {
+    if (!selectedIncident || selectedAlertIds.length === 0) return;
+    setAttaching(true);
+    try {
+      await incidentsApi.addAlerts(selectedIncident.id, selectedAlertIds);
+      addToast(`Attached ${selectedAlertIds.length} alert${selectedAlertIds.length === 1 ? '' : 's'}`, 'success');
+      setShowAttachPicker(false);
+      setSelectedAlertIds([]);
+      await viewIncident(selectedIncident.id);
+      void loadIncidents();
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to attach alerts', 'error');
+    } finally {
+      setAttaching(false);
     }
   }
 
@@ -246,33 +294,118 @@ export default function Incidents() {
                     )}
                   </div>
 
-                  {/* Alert Timeline */}
+                  {/* Alert Timeline & Attach Alerts */}
                   <div>
-                    <h4 className="text-xs text-slate-500 uppercase tracking-wider mb-2">Alert Timeline</h4>
+                    <div className="flex items-center justify-between mb-2">
+                      <h4 className="text-xs text-slate-400 uppercase tracking-wider">Alert Timeline</h4>
+                      <button
+                        type="button"
+                        onClick={() => void openAttachPicker()}
+                        className="inline-flex items-center gap-1 rounded-md bg-slate-800 px-2.5 py-1 text-xs font-medium text-horizon-400 hover:bg-slate-700"
+                      >
+                        <Link2 className="w-3 h-3" aria-hidden="true" />
+                        Attach Alerts
+                      </button>
+                    </div>
+
+                    {showAttachPicker && (
+                      <div className="mb-3 rounded-lg border border-slate-700 bg-slate-900/60 p-3 space-y-2">
+                        <p className="text-xs font-medium text-slate-300">Select alerts to attach</p>
+                        {(() => {
+                          const linked = new Set(selectedIncident.alerts.map((a) => a.id));
+                          const available = candidateAlerts.filter((a) => !linked.has(a.id));
+                          if (available.length === 0) {
+                            return <p className="text-xs text-slate-400">No unlinked recent alerts available.</p>;
+                          }
+                          return (
+                            <>
+                              <div className="max-h-40 overflow-y-auto space-y-1.5">
+                                {available.map((cand) => {
+                                  const checked = selectedAlertIds.includes(cand.id);
+                                  return (
+                                    <label
+                                      key={cand.id}
+                                      className="flex items-center gap-2 rounded bg-slate-800/60 px-2 py-1.5 text-xs text-slate-200 cursor-pointer"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={(e) =>
+                                          setSelectedAlertIds((prev) =>
+                                            e.target.checked
+                                              ? [...prev, cand.id]
+                                              : prev.filter((id) => id !== cand.id),
+                                          )
+                                        }
+                                        className="rounded border-slate-600 bg-slate-900 text-horizon-500"
+                                      />
+                                      <span className="truncate flex-1">{formatAlertTypeLabel(cand.alert_type)}</span>
+                                      <span className="text-[10px] text-slate-400 font-mono">
+                                        {formatAlertScore(cand, { short: true })}
+                                      </span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                              <div className="flex justify-end gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAttachPicker(false)}
+                                  className="btn-ghost text-xs py-1 px-2"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={selectedAlertIds.length === 0 || attaching}
+                                  onClick={() => void handleAttachAlerts()}
+                                  className="btn-primary text-xs py-1 px-3"
+                                >
+                                  {attaching ? 'Attaching…' : 'Attach Selected'}
+                                </button>
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </div>
+                    )}
+
                     {selectedIncident.alerts.length === 0 ? (
-                      <p className="text-xs text-slate-500">No alerts linked yet</p>
+                      <p className="text-xs text-slate-400">No alerts linked yet</p>
                     ) : (
                       <div className="space-y-2">
-                        {selectedIncident.alerts.map(alert => (
-                          <div key={alert.id} className="flex items-start gap-3 p-2 rounded-lg bg-slate-800/50">
-                            <div className="mt-0.5">
-                              <AlertTriangle className="w-3.5 h-3.5 text-slate-500" />
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs font-medium text-slate-300">
-                                  {alert.alert_type.replace(/_/g, ' ')}
-                                </span>
-                                <Badge variant={severityBadge(alert.severity)}>{alert.severity}</Badge>
+                        {selectedIncident.alerts.map(alert => {
+                          const isPattern = isPatternAlertType(alert.alert_type);
+                          const patStage = patternStageForAlert(alert);
+                          return (
+                            <div key={alert.id} className="flex items-start gap-3 p-2 rounded-lg bg-slate-800/50">
+                              <div className="mt-0.5">
+                                {patStage === 'welfare' ? (
+                                  <Activity className="w-3.5 h-3.5 text-teal-300" aria-hidden="true" />
+                                ) : (
+                                  <AlertTriangle className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                                )}
                               </div>
-                              <div className="flex items-center gap-2 mt-0.5 text-[10px] text-slate-500">
-                                <Clock className="w-3 h-3" />
-                                <span>{formatTimeAgo(alert.created_at)}</span>
-                                <span>{(alert.confidence * 100).toFixed(0)}% conf</span>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className={cn('text-xs font-medium text-slate-300', !isPattern && 'capitalize')}>
+                                    {formatAlertTypeLabel(alert.alert_type)}
+                                  </span>
+                                  {patStage ? (
+                                    <StageBadge stage={patStage} size="xs" />
+                                  ) : (
+                                    <Badge variant={severityBadge(alert.severity)}>{alert.severity}</Badge>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 mt-0.5 text-[10px] text-slate-400">
+                                  <Clock className="w-3 h-3" aria-hidden="true" />
+                                  <span>{formatTimeAgo(alert.created_at)}</span>
+                                  <span>{formatAlertScore(alert)}</span>
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>

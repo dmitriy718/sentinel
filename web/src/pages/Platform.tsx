@@ -72,7 +72,7 @@ const techSpecs = [
   { label: 'Performance', value: 'Depends on source resolution, model, power mode, and hardware' },
   { label: 'Storage', value: 'Operator-managed local storage with bounded retention' },
   { label: 'Connectivity', value: 'LAN required for network cameras; internet optional for local operation' },
-  { label: 'Backend', value: 'FastAPI on Python 3.10+' },
+  { label: 'Backend', value: 'FastAPI on Python 3.12' },
   { label: 'State', value: 'SQLite and Redis with durable event delivery' },
 ];
 

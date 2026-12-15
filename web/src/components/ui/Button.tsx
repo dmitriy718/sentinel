@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import type { ButtonHTMLAttributes, AnchorHTMLAttributes } from 'react';
 
@@ -36,7 +37,16 @@ export function Button({ variant = 'primary', size = 'md', glow, className, ...p
   );
 
   if ('href' in props && props.href) {
-    return <a {...(props as AnchorHTMLAttributes<HTMLAnchorElement>)} className={classes} />;
+    const { href, ...anchorProps } = props as AnchorHTMLAttributes<HTMLAnchorElement> & { href: string };
+    const isInternal =
+      href.startsWith('/') &&
+      !href.startsWith('//') &&
+      !anchorProps.download &&
+      anchorProps.target !== '_blank';
+    if (isInternal) {
+      return <Link to={href} {...anchorProps} className={classes} />;
+    }
+    return <a href={href} {...anchorProps} className={classes} />;
   }
   return <button {...(props as ButtonHTMLAttributes<HTMLButtonElement>)} className={classes} />;
 }

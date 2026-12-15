@@ -122,6 +122,20 @@ class FaceRecognitionLog(Base):
     """A match against an enrolled person (unknown faces are not logged by default)."""
 
     __tablename__ = "face_recognition_log"
+    __table_args__ = (
+        Index(
+            "ix_face_recognition_log_tenant_face_created",
+            "tenant_id",
+            "known_face_id",
+            "created_at",
+        ),
+        Index(
+            "ix_face_recognition_log_tenant_camera_created",
+            "tenant_id",
+            "camera_id",
+            "created_at",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("tenants.id"), nullable=False)

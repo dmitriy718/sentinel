@@ -18,7 +18,10 @@ import redis as redis_lib
 
 from sentinel.config import load_config
 from sentinel.license import get_device_id, validate_license
-from sentinel.utils.network import validate_public_webhook_destination
+from sentinel.utils.network import (
+    validate_public_webhook_destination,
+    validate_webhook_url_syntax,
+)
 from sentinel.version import __version__
 
 logger = logging.getLogger("sentinel.remote")
@@ -47,13 +50,14 @@ class HeartbeatClient:
         self._running = False
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._needs_initial_dns_check = False
 
     @property
     def enabled(self) -> bool:
         return self.admin_url is not None
 
     def start(self) -> None:
-        """Start the heartbeat thread."""
+        """Start the heartbeat thread (safe inside or outside a running asyncio loop)."""
         if not self.enabled:
             logger.info("Heartbeat disabled — no admin_url configured")
             return
@@ -61,7 +65,18 @@ class HeartbeatClient:
         try:
             if urlsplit(self.admin_url or "").scheme.lower() != "https":
                 raise ValueError("HTTPS is required")
-            asyncio.run(validate_public_webhook_destination(self.admin_url or ""))
+            validate_webhook_url_syntax(self.admin_url or "")
+            try:
+                asyncio.get_running_loop()
+                has_running_loop = True
+            except RuntimeError:
+                has_running_loop = False
+
+            if has_running_loop:
+                self._needs_initial_dns_check = True
+            else:
+                self._needs_initial_dns_check = False
+                asyncio.run(validate_public_webhook_destination(self.admin_url or ""))
         except Exception:
             logger.error("Heartbeat URL is not a safe public destination")
             return
@@ -87,7 +102,11 @@ class HeartbeatClient:
         alert_count = 0
         r = None
         try:
-            r = redis_lib.Redis.from_url(config.redis.url)
+            r = redis_lib.Redis.from_url(
+                config.redis.url,
+                socket_connect_timeout=2.0,
+                socket_timeout=2.0,
+            )
             health_raw = r.get("sentinel:health")
             if health_raw:
                 health = json.loads(health_raw)
@@ -150,6 +169,14 @@ class HeartbeatClient:
 
     def _loop(self) -> None:
         """Main heartbeat loop."""
-        while self._running:
+        if self._needs_initial_dns_check:
+            try:
+                asyncio.run(validate_public_webhook_destination(self.admin_url or ""))
+                self._needs_initial_dns_check = False
+            except Exception:
+                logger.error("Heartbeat URL is not a safe public destination")
+                self._running = False
+                return
+        while self._running and not self._stop_event.is_set():
             self._send_heartbeat()
             self._stop_event.wait(self.interval_s)

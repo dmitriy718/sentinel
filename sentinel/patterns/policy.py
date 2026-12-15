@@ -325,9 +325,18 @@ def resolve_camera_policy(
             stale.append(cal.pattern)
             continue
         weights = cal.weights_json if cal.kind == "full" and isinstance(cal.weights_json, dict) else None
+        hessian_diag = cal.hessian_diag_json if isinstance(cal.hessian_diag_json, dict) else None
+        conformal_q = cal.conformal_q_json if isinstance(cal.conformal_q_json, dict) else None
+        eprocess_cfg = cal.eprocess_cfg_json if isinstance(cal.eprocess_cfg_json, dict) else None
         calibration[cal.pattern] = CalibrationParams(
-            calibration_id=cal.id, kind=cal.kind, bias=float(cal.bias), scale=float(cal.scale or 1.0),
+            calibration_id=cal.id,
+            kind=cal.kind,
+            bias=float(cal.bias),
+            scale=float(cal.scale or 1.0),
             weights={k: float(v) for k, v in weights.items()} if weights else None,
+            hessian_diag=hessian_diag,
+            conformal_q=conformal_q,
+            eprocess_cfg=eprocess_cfg,
         )
 
     if not patterns_enabled:

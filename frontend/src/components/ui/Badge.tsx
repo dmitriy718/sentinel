@@ -35,6 +35,8 @@ export function StatusDot({ status, className }: { status: 'online' | 'offline' 
         status === 'warning' && 'bg-amber-400 animate-pulse-dot',
         className
       )}
-    />
+    >
+      <span className="sr-only">{status}</span>
+    </span>
   );
 }

@@ -7,12 +7,13 @@ e.g., SENTINEL_SERVER_PORT=8000 overrides server.port in YAML.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -204,13 +205,19 @@ class SentinelConfig(BaseSettings):
     remote: RemoteConfig = Field(default_factory=RemoteConfig)
     faces: FacesConfig = Field(default_factory=FacesConfig)
     patterns: PatternsConfig = Field(default_factory=PatternsConfig)
-    environment: Literal["development", "production"] = "development"
+    environment: Literal["development", "production", "test", "staging", "demo", "e2e"] = Field(
+        default="development",
+        validation_alias=AliasChoices(
+            "SENTINEL_ENVIRONMENT", "SENTINEL_ENV", "environment"
+        ),
+    )
     debug: bool = False
 
     model_config = {
         "env_prefix": "SENTINEL_",
         "env_nested_delimiter": "__",
         "extra": "ignore",
+        "populate_by_name": True,
     }
 
     @model_validator(mode="before")
@@ -248,17 +255,24 @@ def _apply_legacy_env(data: dict[str, Any]) -> None:
         ("storage", StorageConfig),
         ("camera_defaults", CameraDefaults),
         ("inference", InferenceConfig),
+        ("streaming", StreamingConfig),
         ("security", SecurityConfig),
         ("remote", RemoteConfig),
+        ("faces", FacesConfig),
+        ("patterns", PatternsConfig),
     ):
         for field_name in section_type.model_fields:
             env_name = f"SENTINEL_{section_name}_{field_name}".upper()
-            if env_name in os.environ:
-                nested_env = f"SENTINEL_{section_name}__{field_name}".upper()
-                if nested_env not in os.environ:
-                    os.environ[nested_env] = os.environ[env_name]
+            nested_env = f"SENTINEL_{section_name}__{field_name}".upper()
+            if env_name in os.environ and nested_env not in os.environ:
+                raw_value: Any = os.environ[env_name]
+                if isinstance(raw_value, str) and raw_value.strip().startswith(("[", "{")):
+                    try:
+                        raw_value = json.loads(raw_value)
+                    except json.JSONDecodeError:
+                        pass
                 section = dict(data.get(section_name) or {})
-                section[field_name] = os.environ[env_name]
+                section[field_name] = raw_value
                 data[section_name] = section
 
 

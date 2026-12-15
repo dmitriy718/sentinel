@@ -19,6 +19,7 @@ from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.auth_session import AuthSession
+from sentinel.services import session_revocation
 from sentinel.utils.audit import log_audit
 from sentinel.utils.config_file import update_config_file
 from sentinel.utils.runtime_flags import get_runtime_flags, set_runtime_flag
@@ -29,6 +30,11 @@ from sentinel.utils.passwords import (
 )
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+async def notify_user_sessions_changed(user_id: int) -> None:
+    """Immediately broadcast session revocation for ``user_id`` across live relays."""
+    await asyncio.to_thread(session_revocation.notify, [user_id])
 
 
 def require_admin(user: User) -> User:
@@ -301,6 +307,7 @@ async def delete_user(
         details={"email": target.email, "role": target.role},
     )
     await session.commit()
+    await notify_user_sessions_changed(target.id)
 
 
 # --- Config Push ---

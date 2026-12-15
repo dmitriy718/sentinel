@@ -362,11 +362,15 @@ class ModelManager:
             acquisition="local-tensorrt-export",
             parent_sha256=parent_digest,
         )
+        from sentinel.inference.tensorrt_builder import seal_engine_hmac  # noqa: PLC0415
+
+        hmac_record = seal_engine_hmac(engine_path, onnx_sha256=parent_digest)
         meta = {
             "model_name": model_name,
             "precision": precision,
             "imgsz": imgsz,
             "sha256": digest,
+            "trt_hmac": hmac_record["hmac_sha256"],
             "portable": False,
         }
         meta_path = engine_path.with_suffix(".json")

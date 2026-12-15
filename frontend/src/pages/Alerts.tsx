@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Activity, Bell, AlertTriangle, Eye, X, ShieldCheck, Loader2 } from 'lucide-react';
+import { Activity, Bell, AlertTriangle, Eye, X, ShieldCheck, Loader2, FileStack } from 'lucide-react';
 import { cn, formatTimeAgo } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
@@ -10,17 +10,20 @@ import StageBadge from '@/components/patterns/StageBadge';
 import {
   DEFAULT_SOPS,
   SOP_FOOTER,
+  formatAlertScore,
+  formatAlertTypeLabel,
   isPatternAlertType,
-  patternDisplayLabel,
-  patternKeyFromAlertType,
-  stageForPattern,
+  patternStageForAlert,
 } from '@/lib/patterns';
 import {
   alerts as alertsApi,
   cameras as camerasApi,
+  incidents as incidentsApi,
+  patterns as patternsApi,
   type Alert,
   type Camera,
   type EvidenceReceipt,
+  type Incident,
 } from '@/lib/api';
 
 const severityVariants: Record<string, 'critical' | 'high' | 'medium' | 'low' | 'info'> = {
@@ -53,10 +56,7 @@ function AlertRowItem({
 }) {
   const [isHovered, setIsHovered] = useState(false);
   const isPattern = isPatternAlertType(alert.alert_type);
-  const patKey = isPattern ? patternKeyFromAlertType(alert.alert_type) : null;
-  const patStage = patKey
-    ? stageForPattern(patKey, alert.severity === 'critical' ? 'critical' : undefined)
-    : null;
+  const patStage = patternStageForAlert(alert);
   const isWelfare = patStage === 'welfare';
 
   return (
@@ -98,7 +98,7 @@ function AlertRowItem({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className={cn('text-sm font-semibold text-slate-100', !isPattern && 'capitalize')}>
-                {patKey ? patternDisplayLabel(patKey) : alert.alert_type.replace(/_/g, ' ')}
+                {formatAlertTypeLabel(alert.alert_type)}
               </span>
               {patStage ? (
                 <StageBadge stage={patStage} size="xs" />
@@ -111,11 +111,7 @@ function AlertRowItem({
             <div className="flex items-center gap-3 mt-1.5 text-xs text-slate-400">
               <span className="font-medium text-slate-300">{getCameraName(alert.camera_id)}</span>
               <span className="text-slate-600">•</span>
-              <span>
-                {isPattern
-                  ? `Event score: ${alert.confidence.toFixed(2)}`
-                  : `${(alert.confidence * 100).toFixed(0)}% confidence`}
-              </span>
+              <span>{formatAlertScore(alert)}</span>
             </div>
           </div>
         </div>
@@ -148,6 +144,12 @@ export default function Alerts() {
   const [loading, setLoading] = useState(true);
   const [receipt, setReceipt] = useState<EvidenceReceipt | null>(null);
   const [receiptLoading, setReceiptLoading] = useState(false);
+  const [cameraSiteMap, setCameraSiteMap] = useState<Record<number, number>>({});
+  const [siteSopsMap, setSiteSopsMap] = useState<Record<number, { stages: Record<string, string>; footer: string }>>({});
+  const [openIncidents, setOpenIncidents] = useState<Incident[]>([]);
+  const [selectedIncidentId, setSelectedIncidentId] = useState<string>('');
+  const [attachingIncident, setAttachingIncident] = useState(false);
+  const [attachMessage, setAttachMessage] = useState<string | null>(null);
 
   const fetchAlerts = useCallback(async () => {
     setLoading(true);
@@ -164,6 +166,39 @@ export default function Alerts() {
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => setCameraList(data)).catch(() => {});
+    incidentsApi
+      .list({ limit: 50 })
+      .then(({ data }) => setOpenIncidents(data.items.filter((inc) => inc.status !== 'closed')))
+      .catch(() => {});
+    patternsApi
+      .status()
+      .then(({ data }) => {
+        const nextMap: Record<number, number> = {};
+        const siteIds = new Set<number>();
+        for (const cam of data.cameras) {
+          if (typeof cam.site_id === 'number') {
+            nextMap[cam.camera_id] = cam.site_id;
+            siteIds.add(cam.site_id);
+          }
+        }
+        setCameraSiteMap(nextMap);
+        for (const siteId of siteIds) {
+          patternsApi
+            .getSops(siteId)
+            .then(({ data: sopData }) => {
+              const stageTexts: Record<string, string> = {};
+              for (const [stageKey, entry] of Object.entries(sopData.stages)) {
+                if (entry?.text) stageTexts[stageKey] = entry.text;
+              }
+              setSiteSopsMap((prev) => ({
+                ...prev,
+                [siteId]: { stages: stageTexts, footer: sopData.footer || SOP_FOOTER },
+              }));
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -184,6 +219,21 @@ export default function Alerts() {
       ? 'Removed camera'
       : cameraList.find(c => c.id === id)?.name || `Camera ${id}`
   );
+
+  const handleAttachToIncident = async () => {
+    if (!selectedAlert || !selectedIncidentId) return;
+    setAttachingIncident(true);
+    setAttachMessage(null);
+    try {
+      await incidentsApi.addAlerts(Number(selectedIncidentId), [selectedAlert.id]);
+      setAttachMessage('Alert attached to incident.');
+      setSelectedIncidentId('');
+    } catch {
+      setAttachMessage('Could not attach alert to incident.');
+    } finally {
+      setAttachingIncident(false);
+    }
+  };
 
   const verifyEvidence = async () => {
     if (!selectedAlert) return;
@@ -261,6 +311,7 @@ export default function Alerts() {
                 isSelected={selectedAlert?.id === alert.id}
                 onSelect={() => {
                   setReceipt(null);
+                  setAttachMessage(null);
                   alertsApi.get(alert.id).then(({ data }) => setSelectedAlert(data));
                 }}
                 getCameraName={getCameraName}
@@ -301,15 +352,19 @@ export default function Alerts() {
               <div className="p-5 space-y-4">
                 {(() => {
                   const selIsPattern = isPatternAlertType(selectedAlert.alert_type);
-                  const selPatKey = selIsPattern ? patternKeyFromAlertType(selectedAlert.alert_type) : null;
-                  const selPatStage = selPatKey
-                    ? stageForPattern(selPatKey, selectedAlert.severity === 'critical' ? 'critical' : undefined)
+                  const selPatStage = patternStageForAlert(selectedAlert);
+                  const siteId =
+                    selectedAlert.camera_id !== null ? cameraSiteMap[selectedAlert.camera_id] : undefined;
+                  const siteSop = siteId !== undefined ? siteSopsMap[siteId] : undefined;
+                  const sopText = selPatStage
+                    ? siteSop?.stages[selPatStage] ?? DEFAULT_SOPS[selPatStage]
                     : null;
+                  const sopFooter = siteSop?.footer ?? SOP_FOOTER;
                   return (
                     <>
                       <div className="flex items-center justify-between gap-2">
                         <h3 className={cn('font-semibold text-lg text-white', !selIsPattern && 'capitalize')}>
-                          {selPatKey ? patternDisplayLabel(selPatKey) : selectedAlert.alert_type.replace(/_/g, ' ')}
+                          {formatAlertTypeLabel(selectedAlert.alert_type)}
                         </h3>
                         {selPatStage ? (
                           <StageBadge stage={selPatStage} />
@@ -326,9 +381,7 @@ export default function Alerts() {
                             {selIsPattern ? 'Event score' : 'Confidence'}
                           </p>
                           <p className="text-slate-200 font-medium">
-                            {selIsPattern
-                              ? selectedAlert.confidence.toFixed(2)
-                              : `${(selectedAlert.confidence * 100).toFixed(0)}%`}
+                            {formatAlertScore(selectedAlert, { short: true })}
                           </p>
                         </div>
                         <div>
@@ -348,11 +401,11 @@ export default function Alerts() {
                         </div>
                       </div>
 
-                      {selPatStage && (
+                      {selPatStage && sopText && (
                         <div className="rounded-lg border border-slate-700/60 bg-slate-900/50 p-3 space-y-2">
-                          <p className="text-xs text-slate-200">{DEFAULT_SOPS[selPatStage]}</p>
+                          <p className="text-xs text-slate-200">{sopText}</p>
                           <p className="border-t border-slate-800 pt-1.5 text-[11px] text-amber-200/90">
-                            {SOP_FOOTER}
+                            {sopFooter}
                           </p>
                           <Link
                             to="/early-warning"
@@ -381,6 +434,43 @@ export default function Alerts() {
                     <X className="w-3.5 h-3.5" /> False Positive
                   </button>
                 </div>
+                {openIncidents.length > 0 && (
+                  <div className="rounded-lg border border-slate-700/60 bg-slate-900/30 p-3 space-y-2">
+                    <label htmlFor="alert-attach-incident" className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                      <FileStack className="w-3.5 h-3.5 text-horizon-400" aria-hidden="true" />
+                      Add to Incident
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <select
+                        id="alert-attach-incident"
+                        value={selectedIncidentId}
+                        onChange={(e) => setSelectedIncidentId(e.target.value)}
+                        className="input-field flex-1 py-1.5 text-xs"
+                      >
+                        <option value="">Select incident…</option>
+                        {openIncidents.map((inc) => (
+                          <option key={inc.id} value={inc.id}>
+                            {inc.title} ({inc.status})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!selectedIncidentId || attachingIncident}
+                        onClick={() => void handleAttachToIncident()}
+                        className="btn-secondary text-xs py-1.5 px-3"
+                      >
+                        {attachingIncident ? 'Adding…' : 'Attach'}
+                      </button>
+                    </div>
+                    {attachMessage && (
+                      <p role="status" className="text-xs text-emerald-400">
+                        {attachMessage}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {selectedAlert.clip_path && (
                   <div className="rounded-lg border border-slate-700/60 bg-slate-900/30 p-3">
                     <button

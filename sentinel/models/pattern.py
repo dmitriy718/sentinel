@@ -93,6 +93,7 @@ class PatternEvent(Base):
     __tablename__ = "pattern_events"
     __table_args__ = (
         Index("ix_pattern_events_tenant_camera_created", "tenant_id", "camera_id", "created_at"),
+        Index("ix_pattern_events_tenant_pattern_capture", "tenant_id", "pattern", "capture_ts"),
         CheckConstraint("score >= 0.0 AND score <= 1.0", name="pattern_event_score_range"),
     )
 

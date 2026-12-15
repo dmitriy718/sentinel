@@ -14,24 +14,25 @@ This guide walks through an end-to-end Sentinel 3.0 deployment: installing the G
 ### Build, bootstrap, and provision offline models
 
 ```bash
-cp config/sentinel.yaml.example config/sentinel.yaml
+cp -n config/sentinel.yaml.example config/sentinel.yaml
 docker compose build
+docker compose up data-init
 
 # Create the initial system administrator without putting the password in argv or shell history:
 read -rsp "Bootstrap administrator password: " SENTINEL_BOOTSTRAP_PASSWORD && echo
 printf '%s' "$SENTINEL_BOOTSTRAP_PASSWORD" | \
-  docker compose run --rm -T api python scripts/init_db.py --password-stdin
+  docker compose run --rm --no-deps -T api python scripts/init_db.py --password-stdin
 unset SENTINEL_BOOTSTRAP_PASSWORD
 ```
 
 Bootstrap passwords must be 12–72 UTF-8 bytes containing uppercase, lowercase, a digit, and a symbol, with no whitespace.
 
- Sentinel never downloads models implicitly at startup. Provision the hardware-recommended YOLO detector, the pinned face models (`YuNet` + `SFace`), and the pinned Early Warning pose model (`RTMPose-t`) into `/mnt/sentinel-data/models` before starting `inference` and `faces`:
+ Sentinel never downloads models implicitly at startup. Provision the hardware-recommended YOLO detector, the pinned face models (`YuNet` + `SFace`), and the pinned Early Warning pose model (`RTMPose-t`) into `/mnt/sentinel-data/models` before starting `inference` and `faces` (`--no-deps` runs the download job directly without starting `redis` or `api` prematurely):
 
 ```bash
-docker compose run --rm inference python scripts/download_models.py --recommended --camera-count 2 --apply
-docker compose run --rm inference python scripts/download_models.py --face
-docker compose run --rm inference python scripts/download_models.py --pose
+docker compose run --rm --no-deps inference python scripts/download_models.py --recommended --camera-count 2 --apply
+docker compose run --rm --no-deps inference python scripts/download_models.py --face
+docker compose run --rm --no-deps inference python scripts/download_models.py --pose
 ```
 
 > **Air-gapped sites:** Copy the verified model files along with their `.sha256` and `.provenance.json` sidecars into `/mnt/sentinel-data/models/` (`face/` and `pose/` subdirectories for ONNX artifacts). Runtime loaders verify code-pinned byte sizes and SHA-256 digests offline.
@@ -135,7 +136,7 @@ Both Face Recognition and Early Warning fail closed until the site's legal juris
 See [Face Recognition & Privacy](FACE_RECOGNITION_AND_PRIVACY.md) for complete legal and privacy governance.
 
 1. **Verify GPU service health:** Check **Settings > System** (Readiness Center `faces` check) or `GET /api/faces/status` to confirm `ready: true` and `service: "ready"` (`SFace` running on ONNX Runtime CUDA EP).
-2. **Populate the Signed Release Roster:** Under **People > Releases** (`POST /api/faces/releases`), record each participant's signed release (`signer_name`, `signed_at`, `term_end` `<= 3` years, `release_doc_sha256`, `covers_auto_enrollment`, optional `covers_suppression`, and `parental_release` if `is_minor` is true).
+2. **Populate the Signed Release Roster:** Under **People -> Release Roster** (`POST /api/faces/releases`), record each participant's signed release (`signer_name`, `signed_at`, `term_end` `<= 3` years, `release_doc_sha256`, `covers_auto_enrollment`, optional `covers_suppression`, and `parental_release` if `is_minor` is true).
 3. **Enable a consented camera:** Enable `face_recognition_enabled` on your `consented_population` camera. Widening biometric coverage creates a dual-control change request (`GET /api/footage/changes`); if your tenant has 2+ owners, a second owner approves it (`POST /api/footage/changes/{id}/approve`). Keep at least one `public_facing` camera closed as a zero-crop control if desired.
 4. **Optional automatic enrollment (US consented sites only):** Submit `POST /api/faces/auto-enroll` with the owner attestation confirming signed releases and no unmasked public view, then complete dual-owner approval.
 5. **Link provisional identities in People:** Newly auto-enrolled visitors appear as `Visitor N` (`auto-enrolled · unverified`, **provisional**) and expire automatically after **7 days** (re-sighting never extends this window). Link each provisional identity to its roster entry (`POST /api/faces/identities/{id}/link`) before renaming it. Identity names are shown only to `owner`/`admin` users in **Analyst** mode; **Guard** and **Cinematic** modes display `"Known"` / `"New"`.

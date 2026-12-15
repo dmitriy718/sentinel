@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from collections import defaultdict
 
@@ -16,12 +17,24 @@ from sentinel.config import load_config
 
 logger = logging.getLogger("sentinel.middleware.rate_limit")
 
+_AUTH_LIMIT: tuple[int, int] = (5, 60)
 _RATE_LIMITS: dict[str, tuple[int, int]] = {
-    "/api/auth": (5, 60),
+    "/api/auth": _AUTH_LIMIT,
+    "/api/sso": _AUTH_LIMIT,
+    "/api/contact": _AUTH_LIMIT,
+    "/api/demo-requests": _AUTH_LIMIT,
     "/api/search": (30, 60),
     "/api/nl-search": (20, 60),
 }
 _DEFAULT_LIMIT = (300, 60)
+_ENDPOINT_THROTTLED_PATHS = frozenset(
+    {
+        "/api/sso/callback",
+        "/api/contact",
+        "/api/demo-requests",
+        "/api/settings/password/change",
+    }
+)
 _local_attempts: dict[str, list[float]] = defaultdict(list)
 _MAX_LOCAL_KEYS = 10_000
 
@@ -39,7 +52,7 @@ def _client_ip(request: Request) -> str:
     return (request.client.host if request.client else "unknown")[:64]
 
 
-def _local_enforce(key: str, maximum: int, window: int) -> tuple[int, int]:
+def _local_enforce(key: str, maximum: int, window: int) -> tuple[int, int, int]:
     now = time.monotonic()
     cutoff = now - window
     attempts = [value for value in _local_attempts[key] if value > cutoff]
@@ -55,9 +68,10 @@ def _local_enforce(key: str, maximum: int, window: int) -> tuple[int, int]:
         _local_attempts.pop(oldest, None)
     attempts.append(now)
     _local_attempts[key] = attempts
-    remaining = max(0, maximum - len(attempts))
+    count = len(attempts)
+    remaining = max(0, maximum - count)
     retry_after = max(1, int(window - (now - attempts[0])))
-    return remaining, retry_after
+    return count, remaining, retry_after
 
 
 def _rate_key(
@@ -86,16 +100,23 @@ async def enforce_rate_limit(
     request: Request,
     *,
     identity: str | None = None,
+    group_override: str | None = None,
+    limit_override: tuple[int, int] | None = None,
 ) -> tuple[int, int, int]:
     """Count a request and return (limit, remaining, retry_after)."""
     global _last_redis_failure
-    group, maximum, window = _get_limit_for_path(request.url.path)
+    if limit_override is not None:
+        maximum, window = limit_override
+        group = group_override or request.url.path
+    else:
+        group, maximum, window = _get_limit_for_path(request.url.path)
+        if group_override is not None:
+            group = group_override
     key, local_key = _rate_key(request, group, window, identity)
 
     now = time.monotonic()
     if now - _last_redis_failure < _REDIS_COOLDOWN_SEC:
-        remaining, retry_after = _local_enforce(local_key, maximum, window)
-        current = maximum - remaining
+        current, remaining, retry_after = _local_enforce(local_key, maximum, window)
     else:
         client = redis_async.from_url(
             load_config().redis.url,
@@ -113,8 +134,7 @@ async def enforce_rate_limit(
             # Authentication must remain protected during a Redis outage. Other
             # paths also receive the bounded local fallback, preserving appliance
             # availability without becoming unlimited.
-            remaining, retry_after = _local_enforce(local_key, maximum, window)
-            current = maximum - remaining
+            current, remaining, retry_after = _local_enforce(local_key, maximum, window)
             logger.warning("Redis rate limiter unavailable; using local fallback")
         finally:
             try:
@@ -131,11 +151,27 @@ async def enforce_rate_limit(
     return maximum, remaining, retry_after
 
 
+async def auth_limiter(
+    request: Request,
+    *,
+    identity: str | None = None,
+) -> tuple[int, int, int]:
+    """Strict 5-per-minute throttle for authentication, password, SSO, and lead-capture routes."""
+    return await enforce_rate_limit(
+        request,
+        identity=identity,
+        group_override=f"auth:{request.url.path}",
+        limit_override=_AUTH_LIMIT,
+    )
+
+
 async def clear_rate_limit(request: Request, *, identity: str) -> None:
     """Clear an authentication bucket after a successful login."""
     group, _maximum, window = _get_limit_for_path(request.url.path)
     key, local_key = _rate_key(request, group, window, identity)
     _local_attempts.pop(local_key, None)
+    _, auth_local_key = _rate_key(request, f"auth:{request.url.path}", window, identity)
+    _local_attempts.pop(auth_local_key, None)
     client = redis_async.from_url(
         load_config().redis.url,
         socket_connect_timeout=0.5,
@@ -158,7 +194,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             path.startswith("/api/")
             and path not in {"/api/health", "/api/live", "/api/ready"}
             and not path.startswith("/api/auth/")
-            and request.url.hostname != "test"
+            and path not in _ENDPOINT_THROTTLED_PATHS
+            and os.environ.get("SENTINEL_ENV") != "test"
         ):
             try:
                 maximum, remaining, _retry_after = await enforce_rate_limit(

@@ -2,33 +2,144 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from cryptography.fernet import InvalidToken
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner_or_admin,
+    require_strict_owner,
+)
+from sentinel.config import load_config
+from sentinel.footage.actions import HANDLERS, _coverage
 from sentinel.footage.changes import change_request_response, create_change_request
-from sentinel.api.deps import get_current_user, get_db_session, require_owner
-from sentinel.models.s3_archive import ArchivedClipMetadata
+from sentinel.footage.coverage import COVERAGE_OPS, CoverageOp, gate_coverage_change
+from sentinel.footage.policy import require_footage_owner
+from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.models.user import User
 from sentinel.storage.s3_archiver import S3SigV4Signer, global_s3_archiver
+from sentinel.utils.audit import log_audit
+from sentinel.utils.network import (
+    UnsafeURL,
+    validate_public_webhook_destination,
+    validate_webhook_url_syntax,
+)
+from sentinel.utils.security import decrypt_value, encrypt_value, get_device_key
+
+COVERAGE_OPS.setdefault(
+    "s3.update_config",
+    CoverageOp(
+        "sentinel.api.s3_archive",
+        "update_s3_config",
+        "UpdateS3ConfigRequest",
+        body_param="payload",
+        user_param="current_user",
+        session_param="db",
+    ),
+)
+HANDLERS.setdefault("s3.update_config", _coverage)
 
 router = APIRouter(prefix="/api/s3-archive", tags=["s3-archive"])
+
+_PLACEHOLDER_SECRETS = frozenset({"", "MOCK_SECRET_KEY", "DEMO_SECRET"})
+_PLACEHOLDER_ACCESS_KEYS = frozenset({"MOCK_ACCESS_KEY", "DEMO_KEY"})
+
+
+def _encrypt_s3_secret(secret_value: str) -> str:
+    """Encrypt an S3 secret access key at rest; avoid double-encryption on coverage replay."""
+    key = get_device_key()
+    if secret_value.startswith("gAAAA"):
+        try:
+            decrypt_value(secret_value, key)
+            return secret_value
+        except (InvalidToken, ValueError):
+            pass
+    return encrypt_value(secret_value, key)
+
+
+def _resolve_s3_secret_optional(config: S3ArchiveConfig) -> str | None:
+    raw = (config.secret_access_key_enc or "").strip()
+    if raw in _PLACEHOLDER_SECRETS:
+        return None
+    key = get_device_key()
+    try:
+        plain = decrypt_value(raw, key)
+        return None if plain in _PLACEHOLDER_SECRETS else plain
+    except (InvalidToken, ValueError):
+        if raw.startswith("gAAAA"):
+            return None
+        return raw
+
+
+def _resolve_s3_secret(config: S3ArchiveConfig) -> str:
+    plain = _resolve_s3_secret_optional(config)
+    if not plain or not config.access_key_id or config.access_key_id in _PLACEHOLDER_ACCESS_KEYS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="S3 credentials are not configured",
+        )
+    return plain
+
+
+async def _validate_s3_endpoint_url(url: str) -> str:
+    try:
+        validate_webhook_url_syntax(url)
+    except UnsafeURL as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    try:
+        await validate_public_webhook_destination(url)
+    except UnsafeURL as exc:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        if (
+            str(exc) == "Webhook hostname could not be resolved"
+            and load_config().environment != "production"
+            and parsed.scheme.lower() == "https"
+            and host.endswith((".internal", ".local", ".test"))
+        ):
+            return url
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    return url
+
+
+def _sanitize_s3_config_dict(config: S3ArchiveConfig) -> dict[str, Any]:
+    data = config.to_dict()
+    if data.get("access_key_id") in _PLACEHOLDER_ACCESS_KEYS:
+        data["access_key_id"] = ""
+    data["has_secret_access_key"] = _resolve_s3_secret_optional(config) is not None
+    return data
 
 
 class UpdateS3ConfigRequest(BaseModel):
     endpoint_url: str = Field("https://s3.amazonaws.com", max_length=255)
     bucket_name: str = Field("sentinel-archive", max_length=120)
     region_name: str = Field("us-east-1", max_length=64)
-    access_key_id: str = Field(..., max_length=128)
+    access_key_id: str = Field(..., min_length=1, max_length=128)
     secret_access_key: str | None = Field(None, max_length=255)
     storage_class: str = Field("STANDARD", max_length=32)
     retention_local_days: int = Field(7, ge=1, le=365)
     retention_cloud_days: int = Field(90, ge=1, le=3650)
     auto_offload_enabled: bool = True
     delete_local_after_upload: bool = False
+
+    @field_validator("secret_access_key")
+    @classmethod
+    def validate_secret_length(cls, value: str | None) -> str | None:
+        if value is not None and not value.startswith("gAAAA") and len(value) > 128:
+            raise ValueError("secret_access_key must be at most 128 characters")
+        return value
 
 
 class ReclaimStorageRequest(BaseModel):
@@ -40,20 +151,65 @@ async def get_s3_config(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Retrieve S3 / MinIO tiered archival storage settings."""
+    """Retrieve S3 / MinIO tiered archival storage settings (owner/admin only)."""
+    require_owner_or_admin(current_user)
     config = await global_s3_archiver.get_or_create_config(db, current_user.tenant_id)
-    return config.to_dict()
+    if config.secret_access_key_enc in _PLACEHOLDER_SECRETS and config.secret_access_key_enc != "":
+        config.secret_access_key_enc = ""
+        if config.access_key_id in _PLACEHOLDER_ACCESS_KEYS:
+            config.access_key_id = ""
+        await db.commit()
+        await db.refresh(config)
+    return _sanitize_s3_config_dict(config)
 
 
-@router.put("/config", summary="Update S3 archival configuration")
+@router.put("/config", summary="Update S3 archival configuration", response_model=None)
 async def update_s3_config(
     payload: UpdateS3ConfigRequest,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
-) -> dict[str, Any]:
-    """Update S3 bucket credentials, storage classes, and retention rules (owner only)."""
-    require_owner(current_user)
+) -> dict[str, Any] | Response:
+    """Update S3 bucket credentials, storage classes, and retention rules."""
+    require_owner_or_admin(current_user)
+    if payload.access_key_id in _PLACEHOLDER_ACCESS_KEYS or (
+        payload.secret_access_key is not None
+        and payload.secret_access_key.strip() in _PLACEHOLDER_SECRETS
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Placeholder S3 credentials are not permitted",
+        )
+    await _validate_s3_endpoint_url(payload.endpoint_url)
+
     config = await global_s3_archiver.get_or_create_config(db, current_user.tenant_id)
+
+    enabling_delete_local = (
+        payload.delete_local_after_upload and not config.delete_local_after_upload
+    )
+    if payload.delete_local_after_upload:
+        require_footage_owner(current_user)
+        require_strict_owner(current_user)
+
+    encrypted_secret: str | None = None
+    if payload.secret_access_key:
+        encrypted_secret = _encrypt_s3_secret(payload.secret_access_key)
+
+    if enabling_delete_local:
+        safe_payload = (
+            payload.model_copy(update={"secret_access_key": encrypted_secret})
+            if encrypted_secret is not None
+            else payload
+        )
+        gated = await gate_coverage_change(
+            db,
+            current_user,
+            "s3.update_config",
+            target={},
+            body=safe_payload,
+            summary=f"Enable delete_local_after_upload for bucket {payload.bucket_name}",
+        )
+        if gated is not None:
+            return gated
 
     config.endpoint_url = payload.endpoint_url
     config.bucket_name = payload.bucket_name
@@ -65,12 +221,27 @@ async def update_s3_config(
     config.auto_offload_enabled = payload.auto_offload_enabled
     config.delete_local_after_upload = payload.delete_local_after_upload
 
-    if payload.secret_access_key:
-        config.secret_access_key_enc = payload.secret_access_key
+    if encrypted_secret is not None:
+        config.secret_access_key_enc = encrypted_secret
+    elif config.secret_access_key_enc in _PLACEHOLDER_SECRETS:
+        config.secret_access_key_enc = ""
 
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="s3_archive.update_config",
+        resource_type="s3_archive_config",
+        resource_id=str(config.id),
+        details={
+            "endpoint_url": payload.endpoint_url,
+            "bucket_name": payload.bucket_name,
+            "delete_local_after_upload": payload.delete_local_after_upload,
+        },
+    )
     await db.commit()
     await db.refresh(config)
-    return config.to_dict()
+    return _sanitize_s3_config_dict(config)
 
 
 @router.post("/test-connection", summary="Test S3 configuration and presigned signing")
@@ -79,11 +250,14 @@ async def test_s3_connection(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Verify S3 credentials by generating a test presigned signature."""
+    require_owner_or_admin(current_user)
     config = await global_s3_archiver.get_or_create_config(db, current_user.tenant_id)
+    await _validate_s3_endpoint_url(config.endpoint_url)
+    secret_access_key = _resolve_s3_secret(config)
 
     signer = S3SigV4Signer(
         access_key_id=config.access_key_id,
-        secret_access_key=config.secret_access_key_enc,
+        secret_access_key=secret_access_key,
         region=config.region_name,
     )
     test_url = signer.generate_presigned_url(
@@ -137,7 +311,18 @@ async def get_clip_presigned_url(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Archived clip not found")
 
     config = await global_s3_archiver.get_or_create_config(db, current_user.tenant_id)
-    url = global_s3_archiver.generate_streaming_url(config, clip, expires_seconds=3600)
+    secret_access_key = _resolve_s3_secret(config)
+    signer = S3SigV4Signer(
+        access_key_id=config.access_key_id,
+        secret_access_key=secret_access_key,
+        region=config.region_name,
+    )
+    url = signer.generate_presigned_url(
+        endpoint_url=config.endpoint_url,
+        bucket=clip.s3_bucket,
+        key=clip.s3_key,
+        expires_seconds=3600,
+    )
 
     return {
         "clip_id": clip.id,

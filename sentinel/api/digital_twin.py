@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner,
+    require_write_access,
+)
 from sentinel.models.camera import Camera
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.user import User
 from sentinel.services.digital_twin import HomographyCalibrator, global_digital_twin_service
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/digital-twin", tags=["digital-twin"])
 
@@ -24,6 +31,21 @@ class CreateFloorPlanRequest(BaseModel):
     width_meters: float = Field(50.0, gt=0.0)
     height_meters: float = Field(30.0, gt=0.0)
 
+    @field_validator("image_url")
+    @classmethod
+    def validate_safe_image_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or any(ord(c) < 32 for c in cleaned):
+            raise ValueError("image_url must be a valid https:// URL or relative /... path")
+        if cleaned.startswith("/"):
+            if cleaned.startswith("//") or cleaned.startswith("/\\") or ".." in cleaned.split("/"):
+                raise ValueError("Relative image_url must not use //, /\\, or .. traversal")
+            return cleaned
+        parsed = urlsplit(cleaned)
+        if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("image_url must use https:// or a safe relative /... path")
+        return cleaned
+
 
 class PointCorrespondence(BaseModel):
     src: list[float] = Field(..., min_length=2, max_length=2, description="[u, v] camera coordinate")
@@ -33,15 +55,15 @@ class PointCorrespondence(BaseModel):
 class CalibrateCameraRequest(BaseModel):
     camera_id: int
     floor_plan_id: int
-    points_mapping: list[PointCorrespondence] = Field(..., min_length=4)
+    points_mapping: list[PointCorrespondence] = Field(..., min_length=4, max_length=64)
     camera_position_xyz: list[float] | None = Field(None, min_length=3, max_length=3)
 
 
 class ProjectPointsRequest(BaseModel):
     camera_id: int
     floor_plan_id: int
-    points: list[list[float]] | None = None
-    bboxes: list[list[float]] | None = None
+    points: list[list[float]] | None = Field(None, max_length=256)
+    bboxes: list[list[float]] | None = Field(None, max_length=256)
 
 
 @router.get("/floor-plans", summary="List all floor plans")
@@ -67,6 +89,7 @@ async def create_floor_plan(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Create a new facility floor plan / blueprint."""
+    require_write_access(current_user)
     require_owner(current_user)
     fp = FloorPlan(
         tenant_id=current_user.tenant_id,
@@ -76,6 +99,16 @@ async def create_floor_plan(
         height_meters=payload.height_meters,
     )
     db.add(fp)
+    await db.flush()
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="digital_twin.create_floor_plan",
+        resource_type="floor_plan",
+        resource_id=str(fp.id),
+        details={"name": payload.name},
+    )
     await db.commit()
     await db.refresh(fp)
     return fp.to_dict()
@@ -114,6 +147,7 @@ async def delete_floor_plan(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Delete a floor plan and its associated camera calibrations."""
+    require_write_access(current_user)
     require_owner(current_user)
     res = await db.execute(
         select(FloorPlan).where(
@@ -130,6 +164,15 @@ async def delete_floor_plan(
             CameraCalibration.floor_plan_id == floor_plan_id,
         )
     )
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="digital_twin.delete_floor_plan",
+        resource_type="floor_plan",
+        resource_id=str(floor_plan_id),
+        details={"name": fp.name},
+    )
     await db.delete(fp)
     await db.commit()
     return {"message": f"Floor plan {floor_plan_id} deleted successfully"}
@@ -142,11 +185,16 @@ async def calibrate_camera(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Compute and store 3x3 homography matrix from camera to floor plan coordinates."""
+    require_write_access(current_user)
     require_owner(current_user)
 
-    # Verify camera exists
+    # Verify non-deleted camera exists in caller's tenant
     cam_res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == payload.camera_id)
+        select(Camera).where(
+            Camera.tenant_id == current_user.tenant_id,
+            Camera.id == payload.camera_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     if not cam_res.scalar_one_or_none():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
@@ -176,6 +224,16 @@ async def calibrate_camera(
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
 
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="digital_twin.calibrate_camera",
+        resource_type="camera",
+        resource_id=str(payload.camera_id),
+        details={"floor_plan_id": payload.floor_plan_id},
+    )
+    await db.commit()
     return calib.to_dict()
 
 
@@ -186,6 +244,16 @@ async def project_points(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Project camera points or bounding boxes onto floor plan coordinates."""
+    cam_res = await db.execute(
+        select(Camera.id).where(
+            Camera.tenant_id == current_user.tenant_id,
+            Camera.id == payload.camera_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    if cam_res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+
     res = await db.execute(
         select(CameraCalibration).where(
             CameraCalibration.tenant_id == current_user.tenant_id,

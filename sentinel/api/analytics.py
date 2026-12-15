@@ -8,17 +8,19 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-import redis as redis_lib
+import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
-from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.api.deps import get_current_user, get_db_session, require_owner_or_admin
 from sentinel.config import load_config
 from sentinel.models.alert import Alert
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.utils.audit import log_audit
 
 logger = logging.getLogger("sentinel.api.analytics")
 
@@ -77,8 +79,6 @@ async def get_people_count(
 
     try:
         config = load_config()
-        r = redis_lib.Redis.from_url(config.redis.url)
-
         camera_result = await session.execute(
             select(Camera.id).where(
                 Camera.tenant_id == user.tenant_id,
@@ -87,34 +87,40 @@ async def get_people_count(
         )
         camera_ids = {row[0] for row in camera_result}
 
-        if camera_id is not None:
-            if camera_id not in camera_ids:
-                return PeopleCountResponse(
-                    entered_today=0,
-                    exited_today=0,
-                    currently_inside=0,
-                    camera_id=camera_id,
-                )
-            raw = r.get(
-                f"sentinel:tenant:{user.tenant_id}:people_count:{camera_id}"
+        if camera_id is not None and camera_id not in camera_ids:
+            return PeopleCountResponse(
+                entered_today=0,
+                exited_today=0,
+                currently_inside=0,
+                camera_id=camera_id,
             )
-            if raw:
-                data = json.loads(raw)
-                entered = data.get("entered_today", 0)
-                exited = data.get("exited_today", 0)
-                inside = data.get("currently_inside", 0)
-        else:
-            for owned_camera_id in camera_ids:
-                raw = r.get(
-                    f"sentinel:tenant:{user.tenant_id}:"
-                    f"people_count:{owned_camera_id}"
+
+        r = redis_async.from_url(
+            config.redis.url, socket_connect_timeout=0.5, socket_timeout=0.5
+        )
+        try:
+            if camera_id is not None:
+                raw = await r.get(
+                    f"sentinel:tenant:{user.tenant_id}:people_count:{camera_id}"
                 )
                 if raw:
                     data = json.loads(raw)
-                    entered += data.get("entered_today", 0)
-                    exited += data.get("exited_today", 0)
-                    inside += data.get("currently_inside", 0)
-        r.close()
+                    entered = data.get("entered_today", 0)
+                    exited = data.get("exited_today", 0)
+                    inside = data.get("currently_inside", 0)
+            else:
+                for owned_camera_id in camera_ids:
+                    raw = await r.get(
+                        f"sentinel:tenant:{user.tenant_id}:"
+                        f"people_count:{owned_camera_id}"
+                    )
+                    if raw:
+                        data = json.loads(raw)
+                        entered += data.get("entered_today", 0)
+                        exited += data.get("exited_today", 0)
+                        inside += data.get("currently_inside", 0)
+        finally:
+            await r.aclose()
     except Exception:
         logger.debug("Redis unavailable for people count, returning zeros", exc_info=True)
 
@@ -229,20 +235,47 @@ async def get_active_learning_stats(
 @router.post("/active-learning/export")
 async def export_active_learning_dataset(
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
 ):
     """Export the tenant's active learning dataset in YOLO format as a ZIP archive."""
+    require_owner_or_admin(user)
     import tempfile
     from pathlib import Path
     from fastapi.responses import FileResponse
     from sentinel.services.active_learning import ActiveLearningManager
 
     manager = ActiveLearningManager()
-    temp_dir = Path(tempfile.gettempdir())
-    zip_path = temp_dir / f"sentinel_active_learning_tenant_{user.tenant_id}.zip"
-    exported_zip = await asyncio.to_thread(manager.export_yolo_zip, user.tenant_id, zip_path)
+    with tempfile.NamedTemporaryFile(
+        prefix=f"sentinel_al_t{user.tenant_id}_", suffix=".zip", delete=False
+    ) as tmp_handle:
+        zip_path = Path(tmp_handle.name)
+
+    try:
+        exported_zip = await asyncio.to_thread(
+            manager.export_yolo_zip, user.tenant_id, zip_path
+        )
+    except Exception:
+        zip_path.unlink(missing_ok=True)
+        raise
+
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="analytics.active_learning_export",
+        resource_type="active_learning_dataset",
+        resource_id=str(user.tenant_id),
+    )
+    await session.commit()
+
+    def _cleanup_export() -> None:
+        Path(exported_zip).unlink(missing_ok=True)
+        if Path(exported_zip) != zip_path:
+            zip_path.unlink(missing_ok=True)
 
     return FileResponse(
         exported_zip,
         media_type="application/zip",
         filename="yolo_active_learning_dataset.zip",
+        background=BackgroundTask(_cleanup_export),
     )

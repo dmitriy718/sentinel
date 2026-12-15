@@ -306,6 +306,76 @@ export function patternKeyFromAlertType(alertType: string): string {
   return alertType.startsWith('pattern:') ? alertType.slice('pattern:'.length) : alertType;
 }
 
+export function formatAlertTypeLabel(alertType: string): string {
+  if (isPatternAlertType(alertType)) {
+    return patternDisplayLabel(patternKeyFromAlertType(alertType));
+  }
+  return alertType.replace(/_/g, ' ');
+}
+
+export function patternStageForAlert(alert: {
+  alert_type: string;
+  severity?: string;
+}): PatternStageName | null {
+  if (!isPatternAlertType(alert.alert_type)) return null;
+  const key = patternKeyFromAlertType(alert.alert_type);
+  return stageForPattern(key, alert.severity === 'critical' ? 'critical' : undefined);
+}
+
+export function formatAlertScore(
+  alert: { alert_type: string; confidence: number },
+  options?: { short?: boolean },
+): string {
+  if (isPatternAlertType(alert.alert_type)) {
+    return `score ${alert.confidence.toFixed(2)} (uncalibrated)`;
+  }
+  const pct = (alert.confidence * 100).toFixed(0);
+  return options?.short ? `${pct}%` : `${pct}% conf`;
+}
+
+function escapeCsvCell(value: string): string {
+  const safe = /^[=+\-@]/.test(value) ? `'${value}` : value;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function buildSearchResultsCsv(
+  alerts: ReadonlyArray<{
+    id: number;
+    camera_id: number | null;
+    alert_type: string;
+    severity: string;
+    confidence: number;
+    status: string;
+    created_at: string;
+  }>,
+  cameraList: ReadonlyArray<{ id: number; name: string }>,
+): string {
+  const camMap = new Map(cameraList.map((c) => [c.id, c.name]));
+  const header = ['ID', 'Type', 'Stage/Severity', 'Score/Confidence', 'Status', 'Camera', 'Timestamp'];
+  const rows = alerts.map((alert) => {
+    const patStage = patternStageForAlert(alert);
+    const camName =
+      alert.camera_id === null
+        ? 'Removed camera'
+        : camMap.get(alert.camera_id) ?? `Camera ${alert.camera_id}`;
+    return [
+      String(alert.id),
+      formatAlertTypeLabel(alert.alert_type),
+      patStage ?? alert.severity,
+      formatAlertScore(alert, { short: true }),
+      alert.status,
+      camName,
+      alert.created_at,
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
+  return [header.join(','), ...rows].join('\n');
+}
+
 export function reasonOptionsForPattern(pattern: string): ReadonlyArray<{ code: PatternReasonCode; label: string }> {
   return pattern === 'person_down' ? WELFARE_REASON_OPTIONS : GENERAL_REASON_OPTIONS;
 }

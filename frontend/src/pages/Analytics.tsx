@@ -5,12 +5,13 @@ import {
 } from 'recharts';
 import {
   Activity, Cpu, HardDrive, Thermometer, Clock, Shield, Users, TrendingUp,
-  Download, FileDown, CheckCircle,
+  Download, FileDown, CheckCircle, AlertTriangle,
 } from 'lucide-react';
 import { cn, formatUptime } from '@/lib/utils';
 import { StatCard } from '@/components/ui/StatCard';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { StatCardSkeleton } from '@/components/ui/Skeleton';
+import { formatAlertTypeLabel, patternStageForAlert } from '@/lib/patterns';
 import { analytics, systemApi, alerts as alertsApi, type SystemHealth, type Alert } from '@/lib/api';
 
 interface AlertSummary {
@@ -36,6 +37,7 @@ const SEVERITY_COLORS: Record<string, string> = {
   high: '#f97316',
   medium: '#eab308',
   low: '#3b82f6',
+  welfare: '#14b8a6',
   info: '#64748b',
 };
 
@@ -44,6 +46,7 @@ const SEVERITY_LABELS: Record<string, string> = {
   high: 'High',
   medium: 'Medium',
   low: 'Low',
+  welfare: 'Welfare check',
   info: 'Info',
 };
 
@@ -93,7 +96,8 @@ function SystemGauge({ label, value, icon: Icon, warn, unit }: {
 
 function SeverityDonutChart({ alerts }: { alerts: Alert[] }) {
   const severityCounts = alerts.reduce<Record<string, number>>((acc, alert) => {
-    const sev = alert.severity || 'info';
+    const patStage = patternStageForAlert(alert);
+    const sev = patStage === 'welfare' ? 'welfare' : (alert.severity || 'info');
     acc[sev] = (acc[sev] || 0) + 1;
     return acc;
   }, {});
@@ -241,6 +245,7 @@ export default function Analytics() {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [peopleCount, setPeopleCount] = useState({ entered_today: 0, exited_today: 0, currently_inside: 0 });
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [heatmapData, setHeatmapData] = useState<number[][]>(
     () => heatmapDays.map(() => heatmapHours.map(() => 0)),
   );
@@ -252,7 +257,11 @@ export default function Analytics() {
       systemApi.health().then(({ data }) => setHealth(data)).catch(() => {}),
       alertsApi.list({ limit: 50 }).then(({ data }) => setRecentAlerts(data)).catch(() => {}),
       analytics.activityHeatmap().then(({ data }) => setHeatmapData(data.counts)),
-    ]).finally(() => setLoading(false));
+    ])
+      .catch(() => {
+        setError('Some analytics metrics could not be loaded. Refresh to try again.');
+      })
+      .finally(() => setLoading(false));
 
     const interval = setInterval(() => {
       analytics.peopleCount().then(({ data }) => setPeopleCount(data)).catch(() => {});
@@ -286,6 +295,16 @@ export default function Analytics() {
         <ExportButton />
       </div>
 
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
       {/* People Count Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <StatCard
@@ -293,7 +312,6 @@ export default function Analytics() {
           value={peopleCount.currently_inside}
           icon={Users}
           color="blue"
-          trend={peopleCount.currently_inside > 0 ? { value: peopleCount.currently_inside, positive: true } : undefined}
         />
         <StatCard
           title="Entered Today"
@@ -333,7 +351,7 @@ export default function Analytics() {
                     dataKey="alert_type"
                     stroke={CHART_COLORS.axis}
                     fontSize={11}
-                    tickFormatter={(v: string) => v.replace(/_/g, ' ')}
+                    tickFormatter={(v: string) => formatAlertTypeLabel(v)}
                     axisLine={false}
                     tickLine={false}
                   />
@@ -351,7 +369,7 @@ export default function Analytics() {
                       fontSize: '12px',
                     }}
                     labelStyle={{ color: '#e2e8f0' }}
-                    labelFormatter={(v) => String(v).replace(/_/g, ' ')}
+                    labelFormatter={(v) => formatAlertTypeLabel(String(v))}
                     cursor={{ fill: 'rgba(59, 130, 246, 0.05)' }}
                   />
                   <Bar

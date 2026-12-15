@@ -25,6 +25,7 @@ export default function NLSearch() {
   const [selectedCamera, setSelectedCamera] = useState<number | undefined>(undefined);
   const [hours, setHours] = useState(24);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [brokenThumbs, setBrokenThumbs] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => setCameraList(data));
@@ -35,6 +36,7 @@ export default function NLSearch() {
     setSearching(true);
     setHasSearched(true);
     setSearchError(null);
+    setBrokenThumbs({});
     try {
       const res = await nlSearch.search(query, {
         camera_id: selectedCamera,
@@ -175,14 +177,28 @@ export default function NLSearch() {
                 <Card key={result.frame_id} variant="glass">
                   <CardContent>
                     <div className="space-y-2">
-                      {/* Thumbnail placeholder */}
-                      <div className="aspect-video bg-slate-800/80 rounded-lg flex items-center justify-center">
-                        <Video className="w-8 h-8 text-slate-600" />
+                      {/* Frame thumbnail with graceful fallback */}
+                      <div className="aspect-video bg-slate-800/80 rounded-lg overflow-hidden flex items-center justify-center">
+                        {result.thumbnail_path && !brokenThumbs[result.frame_id] ? (
+                          <img
+                            src={result.thumbnail_path}
+                            alt={`Matched frame from ${getCameraName(result.camera_id)}`}
+                            loading="lazy"
+                            onError={() =>
+                              setBrokenThumbs((prev) => ({ ...prev, [result.frame_id]: true }))
+                            }
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <Video className="w-8 h-8 text-slate-600" aria-hidden="true" />
+                        )}
                       </div>
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
-                          <Badge variant="info">{(result.similarity * 100).toFixed(0)}% match</Badge>
-                          <span className="text-xs text-slate-500">
+                          <Badge variant="info">
+                            similarity {result.similarity.toFixed(2)} (uncalibrated)
+                          </Badge>
+                          <span className="text-xs text-slate-400">
                             {getCameraName(result.camera_id)}
                           </span>
                         </div>

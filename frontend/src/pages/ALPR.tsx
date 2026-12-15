@@ -15,6 +15,7 @@ export default function ALPR() {
   const [showVOIForm, setShowVOIForm] = useState(false);
   const [newPlate, setNewPlate] = useState('');
   const [newLabel, setNewLabel] = useState('');
+  const [brokenThumbs, setBrokenThumbs] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
     loadData();
@@ -120,6 +121,21 @@ export default function ALPR() {
                   {reads.map(read => (
                     <div key={read.id} className="flex items-center justify-between p-3 rounded-lg bg-slate-800/50">
                       <div className="flex items-center gap-3">
+                        <div className="w-16 h-11 rounded bg-slate-900/90 border border-slate-700 overflow-hidden flex items-center justify-center flex-shrink-0">
+                          {read.thumbnail_path && !brokenThumbs[read.id] ? (
+                            <img
+                              src={read.thumbnail_path}
+                              alt={`License plate ${read.plate_text}`}
+                              loading="lazy"
+                              onError={() =>
+                                setBrokenThumbs((prev) => ({ ...prev, [read.id]: true }))
+                              }
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <Car className="w-4 h-4 text-slate-500" aria-hidden="true" />
+                          )}
+                        </div>
                         <div className="bg-slate-900 border border-slate-600 rounded px-3 py-1 font-mono text-sm font-bold text-white tracking-wider">
                           {read.plate_text}
                         </div>

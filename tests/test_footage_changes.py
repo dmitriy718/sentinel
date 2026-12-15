@@ -235,7 +235,8 @@ async def test_platform_admin_cannot_disable_tenant_recording(org):
 async def test_requests_are_recorded_in_audit_chain(org):
     c = org["c"]
     await c["owner1@a.test"].delete("/api/privacy/delete-all")
-    blocks = (await c["viewer@a.test"].get("/api/audit/chain/blocks?limit=50")).json()["blocks"]
+    assert (await c["viewer@a.test"].get("/api/audit/chain/blocks?limit=50")).status_code == 403
+    blocks = (await c["admin@a.test"].get("/api/audit/chain/blocks?limit=50")).json()["blocks"]
     actions = {b["action"] for b in blocks}
     assert {"footage.change_requested", "footage.change_approved"} <= actions
     verify = (await c["viewer@a.test"].get("/api/audit/chain/verify")).json()

@@ -1,8 +1,16 @@
 import { useEffect, useState } from 'react';
-import { Clock, Plus, Trash2, ToggleLeft, ToggleRight } from 'lucide-react';
+import { Clock, Plus, Trash2, ToggleLeft, ToggleRight, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
-import { cameras as camerasApi, profiles as profilesApi, schedules as schedulesApi, type Camera, type CameraProfile, type ProfileSchedule } from '@/lib/api';
+import {
+  cameras as camerasApi,
+  isPendingApproval,
+  profiles as profilesApi,
+  schedules as schedulesApi,
+  type Camera,
+  type CameraProfile,
+  type ProfileSchedule,
+} from '@/lib/api';
 
 const DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -12,6 +20,8 @@ export default function Schedules() {
   const [profileMap, setProfileMap] = useState<Record<number, CameraProfile[]>>({});
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [pendingNotice, setPendingNotice] = useState<string | null>(null);
 
   // Form state
   const [selectedCamera, setSelectedCamera] = useState<number | ''>('');
@@ -32,6 +42,7 @@ export default function Schedules() {
       ]);
       setCameraList(camRes.data);
       setScheduleList(schedRes.data);
+      setError(null);
 
       // Load profiles for each camera
       const pMap: Record<number, CameraProfile[]> = {};
@@ -40,6 +51,8 @@ export default function Schedules() {
         pMap[cam.id] = profRes.data;
       }
       setProfileMap(pMap);
+    } catch {
+      setError('Could not load schedules. Refresh to try again.');
     } finally {
       setLoading(false);
     }
@@ -47,25 +60,58 @@ export default function Schedules() {
 
   async function handleCreate() {
     if (!selectedCamera || !selectedProfile) return;
-    await schedulesApi.create({
-      profile_id: selectedProfile as number,
-      camera_id: selectedCamera as number,
-      start_time: startTime,
-      end_time: endTime,
-      days_of_week: selectedDays.join(','),
-    });
-    setShowForm(false);
-    loadData();
+    setError(null);
+    setPendingNotice(null);
+    try {
+      const res = await schedulesApi.create({
+        profile_id: selectedProfile as number,
+        camera_id: selectedCamera as number,
+        start_time: startTime,
+        end_time: endTime,
+        days_of_week: selectedDays.join(','),
+      });
+      setShowForm(false);
+      if (isPendingApproval(res)) {
+        setPendingNotice('Schedule change sent for owner approval. See Settings → System → Footage Changes.');
+        return;
+      }
+      void loadData();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(typeof detail === 'string' ? detail : 'Could not create schedule.');
+    }
   }
 
   async function handleToggle(schedule: ProfileSchedule) {
-    await schedulesApi.update(schedule.id, { is_enabled: !schedule.is_enabled });
-    loadData();
+    setError(null);
+    setPendingNotice(null);
+    try {
+      const res = await schedulesApi.update(schedule.id, { is_enabled: !schedule.is_enabled });
+      if (isPendingApproval(res)) {
+        setPendingNotice('Schedule update sent for owner approval. See Settings → System → Footage Changes.');
+        return;
+      }
+      void loadData();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(typeof detail === 'string' ? detail : 'Could not update schedule.');
+    }
   }
 
   async function handleDelete(id: number) {
-    await schedulesApi.delete(id);
-    loadData();
+    setError(null);
+    setPendingNotice(null);
+    try {
+      const res = await schedulesApi.delete(id);
+      if (isPendingApproval(res)) {
+        setPendingNotice('Schedule removal sent for owner approval. See Settings → System → Footage Changes.');
+        return;
+      }
+      void loadData();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(typeof detail === 'string' ? detail : 'Could not delete schedule.');
+    }
   }
 
   function getProfileName(profileId: number): string {
@@ -112,6 +158,26 @@ export default function Schedules() {
           Add Schedule
         </button>
       </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {pendingNotice && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200 flex items-center gap-2"
+        >
+          <ShieldCheck className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+          <span>{pendingNotice}</span>
+        </div>
+      )}
 
       {/* Create Form */}
       {showForm && (

@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { cn } from '@/lib/utils';
 import type { InputHTMLAttributes, SelectHTMLAttributes } from 'react';
 
@@ -7,17 +8,21 @@ interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
 }
 
 export function Input({ label, error, className, id, ...props }: InputProps) {
+  const generatedId = useId();
+  const fieldId = id ?? generatedId;
+  const errorId = `${fieldId}-error`;
+
   return (
     <div>
       {label && (
-        <label htmlFor={id} className="block text-sm font-medium text-content-body mb-1.5">
+        <label htmlFor={fieldId} className="block text-sm font-medium text-content-body mb-1.5">
           {label}
         </label>
       )}
       <input
-        id={id}
-        aria-invalid={error ? 'true' : undefined}
-        aria-describedby={error && id ? `${id}-error` : undefined}
+        id={fieldId}
+        aria-invalid={!!error}
+        aria-describedby={error ? errorId : undefined}
         className={cn(
           'w-full px-4 py-3 rounded-xl border bg-white text-content',
           'font-body text-sm placeholder:text-content-subtle',
@@ -30,8 +35,8 @@ export function Input({ label, error, className, id, ...props }: InputProps) {
         )}
         {...props}
       />
-      {error && id && (
-        <p id={`${id}-error`} className="mt-1 text-xs text-red-600" role="alert">
+      {error && (
+        <p id={errorId} className="mt-1 text-xs text-red-600" role="alert">
           {error}
         </p>
       )}
@@ -46,17 +51,21 @@ interface SelectFieldProps extends SelectHTMLAttributes<HTMLSelectElement> {
 }
 
 export function SelectField({ label, error, options, className, id, ...props }: SelectFieldProps) {
+  const generatedId = useId();
+  const fieldId = id ?? generatedId;
+  const errorId = `${fieldId}-error`;
+
   return (
     <div>
       {label && (
-        <label htmlFor={id} className="block text-sm font-medium text-content-body mb-1.5">
+        <label htmlFor={fieldId} className="block text-sm font-medium text-content-body mb-1.5">
           {label}
         </label>
       )}
       <select
-        id={id}
-        aria-invalid={error ? 'true' : undefined}
-        aria-describedby={error && id ? `${id}-error` : undefined}
+        id={fieldId}
+        aria-invalid={!!error}
+        aria-describedby={error ? errorId : undefined}
         className={cn(
           'w-full px-4 py-3 rounded-xl border bg-white text-content',
           'font-body text-sm appearance-none',
@@ -75,8 +84,8 @@ export function SelectField({ label, error, options, className, id, ...props }: 
           </option>
         ))}
       </select>
-      {error && id && (
-        <p id={`${id}-error`} className="mt-1 text-xs text-red-600" role="alert">
+      {error && (
+        <p id={errorId} className="mt-1 text-xs text-red-600" role="alert">
           {error}
         </p>
       )}

@@ -1,6 +1,11 @@
 """API integration tests for Decentralized Sentinel Mesh endpoints."""
 
+import json
+import time
+
 import pytest
+
+from sentinel.api.mesh import MESH_SIG_HEADER, MESH_TS_HEADER, compute_mesh_signature
 
 
 @pytest.mark.asyncio
@@ -20,23 +25,33 @@ async def test_mesh_api_lifecycle(authed_client):
     assert reg_res.status_code == 201
     assert reg_res.json()["node_id"] == "orin-node-02"
 
-    # 2. Ingest heartbeat
+    # 2. Ingest signed cluster heartbeat
+    hb_payload = {
+        "node_id": "orin-node-02",
+        "hostname": "orin-appliance-02",
+        "ip_address": "192.168.1.102",
+        "port": 8000,
+        "capacity": 8,
+        "role": "follower",
+        "term": 1,
+    }
+    raw_hb = json.dumps(hb_payload).encode("utf-8")
+    ts_str = str(int(time.time()))
+    sig = compute_mesh_signature(ts_str, raw_hb)
+
     hb_res = await authed_client.post(
         "/api/mesh/heartbeat",
-        json={
-            "node_id": "orin-node-02",
-            "hostname": "orin-appliance-02",
-            "ip_address": "192.168.1.102",
-            "port": 8000,
-            "capacity": 8,
-            "role": "follower",
-            "term": 1,
+        content=raw_hb,
+        headers={
+            "Content-Type": "application/json",
+            MESH_TS_HEADER: ts_str,
+            MESH_SIG_HEADER: sig,
         },
     )
     assert hb_res.status_code == 200
     assert hb_res.json()["status"] == "acknowledged"
 
-    # 3. List mesh nodes
+    # 3. List mesh nodes (read-only)
     nodes_res = await authed_client.get("/api/mesh/nodes")
     assert nodes_res.status_code == 200
     nodes_data = nodes_res.json()

@@ -6,9 +6,16 @@ import {
 } from 'lucide-react';
 import { StatCard } from '@/components/ui/StatCard';
 import { Badge, StatusDot } from '@/components/ui/Badge';
+import StageBadge from '@/components/patterns/StageBadge';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { StatCardSkeleton, CameraFeedSkeleton } from '@/components/ui/Skeleton';
-import { formatTimeAgo } from '@/lib/utils';
+import {
+  formatAlertScore,
+  formatAlertTypeLabel,
+  isPatternAlertType,
+  patternStageForAlert,
+} from '@/lib/patterns';
+import { cn, formatTimeAgo } from '@/lib/utils';
 import {
   cameras as camerasApi,
   alerts as alertsApi,
@@ -25,16 +32,20 @@ import type { HudToggles } from '@/components/live/LiveHUD';
 import { useReducedMotion } from '@/hooks/useReducedMotion';
 import type { ConnectionStatus } from '@/lib/live/liveConnection';
 
+type ReadinessData = Awaited<ReturnType<typeof systemApi.readiness>>['data'];
+
 function SystemHealthPanel({
   health,
+  readiness,
   onlineCameras,
   totalCameras,
 }: {
   health: SystemHealth | null;
+  readiness: ReadinessData | null;
   onlineCameras: number;
   totalCameras: number;
 }) {
-  const apiStatus = health ? 'healthy' : 'down';
+  const apiStatus = health ? (health.safe_mode ? 'degraded' : 'healthy') : 'down';
   const cameraStatus =
     totalCameras === 0
       ? 'neutral'
@@ -62,18 +73,27 @@ function SystemHealthPanel({
           ? 'Down'
           : 'N/A';
 
-  const redisStatus = health ? 'healthy' : 'down';
+  const redisCheck = readiness?.checks.find((c) => c.key === 'redis');
+  const gpuCheck = readiness?.checks.find((c) => c.key === 'gpu');
+  const redisStatus = redisCheck ? (redisCheck.ready ? 'healthy' : 'down') : (health ? 'healthy' : 'down');
+  const edgeStatus = gpuCheck ? (gpuCheck.ready ? 'healthy' : 'degraded') : apiStatus;
+  const allOperational = Boolean(health && !health.safe_mode && (readiness ? readiness.ready : true));
 
   return (
     <Card variant="glass">
       <CardHeader className="flex flex-row items-center justify-between">
         <CardTitle className="flex items-center gap-2">
-          <Shield className="w-4 h-4 text-emerald-400" />
+          <Shield className={cn('w-4 h-4', allOperational ? 'text-emerald-400' : 'text-amber-400')} />
           System Health
         </CardTitle>
         {health && (
-          <span className="text-[10px] uppercase tracking-widest text-emerald-400 font-semibold">
-            All Systems Operational
+          <span
+            className={cn(
+              'text-[10px] uppercase tracking-widest font-semibold',
+              allOperational ? 'text-emerald-400' : 'text-amber-400',
+            )}
+          >
+            {allOperational ? 'All Systems Operational' : 'Setup / Readiness Attention'}
           </span>
         )}
       </CardHeader>
@@ -119,11 +139,11 @@ function SystemHealthPanel({
             </div>
             <div className="flex items-center gap-2">
               <span className={`inline-block w-2 h-2 rounded-full ${statusColor(redisStatus)} ${redisStatus === 'healthy' ? 'animate-pulse' : ''}`} />
-              <span className="text-xs text-slate-400">{statusLabel(redisStatus)}</span>
+              <span className="text-xs text-slate-400">{redisCheck?.detail ?? statusLabel(redisStatus)}</span>
             </div>
           </div>
 
-          {/* Network */}
+          {/* Edge GPU */}
           <div className="flex items-center justify-between group hover:bg-slate-800/30 rounded-lg px-3 py-2.5 -mx-3 transition-colors">
             <div className="flex items-center gap-3">
               <div className="p-1.5 rounded-md bg-violet-500/10">
@@ -132,8 +152,8 @@ function SystemHealthPanel({
               <span className="text-sm text-slate-300">Edge Processing</span>
             </div>
             <div className="flex items-center gap-2">
-              <span className={`inline-block w-2 h-2 rounded-full ${statusColor(apiStatus)} ${apiStatus === 'healthy' ? 'animate-pulse' : ''}`} />
-              <span className="text-xs text-slate-400">Local</span>
+              <span className={`inline-block w-2 h-2 rounded-full ${statusColor(edgeStatus)} ${edgeStatus === 'healthy' ? 'animate-pulse' : ''}`} />
+              <span className="text-xs text-slate-400">{gpuCheck ? (gpuCheck.ready ? 'GPU Ready' : 'GPU Paused') : 'Local'}</span>
             </div>
           </div>
 
@@ -227,44 +247,56 @@ function RecentActivityFeed({
           </div>
         ) : (
           <div className="divide-y divide-slate-800/50">
-            {alertList.map((alert, i) => (
-              <Link
-                key={alert.id}
-                to="/alerts"
-                className="flex items-center gap-3 px-5 py-3 hover:bg-slate-800/30 transition-colors group"
-                style={{ animationDelay: `${i * 60}ms` }}
-              >
-                <div className="flex-shrink-0 p-1.5 rounded-md bg-slate-800/60 group-hover:bg-slate-700/60 transition-colors">
-                  {severityIcon(alert.severity)}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium text-slate-200 truncate">
-                      {alert.alert_type.replace(/_/g, ' ')}
-                    </span>
-                    <Badge variant={severityBadge(alert.severity)}>
-                      {alert.severity}
-                    </Badge>
+            {alertList.map((alert, i) => {
+              const patStage = patternStageForAlert(alert);
+              const isPattern = isPatternAlertType(alert.alert_type);
+              return (
+                <Link
+                  key={alert.id}
+                  to="/alerts"
+                  className="flex items-center gap-3 px-5 py-3 hover:bg-slate-800/30 transition-colors group"
+                  style={{ animationDelay: `${i * 60}ms` }}
+                >
+                  <div className="flex-shrink-0 p-1.5 rounded-md bg-slate-800/60 group-hover:bg-slate-700/60 transition-colors">
+                    {patStage === 'welfare' ? (
+                      <Activity className="w-3.5 h-3.5 text-teal-300" />
+                    ) : (
+                      severityIcon(alert.severity)
+                    )}
                   </div>
-                  <div className="flex items-center gap-2 mt-0.5">
-                    <span className="text-[11px] text-slate-500">
-                      {alert.camera_id === null
-                        ? 'System'
-                        : cameraMap.get(alert.camera_id) || `Camera ${alert.camera_id}`}
-                    </span>
-                    <span className="text-[11px] text-slate-600">|</span>
-                    <span className="text-[11px] text-slate-500">
-                      {formatTimeAgo(alert.created_at)}
-                    </span>
-                    <span className="text-[11px] text-slate-600">|</span>
-                    <span className="text-[11px] text-slate-500">
-                      {(alert.confidence * 100).toFixed(0)}% conf
-                    </span>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className={cn('text-sm font-medium text-slate-200 truncate', !isPattern && 'capitalize')}>
+                        {formatAlertTypeLabel(alert.alert_type)}
+                      </span>
+                      {patStage ? (
+                        <StageBadge stage={patStage} size="xs" />
+                      ) : (
+                        <Badge variant={severityBadge(alert.severity)}>
+                          {alert.severity}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <span className="text-[11px] text-slate-400">
+                        {alert.camera_id === null
+                          ? 'System'
+                          : cameraMap.get(alert.camera_id) || `Camera ${alert.camera_id}`}
+                      </span>
+                      <span className="text-[11px] text-slate-600">|</span>
+                      <span className="text-[11px] text-slate-400">
+                        {formatTimeAgo(alert.created_at)}
+                      </span>
+                      <span className="text-[11px] text-slate-600">|</span>
+                      <span className="text-[11px] text-slate-400">
+                        {formatAlertScore(alert)}
+                      </span>
+                    </div>
                   </div>
-                </div>
-                <ArrowRight className="w-3.5 h-3.5 text-slate-600 group-hover:text-slate-400 transition-colors flex-shrink-0" />
-              </Link>
-            ))}
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-slate-300 transition-colors flex-shrink-0" />
+                </Link>
+              );
+            })}
           </div>
         )}
       </CardContent>
@@ -307,6 +339,7 @@ export default function Dashboard() {
   const [peopleCount, setPeopleCount] = useState({ entered_today: 0, exited_today: 0, currently_inside: 0 });
   const [parkingSummary, setParkingSummary] = useState<ParkingSummary | null>(null);
   const [health, setHealth] = useState<SystemHealth | null>(null);
+  const [readiness, setReadiness] = useState<ReadinessData | null>(null);
   const [alertCounts, setAlertCounts] = useState({
     alerts_today: 0,
     unreviewed_alerts: 0,
@@ -323,6 +356,7 @@ export default function Dashboard() {
       analytics.peopleCount().then(({ data }) => setPeopleCount(data)),
       parking.summary().then(({ data }) => setParkingSummary(data)).catch(() => {}),
       systemApi.health().then(({ data }) => setHealth(data)).catch(() => {}),
+      systemApi.readiness().then(({ data }) => setReadiness(data)).catch(() => {}),
       analytics.dashboardSummary().then(({ data }) => setAlertCounts(data)),
     ]).finally(() => setLoading(false));
 
@@ -330,6 +364,7 @@ export default function Dashboard() {
       analytics.peopleCount().then(({ data }) => setPeopleCount(data)).catch(() => {});
       alertsApi.list({ limit: 5 }).then(({ data }) => setAlertList(data)).catch(() => {});
       systemApi.health().then(({ data }) => setHealth(data)).catch(() => {});
+      systemApi.readiness().then(({ data }) => setReadiness(data)).catch(() => {});
       analytics.dashboardSummary().then(({ data }) => setAlertCounts(data)).catch(() => {});
     }, 10000);
 
@@ -381,7 +416,6 @@ export default function Dashboard() {
           icon={Users}
           color="amber"
           subtitle={`${peopleCount.entered_today} entered today`}
-          trend={peopleCount.entered_today > 0 ? { value: peopleCount.entered_today, positive: true } : undefined}
         />
         <StatCard
           title="Alerts Today"
@@ -389,7 +423,6 @@ export default function Dashboard() {
           icon={Bell}
           color={hasCritical ? 'red' : 'cyan'}
           subtitle={`${unreviewedAlerts} unreviewed`}
-          trend={hasCritical ? { value: unreviewedAlerts, positive: false } : undefined}
         />
         <StatCard
           title="Cameras Online"
@@ -397,7 +430,6 @@ export default function Dashboard() {
           icon={Video}
           color="emerald"
           subtitle={`${cameraList.length} total configured`}
-          trend={onlineCameras === cameraList.length && cameraList.length > 0 ? { value: 100, positive: true } : undefined}
         />
         {parkingSummary && (
           <StatCard
@@ -470,6 +502,7 @@ export default function Dashboard() {
         <div className="space-y-6">
           <SystemHealthPanel
             health={health}
+            readiness={readiness}
             onlineCameras={onlineCameras}
             totalCameras={cameraList.length}
           />

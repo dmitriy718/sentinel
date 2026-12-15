@@ -54,7 +54,7 @@ const navSections = [
     items: [
       { path: '/parking', label: 'Parking', icon: ParkingCircle, capability: 'parking' },
       { path: '/alpr', label: 'License Plates', icon: Car, capability: 'alpr' },
-      { path: '/faces', label: 'People', icon: UserCheck, capability: 'face_recognition' },
+      { path: '/people', label: 'People', icon: UserCheck },
       { path: '/schedules', label: 'Schedules', icon: Clock, capability: 'schedules' },
       { path: '/hotkeys', label: 'Hotkey Profiles', icon: Keyboard },
       { path: '/roi', label: 'ROI Calculator', icon: Calculator },
@@ -121,7 +121,7 @@ export default function Sidebar({ collapsed, onToggle }: SidebarProps) {
       </div>
 
       {/* Navigation */}
-      <nav className="flex-1 py-4 px-2.5 overflow-y-auto space-y-5">
+      <nav aria-label="Primary" className="flex-1 py-4 px-2.5 overflow-y-auto space-y-5">
         {navSections.map((section) => (
           <div key={section.label}>
             {!collapsed && (
@@ -150,6 +150,7 @@ export default function Sidebar({ collapsed, onToggle }: SidebarProps) {
                       boxShadow: 'inset 0 0 0 1px rgba(245, 158, 11, 0.12)',
                     } : {}}
                     title={collapsed ? item.label : undefined}
+                    aria-label={collapsed ? item.label : undefined}
                   >
                     <item.icon className={cn(
                       'w-[18px] h-[18px] flex-shrink-0',
@@ -184,21 +185,25 @@ export default function Sidebar({ collapsed, onToggle }: SidebarProps) {
       {/* Bottom */}
       <div className="px-2.5 py-3 space-y-1" style={{ borderTop: '1px solid rgba(42, 53, 72, 0.4)' }}>
         <button
+          type="button"
           onClick={handleLogout}
           className={cn(
             'flex items-center gap-3 px-3 py-2.5 rounded-lg text-[13px] font-medium w-full',
-            'text-slate-500 hover:text-red-400 hover:bg-red-500/5 transition-all duration-200'
+            'text-slate-400 hover:text-red-400 hover:bg-red-500/5 transition-all duration-200'
           )}
           title={collapsed ? 'Logout' : undefined}
+          aria-label={collapsed ? 'Logout' : undefined}
         >
           <LogOut className="w-[18px] h-[18px] flex-shrink-0" />
           {!collapsed && <span>Logout</span>}
         </button>
         <button
+          type="button"
           onClick={onToggle}
+          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           className={cn(
             'flex items-center gap-3 px-3 py-2 rounded-lg text-[13px] w-full',
-            'text-slate-600 hover:text-slate-400 hover:bg-white/[0.02] transition-all duration-200'
+            'text-slate-400 hover:text-slate-200 hover:bg-white/[0.02] transition-all duration-200'
           )}
         >
           {collapsed ? (

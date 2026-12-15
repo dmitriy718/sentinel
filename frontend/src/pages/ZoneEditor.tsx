@@ -121,9 +121,6 @@ export default function ZoneEditor() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Track whether ZoneCanvas has loaded existing zones (to avoid re-passing)
-  const [zonesEdited, setZonesEdited] = useState(false);
-
   // ── Fetch profile and zones ──
   useEffect(() => {
     let cancelled = false;
@@ -151,7 +148,6 @@ export default function ZoneEditor() {
         // Convert API zones to ZoneShape format (normalized 0-1 coords)
         const shapes = zonesRes.data.map(zoneToShape);
         setCurrentZones(shapes);
-        setZonesEdited(false);
       } catch (err: unknown) {
         if (cancelled) return;
         const e = err as { response?: { data?: { detail?: string } } };
@@ -172,7 +168,6 @@ export default function ZoneEditor() {
   // ── Zone change handler from canvas ──
   const handleZonesChange = useCallback((zones: ZoneShape[]) => {
     setCurrentZones(zones);
-    setZonesEdited(true);
   }, []);
 
   // ── Save handler ──
@@ -290,11 +285,6 @@ export default function ZoneEditor() {
             ),
           }
         : null;
-
-  // ── Existing zones to pass to canvas (only on first load) ──
-  const existingForCanvas = !zonesEdited && currentZones.length > 0
-    ? currentZones
-    : undefined;
 
   // ── Loading state ──
   if (loading) {
@@ -494,7 +484,7 @@ export default function ZoneEditor() {
           streamUrl={getStreamUrl(cameraId, streamTicket)}
           previewStreamUrl={getPreviewStreamUrl(cameraId, previewTicket)}
           drawingTool={drawingTool}
-          existingZones={existingForCanvas}
+          existingZones={currentZones}
           zoneType={activeZoneType}
           zoneConfig={activeZoneConfig}
           onZonesChange={handleZonesChange}
@@ -525,7 +515,6 @@ export default function ZoneEditor() {
                       setCurrentZones((prev) =>
                         prev.map((item) => (item.id === z.id ? { ...item, name: nextName } : item)),
                       );
-                      setZonesEdited(true);
                     }}
                     className="rounded border border-slate-700 bg-slate-950/60 px-2 py-1 text-xs text-slate-100"
                   />
@@ -537,7 +526,6 @@ export default function ZoneEditor() {
                   type="button"
                   onClick={() => {
                     setCurrentZones((prev) => prev.filter((item) => item.id !== z.id));
-                    setZonesEdited(true);
                   }}
                   aria-label={`Remove ${z.name}`}
                   className="inline-flex items-center gap-1 rounded px-2 py-1 text-red-400 hover:bg-red-500/10"

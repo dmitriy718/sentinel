@@ -1,5 +1,6 @@
-import { SEO } from '@/components/SEO';
+import { SEO, FAQSchema } from '@/components/SEO';
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
@@ -11,15 +12,15 @@ import { Check, ArrowRight, HelpCircle, Minus, Plus } from 'lucide-react';
 const faqs = [
   {
     q: 'What\'s included in the setup fee?',
-    a: 'The setup fee covers the selected edge appliance, cameras (quantity depends on your plan), on-site professional installation, initial camera positioning and calibration, model configuration for your environment, and a dashboard walkthrough.',
+    a: 'The setup fee covers the selected edge appliance, cameras (quantity depends on your plan), on-site professional installation, initial camera positioning and calibration, model configuration for your environment, and a dashboard walkthrough, as detailed in your written proposal.',
   },
   {
     q: 'Is there really a free trial?',
-    a: 'Yes. We bring the complete system to your location, install it, and let you use it for 7 full days with the Standard tier features. If you\'re not convinced, we remove the hardware at no charge. No credit card needed to start the trial.',
+    a: 'Yes. After a brief site qualification and written 7-day trial authorization, we bring the complete system to your location, install it, and let you evaluate it for 7 full days with Standard-tier capabilities. If you decide not to proceed, we remove the trial hardware at no charge (subject to normal care while on site). No credit card is needed to start.',
   },
   {
     q: 'What happens if I cancel?',
-    a: 'You keep the hardware. The software subscription covers ongoing updates, support, and new feature releases. If you cancel, the system continues to function with the features available at cancellation, but you won\'t receive future updates or support.',
+    a: 'Under a standard paid-setup purchase deployment, once the setup fee is paid in full you own the installed hardware. The monthly software subscription covers ongoing updates, support, and new feature releases; if you cancel after completing purchase, local features licensed on the installed release continue to operate on-device without future updates or support. Trial or leased equipment follows the applicable written trial or lease agreement.',
   },
   {
     q: 'Do I need internet for Sentinel to work?',
@@ -36,17 +37,19 @@ const faqs = [
 ];
 
 export function Pricing() {
+  const navigate = useNavigate();
   const [openFaq, setOpenFaq] = useState<number | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
 
   function handleCheckout(planId: string) {
     setLoading(planId);
-    window.location.assign(`/demo?plan=${encodeURIComponent(planId)}`);
+    navigate(`/demo?plan=${encodeURIComponent(planId)}`);
   }
 
   return (
     <>
       <SEO title="Pricing" description="Transparent pricing for Sentinel AI edge surveillance. Three tiers starting at $149/month. Free 7-day trial, no credit card required." path="/pricing" />
+      <FAQSchema faqs={faqs.map((f) => ({ question: f.q, answer: f.a }))} />
       {/* Hero */}
       <section className="pt-32 pb-8 bg-surface">
         <div className="max-w-7xl mx-auto px-5 text-center">
@@ -156,6 +159,9 @@ export function Pricing() {
             {faqs.map((faq, i) => (
               <div key={i} className="scroll-reveal border border-border rounded-xl overflow-hidden">
                 <button
+                  type="button"
+                  aria-expanded={openFaq === i}
+                  aria-controls={`pricing-faq-panel-${i}`}
                   onClick={() => setOpenFaq(openFaq === i ? null : i)}
                   className="w-full flex items-center justify-between gap-4 p-5 text-left hover:bg-surface-alt transition-colors"
                 >
@@ -163,7 +169,10 @@ export function Pricing() {
                   {openFaq === i ? <Minus size={18} className="text-content-muted flex-shrink-0" /> : <Plus size={18} className="text-content-muted flex-shrink-0" />}
                 </button>
                 {openFaq === i && (
-                  <div className="px-5 pb-5 text-sm text-content-body leading-relaxed border-t border-border pt-4">
+                  <div
+                    id={`pricing-faq-panel-${i}`}
+                    className="px-5 pb-5 text-sm text-content-body leading-relaxed border-t border-border pt-4"
+                  >
                     {faq.a}
                   </div>
                 )}

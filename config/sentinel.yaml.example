@@ -1,6 +1,6 @@
 # Sentinel AI Configuration
 # Environment variables override these values.
-# Convention: SENTINEL_<SECTION>_<KEY> (e.g., SENTINEL_SERVER_PORT=9000)
+# Convention: SENTINEL_<SECTION>__<KEY> (double underscore, e.g., SENTINEL_SERVER__PORT=9000)
 
 database:
   url: "sqlite+aiosqlite:////mnt/sentinel-data/analytics/sentinel.db"
@@ -27,6 +27,8 @@ storage:
   logs_dir: "/mnt/sentinel-data/logs"
   backups_dir: "/mnt/sentinel-data/backups"
   exports_dir: "/mnt/sentinel-data/exports"
+  # Encrypted face thumbnails and enrollment images (never raw footage).
+  faces_dir: "/mnt/sentinel-data/faces"
   retention_days: 30
 
 camera_defaults:
@@ -44,11 +46,34 @@ inference:
   # Balanced is the recommended default; Detail maximizes sampling when the
   # measured thermal and memory headroom supports it.
   resource_mode: "balanced"
+  # Multi-object tracker ("bytetrack" default; "centroid" legacy rollback switch).
+  tracker: "bytetrack"
+  tracker_low_threshold: 0.1
   # Optional biometric processing is disabled until its model is explicitly
   # provisioned. This prevents surprise downloads and memory pressure on edge hardware.
   face_recognition_enabled: false
   face_model: "buffalo_s"
   face_detection_size: 320
+
+# GPU identity matching (People / Release Roster). Live face checks still
+# require per-camera compliance gate open (onboarding + jurisdiction).
+faces:
+  enabled: true
+  live_fps: 2.0
+  max_people_per_frame: 4
+
+# Early Warning (observable physical-event patterns on CUDA GPU).
+# Per-camera evaluation remains fail-closed behind the policy resolver.
+patterns:
+  enabled: true
+  pose_budget_per_s: 60.0
+  max_burst_cameras: 1
+  burst_max_fps: 15.0
+  loop_p95_target_ms: 120.0
+  cooldown_s: 30.0
+  shadow_events_per_camera_hour: 60
+  pose_gpu_mem_limit_mb: 512
+  employee_notice_states: ["CT", "NY", "DE", "CA"]
 
 # AI Vision live view. Each camera has one capture reader thread in the
 # inference service; it JPEG-encodes raw frames only while someone is watching.

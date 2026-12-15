@@ -11,11 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.footage.changes import (
+    approval_user_ids_for_requests,
     approve_change_request,
+    create_change_request,
     reject_change_request,
     serialize_change_request,
 )
-from sentinel.footage.changes import create_change_request
 from sentinel.footage.inline import respond_after_approval, run_inline_if_ready
 from sentinel.footage.policy import (
     active_owner_ids,
@@ -45,6 +46,10 @@ async def list_footage_changes(
     result = await session.execute(
         query.order_by(FootageChangeRequest.id.desc()).limit(limit)
     )
+    requests = list(result.scalars().all())
+    approvals_by_request = await approval_user_ids_for_requests(
+        session, [req.id for req in requests]
+    )
     owners = await active_owner_ids(session, user.tenant_id)
     return {
         "can_approve": is_footage_owner(user),
@@ -52,8 +57,10 @@ async def list_footage_changes(
         "owner_count": len(owners),
         "approvals_required": approvals_required(len(owners)),
         "requests": [
-            await serialize_change_request(session, request)
-            for request in result.scalars().all()
+            await serialize_change_request(
+                session, request, approved_by=approvals_by_request.get(request.id, [])
+            )
+            for request in requests
         ],
     }
 

@@ -9,7 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.footage.coverage import gate_coverage_change
+from sentinel.footage.actions import HANDLERS, _coverage
+from sentinel.footage.coverage import COVERAGE_OPS, CoverageOp, gate_coverage_change
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.constants import VALID_ZONE_TYPES
 from sentinel.models.camera import Camera
@@ -21,7 +22,20 @@ from sentinel.patterns.policy import PATTERN_ZONE_TYPES
 from sentinel.capabilities import profile_is_supported
 from sentinel.config import load_config
 from sentinel.profiles.templates import PROFILE_TEMPLATES
+from sentinel.utils.audit import log_audit
 from sentinel.utils.json_data import validate_json_data
+
+COVERAGE_OPS.setdefault(
+    "zone.create",
+    CoverageOp(
+        "sentinel.api.zones",
+        "create_zone",
+        "ZoneCreate",
+        response_model="ZoneResponse",
+        success_status=201,
+    ),
+)
+HANDLERS.setdefault("zone.create", _coverage)
 
 router = APIRouter(prefix="/api/zones", tags=["zones"])
 
@@ -89,13 +103,47 @@ def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
     # Lines (entry_line) are exempt since they have no area.
     if zone_type != "entry_line":
         area = _polygon_area(polygon)
-        if area > _MAX_ZONE_AREA:
+        too_large = (
+            area >= _MAX_ZONE_AREA
+            if zone_type == "pattern_exclusion"
+            else area > _MAX_ZONE_AREA
+        )
+        if too_large:
             pct = int(area * 100)
             raise ValueError(
                 f"Zone covers {pct}% of the frame which is too large "
                 f"(maximum {int(_MAX_ZONE_AREA * 100)}%). "
                 f"Draw a smaller zone over just the area you want to monitor."
             )
+
+
+async def _enforce_cumulative_exclusion_area(
+    session: AsyncSession,
+    camera_id: int,
+    new_polygon: list[list[float]],
+    *,
+    exclude_zone_id: int | None = None,
+) -> None:
+    """Ensure active pattern_exclusion zones on a camera stay strictly < 80% cumulative area."""
+    query = select(Zone.polygon).where(
+        Zone.camera_id == camera_id,
+        Zone.zone_type == "pattern_exclusion",
+        Zone.is_enabled.is_(True),
+    )
+    if exclude_zone_id is not None:
+        query = query.where(Zone.id != exclude_zone_id)
+    existing_polygons = (await session.execute(query)).scalars().all()
+    total_area = sum(
+        _polygon_area(poly) for poly in existing_polygons if isinstance(poly, list)
+    ) + _polygon_area(new_polygon)
+    if total_area >= _MAX_ZONE_AREA - 1e-9:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Cumulative pattern_exclusion zone area must remain strictly below "
+                "80% of the camera frame"
+            ),
+        )
 
 
 def _validate_pattern_zone_config(zone_type: str, config: dict | None) -> dict:
@@ -242,6 +290,20 @@ async def create_zone(
             detail=f"This profile supports at most {template.max_zones} zones",
         )
 
+    if body.zone_type == "pattern_exclusion":
+        if body.is_enabled:
+            await _enforce_cumulative_exclusion_area(session, camera_id, body.polygon)
+        gated = await gate_coverage_change(
+            session,
+            user,
+            "zone.create",
+            target={},
+            body=body,
+            summary=f"Exclusion zone {body.name} on camera {camera_id}",
+        )
+        if gated is not None:
+            return gated
+
     zone = Zone(
         camera_id=camera_id,
         profile_id=body.profile_id,
@@ -252,6 +314,21 @@ async def create_zone(
         is_enabled=body.is_enabled,
     )
     session.add(zone)
+    await session.flush()
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="zone.create",
+        resource_type="zone",
+        resource_id=str(zone.id),
+        details={
+            "camera_id": camera_id,
+            "profile_id": body.profile_id,
+            "zone_type": body.zone_type,
+            "name": body.name,
+        },
+    )
     await session.commit()
     await session.refresh(zone)
     return zone
@@ -264,11 +341,16 @@ async def list_zones(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    # Get cameras for this tenant
+    # Get non-deleted cameras for this tenant
     cam_result = await session.execute(
-        select(Camera.id).where(Camera.tenant_id == user.tenant_id)
+        select(Camera.id).where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     cam_ids = [row[0] for row in cam_result.all()]
+    if not cam_ids:
+        return []
 
     query = select(Zone).where(Zone.camera_id.in_(cam_ids))
     if camera_id is not None:
@@ -288,11 +370,16 @@ async def update_zone(
     session: AsyncSession = Depends(get_db_session),
 ):
     require_write_access(user)
-    # Verify zone belongs to user's tenant
+    # Verify zone belongs to user's tenant on a non-deleted camera
     cam_result = await session.execute(
-        select(Camera.id).where(Camera.tenant_id == user.tenant_id)
+        select(Camera.id).where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     cam_ids = [row[0] for row in cam_result.all()]
+    if not cam_ids:
+        raise HTTPException(status_code=404, detail="Zone not found")
 
     result = await session.execute(
         select(Zone).where(Zone.id == zone_id, Zone.camera_id.in_(cam_ids))
@@ -307,8 +394,29 @@ async def update_zone(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    will_be_enabled = (
+        body.is_enabled if body.is_enabled is not None else zone.is_enabled
+    )
+    if (
+        zone.zone_type == "pattern_exclusion"
+        and will_be_enabled
+        and (body.polygon is not None or body.is_enabled is True)
+    ):
+        await _enforce_cumulative_exclusion_area(
+            session,
+            zone.camera_id,
+            body.polygon if body.polygon is not None else zone.polygon,
+            exclude_zone_id=zone.id,
+        )
+
     changed = body.model_dump(exclude_unset=True)
-    broadens_only = set(changed) <= {"name", "is_enabled"} and changed.get("is_enabled", True)
+    # Note: enabling a pattern_exclusion zone REDUCES pattern coverage, so only
+    # treat enabling as "broadens_only" for non-exclusion zones!
+    broadens_only = (
+        zone.zone_type != "pattern_exclusion"
+        and set(changed) <= {"name", "is_enabled"}
+        and changed.get("is_enabled", True)
+    )
     if not broadens_only:
         gated = await gate_coverage_change(
             session, user, "zone.update",
@@ -336,6 +444,15 @@ async def update_zone(
     if body.is_enabled is not None:
         zone.is_enabled = body.is_enabled
 
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="zone.update",
+        resource_type="zone",
+        resource_id=str(zone.id),
+        details={"camera_id": zone.camera_id, "zone_type": zone.zone_type, "name": zone.name},
+    )
     await session.commit()
     await session.refresh(zone)
     return zone
@@ -349,9 +466,14 @@ async def delete_zone(
 ):
     require_write_access(user)
     cam_result = await session.execute(
-        select(Camera.id).where(Camera.tenant_id == user.tenant_id)
+        select(Camera.id).where(
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     cam_ids = [row[0] for row in cam_result.all()]
+    if not cam_ids:
+        raise HTTPException(status_code=404, detail="Zone not found")
 
     result = await session.execute(
         select(Zone).where(Zone.id == zone_id, Zone.camera_id.in_(cam_ids))
@@ -365,5 +487,14 @@ async def delete_zone(
     )
     if gated is not None:
         return gated
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="zone.delete",
+        resource_type="zone",
+        resource_id=str(zone.id),
+        details={"camera_id": zone.camera_id, "zone_type": zone.zone_type, "name": zone.name},
+    )
     await session.delete(zone)
     await session.commit()

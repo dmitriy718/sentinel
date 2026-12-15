@@ -53,6 +53,18 @@ from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
 from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.models.zone import Zone
+try:
+    from sentinel.provenance.models import (
+        PROVENANCE_MODELS,
+        DetachedApprovalSignature,
+        OwnerApprovalKey,
+        ProvenanceReceipt,
+        RatchetEpochPublicKey,
+        TenantKeyEpoch,
+    )
+except ImportError:
+    # Populated at the end of sentinel.provenance.models when provenance is imported first.
+    pass
 
 __all__ = [
     "AcousticConfig",
@@ -71,6 +83,7 @@ __all__ = [
     "CameraTopologyEdge",
     "CellularModeConfig",
     "DeferredClipRequest",
+    "DetachedApprovalSignature",
     "FaceComplianceRecord",
     "FaceRecognitionLog",
     "FaceRelease",
@@ -97,6 +110,8 @@ __all__ = [
     "MeshStreamLease",
     "MotionProposalConfig",
     "OnboardingProgress",
+    "OwnerApprovalKey",
+    "PROVENANCE_MODELS",
     "PatternCalibration",
     "PatternCameraSettings",
     "PatternDpiaDocument",
@@ -107,10 +122,13 @@ __all__ = [
     "PatternSiteSettings",
     "PlateRead",
     "ProfileSchedule",
+    "ProvenanceReceipt",
+    "RatchetEpochPublicKey",
     "S3ArchiveConfig",
     "SSOIdentityLink",
     "SSOProvider",
     "Tenant",
+    "TenantKeyEpoch",
     "User",
     "VehicleOfInterest",
     "VirtualStreamConfig",

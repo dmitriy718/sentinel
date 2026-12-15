@@ -25,6 +25,9 @@ class CalibrationParams:
     bias: float
     scale: float = 1.0
     weights: dict[str, float] | None = None  # full refit only
+    hessian_diag: dict[str, Any] | None = None
+    conformal_q: dict[str, Any] | None = None
+    eprocess_cfg: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -71,8 +74,16 @@ class EffectivePatternSettings:
             "weapon_classes": sorted(self.weapon_classes),
             "venue_crowd": self.venue_crowd,
             "calibration": {
-                k: {"calibration_id": c.calibration_id, "kind": c.kind, "bias": c.bias, "scale": c.scale,
-                    "weights": c.weights}
+                k: {
+                    "calibration_id": c.calibration_id,
+                    "kind": c.kind,
+                    "bias": c.bias,
+                    "scale": c.scale,
+                    "weights": c.weights,
+                    "hessian_diag": c.hessian_diag,
+                    "conformal_q": c.conformal_q,
+                    "eprocess_cfg": c.eprocess_cfg,
+                }
                 for k, c in self.calibration.items()
             },
             "zones": [
@@ -94,9 +105,18 @@ class EffectivePatternSettings:
             weapon_classes=frozenset(c for c in data.get("weapon_classes", []) if c in WEAPON_CLASSES),
             venue_crowd=bool(data.get("venue_crowd", False)),
             calibration={
-                k: CalibrationParams(int(v["calibration_id"]), str(v["kind"]), float(v["bias"]),
-                                     float(v.get("scale", 1.0)), v.get("weights"))
-                for k, v in (data.get("calibration") or {}).items() if k in PATTERNS
+                k: CalibrationParams(
+                    int(v["calibration_id"]),
+                    str(v["kind"]),
+                    float(v["bias"]),
+                    float(v.get("scale", 1.0)),
+                    v.get("weights"),
+                    hessian_diag=v.get("hessian_diag"),
+                    conformal_q=v.get("conformal_q"),
+                    eprocess_cfg=v.get("eprocess_cfg"),
+                )
+                for k, v in (data.get("calibration") or {}).items()
+                if k in PATTERNS
             },
             zones=tuple(
                 ZoneSpec(int(z["zone_id"]), tuple(tuple(p) for p in z["polygon"]), str(z["kind"]),

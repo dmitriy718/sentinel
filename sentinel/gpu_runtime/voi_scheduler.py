@@ -23,6 +23,8 @@ while preserving the hard ``M_pin`` safety pin.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -40,6 +42,7 @@ from sentinel.gpu_runtime.vram_ledger import (
     VRAMLedger,
     get_default_vram_ledger,
 )
+from sentinel.inference.ort_cuda import create_cuda_session, ensure_gpu_session
 
 logger = logging.getLogger("sentinel.gpu_runtime.voi_scheduler")
 
@@ -169,6 +172,69 @@ def read_camera_epistemic_sd(
     return 0.0
 
 
+class VoiBanditIntegrityError(RuntimeError, ValueError):
+    """Raised when a VoI bandit ONNX artifact is missing or fails SHA-256 verification."""
+
+
+def verify_voi_bandit_artifact(model_path: Path | str) -> str:
+    """Verify pinned ``.sha256`` and/or ``.manifest.json`` digest before loading ONNX."""
+    target = Path(model_path)
+    if not target.is_file():
+        raise FileNotFoundError(f"VoI bandit ONNX model not found: {target}")
+    actual = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    sha_candidates = (
+        target.with_suffix(f"{target.suffix}.sha256"),
+        target.with_suffix(".sha256"),
+    )
+    manifest_candidates = (
+        target.with_suffix(".manifest.json"),
+        target.with_suffix(f"{target.suffix}.manifest.json"),
+    )
+
+    verified_any = False
+    for sha_file in sha_candidates:
+        if sha_file.is_file():
+            parts = sha_file.read_text(encoding="utf-8").strip().split()
+            if not parts:
+                raise VoiBanditIntegrityError(f"Empty SHA-256 sidecar: {sha_file}")
+            expected = parts[0].lower()
+            if not hmac.compare_digest(expected, actual):
+                raise VoiBanditIntegrityError(
+                    f"VoI bandit ONNX SHA-256 mismatch in {sha_file.name}: "
+                    f"expected {expected}, got {actual}"
+                )
+            verified_any = True
+            break
+
+    for manifest_file in manifest_candidates:
+        if manifest_file.is_file():
+            try:
+                data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise VoiBanditIntegrityError(
+                    f"Malformed VoI bandit manifest JSON: {manifest_file}"
+                ) from exc
+            manifest_sha = str((data or {}).get("sha256", "")).strip().lower()
+            if not manifest_sha:
+                raise VoiBanditIntegrityError(
+                    f"VoI bandit manifest missing 'sha256': {manifest_file}"
+                )
+            if not hmac.compare_digest(manifest_sha, actual):
+                raise VoiBanditIntegrityError(
+                    f"VoI bandit ONNX manifest SHA-256 mismatch in {manifest_file.name}: "
+                    f"expected {manifest_sha}, got {actual}"
+                )
+            verified_any = True
+            break
+
+    if not verified_any:
+        raise VoiBanditIntegrityError(
+            f"Missing .sha256 or .manifest.json integrity sidecar for VoI bandit ONNX: {target}"
+        )
+    return actual
+
+
 class VoiBanditSession:
     """CUDA-only ORT session for the ``< 1 MB`` contextual-bandit VoI router."""
 
@@ -179,6 +245,7 @@ class VoiBanditSession:
         device_id: int = 0,
         vram_ledger: VRAMLedger | None = None,
         session_factory: Callable[[Path], Any] | None = None,
+        verify: bool = True,
     ) -> None:
         path = Path(model_path)
         if not path.is_file():
@@ -188,35 +255,43 @@ class VoiBanditSession:
             raise ValueError(
                 f"VoI bandit ONNX model must be < 1 MB ({MAX_BANDIT_MODEL_BYTES} bytes), got {size_bytes}"
             )
+        if verify:
+            self.model_sha256 = verify_voi_bandit_artifact(path)
+        else:
+            self.model_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         self.model_path = path
         self.device_id = int(device_id)
         ledger = vram_ledger or get_default_vram_ledger(device_index=self.device_id)
-        provider_opts = ledger.ort_provider_options(SLOT_RISK_FORENSIC_ORT, limit_mb=16)
-
-        from sentinel.faces.engine import create_cuda_session, ensure_gpu_session  # noqa: PLC0415
-
-        if session_factory is None:
-            self.session = create_cuda_session(
-                path,
-                device_id=self.device_id,
-                provider_options=provider_opts,
-                allow_shape_ops_on_host=False,  # Enforces session.disable_cpu_ep_fallback = "1"
+        if vram_ledger is not None:
+            vram_ledger.reserve(SLOT_RISK_FORENSIC_ORT, "voi_bandit", 16)
+        try:
+            provider_opts = ledger.ort_provider_options(SLOT_RISK_FORENSIC_ORT, limit_mb=16)
+            if session_factory is None:
+                self.session = create_cuda_session(
+                    path,
+                    device_id=self.device_id,
+                    provider_options=provider_opts,
+                    allow_shape_ops_on_host=False,  # Enforces session.disable_cpu_ep_fallback = "1"
+                )
+            else:
+                self.session = session_factory(path)
+            ensure_gpu_session(self.session, path)
+            self.provider = list(self.session.get_providers())[0]
+            inp = self.session.get_inputs()[0]
+            out = self.session.get_outputs()[0]
+            self.input_name = inp.name
+            self.output_name = out.name
+            self.input_type = getattr(inp, "type", "tensor(float16)")
+            in_shape = list(getattr(inp, "shape", [BANDIT_BUCKET_SIZE, 4]))
+            self.bucket_size = (
+                int(in_shape[0])
+                if in_shape and isinstance(in_shape[0], int) and in_shape[0] > 0
+                else BANDIT_BUCKET_SIZE
             )
-        else:
-            self.session = session_factory(path)
-        ensure_gpu_session(self.session, path)
-        self.provider = list(self.session.get_providers())[0]
-        inp = self.session.get_inputs()[0]
-        out = self.session.get_outputs()[0]
-        self.input_name = inp.name
-        self.output_name = out.name
-        self.input_type = getattr(inp, "type", "tensor(float16)")
-        in_shape = list(getattr(inp, "shape", [BANDIT_BUCKET_SIZE, 4]))
-        self.bucket_size = (
-            int(in_shape[0])
-            if in_shape and isinstance(in_shape[0], int) and in_shape[0] > 0
-            else BANDIT_BUCKET_SIZE
-        )
+        except Exception:
+            if vram_ledger is not None:
+                vram_ledger.release(SLOT_RISK_FORENSIC_ORT, "voi_bandit")
+            raise
 
     def predict_residuals(self, features_n4: np.ndarray) -> np.ndarray:
         """Predict bounded ``(N, 3)`` action utility adjustments on CUDA ORT."""
@@ -532,6 +607,7 @@ class VoIScheduler:
         action_a: int,
         gpu_ms: float,
         alert_info_gain: float,
+        tenant_id: int | None = None,
     ) -> dict[str, float | int]:
         """Record a strictly non-biometric VoI bandit training tuple."""
         if int(action_a) not in ACTIONS:
@@ -545,13 +621,29 @@ class VoIScheduler:
             "gpu_ms": round(max(0.0, float(gpu_ms)), 4),
             "alert_info_gain": round(float(alert_info_gain), 6),
         }
+        if tenant_id is not None:
+            row["tenant_id"] = int(tenant_id)
         with self._lock:
             self._trajectories.append(row)
         return row
 
-    def export_trajectories(self, limit: int = 2048) -> list[dict[str, float | int]]:
+    def export_trajectories(
+        self,
+        limit: int = 2048,
+        *,
+        tenant_id: int | None = None,
+    ) -> list[dict[str, float | int]]:
         with self._lock:
-            items = list(self._trajectories)[-max(1, int(limit)) :]
+            if tenant_id is None:
+                items = list(self._trajectories)[-max(1, int(limit)) :]
+            else:
+                tid = int(tenant_id)
+                filtered = [
+                    item
+                    for item in self._trajectories
+                    if item.get("tenant_id") in (None, tid)
+                ]
+                items = filtered[-max(1, int(limit)) :]
             return [dict(item) for item in items]
 
     def snapshot(self) -> dict[str, Any]:

@@ -8,8 +8,8 @@ Authoritative architecture details, breaking changes, and upgrade/rollback proce
 
 ## 1. Version synchronization, syntax, and static lint
 
-- [ ] **Synchronized 3.0.0 release version across all manifests (`scripts/check_release.py`):**
-      `sentinel/version.py` (`__version__`), `frontend/package.json`, `web/package.json`, and the `sentinel-core` and `sentinel-inference` image tags in `docker-compose.yml` all match `3.0.0`:
+- [x] **Synchronized 3.0.0 release version across all manifests (`scripts/check_release.py`):**
+      `sentinel/version.py` (`__version__`), `frontend/package.json`, `web/package.json`, the `sentinel-core` and `sentinel-inference` image tags in `docker-compose.yml` (`3.0.0`), and both `sentinel-inference-jetson` image tags in `docker-compose.jetson.yml` (`3.0.0-jp61`) all match:
       ```bash
       python scripts/check_release.py
       ```
@@ -169,6 +169,6 @@ Authoritative architecture details, breaking changes, and upgrade/rollback proce
       - Written counsel review of `sentinel/compliance/jurisdictions.py` and `patterns.employee_notice_states` statutory citations.
 - [ ] **Empirical evaluation dataset and `>= 100` camera-hour negative soak (mandatory before any efficacy claim):**
       - Early Warning evaluated on a **staged, consented physical-event dataset** plus a **`>= 100` camera-hour negative soak** on representative scenes before making any accuracy or lead-time claim.
-      - Face Recognition evaluated via `scripts/evaluate_faces.py` on lawful consented data before lowering operating floors (`0.42` recognized, `0.50` watchlist, `0.05` margin) or claiming measured demographic differential performance.
+      - Face Recognition offline evaluation harness (`scripts/evaluate_faces.py` is **not yet shipped** in `scripts/`): build and run an audited offline ROC/FPIR/FNIR and demographic-differential evaluation harness on lawful, consented data before lowering operating floors (`0.42` recognized, `0.50` watchlist, `0.05` margin) or claiming measured recognition or demographic differential performance.
 - [ ] **Physical ARM64 Jetson Orin JetPack 6.1 target certification soak:**
       - Build `sentinel-inference-jetson:3.0.0-jp61` on physical Jetson Orin hardware, verify Python 3.12 + GStreamer + PyTorch CUDA + ONNX Runtime CUDA execution across `inference` and `faces`, and complete the 60-minute thermal, camera-interruption, and reboot soak documented in `docs/ARM64_JETSON_DEPLOYMENT.md`.

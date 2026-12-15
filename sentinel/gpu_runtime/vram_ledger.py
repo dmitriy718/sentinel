@@ -13,7 +13,7 @@ stalls:
 * CUDA Context & Guard  : >= 2,400 MB (2,960 MB on 8,192 MB; 2,475 MB on 7,707 MB)
 
 Privacy invariant (P2): Biometric ROI scratch buffers are bound to per-camera
-compliance gates (:mod:`sentinel.faces.gates`). Whenever a camera's gate closes,
+compliance gates. Whenever a camera's gate closes,
 all registered P2 buffers for that camera are immediately zeroed on-device via
 ``tensor.zero_()`` (``cudaMemsetAsync``) and stream-synchronized, emitting a
 cryptographically hashed :class:`ZeroizationReceipt` with ``p2_face_kernels=0``.

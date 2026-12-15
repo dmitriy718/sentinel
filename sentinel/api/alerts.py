@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.api.provenance import resolve_tenant_clip_path
 from sentinel.config import load_config
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.camera import Camera
@@ -216,12 +217,13 @@ async def get_alert_media(
     if clip is None:
         raise HTTPException(status_code=404, detail="Media not found")
 
-    configured_root = Path(load_config().storage.clips_dir).resolve()
     selected = clip.file_path if kind == "clip" else clip.thumbnail_path
-    if not selected:
-        raise HTTPException(status_code=404, detail="Media not found")
-    path = Path(selected).resolve()
-    if not path.is_relative_to(configured_root) or not path.is_file():
+    path = resolve_tenant_clip_path(
+        selected,
+        clips_dir=load_config().storage.clips_dir,
+        tenant_id=user.tenant_id,
+    )
+    if path is None:
         raise HTTPException(status_code=404, detail="Media not found")
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     return FileResponse(
@@ -230,6 +232,16 @@ async def get_alert_media(
         filename=path.name if kind == "clip" else None,
         headers={"Cache-Control": "private, no-store"},
     )
+
+
+@router.get("/{alert_id}/thumbnail")
+async def get_alert_thumbnail(
+    alert_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Authenticated tenant-scoped alert thumbnail endpoint."""
+    return await get_alert_media(alert_id, "thumbnail", user, session)
 
 
 @router.get("/{alert_id}/receipt", response_model=EvidenceReceipt)
@@ -252,9 +264,12 @@ async def get_evidence_receipt(
     if clip is None:
         raise HTTPException(status_code=404, detail="Ready evidence not found")
 
-    root = Path(load_config().storage.clips_dir).resolve()
-    path = Path(clip.file_path).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
+    path = resolve_tenant_clip_path(
+        clip.file_path,
+        clips_dir=load_config().storage.clips_dir,
+        tenant_id=user.tenant_id,
+    )
+    if path is None:
         raise HTTPException(status_code=404, detail="Evidence file not found")
     observed = await asyncio.to_thread(_sha256_file, path)
     # Viewing evidence never writes it. A clip without a hash recorded at

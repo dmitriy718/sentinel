@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any
 
@@ -10,11 +11,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner,
+    require_write_access,
+)
 from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
+from sentinel.models.alert import Alert
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.services.acoustic_detector import global_acoustic_detector
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/acoustic", tags=["acoustic"])
 
@@ -31,9 +39,48 @@ class UpdateAcousticConfigRequest(BaseModel):
 
 class AnalyzeAudioPayload(BaseModel):
     camera_id: int
-    audio_pcm_base64: str
+    audio_pcm_base64: str = Field(..., min_length=4, max_length=24_000_000)
     sample_rate: int = Field(16000, ge=8000, le=48000)
     correlated_alert_id: int | None = None
+
+
+async def _require_tenant_camera(
+    db: AsyncSession, tenant_id: int, camera_id: int
+) -> Camera:
+    cam_res = await db.execute(
+        select(Camera).where(
+            Camera.tenant_id == tenant_id,
+            Camera.id == camera_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    cam = cam_res.scalar_one_or_none()
+    if cam is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found"
+        )
+    return cam
+
+
+def _decode_and_analyze_pcm(
+    audio_pcm_base64: str,
+    sample_rate: int,
+    detect_gunshot: bool,
+    detect_glass_break: bool,
+    detect_alarm: bool,
+    detect_screaming: bool,
+    min_confidence: float,
+) -> list[dict[str, Any]]:
+    raw_pcm = base64.b64decode(audio_pcm_base64, validate=True)
+    return global_acoustic_detector.analyze_pcm_buffer(
+        raw_bytes=raw_pcm,
+        sample_rate=sample_rate,
+        detect_gunshot=detect_gunshot,
+        detect_glass_break=detect_glass_break,
+        detect_alarm=detect_alarm,
+        detect_screaming=detect_screaming,
+        min_confidence=min_confidence,
+    )
 
 
 @router.get("/config/{camera_id}", summary="Get camera acoustic detection configuration")
@@ -43,11 +90,7 @@ async def get_acoustic_config(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Retrieve acoustic detection sensitivity and active classes for a camera."""
-    cam_res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == camera_id)
-    )
-    if not cam_res.scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+    await _require_tenant_camera(db, current_user.tenant_id, camera_id)
 
     cfg_res = await db.execute(
         select(AcousticConfig).where(
@@ -73,13 +116,9 @@ async def update_acoustic_config(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Update camera audio anomaly sensitivity and classification targets."""
+    require_write_access(current_user)
     require_owner(current_user)
-
-    cam_res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == camera_id)
-    )
-    if not cam_res.scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+    await _require_tenant_camera(db, current_user.tenant_id, camera_id)
 
     cfg_res = await db.execute(
         select(AcousticConfig).where(
@@ -100,6 +139,15 @@ async def update_acoustic_config(
     cfg.detect_screaming = payload.detect_screaming
     cfg.min_confidence_threshold = payload.min_confidence_threshold
 
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="acoustic.update_config",
+        resource_type="camera",
+        resource_id=str(camera_id),
+        details=payload.model_dump(),
+    )
     await db.commit()
     await db.refresh(cfg)
     return cfg.to_dict()
@@ -112,10 +160,20 @@ async def analyze_audio(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Analyze a base64 PCM audio chunk and record any detected anomalies."""
-    try:
-        raw_pcm = base64.b64decode(payload.audio_pcm_base64)
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid base64 audio payload")
+    require_write_access(current_user)
+    await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
+
+    if payload.correlated_alert_id is not None:
+        alert_res = await db.execute(
+            select(Alert).where(
+                Alert.id == payload.correlated_alert_id,
+                Alert.tenant_id == current_user.tenant_id,
+            )
+        )
+        if alert_res.scalar_one_or_none() is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
+            )
 
     cfg_res = await db.execute(
         select(AcousticConfig).where(
@@ -125,17 +183,25 @@ async def analyze_audio(
     )
     cfg = cfg_res.scalar_one_or_none()
 
-    detections = global_acoustic_detector.analyze_pcm_buffer(
-        raw_bytes=raw_pcm,
-        sample_rate=payload.sample_rate,
-        detect_gunshot=cfg.detect_gunshot if cfg else True,
-        detect_glass_break=cfg.detect_glass_break if cfg else True,
-        detect_alarm=cfg.detect_alarm if cfg else True,
-        detect_screaming=cfg.detect_screaming if cfg else True,
-        min_confidence=cfg.min_confidence_threshold if cfg else 0.70,
-    )
+    try:
+        detections = await asyncio.to_thread(
+            _decode_and_analyze_pcm,
+            payload.audio_pcm_base64,
+            payload.sample_rate,
+            cfg.detect_gunshot if cfg else True,
+            cfg.detect_glass_break if cfg else True,
+            cfg.detect_alarm if cfg else True,
+            cfg.detect_screaming if cfg else True,
+            cfg.min_confidence_threshold if cfg else 0.70,
+        )
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid base64 audio payload",
+        )
 
     created_events: list[dict[str, Any]] = []
+    new_rows: list[AcousticEventLog] = []
     for d in detections:
         event = AcousticEventLog(
             tenant_id=current_user.tenant_id,
@@ -146,9 +212,22 @@ async def analyze_audio(
             correlated_alert_id=payload.correlated_alert_id,
         )
         db.add(event)
+        new_rows.append(event)
+
+    if new_rows:
+        await log_audit(
+            db,
+            current_user.tenant_id,
+            current_user.id,
+            action="acoustic.analyze",
+            resource_type="camera",
+            resource_id=str(payload.camera_id),
+            details={"anomalies_detected_count": len(new_rows)},
+        )
         await db.commit()
-        await db.refresh(event)
-        created_events.append(event.to_dict())
+        for event in new_rows:
+            await db.refresh(event)
+            created_events.append(event.to_dict())
 
     return {
         "camera_id": payload.camera_id,

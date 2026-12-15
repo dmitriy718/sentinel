@@ -30,13 +30,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.camera import Camera
 from sentinel.models.pattern import (
     PatternCalibration,
-    PatternCameraSettings,
     PatternEvent,
     PatternFeatureSample,
     PatternFeedback,
@@ -364,16 +363,18 @@ def rollback_calibration(row: PatternCalibration, user: User) -> None:
     row.status = "rolled_back"
 
 
-async def invalidate_stale_calibrations(session: AsyncSession) -> int:
-    result = await session.execute(
-        update(PatternCalibration)
-        .where(
-            PatternCalibration.status.in_(("active", "proposed")),
-            (PatternCalibration.model != catalog.MODEL_ID)
-            | (PatternCalibration.scorer_version != catalog.SCORER_VERSION),
-        )
-        .values(status="stale")
+async def invalidate_stale_calibrations(
+    session: AsyncSession,
+    tenant_id: int | None = None,
+) -> int:
+    stmt = update(PatternCalibration).where(
+        PatternCalibration.status.in_(("active", "proposed")),
+        (PatternCalibration.model != catalog.MODEL_ID)
+        | (PatternCalibration.scorer_version != catalog.SCORER_VERSION),
     )
+    if tenant_id is not None:
+        stmt = stmt.where(PatternCalibration.tenant_id == int(tenant_id))
+    result = await session.execute(stmt.values(status="stale"))
     return int(result.rowcount or 0)
 
 
@@ -462,32 +463,84 @@ async def camera_statistics(session: AsyncSession, tenant_id: int, *, now: datet
     cameras = (
         await session.execute(select(Camera).where(Camera.tenant_id == tenant_id, Camera.deleted_at.is_(None)))
     ).scalars().all()
-    settings = {
-        r.camera_id: r
-        for r in (
-            await session.execute(select(PatternCameraSettings).where(PatternCameraSettings.tenant_id == tenant_id))
-        ).scalars()
-    }
     events = (
         await session.execute(
-            select(PatternEvent.id, PatternEvent.camera_id, PatternEvent.stage, PatternEvent.alert_id,
-                   PatternEvent.created_at)
-            .where(PatternEvent.tenant_id == tenant_id, PatternEvent.created_at >= since,
-                   PatternEvent.shadow.is_(False))
+            select(
+                PatternEvent.id,
+                PatternEvent.camera_id,
+                PatternEvent.stage,
+                PatternEvent.alert_id,
+                PatternEvent.created_at,
+            ).where(
+                PatternEvent.tenant_id == tenant_id,
+                PatternEvent.created_at >= since,
+                PatternEvent.shadow.is_(False),
+            )
         )
     ).all()
     reviews: dict[int, list[tuple[str, str]]] = {}
     if events:
         for event_id, label, role in (
             await session.execute(
-                select(PatternFeedback.event_id, PatternFeedback.label, PatternFeedback.reviewer_role).where(
+                select(
+                    PatternFeedback.event_id,
+                    PatternFeedback.label,
+                    PatternFeedback.reviewer_role,
+                )
+                .join(PatternEvent, PatternEvent.id == PatternFeedback.event_id)
+                .where(
                     PatternFeedback.tenant_id == tenant_id,
-                    PatternFeedback.event_id.in_([e[0] for e in events]),
+                    PatternEvent.tenant_id == tenant_id,
+                    PatternEvent.created_at >= since,
+                    PatternEvent.shadow.is_(False),
                 )
             )
         ).all():
             reviews.setdefault(event_id, []).append((label, role))
     window_hours = FAIRNESS_WINDOW.total_seconds() / 3600
+    cam_ids = [c.id for c in cameras]
+    earliest_by_cam: dict[int, list[datetime]] = {}
+    if cam_ids:
+        from sentinel.models.camera_profile import CameraProfile  # noqa: PLC0415
+
+        for cid_row, min_ts in (
+            await session.execute(
+                select(CameraProfile.camera_id, func.min(CameraProfile.created_at))
+                .where(CameraProfile.camera_id.in_(cam_ids))
+                .group_by(CameraProfile.camera_id)
+            )
+        ).all():
+            if min_ts is not None:
+                earliest_by_cam.setdefault(int(cid_row), []).append(min_ts)
+        for cid_row, min_ts in (
+            await session.execute(
+                select(PatternEvent.camera_id, func.min(PatternEvent.created_at))
+                .where(
+                    PatternEvent.tenant_id == tenant_id,
+                    PatternEvent.camera_id.in_(cam_ids),
+                    PatternEvent.shadow.is_(False),
+                )
+                .group_by(PatternEvent.camera_id)
+            )
+        ).all():
+            if min_ts is not None:
+                earliest_by_cam.setdefault(int(cid_row), []).append(min_ts)
+        for cid_row, min_ts in (
+            await session.execute(
+                select(
+                    PatternFeatureSample.camera_id,
+                    func.min(PatternFeatureSample.created_at),
+                )
+                .where(
+                    PatternFeatureSample.tenant_id == tenant_id,
+                    PatternFeatureSample.camera_id.in_(cam_ids),
+                )
+                .group_by(PatternFeatureSample.camera_id)
+            )
+        ).all():
+            if min_ts is not None:
+                earliest_by_cam.setdefault(int(cid_row), []).append(min_ts)
+
     per_camera: dict[int, dict] = {}
     exposure: dict[int, tuple[int, float]] = {}
     for camera in cameras:
@@ -507,14 +560,20 @@ async def camera_statistics(session: AsyncSession, tenant_id: int, *, now: datet
         labeled = tp + fp
         precision = tp / labeled if labeled else None
         eb_low, eb_high = empirical_bernstein_precision_bounds(tp, fp) if labeled else (None, None)
-        # Exposure: the window, clipped to when Early Warning settings were first written
-        # for the camera (or its first event), as camera-hours.
+        # Exposure: 7-day window clipped to Camera.created_at / CameraProfile.created_at / earliest event.
         start = since
-        row = settings.get(camera.id)
         first_seen = min((e[4] for e in cam_events), default=None)
-        anchors = [a for a in (row.updated_at if row else None, first_seen) if a is not None]
+        cam_created = getattr(camera, "created_at", None)
+        anchors = [
+            a
+            for a in (cam_created, first_seen, *earliest_by_cam.get(camera.id, ()))
+            if a is not None
+        ]
         if anchors:
-            anchor = min(a.replace(tzinfo=None) if a.tzinfo else a for a in anchors)
+            anchor = min(
+                a.astimezone(timezone.utc).replace(tzinfo=None) if a.tzinfo else a
+                for a in anchors
+            )
             start = max(start, anchor)
         hours = max(0.0, min(window_hours, ((now.replace(tzinfo=None) - start).total_seconds()) / 3600))
         exposure[camera.id] = (len(alerts), hours)

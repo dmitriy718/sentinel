@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any
 
@@ -11,7 +12,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.footage.coverage import gate_coverage_change
-from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner,
+    require_write_access,
+)
 from sentinel.inference.motion_proposal import global_motion_proposal_engine
 from sentinel.models.camera import Camera
 from sentinel.models.motion_proposal import MotionProposalConfig
@@ -31,8 +37,28 @@ class UpdateMotionProposalRequest(BaseModel):
 
 class EvaluateFramePayload(BaseModel):
     camera_id: int
-    image_base64: str | None = None  # If none, synthetic frame is evaluated
+    image_base64: str | None = Field(
+        None, max_length=24_000_000
+    )  # If none, synthetic frame is evaluated
     timestamp: float | None = None
+
+
+async def _require_tenant_camera(
+    db: AsyncSession, tenant_id: int, camera_id: int
+) -> Camera:
+    cam_res = await db.execute(
+        select(Camera).where(
+            Camera.tenant_id == tenant_id,
+            Camera.id == camera_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    cam = cam_res.scalar_one_or_none()
+    if cam is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found"
+        )
+    return cam
 
 
 @router.get("/config/{camera_id}", summary="Get camera adaptive frame sampling configuration")
@@ -42,11 +68,7 @@ async def get_motion_config(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Retrieve adaptive motion proposal settings for a camera."""
-    cam_res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == camera_id)
-    )
-    if not cam_res.scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+    await _require_tenant_camera(db, current_user.tenant_id, camera_id)
 
     cfg_res = await db.execute(
         select(MotionProposalConfig).where(
@@ -73,12 +95,7 @@ async def update_motion_config(
 ) -> dict[str, Any]:
     """Update adaptive sampling grid and motion energy sensitivity."""
     require_owner(current_user)
-
-    cam_res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == camera_id)
-    )
-    if not cam_res.scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+    await _require_tenant_camera(db, current_user.tenant_id, camera_id)
 
     # Frame sampling decides which frames are analyzed; reducing it can blind
     # a camera, so changes need owner approval.
@@ -119,11 +136,8 @@ async def evaluate_frame(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Process a single frame and determine if deep YOLO/SigLIP inference should be skipped."""
-    cam_res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == payload.camera_id)
-    )
-    if not cam_res.scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+    require_write_access(current_user)
+    await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
 
     cfg_res = await db.execute(
         select(MotionProposalConfig).where(
@@ -142,23 +156,26 @@ async def evaluate_frame(
             detail="OpenCV and NumPy are required for frame evaluation",
         )
 
-    if payload.image_base64:
-        try:
+    def _eval_sync() -> Any:
+        if payload.image_base64:
             img_bytes = base64.b64decode(payload.image_base64)
             nparr = np.frombuffer(img_bytes, np.uint8)
             frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        except Exception:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid image base64")
-    else:
-        # Synthetic evaluation test frame
-        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+            if frame is None:
+                raise ValueError("Failed to decode image")
+        else:
+            frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        return global_motion_proposal_engine.process_frame(
+            camera_id=payload.camera_id,
+            frame=frame,
+            config=cfg,
+            timestamp=payload.timestamp,
+        )
 
-    res = global_motion_proposal_engine.process_frame(
-        camera_id=payload.camera_id,
-        frame=frame,
-        config=cfg,
-        timestamp=payload.timestamp,
-    )
+    try:
+        res = await asyncio.to_thread(_eval_sync)
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid image base64")
 
     return {
         "camera_id": payload.camera_id,

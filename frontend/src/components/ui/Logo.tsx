@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { cn } from '@/lib/utils';
 
 interface LogoProps {
@@ -7,6 +8,9 @@ interface LogoProps {
 }
 
 export function SentinelLogo({ size = 'md', showText = true, className }: LogoProps) {
+  const uid = useId().replace(/:/g, '');
+  const shieldGradId = `shieldGrad-${uid}`;
+  const shieldStrokeId = `shieldStroke-${uid}`;
   const sizes = {
     sm: { icon: 28, text: 'text-sm', sub: 'text-[9px]' },
     md: { icon: 34, text: 'text-base', sub: 'text-[10px]' },
@@ -24,12 +28,15 @@ export function SentinelLogo({ size = 'md', showText = true, className }: LogoPr
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
         className="flex-shrink-0"
+        aria-hidden={showText ? true : undefined}
+        role={showText ? undefined : 'img'}
+        aria-label={showText ? undefined : 'Sentinel logo'}
       >
         {/* Shield body */}
         <path
           d="M24 4L6 12v12c0 11.1 7.7 21.5 18 24 10.3-2.5 18-12.9 18-24V12L24 4z"
-          fill="url(#shieldGrad)"
-          stroke="url(#shieldStroke)"
+          fill={`url(#${shieldGradId})`}
+          stroke={`url(#${shieldStrokeId})`}
           strokeWidth="1.5"
         />
         {/* Horizon line */}
@@ -61,11 +68,11 @@ export function SentinelLogo({ size = 'md', showText = true, className }: LogoPr
         <circle cx="23" cy="19" r="0.8" fill="#fef3c7" opacity="0.8" />
         {/* Gradient definitions */}
         <defs>
-          <linearGradient id="shieldGrad" x1="24" y1="4" x2="24" y2="40" gradientUnits="userSpaceOnUse">
+          <linearGradient id={shieldGradId} x1="24" y1="4" x2="24" y2="40" gradientUnits="userSpaceOnUse">
             <stop stopColor="#1e293b" />
             <stop offset="1" stopColor="#0f172a" />
           </linearGradient>
-          <linearGradient id="shieldStroke" x1="24" y1="4" x2="24" y2="40" gradientUnits="userSpaceOnUse">
+          <linearGradient id={shieldStrokeId} x1="24" y1="4" x2="24" y2="40" gradientUnits="userSpaceOnUse">
             <stop stopColor="#f59e0b" stopOpacity="0.5" />
             <stop offset="0.5" stopColor="#f59e0b" stopOpacity="0.2" />
             <stop offset="1" stopColor="#f59e0b" stopOpacity="0.05" />
@@ -74,9 +81,9 @@ export function SentinelLogo({ size = 'md', showText = true, className }: LogoPr
       </svg>
       {showText && (
         <div className="min-w-0">
-          <h1 className={cn('font-display font-bold text-white leading-tight tracking-tight', s.text)}>
+          <span className={cn('block font-display font-bold text-white leading-tight tracking-tight', s.text)}>
             Sentinel
-          </h1>
+          </span>
           <p className={cn('font-display font-medium leading-none tracking-wider uppercase', s.sub)}
              style={{ color: '#f59e0b' }}>
             by Horizon

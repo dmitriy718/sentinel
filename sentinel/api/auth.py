@@ -24,6 +24,7 @@ from sentinel.models.auth_session import AuthSession
 from sentinel.models.user import User
 from sentinel.middleware.rate_limit import (
     _local_attempts,
+    auth_limiter,
     clear_rate_limit,
     enforce_rate_limit,
 )
@@ -166,11 +167,12 @@ def _set_auth_cookies(
     refresh_token: str,
 ) -> None:
     """Set same-site HttpOnly cookies for browser clients."""
-    secure = request.url.scheme == "https"
+    config = load_config()
+    secure = (config.environment == "production") or (request.url.scheme == "https")
     response.set_cookie(
         "sentinel_access",
         access_token,
-        max_age=load_config().security.access_token_expire_minutes * 60,
+        max_age=config.security.access_token_expire_minutes * 60,
         httponly=True,
         secure=secure,
         samesite="strict",
@@ -179,7 +181,7 @@ def _set_auth_cookies(
     response.set_cookie(
         "sentinel_refresh",
         refresh_token,
-        max_age=load_config().security.refresh_token_expire_days * 86400,
+        max_age=config.security.refresh_token_expire_days * 86400,
         httponly=True,
         secure=secure,
         samesite="strict",
@@ -195,6 +197,7 @@ async def refresh_token(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Rotate a valid refresh token and revoke the old value."""
+    await auth_limiter(request)
     presented_token = body.refresh_token or request.cookies.get("sentinel_refresh")
     if not presented_token:
         raise HTTPException(status_code=401, detail="Refresh token is required")
@@ -294,3 +297,31 @@ async def logout(
 @router.get("/me", response_model=UserResponse)
 async def get_me(user: User = Depends(get_authenticated_user)):
     return user
+
+
+class AuthChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@router.post("/change-password")
+async def auth_change_password(
+    body: AuthChangePasswordRequest,
+    request: Request,
+    response: Response,
+    user: User = Depends(get_authenticated_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Rate-limited password change endpoint under /api/auth/change-password."""
+    from sentinel.api.settings import PasswordChangeRequest, change_password
+
+    return await change_password(
+        body=PasswordChangeRequest(
+            current_password=body.current_password,
+            new_password=body.new_password,
+        ),
+        request=request,
+        response=response,
+        user=user,
+        session=session,
+    )

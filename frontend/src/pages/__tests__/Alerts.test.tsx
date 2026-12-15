@@ -112,7 +112,7 @@ describe('Alerts', () => {
 
     expect(await screen.findByText('Person down — welfare check')).toBeInTheDocument()
     expect(screen.getByText('Knife-like object near hand')).toBeInTheDocument()
-    expect(screen.getByText('Event score: 0.78')).toBeInTheDocument()
+    expect(screen.getByText('score 0.78 (uncalibrated)')).toBeInTheDocument()
     expect(screen.queryByText(/78%/)).toBeNull()
 
     const welfareChip = screen.getByText('Welfare check').closest('[data-stage="welfare"]')

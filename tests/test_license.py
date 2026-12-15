@@ -62,6 +62,13 @@ def test_validate_no_license_file():
     assert info.notifications_enabled is True
 
 
+def test_validate_no_license_file_fails_closed_in_production(monkeypatch):
+    monkeypatch.setenv("SENTINEL_ENVIRONMENT", "production")
+    info = validate_license(Path("/nonexistent/license.key"))
+    assert info.valid is False
+    assert "not installed" in info.message.lower()
+
+
 def test_validate_valid_license(keys, tmp_path: Path):
     device_id = get_device_id()
     future = (datetime.now(timezone.utc) + timedelta(days=365)).strftime("%Y-%m-%d")

@@ -44,9 +44,24 @@ function ConfirmDialog({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCancel();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onCancel]);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 animate-fade-in">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 animate-fade-in"
+      onClick={onCancel}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="profile-confirm-dialog-title"
+        onClick={(e) => e.stopPropagation()}
         className="rounded-xl p-6 max-w-sm w-full mx-4 animate-slide-in-up"
         style={{
           background: "rgba(15, 22, 35, 0.95)",
@@ -55,21 +70,25 @@ function ConfirmDialog({
       >
         <div className="flex items-start gap-3 mb-4">
           <AlertTriangle
+            aria-hidden="true"
             className={cn(
               "w-5 h-5 flex-shrink-0 mt-0.5",
               confirmVariant === "danger" ? "text-red-400" : "text-horizon-400",
             )}
           />
           <div>
-            <h3 className="text-sm font-semibold text-slate-200">{title}</h3>
+            <h3 id="profile-confirm-dialog-title" className="text-sm font-semibold text-slate-200">
+              {title}
+            </h3>
             <p className="text-sm text-slate-400 mt-1">{message}</p>
           </div>
         </div>
         <div className="flex items-center justify-end gap-2">
-          <button onClick={onCancel} className="btn-ghost text-xs py-2">
+          <button type="button" onClick={onCancel} className="btn-ghost text-xs py-2">
             Cancel
           </button>
           <button
+            type="button"
             onClick={onConfirm}
             className={cn(
               "text-xs py-2 px-4 rounded-lg font-medium transition-colors",

@@ -252,7 +252,7 @@ async def test_erase_with_consented_suppression_keeps_nameless_template(face_env
     assert r.json()["suppression_template"] is True
     async for session in get_session(face_env["engine"]):
         template = (await session.execute(select(FaceSuppressionTemplate))).scalar_one()
-        assert template.encrypted_embedding.startswith(b"v1:") and template.release_id == rel
+        assert template.encrypted_embedding.startswith(b"v2:") and template.release_id == rel
         break
 
 

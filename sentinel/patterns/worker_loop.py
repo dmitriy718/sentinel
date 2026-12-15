@@ -19,10 +19,11 @@ import os
 import socket
 import time
 
-from sentinel.faces.messages import MessageRejected
-from sentinel.models.base import get_session
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
 from sentinel.patterns import messages
 from sentinel.patterns.persist import PatternEventPersister, PersistResult
+from sentinel.utils.envelope import MessageRejected
 
 logger = logging.getLogger("sentinel.patterns.worker")
 
@@ -43,14 +44,11 @@ async def handle_pattern_entry(persister: PatternEventPersister, engine, redis_c
         await redis_client.xack(messages.STREAM, GROUP, entry_id)
         return "rejected"
     try:
-        result: PersistResult | None = None
-        async for session in get_session(engine):
-            result = await persister.handle(session, env)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            result: PersistResult = await persister.handle(session, env)
     except Exception:
         persister.stats["failed"] += 1
         logger.exception("Pattern message %s could not be persisted; it will be retried", entry_id)
-        return "failed"
-    if result is None:  # pragma: no cover - get_session always yields
         return "failed"
     if result.status == "retry":
         return "retry"
@@ -90,7 +88,7 @@ async def run_pattern_maintenance(engine) -> None:
     """Mark calibrations stale when the model or scorer changed."""
     from sentinel.patterns.calibration import invalidate_stale_calibrations  # noqa: PLC0415
 
-    async for session in get_session(engine):
+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
         changed = await invalidate_stale_calibrations(session)
         await session.commit()
         if changed:

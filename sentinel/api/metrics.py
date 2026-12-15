@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Response
 
-from sentinel.api.deps import get_current_user
+from sentinel.api.deps import get_current_user, require_owner_or_admin
 from sentinel.metrics.exporter import global_metrics_registry
 from sentinel.models.user import User
 from sentinel.services.live_metrics import sample_live_metrics
@@ -35,7 +35,8 @@ async def get_prometheus_metrics() -> Response:
 async def get_metrics_summary(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Retrieve full in-memory metrics registry as JSON."""
+    """Retrieve full in-memory metrics registry as JSON (owner/admin only)."""
+    require_owner_or_admin(current_user)
     return global_metrics_registry.get_summary_dict()
 
 

@@ -11,10 +11,11 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from sentinel.api.deps import (
     get_authenticated_user,
@@ -32,6 +33,7 @@ from sentinel.footage.changes import (
 from sentinel.footage.inline import respond_after_approval
 from sentinel.footage.policy import RETENTION_MAX_DAYS, RETENTION_MIN_DAYS
 from sentinel.inference.recommendation import SUPPORTED_DETECTORS
+from sentinel.middleware.rate_limit import auth_limiter
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
@@ -167,8 +169,9 @@ async def update_notification_prefs(
                 existing_channel[key] = value
         current_prefs[channel] = existing_channel
 
-    # Encrypt secrets before writing to DB
-    user.notification_prefs = _encrypt_secrets(current_prefs)
+    # Encrypt secrets before writing to DB (copy dict + flag_modified so ORM persists JSON)
+    user.notification_prefs = dict(_encrypt_secrets(current_prefs))
+    flag_modified(user, "notification_prefs")
     await log_audit(
         session, user.tenant_id, user.id,
         action="settings.notifications_update", resource_type="settings",
@@ -633,11 +636,13 @@ async def validate_password_endpoint(
 @router.post("/password/change")
 async def change_password(
     body: PasswordChangeRequest,
+    request: Request,
     response: Response,
     user: User = Depends(get_authenticated_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Change password with full validation."""
+    """Change password with full validation and auth rate limiting."""
+    await auth_limiter(request, identity=user.email)
     from sentinel.utils.security import verify_password, hash_password
 
     # Verify current password
@@ -732,7 +737,7 @@ async def get_notification_type_prefs(
 ):
     """Get granular notification type preferences."""
     prefs = user.notification_prefs or {}
-    type_prefs = prefs.get("_type_preferences", {})
+    type_prefs = prefs.get("alert_types") or prefs.get("_type_preferences") or {}
     return NotificationTypePrefs(**type_prefs) if type_prefs else NotificationTypePrefs()
 
 
@@ -745,13 +750,16 @@ async def update_notification_type_prefs(
     """Update which notification types are enabled/disabled."""
     require_write_access(user)
 
-    prefs = user.notification_prefs or {}
-    prefs["_type_preferences"] = body.model_dump()
+    dumped = body.model_dump()
+    prefs = dict(user.notification_prefs or {})
+    prefs["alert_types"] = dumped
+    prefs["_type_preferences"] = dumped
     user.notification_prefs = prefs
+    flag_modified(user, "notification_prefs")
     await log_audit(
         session, user.tenant_id, user.id,
         action="settings.notification_types_update", resource_type="settings",
-        details={"preferences": body.model_dump()},
+        details={"preferences": dumped},
     )
     await session.commit()
 

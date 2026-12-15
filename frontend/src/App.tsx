@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Link, Navigate, Routes, Route } from 'react-router-dom';
 import ErrorBoundary from './components/ErrorBoundary';
 import { ToastProvider } from './components/Toast';
 import Layout from './components/Layout';
@@ -45,6 +45,21 @@ function LoadingSpinner() {
   );
 }
 
+function NotFoundPage() {
+  return (
+    <div className="flex flex-col items-center justify-center py-20 text-center space-y-4">
+      <p className="text-xs font-mono uppercase tracking-widest text-horizon-400">404 Not Found</p>
+      <h1 className="text-2xl font-display font-bold text-white">Page not found</h1>
+      <p className="text-sm text-slate-400 max-w-md">
+        The dashboard route you requested does not exist or may have moved.
+      </p>
+      <Link to="/" className="btn-primary text-xs">
+        Return to Dashboard
+      </Link>
+    </div>
+  );
+}
+
 export default function App() {
   return (
     <ErrorBoundary>
@@ -68,7 +83,8 @@ export default function App() {
                 <Route path="/incidents" element={<Incidents />} />
                 <Route path="/schedules" element={<Schedules />} />
                 <Route path="/alpr" element={<CapabilityRoute capability="alpr"><ALPR /></CapabilityRoute>} />
-                <Route path="/faces" element={<People />} />
+                <Route path="/people" element={<People />} />
+                <Route path="/faces" element={<Navigate to="/people" replace />} />
                 <Route path="/hotkeys" element={<Hotkeys />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/setup" element={<SetupWizard />} />
@@ -77,6 +93,7 @@ export default function App() {
                 <Route path="/cameras/:id/setup" element={<CameraSetup />} />
                 <Route path="/cameras/:id/profiles" element={<ProfileManager />} />
                 <Route path="/cameras/:id/profiles/:profileId/edit" element={<ZoneEditor />} />
+                <Route path="*" element={<NotFoundPage />} />
               </Route>
             </Routes>
           </Suspense>

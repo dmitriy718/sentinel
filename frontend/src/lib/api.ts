@@ -23,6 +23,7 @@ function processQueue(error: unknown) {
 }
 
 export const FOOTAGE_CHANGE_EVENT = 'sentinel:footage-change-pending';
+export const SETUP_DISMISSED_EVENT = 'sentinel:setup-dismissed';
 
 api.interceptors.response.use(
   (response) => {
@@ -1090,10 +1091,25 @@ export interface FootageChangeAccepted {
   change_request: FootageChangeRequest;
 }
 
+export function isPendingApproval(
+  response: { status?: number; data?: unknown } | null | undefined,
+): boolean {
+  return Boolean(
+    response &&
+      response.status === 202 &&
+      response.data &&
+      typeof response.data === 'object' &&
+      'change_request' in response.data,
+  );
+}
+
 export const footage = {
   listChanges: (status?: FootageChangeStatus) =>
     api.get<FootageChangeList>('/footage/changes', { params: status ? { status } : undefined }),
-  approve: (id: number) => api.post<FootageChangeRequest>(`/footage/changes/${id}/approve`),
+  approve: (id: number, body?: { signature_b64?: string; key_id?: string }) =>
+    body
+      ? api.post<FootageChangeRequest>(`/footage/changes/${id}/approve`, body)
+      : api.post<FootageChangeRequest>(`/footage/changes/${id}/approve`),
   reject: (id: number) => api.post<FootageChangeRequest>(`/footage/changes/${id}/reject`),
   listUsers: () => api.get<{ users: TenantUserRole[] }>('/footage/owners'),
   promoteOwner: (userId: number) => api.post(`/footage/owners/${userId}/promote`),
@@ -1378,6 +1394,9 @@ export interface PatternCalibrationRow {
   bias: number;
   scale: number | null;
   weights: Record<string, number> | null;
+  has_laplace_hessian?: boolean;
+  conformal_q?: Record<string, number> | null;
+  eprocess_cfg?: Record<string, unknown> | null;
   model: string;
   scorer_version: string;
   current: boolean;
@@ -1442,6 +1461,7 @@ export const patterns = {
     },
   ) => api.post<PatternFeedbackResponse>(`/patterns/events/${eventId}/feedback`, data),
   getSop: (siteId: number) => api.get<PatternSopResponse>(`/patterns/sites/${siteId}/sop`),
+  getSops: (siteId: number) => api.get<PatternSopResponse>(`/patterns/sites/${siteId}/sop`),
   putSop: (siteId: number, stages: Record<string, string | null>) =>
     api.put<PatternSopResponse>(`/patterns/sites/${siteId}/sop`, { stages }),
   getSampling: (siteId: number) => api.get<PatternSamplingResponse>(`/patterns/sites/${siteId}/sampling`),
@@ -1463,6 +1483,273 @@ export const patterns = {
     api.post<PatternCalibrationRow>(`/patterns/calibration/${calibrationId}/reject`),
   rollbackCalibration: (calibrationId: number) =>
     api.post<PatternCalibrationRow>(`/patterns/calibration/${calibrationId}/rollback`),
+};
+
+// --- Sequential Risk & Adaptive Conformal Uncertainty (/api/patterns/risk) ---
+
+export interface PatternRiskCameraEntry {
+  camera_id: number;
+  camera_name: string;
+  site_id: number | null;
+  shadow?: boolean;
+  telemetry: {
+    epistemic_sd: number;
+    max_log_e: number;
+  } | null;
+}
+
+export interface PatternRiskStatusResponse {
+  v: number;
+  model_id: string;
+  scorer_version: string;
+  regimes: string[];
+  eprocess_defaults: {
+    alpha_target: number;
+    tau_0: number;
+    lambda_max: number;
+    e_floor: number;
+  };
+  enet: {
+    provisioned: boolean;
+    name?: string;
+    filename: string;
+    sha256: string | null;
+    size_bytes?: number;
+    opset_version: number | null;
+    dtype?: string;
+    window_t: number;
+    feature_dim: number;
+    scorer_version?: string;
+  };
+  cameras: PatternRiskCameraEntry[];
+  calibrations: Array<{
+    id: number;
+    site_id: number;
+    pattern: string;
+    kind: string;
+    current: boolean;
+    has_laplace_hessian: boolean;
+    conformal_q: Record<string, number> | null;
+    eprocess_cfg: Record<string, unknown> | null;
+  }>;
+}
+
+export interface PatternRiskFairnessResponse {
+  q_fdr: number;
+  fdr_method: string;
+  precision_bound_method: string;
+  flagged_camera_ids: number[];
+  cameras: PatternCameraStatistic[];
+  shrunk_intercepts: Array<{
+    calibration_id: number;
+    site_id: number;
+    pattern: string;
+    camera_intercepts: Record<string, number>;
+  }>;
+}
+
+export interface PatternRiskTrainingWindow {
+  pattern: string;
+  label: number;
+  sampling_propensity: number;
+  role_weight: number;
+  base_logit: number;
+  frames: Array<Record<string, number>>;
+}
+
+export interface PatternRiskExportResponse {
+  v: number;
+  model_id: string;
+  scorer_version: string;
+  window_t: number;
+  feature_order: string[];
+  pattern_order: string[];
+  count: number;
+  windows: PatternRiskTrainingWindow[];
+}
+
+export const patternRisk = {
+  status: () => api.get<PatternRiskStatusResponse>('/patterns/risk/status'),
+  fairness: (qFdr?: number) =>
+    api.get<PatternRiskFairnessResponse>('/patterns/risk/fairness', {
+      params: qFdr !== undefined ? { q_fdr: qFdr } : undefined,
+    }),
+  exportTrainingWindows: (params?: { site_id?: number; pattern?: string; limit?: number }) =>
+    api.get<PatternRiskExportResponse>('/patterns/risk/export-training-windows', { params }),
+};
+
+// --- GPU Runtime Telemetry (/api/system/gpu) ---
+
+export interface GpuVramSlotInfo {
+  name: string;
+  cap_mb: number;
+  allocated_mb: number;
+  free_mb: number;
+  allocations: Record<string, number>;
+}
+
+export interface GpuVramLedgerResponse {
+  source: string;
+  total_memory_mb?: number;
+  guard_headroom_mb?: number;
+  total_allocated_mb?: number;
+  slots?: Record<string, GpuVramSlotInfo>;
+  [key: string]: unknown;
+}
+
+export interface GpuVoiScheduleResponse {
+  source: string;
+  actions: Record<string, number>;
+  action_names: Record<string, string>;
+  pinned_cameras: number[];
+  lambda_shadow_price: number;
+  budget_ms: number;
+  total_cost_ms: number;
+  nvml_headroom: number;
+  solve_ms: number;
+  bandit_active: boolean;
+  device: string;
+  updated_at: number;
+}
+
+export interface GpuNvmlResponse {
+  source: string;
+  temp_c: number | null;
+  power_w: number | null;
+  vram_used_mb: number | null;
+  vram_total_mb: number | null;
+  setpoint_c: number;
+  cutoff_c: number;
+  error_c: number;
+  integral_c_s: number;
+  derivative_c_per_s: number;
+  budget_ms: number;
+  max_budget_ms: number;
+  emergency_floor_ms: number;
+  encode_fps_scale: number;
+  tier: string;
+  emergency_cutoff: boolean;
+  updated_at: number;
+}
+
+export interface GpuVoiTrajectoriesResponse {
+  schema_version: number;
+  fields: string[];
+  biometric_fields_present: boolean;
+  count: number;
+  trajectories: Array<{
+    kinematic_entropy: number;
+    epistemic_sd: number;
+    zone_risk: number;
+    nvml_headroom: number;
+    action_a: number;
+    gpu_ms: number;
+    alert_info_gain: number;
+  }>;
+}
+
+export const gpuRuntime = {
+  ledger: () => api.get<GpuVramLedgerResponse>('/system/gpu/ledger'),
+  voiSchedule: () => api.get<GpuVoiScheduleResponse>('/system/gpu/voi-schedule'),
+  nvml: () => api.get<GpuNvmlResponse>('/system/gpu/nvml'),
+  exportVoiTrajectories: (limit?: number) =>
+    api.get<GpuVoiTrajectoriesResponse>('/system/gpu/export-voi-trajectories', {
+      params: limit !== undefined ? { limit } : undefined,
+    }),
+};
+
+// --- Provenance Attestation & RoT Epochs (/api/trust/provenance) ---
+
+export interface ProvenanceReceiptResponse {
+  id: number;
+  alert_id: number;
+  tenant_id: number;
+  camera_id: number | null;
+  clip_sha256: string;
+  observed_clip_sha256: string | null;
+  gop_count: number;
+  gop_merkle_root: string;
+  sei_chain_head: string;
+  sei_chain_valid: boolean;
+  remux_mode: string;
+  gop_forensic_score: number | null;
+  model_sha256: string | null;
+  trt_hmac: string | null;
+  calibration_version: string | null;
+  epoch_id: number;
+  public_key_fingerprint: string;
+  signature_b64: string;
+  verified: boolean;
+  message: string;
+  created_at: string;
+}
+
+export interface VerifyClipResponse {
+  valid: boolean;
+  gop_count: number;
+  gop_merkle_root: string;
+  sei_chain_head: string;
+  epochs_seen: number[];
+  corrupted_gop_seq: number | null;
+  reason: string | null;
+}
+
+export interface ProvenanceEpochRecord {
+  vault_id: string;
+  epoch_id: number;
+  public_key_fingerprint: string;
+  public_key_pem?: string;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+export interface ProvenanceEpochsResponse {
+  vault_id: string;
+  current_epoch_id: number;
+  backend_type: string;
+  tpm_2_0_present: boolean;
+  epochs: ProvenanceEpochRecord[];
+}
+
+export interface OwnerApprovalKeyResponse {
+  key_id: string;
+  tenant_id: number;
+  user_id: number;
+  algorithm: string;
+  label: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface ProvenanceWsTicketResponse {
+  ticket: string;
+  expires_in: number;
+  single_use: boolean;
+  scope: string;
+}
+
+export const provenance = {
+  receipt: (alertId: number) =>
+    api.get<ProvenanceReceiptResponse>(`/trust/provenance/receipts/${alertId}`),
+  verifyClip: (data: {
+    clip_base64: string;
+    expected_camera_id?: number | null;
+    expected_gop_merkle_root?: string | null;
+    expected_gop_count?: number | null;
+    codec?: 'h264' | 'hevc';
+  }) => api.post<VerifyClipResponse>('/trust/provenance/verify-clip', data),
+  epochs: () => api.get<ProvenanceEpochsResponse>('/trust/provenance/epochs'),
+  rotateEpoch: () =>
+    api.post<{ rotated: boolean; epoch: ProvenanceEpochRecord }>('/trust/provenance/epochs/rotate'),
+  registerOwnerKey: (data: { public_key_b64: string; algorithm?: string; label?: string }) =>
+    api.post<OwnerApprovalKeyResponse>('/trust/provenance/owner-keys', data),
+  issueWsTicket: (data?: { scope?: string; alert_id?: number | null }) =>
+    api.post<ProvenanceWsTicketResponse>('/trust/provenance/ws-ticket', data),
+  consumeWsTicket: (data: { ticket: string; expected_scope?: string | null }) =>
+    api.post<{ consumed: boolean; claims: Record<string, unknown> }>(
+      '/trust/provenance/ws-ticket/consume',
+      data,
+    ),
 };
 
 export default api;

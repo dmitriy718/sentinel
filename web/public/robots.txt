@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://sentinelai.com/sitemap.xml
+Sitemap: https://horizonsvc.com/sitemap.xml

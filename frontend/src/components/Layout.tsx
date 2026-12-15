@@ -8,20 +8,28 @@ import MobileNav from './MobileNav';
 import HotkeyToast from './HotkeyToast';
 import { FootageChangeNotifier } from './FootageChangeNotifier';
 import { useHotkeyListener } from '@/hooks/useHotkeys';
-import { auth, cameras as camerasApi, onboarding } from '@/lib/api';
+import { auth, cameras as camerasApi, onboarding, SETUP_DISMISSED_EVENT } from '@/lib/api';
 
 export default function Layout() {
   const [authState, setAuthState] = useState<'checking' | 'authenticated' | 'password-change' | 'anonymous'>('checking');
+  const [userRole, setUserRole] = useState<string>('viewer');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const { notifications, dismissNotification } = useHotkeyListener();
   const location = useLocation();
   const [needsSetup, setNeedsSetup] = useState(false);
 
   useEffect(() => {
+    const handleDismiss = () => setNeedsSetup(false);
+    window.addEventListener(SETUP_DISMISSED_EVENT, handleDismiss);
+    return () => window.removeEventListener(SETUP_DISMISSED_EVENT, handleDismiss);
+  }, []);
+
+  useEffect(() => {
     let active = true;
     auth.me()
       .then(({ data }) => {
         if (active) {
+          setUserRole(data.role || 'viewer');
           setAuthState(data.password_change_required ? 'password-change' : 'authenticated');
         }
         // First run: owners and admins of a tenant with no cameras get the
@@ -68,13 +76,15 @@ export default function Layout() {
   if (authState === 'password-change') {
     return <Navigate to="/change-password" replace />;
   }
-  if (needsSetup && location.pathname !== '/setup') {
+  const setupDismissed =
+    typeof window !== 'undefined' && Boolean(sessionStorage.getItem('sentinel-setup-dismissed'));
+  if (needsSetup && !setupDismissed && location.pathname !== '/setup') {
     return <Navigate to="/setup" replace />;
   }
 
   return (
     <div className="min-h-screen noise-bg" style={{ background: '#0c111d' }}>
-      <FootageChangeNotifier />
+      <FootageChangeNotifier userRole={userRole} />
       {/* Mobile Top Header */}
       <header className="md:hidden sticky top-0 z-40 flex items-center justify-between px-4 py-3 bg-slate-900/90 backdrop-blur-md border-b border-slate-800/80">
         <SentinelLogo size="sm" showText={true} />
@@ -102,7 +112,7 @@ export default function Layout() {
         )}
       >
         <div className="px-4 md:px-6 lg:px-8 py-6 max-w-[1600px] mx-auto">
-          <Outlet />
+          <Outlet context={{ clearNeedsSetup: () => setNeedsSetup(false) }} />
         </div>
       </main>
 

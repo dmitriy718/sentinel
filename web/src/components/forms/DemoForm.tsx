@@ -1,8 +1,10 @@
-import { useState, useCallback } from 'react';
+import { useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Input, SelectField } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
 import { CheckCircle, Loader2, AlertTriangle } from 'lucide-react';
-import { COMPANY } from '@/lib/utils';
+import { COMPANY, formatPrice } from '@/lib/utils';
+import { PLANS } from '@/lib/plans';
 import { validateField, formatApiError, RULES } from '@/lib/validation';
 import { trackEvent } from '@/lib/analytics';
 import {
@@ -11,7 +13,7 @@ import {
 } from '@/lib/marketing-api';
 
 const cameraOptions = [
-  { value: '', label: 'How many cameras do you need?', disabled: true },
+  { value: '', label: 'Select camera count', disabled: true },
   { value: '1-2', label: '1-2 cameras' },
   { value: '3-4', label: '3-4 cameras' },
   { value: '5-8', label: '5-8 cameras' },
@@ -19,15 +21,46 @@ const cameraOptions = [
   { value: 'none', label: 'No cameras yet' },
 ];
 
+const planOptions = [
+  { value: '', label: 'Recommend a tier during my demo' },
+  ...PLANS.map((p) => ({
+    value: p.id,
+    label: `${p.name} — ${formatPrice(p.price)}/${p.period} (${p.cameras} camera${p.cameras > 1 ? 's' : ''})`,
+  })),
+];
+
+function normalizePlanParam(raw: string | null): string {
+  const candidate = (raw ?? '').trim().toLowerCase();
+  return PLANS.some((p) => p.id === candidate) ? candidate : '';
+}
+
+function defaultCamerasForPlan(planId: string): string {
+  if (planId === 'basic' || planId === 'standard') return '1-2';
+  if (planId === 'premium') return '3-4';
+  return '';
+}
+
 type FormStatus = 'idle' | 'loading' | 'success' | 'error';
 
 export function DemoForm() {
+  const [searchParams] = useSearchParams();
+  const urlPlan = normalizePlanParam(searchParams.get('plan'));
+
   const [status, setStatus] = useState<FormStatus>('idle');
   const [apiError, setApiError] = useState<string>('');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [planOverride, setPlanOverride] = useState<{ baseUrlPlan: string; value: string } | null>(null);
+  const [cameraOverride, setCameraOverride] = useState<{ baseUrlPlan: string; value: string } | null>(null);
 
-  const handleBlur = useCallback((e: React.FocusEvent<HTMLInputElement | HTMLSelectElement>) => {
+  const selectedPlan =
+    planOverride && planOverride.baseUrlPlan === urlPlan ? planOverride.value : urlPlan;
+  const selectedCameras =
+    cameraOverride && cameraOverride.baseUrlPlan === urlPlan
+      ? cameraOverride.value
+      : defaultCamerasForPlan(urlPlan);
+
+  function handleBlur(e: React.FocusEvent<HTMLInputElement | HTMLSelectElement>) {
     const { name, value } = e.target;
     setTouched(prev => ({ ...prev, [name]: true }));
     const rule = RULES[name as keyof typeof RULES];
@@ -38,9 +71,9 @@ export function DemoForm() {
       delete next[name];
       return next;
     });
-  }, []);
+  }
 
-  const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+  function handleChange(e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) {
     const { name, value } = e.target;
     if (!touched[name]) return;
     const rule = RULES[name as keyof typeof RULES];
@@ -51,7 +84,7 @@ export function DemoForm() {
       delete next[name];
       return next;
     });
-  }, [touched]);
+  }
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -89,6 +122,10 @@ export function DemoForm() {
       return;
     }
 
+    if (!values['plan']) {
+      delete values['plan'];
+    }
+
     setStatus('loading');
 
     try {
@@ -96,6 +133,7 @@ export function DemoForm() {
       setStatus('success');
       trackEvent('demo_request_submitted', {
         cameras: values['cameras'] ?? 'unknown',
+        plan: values['plan'] ?? 'undecided',
       });
       form.reset();
     } catch (err) {
@@ -149,16 +187,22 @@ export function DemoForm() {
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <Input
+          id="demo-name"
+          label="Full name"
           name="name"
-          placeholder="Full name"
+          placeholder="Jane Smith"
+          autoComplete="name"
           required
           error={err('name')}
           onBlur={handleBlur}
           onChange={handleChange}
         />
         <Input
+          id="demo-business"
+          label="Business name"
           name="business"
-          placeholder="Business name"
+          placeholder="Business or site name"
+          autoComplete="organization"
           required
           error={err('business')}
           onBlur={handleBlur}
@@ -167,31 +211,62 @@ export function DemoForm() {
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <Input
+          id="demo-email"
+          label="Email address"
           name="email"
           type="email"
-          placeholder="Email address"
+          placeholder="name@company.com"
+          autoComplete="email"
           required
           error={err('email')}
           onBlur={handleBlur}
           onChange={handleChange}
         />
         <Input
+          id="demo-phone"
+          label="Phone number (optional)"
           name="phone"
           type="tel"
-          placeholder="Phone number"
+          placeholder="Direct line or mobile"
+          autoComplete="tel"
           error={err('phone')}
           onBlur={handleBlur}
           onChange={handleChange}
         />
       </div>
-      <SelectField
-        name="cameras"
-        options={cameraOptions}
-        required
-        error={err('cameras')}
-        onBlur={handleBlur}
-        onChange={handleChange}
-      />
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <SelectField
+          id="demo-plan"
+          label="Preferred plan"
+          name="plan"
+          options={planOptions}
+          value={selectedPlan}
+          onChange={(e) => {
+            const nextPlan = e.target.value;
+            setPlanOverride({ baseUrlPlan: urlPlan, value: nextPlan });
+            if (nextPlan && !selectedCameras) {
+              setCameraOverride({
+                baseUrlPlan: urlPlan,
+                value: defaultCamerasForPlan(nextPlan),
+              });
+            }
+          }}
+        />
+        <SelectField
+          id="demo-cameras"
+          label="Cameras needed"
+          name="cameras"
+          options={cameraOptions}
+          value={selectedCameras}
+          required
+          error={err('cameras')}
+          onBlur={handleBlur}
+          onChange={(e) => {
+            setCameraOverride({ baseUrlPlan: urlPlan, value: e.target.value });
+            handleChange(e);
+          }}
+        />
+      </div>
       <Button type="submit" className="w-full" size="lg" glow disabled={status === 'loading'}>
         {status === 'loading' ? (
           <><Loader2 size={18} className="animate-spin" /> Sending...</>

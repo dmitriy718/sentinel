@@ -216,9 +216,17 @@ def _sanitize_pt(raw_pt: Any, *, role: str) -> dict[str, Any] | None:
     inactive = sorted(
         {k for k in (raw_pt.get("inactive") or []) if isinstance(k, str) and k in PATTERNS}
     )[:16]
-    out: dict[str, Any] = {"sk": sk_clean, "inactive": inactive}
     is_shadow = bool(raw_pt.get("sh", False))
     privileged = role in {"owner", "admin"}
+    had_shadow_fields = False
+    if is_shadow and not privileged:
+        had_shadow_fields = bool(
+            sk_clean
+            or raw_pt.get("stage") in STAGES
+            or isinstance(raw_pt.get("rk"), dict)
+        )
+        sk_clean = []
+    out: dict[str, Any] = {"sk": sk_clean, "inactive": inactive}
     if not (is_shadow and not privileged):
         stage = raw_pt.get("stage")
         risk = _num(raw_pt.get("risk"), digits=2)
@@ -248,7 +256,13 @@ def _sanitize_pt(raw_pt: Any, *, role: str) -> dict[str, Any] | None:
                 }
         if is_shadow and privileged:
             out["sh"] = True
-    if not out["sk"] and "risk" not in out and "rk" not in out and not out["inactive"]:
+    if (
+        not out["sk"]
+        and "risk" not in out
+        and "rk" not in out
+        and not out["inactive"]
+        and not had_shadow_fields
+    ):
         return None
     return out
 
@@ -676,9 +690,9 @@ class CameraChannel:
                 seen = await identity_sightings_today(self.tenant_id, ids)
             except Exception:
                 seen = {}
-        cache: dict[tuple[str, str], str | None] = {}
+        cache: dict[tuple[str, str, bool], str | None] = {}
         for viewer in list(self.viewers):
-            audience = (viewer.role if viewer.names else "restricted", viewer.mode)
+            audience = (viewer.role, viewer.mode, viewer.names)
             if audience not in cache:
                 clean = sanitize_packet(packet, role=viewer.role, mode=viewer.mode, names=names, seen=seen)
                 cache[audience] = None if clean is None else json.dumps(clean, separators=(",", ":"))
@@ -711,17 +725,29 @@ async def faces_state_for(camera_id: int) -> str | None:
     return "ok" if beat and beat.get("state") == "ready" else "stale"
 
 
-def _main_redis_async():
+def _main_redis_async(*, socket_timeout: float | None = 1.0):
     from sentinel.config import load_config
 
     return redis_lib.asyncio.Redis.from_url(
-        load_config().redis.url, socket_connect_timeout=1, socket_timeout=None
+        load_config().redis.url,
+        socket_connect_timeout=1.0,
+        socket_timeout=socket_timeout,
     )
 
 
 async def _close_quietly(client) -> None:
+    if client is None:
+        return
     try:
-        await client.aclose()
+        aclose = getattr(client, "aclose", None)
+        if callable(aclose):
+            await aclose()
+        else:
+            close = getattr(client, "close", None)
+            if callable(close):
+                res = close()
+                if asyncio.iscoroutine(res):
+                    await res
     except Exception:
         pass
 
@@ -764,7 +790,7 @@ class LiveHub:
                 await pubsub.subscribe(session_revocation.REVOCATION_CHANNEL)
                 backoff = 1.0
                 while self.viewers:
-                    message = await pubsub.get_message(timeout=1.0)
+                    message = await pubsub.get_message(timeout=0.5)
                     if message and message.get("type") == "message":
                         self.wake_users(session_revocation.parse_remote(message["data"]))
             except asyncio.CancelledError:

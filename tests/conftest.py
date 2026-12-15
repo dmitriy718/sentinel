@@ -21,13 +21,17 @@ from sentinel.utils.security import hash_password
 @pytest.fixture(autouse=True)
 def reset_global_state():
     """Reset cached state between tests to prevent cross-contamination."""
+    from sentinel.services.live_identity import reset_identity_engine
+
     deps._engine = None
     deps._jwt_secret_cache = None
     auth_mod._login_attempts.clear()
+    reset_identity_engine()
     yield
     deps._engine = None
     deps._jwt_secret_cache = None
     auth_mod._login_attempts.clear()
+    reset_identity_engine()
 
 
 def _fake_embedding(dim: int = 512) -> bytes:

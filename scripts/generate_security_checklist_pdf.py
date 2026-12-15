@@ -14,7 +14,7 @@ from reportlab.platypus import (
     Paragraph, Spacer, Table, TableStyle,
     PageBreak, HRFlowable,
 )
-from reportlab.platypus.doctemplate import PageTemplate, BaseDocTemplate, Frame
+from reportlab.platypus.doctemplate import PageTemplate, BaseDocTemplate, Frame, NextPageTemplate
 from reportlab.lib.colors import HexColor
 
 # ── Brand Colors ──────────────────────────────────────────────────────────────
@@ -480,7 +480,7 @@ def info_box(text, styles):
 def build_cover(styles):
     elements = []
     # Space for the logo drawn by _cover_page canvas
-    elements.append(Spacer(1, 2.8 * inch))
+    elements.append(Spacer(1, 2.5 * inch))
 
     elements.append(Paragraph("S E N T I N E L", ParagraphStyle(
         "CoverBrand", parent=styles["Normal"],
@@ -503,20 +503,20 @@ def build_cover(styles):
         "A Comprehensive Guide for Evaluating Your Business Security",
         styles["CoverSubtitle"]
     ))
-    elements.append(Spacer(1, 20))
-    elements.append(HRFlowable(width="40%", thickness=2, color=AMBER, spaceAfter=20))
-    elements.append(Spacer(1, 8))
+    elements.append(Spacer(1, 18))
+    elements.append(HRFlowable(width="40%", thickness=2, color=AMBER, spaceAfter=18))
+    elements.append(Spacer(1, 6))
     elements.append(Paragraph(
         "Identify vulnerabilities. Prioritize improvements. Protect what matters.",
         styles["CoverTagline"]
     ))
-    elements.append(Spacer(1, 1.2 * inch))
+    elements.append(Spacer(1, 0.85 * inch))
 
-    # Bottom info block
+    # Bottom info block (white header text on NAVY background)
     contact_data = [
-        [Paragraph("<b>Prepared by</b>", styles["TableCellCenter"]),
-         Paragraph("<b>Contact</b>", styles["TableCellCenter"]),
-         Paragraph("<b>Online</b>", styles["TableCellCenter"])],
+        [Paragraph("<b>Prepared by</b>", styles["TableHeader"]),
+         Paragraph("<b>Contact</b>", styles["TableHeader"]),
+         Paragraph("<b>Online</b>", styles["TableHeader"])],
         [Paragraph("Horizon Services\nGreenville / Spartanburg, SC", styles["TableCellCenter"]),
          Paragraph("1-866-218-1218\nsupport@horizonsvc.com", styles["TableCellCenter"]),
          Paragraph("horizonsvc.com", styles["TableCellCenter"])],
@@ -534,15 +534,14 @@ def build_cover(styles):
     ]))
     elements.append(ct)
 
-    elements.append(Spacer(1, 0.4 * inch))
+    elements.append(Spacer(1, 0.25 * inch))
     elements.append(Paragraph(
-        "Version 1.0  |  2026 Edition",
+        "Version 3.0  |  2026 Edition",
         ParagraphStyle("CoverVersion", parent=styles["Normal"],
                        fontName="Helvetica", fontSize=8, textColor=MID_GRAY,
                        alignment=TA_CENTER)
     ))
 
-    elements.append(PageBreak())
     return elements
 
 
@@ -1369,13 +1368,13 @@ def build_section_7(styles):
         "Modern AI-powered surveillance can dramatically improve security effectiveness. "
         "Evaluate your readiness for intelligent analytics:", styles))
     for item in [
-        "Hardware capable of running on-device AI inference (edge computing)",
+        "Supported NVIDIA GPU hardware (ARM64 Jetson Orin or x86 CUDA workstation)",
         "Camera resolution sufficient for AI-based detection (2 MP minimum)",
         "Interest in people counting and occupancy analytics",
-        "Interest in license plate recognition (LPR)",
-        "Interest in smart search (find events by description)",
-        "Interest in behavioral analytics (loitering, crowd formation)",
-        "Preference for local processing (no cloud dependency / data leaves property)",
+        "Interest in license plate recognition (optional provisioned capability)",
+        "Interest in structured event search (filter by camera, time, object, and zone)",
+        "Interest in zone dwell and early-warning activity alerts",
+        "Preference for local core processing (no mandatory cloud video-processing plan)",
     ]:
         elements.append(checkbox_item(item, styles))
 
@@ -1512,9 +1511,12 @@ def build_summary(styles):
         )
     ], [
         Paragraph(
-            "Sentinel by Horizon is an edge AI surveillance platform built for businesses "
-            "like yours. Local processing. Intelligent alerts. People counting. License plate "
-            "recognition. Smart search. No cloud fees. No monthly subscriptions for core features.",
+            "Sentinel AI by Horizon Services runs local object and zone alerts, people counting, "
+            "activity heat maps, incident cases, and structured event search on supported ARM64 "
+            "Jetson and x86 CUDA hardware, with optional license plate recognition when provisioned "
+            "for your installation. Plans start at $149/month plus hardware and on-site installation "
+            "setup ($999\u2013$2,499 by tier), with a 7-day on-site trial and no mandatory cloud "
+            "video-processing plan.",
             styles["CTAText"]
         )
     ], [
@@ -1580,6 +1582,7 @@ def generate_pdf():
     story.extend(build_cover(styles))
 
     # Switch to content template for remaining pages
+    story.append(NextPageTemplate("content"))
     story.append(PageBreak())
 
     # TOC

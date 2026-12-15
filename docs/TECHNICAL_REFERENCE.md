@@ -42,8 +42,8 @@ Every long-running container runs with `read_only: true`, `no-new-privileges:tru
 
 | Service | Image / Dockerfile | Runtime & Role | `mem_limit` | Networks |
 |---|---|---|---|---|
-| `data-init` | `sentinel-core:3.0.0` (`Dockerfile`) | One-shot setup creating `/mnt/sentinel-data` directories (`0750`, `10001:10001`) and 32-byte random password files in `/mnt/sentinel-data/redis-secrets/{redis,redis-transient}.password` (`0440`, `10001:999`) | — | none |
-| `redis` | `redis:7.4.7-alpine` (digest-pinned) | Persistent runtime broker (`--appendonly yes --appendfsync everysec --maxmemory 192mb --maxmemory-policy noeviction --requirepass`). Never holds JPEGs. | `256m` | `backend` |
+| `data-init` | `sentinel-core:3.0.0` (`Dockerfile`) | One-shot setup creating `/mnt/sentinel-data` directories (`0750`, `10001:10001`), `/mnt/sentinel-data/secrets/key_vault` (`0700`, `10001:10001`), and 32-byte random password files in `/mnt/sentinel-data/redis-secrets/{redis,redis-transient}.password` (`0440`, `10001:999`) | — | none |
+| `redis` | `redis:7.4.7-alpine` (digest-pinned) | Persistent runtime broker (`--dir /data --appendonly yes --appendfsync everysec --maxmemory 192mb --maxmemory-policy noeviction`). Password written to private `0600` `/tmp/redis.conf` tmpfs file so it never appears in `/proc/<pid>/cmdline`. Never holds JPEGs. | `256m` | `backend` |
 | `redis-transient` | `redis:7.4.7-alpine` (digest-pinned) | Non-persistent frame & crop broker (`--appendonly no --save "" --maxmemory 64mb --maxmemory-policy allkeys-lru --client-output-buffer-limit "pubsub 8mb 2mb 10"`). Password written to private `tmpfs` config so it never appears in `ps`. | `96m` | `transient` |
 | `api` | `sentinel-core:3.0.0` (`Dockerfile`) | FastAPI control plane (`scripts/start_api.py`), WebSocket live relay, stream tickets, media authorization. Mounts `clips` and `timelapses` **read-only** via Docker Engine 26+ volume `subpath` mounts so the API process can never modify or delete evidence files. | `512m` | `frontend`, `backend`, `transient` |
 | `inference` | `sentinel-inference:3.0.0` (`Dockerfile.inference` / `Dockerfile.jetson`) | `runtime: nvidia`. Runs `scripts/run_all_pipelines.py`: per-camera `CaptureReader` threads, shared YOLO detector, `ByteTrack`, `LiveFaceStage` (`YuNet`), `PatternStage` + `PoseWorker` (`RTMPose-t`), and `ClipRecorder`. | `3g` | `backend`, `transient` |
@@ -86,6 +86,25 @@ Unambiguous legacy single-underscore variables (e.g., `SENTINEL_REDIS_URL`, `SEN
 - **`streaming`:** `live_max_viewers_per_camera` (`4`), `live_max_viewers_per_process` (`12`), `live_max_sockets_per_user` (`6`), `live_session_max_hours` (`12.0`), `live_revalidate_seconds` (`60`), `live_allowed_origins` (`[]`), `live_max_fps` (`15`), `live_max_side` (`1280`), `live_jpeg_quality` (`72`), `live_encode_budget_fps` (`60`).
 - **`faces`:** `enabled` (`True` — global kill switch when `False`), `live_fps` (`2.0`), `max_people_per_frame` (`4`).
 - **`patterns`:** `enabled` (`True` — global kill switch when `False`), `pose_budget_per_s` (`60.0`), `max_burst_cameras` (`1`), `burst_max_fps` (`15.0`), `loop_p95_target_ms` (`120.0`), `cooldown_s` (`30.0`), `shadow_events_per_camera_hour` (`60`), `pose_gpu_mem_limit_mb` (`512`), `employee_notice_states` (`["CT", "NY", "DE", "CA"]`).
+
+### Environment variable overrides (`SENTINEL_<SECTION>__<KEY>`)
+
+| Environment Variable | Maps to / Purpose | Default in Compose / Runtime |
+|---|---|---|
+| `SENTINEL_ENVIRONMENT` | Root `environment` (`production` enforces Ed25519 license & hides OpenAPI; `development` enables local dev/OpenAPI) | `${SENTINEL_ENVIRONMENT:-production}` |
+| `SENTINEL_CONFIG_PATH` | Path to `sentinel.yaml` loaded by `load_config()` | `/opt/sentinel/config/sentinel.yaml` |
+| `SENTINEL_KEY_VAULT_DIR` | Directory holding Ed25519 / asymmetric provenance & dual-control key material (`0700`, `10001:10001`) | `/mnt/sentinel-data/secrets/key_vault` |
+| `SENTINEL_SECURITY__SECRET_DIR` | `security.secret_dir` (`jwt.secret`, `encryption.key`, optional `encryption.key.previous`) | `/mnt/sentinel-data/secrets` |
+| `SENTINEL_HOST_MACHINE_ID_FILE` | Physical host `/etc/machine-id` mount used to derive stable 16-hex `Device ID` | `/host/machine-id` |
+| `SENTINEL_DATABASE__URL` (`SENTINEL_DATABASE_URL`) | `database.url` SQLite WAL path | `sqlite+aiosqlite:////mnt/sentinel-data/analytics/sentinel.db` |
+| `SENTINEL_REDIS__URL` (`SENTINEL_REDIS_URL`) | `redis.url` persistent broker | `redis://redis:6379/0` |
+| `SENTINEL_REDIS__PASSWORD_FILE` | `redis.password_file` read once at boot | `/mnt/sentinel-data/redis-secrets/redis.password` |
+| `SENTINEL_REDIS__TRANSIENT_URL` | `redis.transient_url` non-persistent frame/crop broker | `redis://redis-transient:6379/0` |
+| `SENTINEL_REDIS__TRANSIENT_PASSWORD_FILE` | `redis.transient_password_file` read once at boot | `/mnt/sentinel-data/redis-secrets/redis-transient.password` |
+| `SENTINEL_INFERENCE__TRACKER` | `inference.tracker` (`bytetrack` or `centroid` rollback switch) | `bytetrack` |
+| `SENTINEL_FACES__ENABLED` | `faces.enabled` global Face Recognition kill switch | `true` |
+| `SENTINEL_PATTERNS__ENABLED` | `patterns.enabled` global Early Warning kill switch | `true` |
+| `SENTINEL_VIDEO_DEVICE` | Host V4L2 device node passed by `docker-compose.camera.yml` | `/dev/video0` |
 
 ---
 
@@ -248,7 +267,7 @@ Creates 8 new tables with no changes to existing 2.x tables:
   logs/             structured logs, alert-spool/camera-N.jsonl, pattern-spool/camera-N.jsonl (0600)
   backups/          nightly UTC online SQLite + config + secrets snapshots with SHA-256 manifest.json
   exports/          authenticated operator exports
-  secrets/          jwt.secret, encryption.key (+ optional encryption.key.previous)
+  secrets/          jwt.secret, encryption.key (+ optional encryption.key.previous), key_vault/ (0700)
   redis-secrets/    redis.password, redis-transient.password (0440, 10001:999)
 ```
 
@@ -306,6 +325,11 @@ Interactive OpenAPI documentation (`/docs`, `/redoc`, `/openapi.json`) is enable
 - `POST /api/patterns/sites/{site_id}/dpia` (strict `owner`, PDF magic check, `<= 10 MB`), `GET /api/patterns/sites/{site_id}/dpia` (`owner`/`admin`, `attachment` + `nosniff`).
 - `GET /api/patterns/calibration` (`owner`/`admin`): Per-camera precision, Poisson alert-rate fairness (`z > 2` after 24 camera-hours), noisy-camera suggestions (`precision < 30%` over 7 days, `N >= 10`), and calibration history.
 - `POST /api/patterns/calibration/propose` (`owner`/`admin`), `POST /api/patterns/calibration/{id}/approve`, `POST /api/patterns/calibration/{id}/reject`, `POST /api/patterns/calibration/{id}/rollback` (strict `owner`; proposer `!=` approver when 2+ owners exist, else `self_approved=true` and audited).
+- `GET /api/patterns/risk/status`, `POST /api/patterns/risk/evaluate`, `POST /api/patterns/risk/eprocess/step` (`owner`/`admin`): Conformal / Laplace / anytime-valid e-process calibration diagnostics.
+
+### Cryptographic Provenance & GPU Runtime Telemetry
+- `GET /api/trust/provenance/status`, `GET /api/trust/provenance/public-key`, `POST /api/trust/provenance/verify-clip`, `POST /api/trust/provenance/verify-gop-manifest`, `GET /api/trust/provenance/owner-keys`, `POST /api/trust/provenance/owner-keys`: Ed25519 provenance sealing, GOP manifest verification, and dual-control owner public keys.
+- `GET /api/system/gpu/telemetry`, `GET /api/system/gpu/vram-ledger`, `GET /api/system/gpu/voi-scheduler`: NVML governor state, typed VRAM budget ledger, and VoI multi-camera burst scheduler telemetry.
 
 ### System Health, Probes & Observability
 - Anonymous probes: `GET /api/live` (liveness), `GET /api/health` (compatibility liveness), `GET /api/ready` (Redis + SQLite readiness, HTTP `200`/`503`), `GET /api/system/status`.

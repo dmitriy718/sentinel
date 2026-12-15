@@ -5,8 +5,43 @@ import { MemoryRouter } from 'react-router-dom';
 import { http, HttpResponse } from 'msw';
 import { server } from '../../test/mocks/server';
 import Search from '../Search';
+import { buildSearchResultsCsv } from '@/lib/patterns';
 
 describe('Smart Search filters', () => {
+  it('formats pattern:* alerts as uncalibrated decimal scores with teal welfare badge and no % in cards or CSV', async () => {
+    const welfareAlert = {
+      id: 42,
+      camera_id: 1,
+      zone_id: null,
+      alert_type: 'pattern:person_down',
+      severity: 'high',
+      confidence: 0.81,
+      status: 'new',
+      created_at: '2026-12-15T12:00:00Z',
+      thumbnail_path: null,
+      clip_path: null,
+    };
+    server.use(
+      http.get('/api/search', () => HttpResponse.json([welfareAlert])),
+    );
+
+    render(
+      <MemoryRouter>
+        <Search />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('Person down — welfare check')).toBeInTheDocument();
+    expect(screen.getByText('score 0.81 (uncalibrated)')).toBeInTheDocument();
+    expect(screen.queryByText(/81%/)).toBeNull();
+    const welfareChip = screen.getByText('Welfare check').closest('[data-stage="welfare"]');
+    expect(welfareChip?.className).toContain('teal');
+
+    const csv = buildSearchResultsCsv([welfareAlert], []);
+    expect(csv).toContain('Person down — welfare check');
+    expect(csv).toContain('score 0.81 (uncalibrated)');
+    expect(csv).not.toContain('81%');
+  });
   it('sends object, camera, date, and confidence filters to the search API', async () => {
     const requests: URL[] = [];
     server.use(

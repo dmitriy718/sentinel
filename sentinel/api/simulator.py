@@ -9,13 +9,37 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner,
+    require_write_access,
+)
 from sentinel.models.camera import Camera
 from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.user import User
 from sentinel.services.stream_simulator import global_virtual_stream_simulator
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/simulator", tags=["simulator"])
+
+
+async def _require_tenant_camera(
+    db: AsyncSession, tenant_id: int, camera_id: int
+) -> Camera:
+    cam_res = await db.execute(
+        select(Camera).where(
+            Camera.tenant_id == tenant_id,
+            Camera.id == camera_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    camera = cam_res.scalar_one_or_none()
+    if camera is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found"
+        )
+    return camera
 
 
 class StartSimulationRequest(BaseModel):
@@ -53,15 +77,11 @@ async def start_simulation(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Start synthetic video frame and ground-truth generation for a camera."""
+    require_write_access(current_user)
     require_owner(current_user)
 
-    # Verify camera exists
-    cam_res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == payload.camera_id)
-    )
-    camera = cam_res.scalar_one_or_none()
-    if not camera:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+    # Verify camera exists and belongs to caller's tenant before starting stream
+    await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
 
     # Start memory simulator
     sim = global_virtual_stream_simulator.start_simulation(
@@ -100,6 +120,15 @@ async def start_simulation(
         cfg.is_active = True
         cfg.include_ground_truth_overlay = payload.include_ground_truth_overlay
 
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="simulator.start",
+        resource_type="camera",
+        resource_id=str(payload.camera_id),
+        details={"scenario": payload.scenario, "fps": payload.fps},
+    )
     await db.commit()
     await db.refresh(cfg)
 
@@ -117,7 +146,11 @@ async def stop_simulation(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Stop active simulation on a camera."""
+    require_write_access(current_user)
     require_owner(current_user)
+
+    # CRITICAL: verify camera ownership BEFORE stopping the stream!
+    await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
 
     stopped = global_virtual_stream_simulator.stop_simulation(payload.camera_id)
 
@@ -130,7 +163,17 @@ async def stop_simulation(
     cfg = cfg_res.scalar_one_or_none()
     if cfg:
         cfg.is_active = False
-        await db.commit()
+
+    await log_audit(
+        db,
+        current_user.tenant_id,
+        current_user.id,
+        action="simulator.stop",
+        resource_type="camera",
+        resource_id=str(payload.camera_id),
+        details={"stopped": stopped},
+    )
+    await db.commit()
 
     return {
         "camera_id": payload.camera_id,
@@ -145,11 +188,7 @@ async def get_simulated_frame(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Retrieve simulated frame dimensions and ground truth bounding boxes."""
-    cam_res = await db.execute(
-        select(Camera).where(Camera.tenant_id == current_user.tenant_id, Camera.id == camera_id)
-    )
-    if not cam_res.scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+    await _require_tenant_camera(db, current_user.tenant_id, camera_id)
 
     frame, annotations = global_virtual_stream_simulator.get_frame(camera_id)
 

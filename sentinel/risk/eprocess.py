@@ -236,6 +236,13 @@ class ContinuousTimeEProcess:
         st.history.append(clean)
         return tuple(st.history)
 
+    def state_history(self, key: Any) -> list[dict[str, float]]:
+        """Return a copy of the causal ``<= T`` feature history for ``key``."""
+        st = self._states.get(key)
+        if st is None:
+            return []
+        return [dict(item) for item in st.history]
+
     def observe(
         self,
         key: Any,
@@ -389,80 +396,94 @@ class ENetSession:
         gpu_mem_limit_bytes: int = ENET_GPU_MEM_LIMIT_BYTES,
         manifest: ENetManifest | None = None,
         verify: bool = True,
+        vram_ledger: Any | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.device_id = int(device_id)
         self.gpu_mem_limit_bytes = int(gpu_mem_limit_bytes)
-        self.gpu_info = require_gpu(self.device_id)
+        self._vram_ledger = vram_ledger
+        reserve_mb = max(1, math.ceil(self.gpu_mem_limit_bytes / (1024 * 1024)))
+        if vram_ledger is not None:
+            from sentinel.gpu_runtime.vram_ledger import SLOT_RISK_FORENSIC_ORT  # noqa: PLC0415
 
-        if verify:
-            self.manifest: ENetManifest | None = verify_enet_model(self.model_path, manifest)
-        else:
-            self.manifest = manifest
-
+            vram_ledger.reserve(SLOT_RISK_FORENSIC_ORT, "risk_enet", reserve_mb)
         try:
-            import onnxruntime as ort  # noqa: PLC0415
-        except ImportError as exc:  # pragma: no cover - runtime dependent
-            raise GPUUnavailableError("onnxruntime-gpu is not installed; E-Net requires CUDA") from exc
+            self.gpu_info = require_gpu(self.device_id)
 
-        available = list(ort.get_available_providers() or [])
-        if CUDA_PROVIDER not in available:
-            raise GPUUnavailableError(
-                f"{CUDA_PROVIDER} is not available in onnxruntime (available: {available})"
-            )
+            if verify:
+                self.manifest: ENetManifest | None = verify_enet_model(self.model_path, manifest)
+            else:
+                self.manifest = manifest
 
-        preload = getattr(ort, "preload_dlls", None)
-        if preload is not None:
             try:
-                preload()
-            except Exception:  # pragma: no cover
-                pass
+                import onnxruntime as ort  # noqa: PLC0415
+            except ImportError as exc:  # pragma: no cover - runtime dependent
+                raise GPUUnavailableError("onnxruntime-gpu is not installed; E-Net requires CUDA") from exc
 
-        sess_options = ort.SessionOptions()
-        sess_options.intra_op_num_threads = 1
-        sess_options.inter_op_num_threads = 1
-        sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-        sess_options.log_severity_level = 3
+            available = list(ort.get_available_providers() or [])
+            if CUDA_PROVIDER not in available:
+                raise GPUUnavailableError(
+                    f"{CUDA_PROVIDER} is not available in onnxruntime (available: {available})"
+                )
 
-        self.disable_cpu_ep_fallback = "1"
-        self.provider_options: dict[str, str] = {
-            "device_id": str(self.device_id),
-            "gpu_mem_limit": str(self.gpu_mem_limit_bytes),
-            "arena_extend_strategy": "kSameAsRequested",
-        }
-        try:
-            session = ort.InferenceSession(
-                str(self.model_path),
-                sess_options=sess_options,
-                providers=[(CUDA_PROVIDER, dict(self.provider_options))],
-            )
-        except Exception as exc:
-            raise GPUUnavailableError(
-                f"Could not initialize CUDA-only ENetSession for {self.model_path.name}: {exc}"
-            ) from exc
+            preload = getattr(ort, "preload_dlls", None)
+            if preload is not None:
+                try:
+                    preload()
+                except Exception:  # pragma: no cover
+                    pass
 
-        active_providers = list(session.get_providers() or [])
-        if not active_providers or active_providers[0] != CUDA_PROVIDER:
-            raise GPUUnavailableError(
-                f"ENetSession refused non-CUDA primary provider (got {active_providers})"
-            )
-        if sess_options.get_session_config_entry("session.disable_cpu_ep_fallback") != "1":
-            raise GPUUnavailableError("session.disable_cpu_ep_fallback must equal '1'")
+            sess_options = ort.SessionOptions()
+            sess_options.intra_op_num_threads = 1
+            sess_options.inter_op_num_threads = 1
+            sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            sess_options.log_severity_level = 3
 
-        self._session = session
-        self._sess_options = sess_options
-        self.provider = CUDA_PROVIDER
-        inputs = session.get_inputs()
-        outputs = session.get_outputs()
-        if len(inputs) != 1 or len(outputs) != 1:
-            raise GPUUnavailableError("enet_fp16.onnx must have exactly 1 input and 1 output")
-        self.input_name: str = inputs[0].name
-        self.output_name: str = outputs[0].name
-        # Pre-allocated host staging buffers per fixed bucket (zero per-frame heap churn).
-        self._bucket_Staging: dict[int, np.ndarray] = {
-            b: np.zeros((b, ENET_WINDOW_T, len(ENET_FEATURES)), dtype=np.float16) for b in ENET_BUCKETS
-        }
+            self.disable_cpu_ep_fallback = "1"
+            self.provider_options: dict[str, str] = {
+                "device_id": str(self.device_id),
+                "gpu_mem_limit": str(self.gpu_mem_limit_bytes),
+                "arena_extend_strategy": "kSameAsRequested",
+            }
+            try:
+                session = ort.InferenceSession(
+                    str(self.model_path),
+                    sess_options=sess_options,
+                    providers=[(CUDA_PROVIDER, dict(self.provider_options))],
+                )
+            except Exception as exc:
+                raise GPUUnavailableError(
+                    f"Could not initialize CUDA-only ENetSession for {self.model_path.name}: {exc}"
+                ) from exc
+
+            active_providers = list(session.get_providers() or [])
+            if not active_providers or active_providers[0] != CUDA_PROVIDER:
+                raise GPUUnavailableError(
+                    f"ENetSession refused non-CUDA primary provider (got {active_providers})"
+                )
+            if sess_options.get_session_config_entry("session.disable_cpu_ep_fallback") != "1":
+                raise GPUUnavailableError("session.disable_cpu_ep_fallback must equal '1'")
+
+            self._session = session
+            self._sess_options = sess_options
+            self.provider = CUDA_PROVIDER
+            inputs = session.get_inputs()
+            outputs = session.get_outputs()
+            if len(inputs) != 1 or len(outputs) != 1:
+                raise GPUUnavailableError("enet_fp16.onnx must have exactly 1 input and 1 output")
+            self.input_name: str = inputs[0].name
+            self.output_name: str = outputs[0].name
+            # Pre-allocated host staging buffers per fixed bucket (zero per-frame heap churn).
+            self._bucket_Staging: dict[int, np.ndarray] = {
+                b: np.zeros((b, ENET_WINDOW_T, len(ENET_FEATURES)), dtype=np.float16) for b in ENET_BUCKETS
+            }
+        except Exception:
+            if vram_ledger is not None:
+                from sentinel.gpu_runtime.vram_ledger import SLOT_RISK_FORENSIC_ORT  # noqa: PLC0415
+
+                vram_ledger.release(SLOT_RISK_FORENSIC_ORT, "risk_enet")
+            raise
 
     @property
     def session(self) -> Any:

@@ -48,6 +48,15 @@ const EARLY_WARNING_SOURCES = import.meta.glob(
   { query: '?raw', import: 'default', eager: true },
 ) as Record<string, string>
 
+const EXTENDED_PAGE_SOURCES = import.meta.glob(
+  [
+    '../../../pages/Settings.tsx',
+    '../../../pages/NLSearch.tsx',
+    '../../../pages/ROI.tsx',
+  ],
+  { query: '?raw', import: 'default', eager: true },
+) as Record<string, string>
+
 function strings(value: unknown): string[] {
   if (typeof value === 'string') return [value]
   if (Array.isArray(value)) return value.flatMap(strings)
@@ -184,6 +193,32 @@ describe('AI Vision & Early Warning copy lint', () => {
       const literals = source.match(/'[^'\n]*'|"[^"\n]*"|`[^`]*`|>[^<>{}\n]+</g) ?? []
       for (const literal of literals) {
         if (BANNED_WORDS.test(literal)) problems.push(`${file}: ${literal}`)
+      }
+    }
+    expect(problems).toEqual([])
+  })
+
+  it('Settings, NLSearch, and ROI contain no banned words, CPU inference claims, employee productivity claims, or uncalibrated CLIP percentages', () => {
+    const files = Object.entries(EXTENDED_PAGE_SOURCES)
+    expect(files.length).toBe(3)
+    const problems: string[] = []
+    for (const [file, source] of files) {
+      const literals = source.match(/'[^'\n]*'|"[^"\n]*"|`[^`]*`|>[^<>{}\n]+</g) ?? []
+      for (const literal of literals) {
+        if (BANNED_WORDS.test(literal)) problems.push(`${file}: ${literal}`)
+        if (/CPU inference|Edge \/ CPU|employee productivity/i.test(literal)) {
+          problems.push(`${file}: ${literal}`)
+        }
+      }
+      if (file.endsWith('NLSearch.tsx')) {
+        if (/similarity\s*\*\s*100/.test(source) || /%\s*match/i.test(source)) {
+          problems.push(`${file}: uncalibrated similarity percentage`)
+        }
+        expect(source).toContain('(uncalibrated)')
+      }
+      if (file.endsWith('ROI.tsx')) {
+        expect(source).toContain('What-if scenario assumptions (not guaranteed outcomes)')
+        expect(source).toContain('1499')
       }
     }
     expect(problems).toEqual([])

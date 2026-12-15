@@ -21,7 +21,9 @@ with a reason code when policy forbids).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -35,7 +37,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
@@ -259,6 +261,7 @@ async def pattern_status(user: User = Depends(get_current_user), session: AsyncS
     names = dict(
         (await session.execute(select(Camera.id, Camera.name).where(Camera.tenant_id == user.tenant_id))).all()
     )
+    is_priv = _privileged(user)
     cameras = []
     for camera_id, policy in sorted(policies.items()):
         runtime = (camera_runtime or {}).get(str(camera_id)) or {}
@@ -269,22 +272,38 @@ async def pattern_status(user: User = Depends(get_current_user), session: AsyncS
             reason = inactive.get(key) if isinstance(inactive, dict) else (key if key in inactive else None)
             state["inactive_low_fps"] = bool(reason) and state["effective"]
             state["inactive_reason"] = (reason if isinstance(reason, str) else "low_fps") if reason else None
+            if not is_priv:
+                state.pop("calibrated", None)
+                state.pop("calibration_stale", None)
+                state.pop("threshold", None)
             patterns[key] = state
-        cameras.append({
-            "camera_id": camera_id, "name": names.get(camera_id), "site_id": policy.site_id,
-            "jurisdiction": policy.jurisdiction, "enabled": policy.settings.enabled,
-            "shadow": policy.settings.shadow, "sensitivity": policy.settings.sensitivity,
-            "notice_required": policy.notice_required, "notice_acknowledged": policy.notice_acknowledged,
-            "dpia_on_file": policy.dpia_on_file, "in_burst": bool(runtime.get("in_burst")),
+        cam_entry: dict[str, Any] = {
+            "camera_id": camera_id,
+            "name": names.get(camera_id),
+            "site_id": policy.site_id,
+            "jurisdiction": policy.jurisdiction,
+            "enabled": policy.settings.enabled,
+            "sensitivity": policy.settings.sensitivity,
+            "notice_required": policy.notice_required,
+            "notice_acknowledged": policy.notice_acknowledged,
+            "in_burst": False if (not is_priv and policy.settings.shadow) else bool(runtime.get("in_burst")),
             "patterns": patterns,
-        })
+        }
+        if is_priv:
+            cam_entry["shadow"] = policy.settings.shadow
+            cam_entry["dpia_on_file"] = policy.dpia_on_file
+        cameras.append(cam_entry)
     active = (
-        await session.execute(
-            select(PatternCalibration).where(
-                PatternCalibration.tenant_id == user.tenant_id, PatternCalibration.status == "active"
+        (
+            await session.execute(
+                select(PatternCalibration).where(
+                    PatternCalibration.tenant_id == user.tenant_id, PatternCalibration.status == "active"
+                )
             )
-        )
-    ).scalars().all()
+        ).scalars().all()
+        if is_priv
+        else []
+    )
     provenance = (raw or {}).get("provenance") if inference["running"] else None
     return {
         "kill_switch": not config.patterns.enabled,
@@ -298,7 +317,7 @@ async def pattern_status(user: User = Depends(get_current_user), session: AsyncS
              "self_approved": bool(r.self_approved), "current": calibration_is_current(r),
              "activated_at": _iso(r.activated_at), "n_events": r.n_events}
             for r in active
-        ],
+        ] if is_priv else [],
     }
 
 
@@ -946,11 +965,15 @@ async def upload_dpia(site_id: int, file: UploadFile = File(...), user: User = D
         raise HTTPException(status_code=415, detail="The DPIA must be a PDF document")
     digest = hashlib.sha256(data).hexdigest()
     directory = dpia_root() / str(user.tenant_id)
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / f"{secrets.token_hex(16)}.pdf"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(data)
+
+    def _write_dpia_sync() -> None:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+
+    await asyncio.to_thread(_write_dpia_sync)
     doc = PatternDpiaDocument(tenant_id=user.tenant_id, site_id=site.id, path=str(path), sha256=digest,
                               size=len(data), uploaded_by=user.id, uploaded_at=datetime.now(timezone.utc))
     session.add(doc)
@@ -960,7 +983,7 @@ async def upload_dpia(site_id: int, file: UploadFile = File(...), user: User = D
     try:
         await session.commit()
     except Exception:
-        path.unlink(missing_ok=True)
+        await asyncio.to_thread(path.unlink, True)
         raise
     return _dpia_dict(doc)
 
@@ -971,12 +994,24 @@ async def download_dpia(site_id: int, user: User = Depends(get_current_user),
     require_owner_or_admin(user)
     site = await _site(session, user, site_id)
     doc = await _latest_dpia(session, site)
-    root = (dpia_root() / str(user.tenant_id)).resolve()
-    path = Path(doc.path).resolve() if doc else None
-    if doc is None or path is None or not path.is_relative_to(root) or not path.is_file():
+    if doc is None:
+        raise HTTPException(status_code=404, detail="No DPIA on file for this site")
+
+    def _read_dpia_sync() -> bytes | None:
+        root = (dpia_root() / str(user.tenant_id)).resolve()
+        raw_p = Path(doc.path)
+        if raw_p.is_symlink():
+            return None
+        resolved = raw_p.resolve()
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            return None
+        return resolved.read_bytes()
+
+    pdf_bytes = await asyncio.to_thread(_read_dpia_sync)
+    if pdf_bytes is None:
         raise HTTPException(status_code=404, detail="No DPIA on file for this site")
     return Response(
-        content=path.read_bytes(),
+        content=pdf_bytes,
         media_type="application/pdf",
         headers={
             "Content-Disposition": f'attachment; filename="dpia-site-{site.id}.pdf"',
@@ -1046,7 +1081,19 @@ async def propose(body: ProposeBody, user: User = Depends(get_current_user),
     site = await _site(session, user, body.site_id)
     if body.pattern not in catalog.PATTERNS:
         raise HTTPException(status_code=422, detail="Unknown pattern")
-    await cal.invalidate_stale_calibrations(session)
+    if "tenant_id" in inspect.signature(cal.invalidate_stale_calibrations).parameters:
+        await cal.invalidate_stale_calibrations(session, tenant_id=user.tenant_id)
+    else:
+        await session.execute(
+            update(PatternCalibration)
+            .where(
+                PatternCalibration.tenant_id == user.tenant_id,
+                PatternCalibration.status == "proposed",
+                (PatternCalibration.model != catalog.MODEL_ID)
+                | (PatternCalibration.scorer_version != catalog.SCORER_VERSION),
+            )
+            .values(status="stale")
+        )
     try:
         row = await cal.propose_calibration(session, tenant_id=user.tenant_id, site_id=site.id,
                                             pattern=body.pattern, user=user, use_samples=body.use_samples)

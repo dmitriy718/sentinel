@@ -16,29 +16,22 @@ cache (``SET NX EX``) so a valid message cannot be replayed.
 from __future__ import annotations
 
 import base64
-import json
-import time
-import uuid
-from dataclasses import dataclass
-from typing import Any
 
 from sentinel.faces import crypto
+from sentinel.utils.envelope import (
+    FRESHNESS_SECONDS,
+    REPLAY_TTL_SECONDS,
+    Envelope,
+    MessageRejected,
+    build_envelope,
+    new_msg_id,
+    open_envelope,
+)
 
 EVENT_PURPOSE = "face-event-v1"
 JOB_PURPOSE = "face-job-v1"
 CROP_PURPOSE = "face-crop-v1"
 HEARTBEAT_PURPOSE = "face-heartbeat-v1"
-
-FRESHNESS_SECONDS = 30.0
-REPLAY_TTL_SECONDS = 120
-
-
-class MessageRejected(Exception):
-    """A message failed authentication, freshness, or replay checks."""
-
-
-def new_msg_id() -> str:
-    return uuid.uuid4().hex
 
 
 def _b64(data: bytes) -> str:
@@ -77,84 +70,20 @@ def open_blob(camera_id: int, msg_id: str, ts: float, kind: str, sealed: str) ->
         raise MessageRejected(f"event blob failed authentication: {exc}") from exc
 
 
-# ── signed envelopes ─────────────────────────────────────────────────────
-
-
-@dataclass(frozen=True)
-class Envelope:
-    type: str
-    msg_id: str
-    ts: float
-    camera_id: int
-    payload: dict[str, Any]
-
-
-def _signed_view(kind: str, msg_id: str, ts: float, camera_id: int, payload_json: str) -> dict[str, Any]:
-    return {"type": kind, "msg_id": msg_id, "ts": f"{ts:.6f}", "camera_id": int(camera_id), "payload": payload_json}
-
-
-def build_envelope(
-    purpose: str,
-    kind: str,
-    camera_id: int,
-    payload: dict[str, Any],
-    *,
-    msg_id: str | None = None,
-    ts: float | None = None,
-) -> dict[str, str]:
-    """Redis stream fields for a signed message."""
-    msg_id = msg_id or new_msg_id()
-    ts = time.time() if ts is None else ts
-    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    view = _signed_view(kind, msg_id, ts, camera_id, payload_json)
-    return {
-        "type": kind,
-        "msg_id": msg_id,
-        "ts": f"{ts:.6f}",
-        "camera_id": str(int(camera_id)),
-        "payload": payload_json,
-        "sig": crypto.sign(purpose, view),
-    }
-
-
-def _text(value: Any) -> str:
-    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
-
-
-def open_envelope(
-    purpose: str,
-    fields: dict,
-    *,
-    replay_store=None,
-    now: float | None = None,
-    max_age: float = FRESHNESS_SECONDS,
-    allowed_types: frozenset[str] | None = None,
-) -> Envelope:
-    """Verify signature, freshness and replay; return the parsed envelope."""
-    try:
-        f = {_text(k): _text(v) for k, v in fields.items()}
-        kind, msg_id, ts_text, camera_text = f["type"], f["msg_id"], f["ts"], f["camera_id"]
-        payload_json, sig = f["payload"], f["sig"]
-        ts, camera_id = float(ts_text), int(camera_text)
-    except (KeyError, ValueError) as exc:
-        raise MessageRejected("malformed message") from exc
-    if allowed_types is not None and kind not in allowed_types:
-        raise MessageRejected(f"unexpected message type {kind!r}")
-    if len(msg_id) != 32 or not all(c in "0123456789abcdef" for c in msg_id):
-        raise MessageRejected("malformed message id")
-    if not crypto.verify(purpose, _signed_view(kind, msg_id, ts, camera_id, payload_json), sig):
-        raise MessageRejected("bad signature")
-    now = time.time() if now is None else now
-    if abs(now - ts) > max_age:
-        raise MessageRejected("stale message")
-    if replay_store is not None:
-        key = f"sentinel:faces:seen:{purpose}:{msg_id}"
-        if not replay_store.set(key, "1", nx=True, ex=REPLAY_TTL_SECONDS):
-            raise MessageRejected("replayed message")
-    try:
-        payload = json.loads(payload_json)
-    except ValueError as exc:
-        raise MessageRejected("malformed payload") from exc
-    if not isinstance(payload, dict):
-        raise MessageRejected("malformed payload")
-    return Envelope(kind, msg_id, ts, camera_id, payload)
+__all__ = [
+    "CROP_PURPOSE",
+    "EVENT_PURPOSE",
+    "Envelope",
+    "FRESHNESS_SECONDS",
+    "HEARTBEAT_PURPOSE",
+    "JOB_PURPOSE",
+    "MessageRejected",
+    "REPLAY_TTL_SECONDS",
+    "build_envelope",
+    "new_msg_id",
+    "open_blob",
+    "open_crop",
+    "open_envelope",
+    "seal_blob",
+    "seal_crop",
+]

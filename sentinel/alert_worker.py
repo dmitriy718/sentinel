@@ -3,32 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
 import os
-import socket
-import uuid
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import signal
+import socket
 from typing import Literal
+import uuid
 
-import redis.asyncio as async_redis
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from redis.exceptions import RedisError
+import redis.asyncio as async_redis
 from sqlalchemy import func, or_, select
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from sentinel.alert_engine import AlertEngine
 from sentinel.config import SentinelConfig, load_config
+from sentinel.license import validate_license
+from sentinel.maintenance import MaintenanceState, run_due_maintenance
 from sentinel.models.alert import Alert, AlertClip, AlertNotification
-from sentinel.models.base import get_engine, get_session
+from sentinel.models.base import get_engine
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
 from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.models.zone import Zone
-from sentinel.maintenance import MaintenanceState, run_due_maintenance
-from sentinel.license import validate_license
 from sentinel.notifications.dispatcher import NotificationDispatcher
 from sentinel.notifications.preferences import decrypt_preferences
 from sentinel.notifications.tasks import dispatch_with_tracking
@@ -66,6 +69,20 @@ class AlertEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ClipProvenancePayload(BaseModel):
+    remux_mode: str = Field(default="lossless_mp4_remux", min_length=1, max_length=64)
+    gop_count: int = Field(default=0, ge=0, le=1_000_000)
+    gop_merkle_root: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    sei_chain_head: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    sei_chain_valid: bool = True
+    epoch_id: int = Field(default=0, ge=0)
+    gop_forensic_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    model_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    trt_hmac: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    calibration_version: str | None = Field(default=None, max_length=64)
+    model_config = ConfigDict(extra="forbid")
+
+
 class ClipFinalizedEvent(BaseModel):
     event_kind: Literal["clip_finalized"]
     source_event_id: str = Field(min_length=16, max_length=64)
@@ -77,6 +94,7 @@ class ClipFinalizedEvent(BaseModel):
     size_bytes: int = Field(ge=0, le=10 * 1024 * 1024 * 1024)
     sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     error: str | None = Field(default=None, max_length=200)
+    provenance: ClipProvenancePayload | None = None
     model_config = ConfigDict(extra="forbid")
 
 
@@ -109,7 +127,8 @@ async def persist_alert(
     event_id = event.source_event_id or source_event_id
     dispatcher = NotificationDispatcher()
 
-    async for session in get_session(engine):
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as session:
         if event_id:
             existing = await session.execute(
                 select(Alert.id).where(Alert.source_event_id == event_id)
@@ -157,139 +176,150 @@ async def persist_alert(
             created_at=event.timestamp.astimezone(timezone.utc),
         )
         session.add(alert)
-        await session.flush()
+        try:
+            await session.flush()
 
-        webhook_result = await session.execute(
-            select(Webhook).where(
-                Webhook.tenant_id == event.tenant_id,
-                Webhook.active.is_(True),
-            )
-        )
-        webhook_payload = {
-            "alert_id": alert.id,
-            "alert_type": alert.alert_type,
-            "severity": alert.severity,
-            "camera_id": alert.camera_id,
-            "confidence": alert.confidence,
-            "zone_id": alert.zone_id,
-        }
-        logical_delivery_id = event_id or uuid.uuid4().hex
-        for webhook in webhook_result.scalars():
-            if "alert.created" not in (webhook.events or []):
-                continue
-            session.add(
-                WebhookDelivery(
-                    tenant_id=event.tenant_id,
-                    webhook_id=webhook.id,
-                    event="alert.created",
-                    delivery_id=logical_delivery_id,
-                    payload=webhook_payload,
-                    next_attempt_at=datetime.now(timezone.utc),
+            webhook_result = await session.execute(
+                select(Webhook).where(
+                    Webhook.tenant_id == event.tenant_id,
+                    Webhook.active.is_(True),
                 )
             )
-
-        clip_path = _safe_media_path(
-            event.clip_path,
-            config,
-            event.tenant_id,
-            event.camera_id,
-        )
-        thumbnail_path = _safe_media_path(
-            event.thumbnail_path,
-            config,
-            event.tenant_id,
-            event.camera_id,
-        )
-        if clip_path:
-            session.add(
-                AlertClip(
-                    alert_id=alert.id,
-                    file_path=clip_path,
-                    thumbnail_path=thumbnail_path,
-                    duration_s=15.0,
-                    size_bytes=(
-                        Path(clip_path).stat().st_size
-                        if Path(clip_path).is_file()
-                        else 0
-                    ),
-                    recording_status="pending",
-                )
-            )
-
-        license_info = validate_license()
-        users_result = await session.execute(
-            select(User).where(
-                User.tenant_id == event.tenant_id,
-                User.is_active.is_(True),
-            )
-        )
-        users = users_result.scalars().all()
-        user_ids = [candidate.id for candidate in users]
-        recent_counts: dict[tuple[int, str], int] = {}
-        if user_ids and severity != "critical":
-            count_result = await session.execute(
-                select(
-                    AlertNotification.user_id,
-                    AlertNotification.channel,
-                    func.count(AlertNotification.id),
-                )
-                .join(Alert, Alert.id == AlertNotification.alert_id)
-                .where(
-                    AlertNotification.user_id.in_(user_ids),
-                    Alert.created_at
-                    >= datetime.now(timezone.utc) - timedelta(hours=1),
-                    AlertNotification.delivery_status != "failed",
-                )
-                .group_by(
-                    AlertNotification.user_id,
-                    AlertNotification.channel,
-                )
-            )
-            recent_counts = {
-                (row[0], row[1]): int(row[2])
-                for row in count_result.all()
+            webhook_payload = {
+                "alert_id": alert.id,
+                "alert_type": alert.alert_type,
+                "severity": alert.severity,
+                "camera_id": alert.camera_id,
+                "confidence": alert.confidence,
+                "zone_id": alert.zone_id,
             }
-        due_at = datetime.now(timezone.utc)
-        if dispatcher.is_delayed(severity):
-            due_at += timedelta(seconds=dispatcher.delay_seconds)
-        for user in users:
-            if not license_info.notifications_enabled:
-                continue
-            preferences = decrypt_preferences(user.notification_prefs or {})
-            for channel in dispatcher.get_channels(severity, preferences):
-                channel_config = preferences.get(channel, {})
-                configured_budget = (
-                    channel_config.get("hourly_budget", 60)
-                    if isinstance(channel_config, dict)
-                    else 60
-                )
-                budget = (
-                    configured_budget
-                    if isinstance(configured_budget, int)
-                    else 60
-                )
-                if (
-                    severity != "critical"
-                    and recent_counts.get((user.id, channel), 0) >= budget
-                ):
-                    logger.info(
-                        "Notification alert budget reached for user=%s channel=%s",
-                        user.id,
-                        channel,
-                    )
+            logical_delivery_id = event_id or uuid.uuid4().hex
+            for webhook in webhook_result.scalars():
+                if "alert.created" not in (webhook.events or []):
                     continue
                 session.add(
-                    AlertNotification(
-                        alert_id=alert.id,
-                        user_id=user.id,
-                        channel=channel,
-                        status="queued",
-                        delivery_status="pending",
-                        next_attempt_at=due_at,
+                    WebhookDelivery(
+                        tenant_id=event.tenant_id,
+                        webhook_id=webhook.id,
+                        event="alert.created",
+                        delivery_id=logical_delivery_id,
+                        payload=webhook_payload,
+                        next_attempt_at=datetime.now(timezone.utc),
                     )
                 )
 
-        await session.commit()
+            clip_path = _safe_media_path(
+                event.clip_path,
+                config,
+                event.tenant_id,
+                event.camera_id,
+            )
+            thumbnail_path = _safe_media_path(
+                event.thumbnail_path,
+                config,
+                event.tenant_id,
+                event.camera_id,
+            )
+            if clip_path:
+                session.add(
+                    AlertClip(
+                        alert_id=alert.id,
+                        file_path=clip_path,
+                        thumbnail_path=thumbnail_path,
+                        duration_s=15.0,
+                        size_bytes=(
+                            Path(clip_path).stat().st_size
+                            if Path(clip_path).is_file()
+                            else 0
+                        ),
+                        recording_status="pending",
+                    )
+                )
+
+            license_info = validate_license()
+            users_result = await session.execute(
+                select(User).where(
+                    User.tenant_id == event.tenant_id,
+                    User.is_active.is_(True),
+                )
+            )
+            users = users_result.scalars().all()
+            user_ids = [candidate.id for candidate in users]
+            recent_counts: dict[tuple[int, str], int] = {}
+            if user_ids and severity != "critical":
+                count_result = await session.execute(
+                    select(
+                        AlertNotification.user_id,
+                        AlertNotification.channel,
+                        func.count(AlertNotification.id),
+                    )
+                    .join(Alert, Alert.id == AlertNotification.alert_id)
+                    .where(
+                        AlertNotification.user_id.in_(user_ids),
+                        Alert.created_at
+                        >= datetime.now(timezone.utc) - timedelta(hours=1),
+                        AlertNotification.delivery_status != "failed",
+                    )
+                    .group_by(
+                        AlertNotification.user_id,
+                        AlertNotification.channel,
+                    )
+                )
+                recent_counts = {
+                    (row[0], row[1]): int(row[2])
+                    for row in count_result.all()
+                }
+            due_at = datetime.now(timezone.utc)
+            if dispatcher.is_delayed(severity):
+                due_at += timedelta(seconds=dispatcher.delay_seconds)
+            for user in users:
+                if not license_info.notifications_enabled:
+                    continue
+                preferences = decrypt_preferences(user.notification_prefs or {})
+                for channel in dispatcher.get_channels(severity, preferences):
+                    channel_config = preferences.get(channel, {})
+                    configured_budget = (
+                        channel_config.get("hourly_budget", 60)
+                        if isinstance(channel_config, dict)
+                        else 60
+                    )
+                    budget = (
+                        configured_budget
+                        if isinstance(configured_budget, int)
+                        else 60
+                    )
+                    if (
+                        severity != "critical"
+                        and recent_counts.get((user.id, channel), 0) >= budget
+                    ):
+                        logger.info(
+                            "Notification alert budget reached for user=%s channel=%s",
+                            user.id,
+                            channel,
+                        )
+                        continue
+                    session.add(
+                        AlertNotification(
+                            alert_id=alert.id,
+                            user_id=user.id,
+                            channel=channel,
+                            status="queued",
+                            delivery_status="pending",
+                            next_attempt_at=due_at,
+                        )
+                    )
+
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            if event_id:
+                existing = await session.execute(
+                    select(Alert.id).where(Alert.source_event_id == event_id)
+                )
+                existing_id = existing.scalar_one_or_none()
+                if existing_id is not None:
+                    return existing_id, False
+            raise
         logger.info(
             "Alert persisted: id=%s source=%s type=%s severity=%s",
             alert.id,
@@ -298,7 +328,6 @@ async def persist_alert(
             severity,
         )
         return alert.id, True
-    return None
 
 
 async def finalize_clip(
@@ -320,7 +349,8 @@ async def finalize_clip(
         event.tenant_id,
         event.camera_id,
     )
-    async for session in get_session(engine):
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as session:
         result = await session.execute(
             select(AlertClip)
             .join(Alert, Alert.id == AlertClip.alert_id)
@@ -344,7 +374,11 @@ async def finalize_clip(
         clip.recording_status = "ready" if ready else "failed"
         clip.duration_s = event.duration_s
         clip.size_bytes = event.size_bytes if ready else 0
-        clip.sha256 = event.sha256 if ready else None
+        clip.sha256 = (
+            (event.sha256 or await asyncio.to_thread(_sha256_file, output))
+            if ready
+            else None
+        )
         clip.thumbnail_path = thumbnail_path
         clip.failure_reason = None if ready else (
             event.error or "Clip output was not finalized correctly"
@@ -353,8 +387,56 @@ async def finalize_clip(
         await session.commit()
         if ready:
             await _seal_clip(session, event.tenant_id, clip, (clip_path, thumbnail_path))
+            if event.provenance is not None:
+                try:
+                    from sentinel.patterns.catalog import SCORER_VERSION  # noqa: PLC0415
+                    from sentinel.provenance.models import (  # noqa: PLC0415
+                        ProvenanceReceipt,
+                        ensure_provenance_tables,
+                    )
+                    from sentinel.provenance.quorum_sig import (  # noqa: PLC0415
+                        seal_provenance_receipt,
+                    )
+
+                    await ensure_provenance_tables(session)
+                    existing_receipt = await session.scalar(
+                        select(ProvenanceReceipt.id)
+                        .where(
+                            ProvenanceReceipt.tenant_id == event.tenant_id,
+                            ProvenanceReceipt.source_event_id == event.source_event_id,
+                            ProvenanceReceipt.clip_path == clip_path,
+                        )
+                        .limit(1)
+                    )
+                    if existing_receipt is None:
+                        prov = event.provenance
+                        await seal_provenance_receipt(
+                            session,
+                            tenant_id=event.tenant_id,
+                            camera_id=event.camera_id,
+                            clip_path=clip_path,
+                            clip_sha256=clip.sha256 or await asyncio.to_thread(_sha256_file, output),
+                            gop_count=prov.gop_count,
+                            gop_merkle_root=prov.gop_merkle_root,
+                            sei_chain_head=prov.sei_chain_head,
+                            sei_chain_valid=prov.sei_chain_valid,
+                            remux_mode=prov.remux_mode,
+                            gop_forensic_score=prov.gop_forensic_score,
+                            model_sha256=prov.model_sha256,
+                            trt_hmac=prov.trt_hmac,
+                            calibration_version=prov.calibration_version or SCORER_VERSION,
+                            alert_id=clip.alert_id,
+                            source_event_id=event.source_event_id,
+                        )
+                        await session.commit()
+                except Exception:
+                    logger.exception(
+                        "Could not seal provenance receipt for clip %s (event %s)",
+                        clip.id,
+                        event.source_event_id,
+                    )
+                    await session.rollback()
         return ready
-    return False
 
 
 async def deliver_pending_notifications(
@@ -365,7 +447,7 @@ async def deliver_pending_notifications(
     now = datetime.now(timezone.utc)
     dispatcher = NotificationDispatcher()
     delivered_count = 0
-    async for session in get_session(engine):
+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
         result = await session.execute(
             select(AlertNotification, Alert, User, Camera, AlertClip)
             .join(Alert, Alert.id == AlertNotification.alert_id)
@@ -467,7 +549,7 @@ async def deliver_pending_webhooks(
 
     now = datetime.now(timezone.utc)
     delivered = 0
-    async for session in get_session(engine):
+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
         result = await session.execute(
             select(WebhookDelivery, Webhook)
             .join(Webhook, Webhook.id == WebhookDelivery.webhook_id)
@@ -657,7 +739,7 @@ async def reconcile_pending_clips(
     failed_cutoff = now - timedelta(minutes=2)
     updated = 0
     to_seal: list[tuple[int, AlertClip]] = []
-    async for session in get_session(engine):
+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
         result = await session.execute(
             select(AlertClip)
             .where(
@@ -795,7 +877,45 @@ async def trim_acknowledged_alerts(redis_client) -> int:
     )
 
 
-async def run_alert_worker() -> None:
+async def _reclaim_stale_alerts(
+    redis_client,
+    engine: AsyncEngine,
+    consumer: str,
+    config: SentinelConfig,
+) -> None:
+    """Reclaim and process pending alert messages idle > 60 s."""
+    claimed = await redis_client.xautoclaim(
+        STREAM_NAME,
+        CONSUMER_GROUP,
+        consumer,
+        min_idle_time=60_000,
+        start_id="0-0",
+        count=20,
+    )
+    for message_id, fields in claimed[1]:
+        await _handle_stream_entry(
+            redis_client,
+            engine,
+            message_id,
+            fields,
+            config,
+        )
+
+
+async def _ensure_alert_consumer_group(redis_client) -> None:
+    try:
+        await redis_client.xgroup_create(
+            STREAM_NAME,
+            CONSUMER_GROUP,
+            id="0",
+            mkstream=True,
+        )
+    except Exception as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+
+
+async def run_alert_worker(stop_event: asyncio.Event | None = None) -> None:
     config = load_config()
     engine = get_engine(config.database.url)
     redis_client = async_redis.Redis.from_url(
@@ -811,17 +931,36 @@ async def run_alert_worker() -> None:
     face_redis = None
     pattern_task: asyncio.Task | None = None
     pattern_redis = None
+
+    own_stop_event = stop_event or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    registered_signals: list[signal.Signals] = []
+    if stop_event is None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, own_stop_event.set)
+                registered_signals.append(sig)
+            except (NotImplementedError, RuntimeError):
+                pass
+
     try:
-        try:
-            await redis_client.xgroup_create(
-                STREAM_NAME,
-                CONSUMER_GROUP,
-                id="0",
-                mkstream=True,
-            )
-        except Exception as exc:
-            if "BUSYGROUP" not in str(exc):
-                raise
+        backoff_s = 0.5
+        while not own_stop_event.is_set():
+            try:
+                await _ensure_alert_consumer_group(redis_client)
+                break
+            except (RedisError, OSError) as exc:
+                logger.warning(
+                    "Alert worker Redis group setup failed (%s); retrying in %.1f s",
+                    exc,
+                    backoff_s,
+                )
+                try:
+                    await asyncio.wait_for(own_stop_event.wait(), timeout=backoff_s)
+                except asyncio.TimeoutError:
+                    pass
+                backoff_s = min(10.0, backoff_s * 2.0)
+
         logger.info(
             "Durable alert worker started (stream=%s consumer=%s)",
             STREAM_NAME,
@@ -850,43 +989,54 @@ async def run_alert_worker() -> None:
             name="sentinel-pattern-events",
         )
         last_reclaim_at = 0.0
+        backoff_s = 0.5
 
-        while True:
-            messages = await redis_client.xreadgroup(
-                CONSUMER_GROUP,
-                consumer,
-                {STREAM_NAME: ">"},
-                count=8,
-                block=1000,
-            )
-            for _, entries in messages:
-                for message_id, fields in entries:
-                    await _handle_stream_entry(
-                        redis_client,
-                        engine,
-                        message_id,
-                        fields,
-                        config,
-                    )
-            now_monotonic = asyncio.get_running_loop().time()
-            if now_monotonic - last_reclaim_at >= RECLAIM_INTERVAL_SECONDS:
-                last_reclaim_at = now_monotonic
-                claimed = await redis_client.xautoclaim(
-                    STREAM_NAME,
+        while not own_stop_event.is_set():
+            try:
+                messages = await redis_client.xreadgroup(
                     CONSUMER_GROUP,
                     consumer,
-                    min_idle_time=60_000,
-                    start_id="0-0",
-                    count=20,
+                    {STREAM_NAME: ">"},
+                    count=8,
+                    block=1000,
                 )
-                for message_id, fields in claimed[1]:
-                    await _handle_stream_entry(
+                for _, entries in messages or []:
+                    for message_id, fields in entries:
+                        await _handle_stream_entry(
+                            redis_client,
+                            engine,
+                            message_id,
+                            fields,
+                            config,
+                        )
+                now_monotonic = loop.time()
+                if now_monotonic - last_reclaim_at >= RECLAIM_INTERVAL_SECONDS:
+                    last_reclaim_at = now_monotonic
+                    await _reclaim_stale_alerts(
                         redis_client,
                         engine,
-                        message_id,
-                        fields,
+                        consumer,
                         config,
                     )
+                backoff_s = 0.5
+            except (RedisError, OSError) as exc:
+                if "NOGROUP" in str(exc):
+                    try:
+                        await _ensure_alert_consumer_group(redis_client)
+                    except (RedisError, OSError):
+                        pass
+                logger.warning(
+                    "Alert worker Redis stream error (%s); backing off %.1f s",
+                    exc,
+                    backoff_s,
+                )
+                try:
+                    await asyncio.wait_for(own_stop_event.wait(), timeout=backoff_s)
+                except asyncio.TimeoutError:
+                    pass
+                backoff_s = min(10.0, backoff_s * 2.0)
+                continue
+
             await reconcile_pending_clips(engine)
             try:
                 await trim_acknowledged_alerts(redis_client)
@@ -897,6 +1047,11 @@ async def run_alert_worker() -> None:
             except Exception:
                 logger.exception("Scheduled maintenance task failed")
     finally:
+        for sig in registered_signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, RuntimeError):
+                pass
         for task in (delivery_task, face_task, pattern_task):
             if task is not None:
                 task.cancel()

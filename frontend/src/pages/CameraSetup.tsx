@@ -358,10 +358,20 @@ export default function CameraSetup() {
               streamUrl={getStreamUrl(cameraId, streamTicket)}
               previewStreamUrl={getPreviewStreamUrl(cameraId, previewTicket)}
               drawingTool={activeTool}
+              existingZones={drawnZones}
               zoneType={activeZoneType}
               onZonesChange={handleZonesChange}
             />
           </div>
+
+          {drawnZones.length > selectedTemplate.maxZones && (
+            <div
+              role="alert"
+              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
+            >
+              {selectedTemplate.name} allows at most {selectedTemplate.maxZones} zone{selectedTemplate.maxZones === 1 ? "" : "s"} ({drawnZones.length} drawn). Select and delete {drawnZones.length - selectedTemplate.maxZones} zone{drawnZones.length - selectedTemplate.maxZones === 1 ? "" : "s"} to continue.
+            </div>
+          )}
 
           {/* Zone count + controls */}
           <div className="flex items-center justify-between flex-wrap gap-3">
@@ -406,11 +416,24 @@ export default function CameraSetup() {
                 Back
               </button>
               <button
-                onClick={() => setStep("review")}
-                disabled={drawnZones.length < selectedTemplate.minZones}
+                onClick={() => {
+                  if (drawnZones.length > selectedTemplate.maxZones) {
+                    setError(
+                      `Maximum ${selectedTemplate.maxZones} zones allowed for ${selectedTemplate.name}.`,
+                    );
+                    return;
+                  }
+                  setError(null);
+                  setStep("review");
+                }}
+                disabled={
+                  drawnZones.length < selectedTemplate.minZones ||
+                  drawnZones.length > selectedTemplate.maxZones
+                }
                 className={cn(
                   "text-xs py-2 flex items-center gap-1.5",
-                  drawnZones.length >= selectedTemplate.minZones
+                  drawnZones.length >= selectedTemplate.minZones &&
+                    drawnZones.length <= selectedTemplate.maxZones
                     ? "btn-primary"
                     : "btn-ghost opacity-50 cursor-not-allowed",
                 )}
@@ -466,10 +489,15 @@ export default function CameraSetup() {
                     <Pencil className="w-3 h-3 text-slate-600 flex-shrink-0" />
                     <input
                       type="text"
+                      aria-label={`Zone name for ${zone.zone_type}`}
                       value={zoneNames[zone.id] ?? zone.name}
-                      onChange={(e) =>
-                        setZoneNames((prev) => ({ ...prev, [zone.id]: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setZoneNames((prev) => ({ ...prev, [zone.id]: nextName }));
+                        setDrawnZones((prev) =>
+                          prev.map((item) => (item.id === zone.id ? { ...item, name: nextName } : item)),
+                        );
+                      }}
                       className="bg-transparent border-none text-sm text-slate-200 font-medium focus:outline-none focus:text-white w-full"
                       placeholder="Zone name"
                     />

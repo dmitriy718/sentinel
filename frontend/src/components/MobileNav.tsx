@@ -25,6 +25,7 @@ export default function MobileNav() {
 
   return (
     <nav
+      aria-label="Mobile primary"
       className="fixed bottom-0 left-0 right-0 z-50 md:hidden"
       style={{
         background: 'linear-gradient(180deg, rgba(12, 17, 29, 0.95) 0%, rgba(12, 17, 29, 0.99) 100%)',
@@ -41,7 +42,7 @@ export default function MobileNav() {
               to={item.path}
               className={cn(
                 'flex flex-col items-center gap-1 px-2 py-1.5 rounded-lg transition-colors min-w-[52px]',
-                isActive ? 'text-horizon-400' : 'text-slate-600'
+                isActive ? 'text-horizon-400' : 'text-slate-400 hover:text-slate-200'
               )}
             >
               <item.icon className="w-5 h-5" />

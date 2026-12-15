@@ -101,9 +101,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext value={{ addToast }}>
       {children}
-      {/* Toast container — bottom-center, slide up */}
+      {/* Toast container — bottom-center, slide up (above MobileNav on small screens) */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 space-y-2 w-auto max-w-md min-w-[280px]">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 space-y-2 w-auto max-w-md min-w-[280px]"
+        >
           {toasts.map((toast) => {
             const cfg = toastConfig[toast.type];
             return (
@@ -123,15 +127,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 <div className={cn('absolute left-0 top-0 bottom-0 w-1 rounded-l-xl', cfg.accentBar)} />
                 <cfg.Icon
                   className={cn('w-5 h-5 flex-shrink-0', cfg.iconColor)}
+                  aria-hidden="true"
                 />
                 <p className="text-sm text-slate-200 flex-1 leading-snug font-medium">
                   {toast.message}
                 </p>
                 <button
+                  type="button"
+                  aria-label="Dismiss notification"
                   onClick={() => handleDismiss(toast.id)}
-                  className="p-1 rounded-lg hover:bg-white/10 text-slate-500 hover:text-slate-200 flex-shrink-0 transition-colors duration-150"
+                  className="p-1 rounded-lg hover:bg-white/10 text-slate-400 hover:text-slate-200 flex-shrink-0 transition-colors duration-150"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
               </div>
             );

@@ -123,9 +123,11 @@ legal-hold investigation.
   protects its other confidential and sensitive information.
 - **Database backups:** Routine encrypted database backups retain ciphertext records on
   a rolling schedule of at most `[7 / ___]` backup generations (maximum backup age:
-  `[___]` days). The installation master encryption key (`encryption.key`) is excluded
-  from routine database backups so expired or erased templates cannot be decrypted from
-  routine backup archives.
+  `[___]` days). `[Operator custody note: local on-appliance recovery sets in
+  /mnt/sentinel-data/backups/ include secrets/encryption.key for atomic disaster
+  recovery; exclude secrets/encryption.key (or store it under separate offline custody)
+  when exporting routine off-appliance database archives so expired or erased templates
+  cannot be decrypted from routine off-appliance backup archives.]`
 
 ## 4. Retention & Permanent Destruction Schedule
 
@@ -342,7 +344,7 @@ Parent / Guardian Signature: _________________________   Date: ____/____/20__
    ```bash
    sha256sum signed-release-jane-doe.pdf
    ```
-3. Register the release in **Face Recognition → Release Roster** (`POST /api/faces/releases`) supplying `signer_name`, `signed_at`, `term_end` (`<= 3 years`), `release_doc_sha256`, `covers_auto_enrollment`, `covers_suppression`, `is_minor`, and `parental_release`. Sentinel anchors `faces.release_added` with `release_doc_sha256` in the tenant's Merkle audit chain.
+3. Register the release in **People -> Release Roster** (`POST /api/faces/releases`) supplying `signer_name`, `signed_at`, `term_end` (`<= 3 years`), `release_doc_sha256`, `covers_auto_enrollment`, `covers_suppression`, `is_minor`, and `parental_release`. Sentinel anchors `faces.release_added` with `release_doc_sha256` in the tenant's Merkle audit chain.
 
 ---
 

@@ -246,6 +246,19 @@ class MerkleAuditEngine:
 
         return True, None, f"Audit chain verified successfully across {len(blocks)} blocks"
 
+    @staticmethod
+    def _epoch_seal_preimage(
+        tenant_id: int,
+        epoch_index: int,
+        start_sequence: int,
+        end_sequence: int,
+        merkle_root: str,
+    ) -> bytes:
+        return (
+            f"sentinel-merkle-epoch-v2|{int(tenant_id)}|{int(epoch_index)}|"
+            f"{int(start_sequence)}|{int(end_sequence)}|{merkle_root}"
+        ).encode("utf-8")
+
     async def seal_epoch(
         self,
         db: AsyncSession,
@@ -253,7 +266,7 @@ class MerkleAuditEngine:
         start_seq: int,
         end_seq: int,
     ) -> MerkleEpochSeal:
-        """Construct a Merkle Tree over sequence range [start_seq, end_seq] and sign the root with Hardware RoT."""
+        """Construct a Merkle Tree over sequence range [start_seq, end_seq] and sign bound epoch metadata with RoT."""
         res = await db.execute(
             select(MerkleAuditBlock)
             .where(
@@ -270,16 +283,7 @@ class MerkleAuditEngine:
         tree = MerkleTree([b.block_hash for b in blocks])
         merkle_root = tree.root
 
-        # Anchor KeyVault public epoch ledger and sign Merkle Root atomically
-        from sentinel.provenance.key_vault import sync_vault_epochs_to_db  # noqa: PLC0415
-
-        await sync_vault_epochs_to_db(db, self.rot.vault)
-        _rot_epoch_id, sig_raw, pub_fp = self.rot.vault.sign_with_epoch(
-            merkle_root.encode("utf-8")
-        )
-        sig_b64 = base64.b64encode(sig_raw).decode("ascii")
-
-        # Find latest epoch index
+        # Find latest epoch index before signing so epoch_index is cryptographically bound
         latest_seal_res = await db.execute(
             select(MerkleEpochSeal)
             .where(MerkleEpochSeal.tenant_id == tenant_id)
@@ -288,6 +292,20 @@ class MerkleAuditEngine:
         )
         latest_seal = latest_seal_res.scalar_one_or_none()
         next_epoch = (latest_seal.epoch_index + 1) if latest_seal else 1
+
+        # Anchor KeyVault public epoch ledger and sign bound epoch tuple atomically
+        from sentinel.provenance.key_vault import sync_vault_epochs_to_db  # noqa: PLC0415
+
+        await sync_vault_epochs_to_db(db, self.rot.vault)
+        preimage = self._epoch_seal_preimage(
+            tenant_id=tenant_id,
+            epoch_index=next_epoch,
+            start_sequence=start_seq,
+            end_sequence=end_seq,
+            merkle_root=merkle_root,
+        )
+        _rot_epoch_id, sig_raw, pub_fp = self.rot.vault.sign_with_epoch(preimage)
+        sig_b64 = base64.b64encode(sig_raw).decode("ascii")
 
         seal = MerkleEpochSeal(
             tenant_id=tenant_id,
@@ -304,9 +322,23 @@ class MerkleAuditEngine:
         return seal
 
     def verify_epoch_seal(self, seal: MerkleEpochSeal) -> bool:
-        """Verify a MerkleEpochSeal signature across historical ratcheted RoT epochs."""
+        """Verify a MerkleEpochSeal signature (v2 bound tuple with v1 legacy root-only fallback)."""
         try:
             sig_raw = base64.b64decode(seal.signature_base64)
+            bound_preimage = self._epoch_seal_preimage(
+                tenant_id=seal.tenant_id,
+                epoch_index=seal.epoch_index,
+                start_sequence=seal.start_sequence,
+                end_sequence=seal.end_sequence,
+                merkle_root=seal.merkle_root,
+            )
+            if self.rot.verify_bytes(
+                bound_preimage,
+                sig_raw,
+                fingerprint=seal.public_key_fingerprint,
+            ):
+                return True
+            # Backward-compatible fallback for legacy root-only seals
             return self.rot.verify_bytes(
                 seal.merkle_root.encode("utf-8"),
                 sig_raw,

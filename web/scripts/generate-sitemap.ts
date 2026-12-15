@@ -1,10 +1,10 @@
 /**
  * Build-time sitemap generator.
- * Run after vite build: npx tsx scripts/generate-sitemap.ts
+ * Writes public/sitemap.xml (and dist/sitemap.xml if dist/ exists).
  */
 
-import { writeFileSync } from 'fs';
-import { resolve } from 'path';
+import { existsSync, mkdirSync, writeFileSync } from 'fs';
+import { dirname, resolve } from 'path';
 
 const SITE_URL = 'https://horizonsvc.com';
 const TODAY = new Date().toISOString().split('T')[0];
@@ -31,12 +31,22 @@ ${routes
     (r) => `  <url>
     <loc>${SITE_URL}${r.path}</loc>
     <lastmod>${TODAY}</lastmod>
+    <changefreq>${r.changefreq}</changefreq>
+    <priority>${r.priority}</priority>
   </url>`,
   )
   .join('\n')}
 </urlset>
 `;
 
-const outPath = resolve(__dirname, '../dist/sitemap.xml');
-writeFileSync(outPath, xml, 'utf-8');
-console.log(`Sitemap written to ${outPath} (${routes.length} URLs)`);
+const publicOutPath = resolve(import.meta.dirname, '../public/sitemap.xml');
+mkdirSync(dirname(publicOutPath), { recursive: true });
+writeFileSync(publicOutPath, xml, 'utf-8');
+console.log(`Sitemap written to ${publicOutPath} (${routes.length} URLs)`);
+
+const distDir = resolve(import.meta.dirname, '../dist');
+if (existsSync(distDir)) {
+  const distOutPath = resolve(distDir, 'sitemap.xml');
+  writeFileSync(distOutPath, xml, 'utf-8');
+  console.log(`Sitemap written to ${distOutPath} (${routes.length} URLs)`);
+}

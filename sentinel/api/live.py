@@ -427,9 +427,12 @@ async def live_socket(
         await live_relay.hub.release(viewer)
         # Audit before sending a server-initiated close so the record is
         # written even if the peer tears the connection down immediately.
-        await asyncio.shield(
+        audit_task = asyncio.create_task(
             _audit(
-                session, tenant_id=tenant_id, user_id=user_id, action="live.disconnect",
+                session,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                action="live.disconnect",
                 camera_id=camera_id,
                 details={
                     "duration_s": round(time.monotonic() - viewer.connected_at, 1),
@@ -442,5 +445,13 @@ async def live_socket(
                 ip=ip,
             )
         )
+        try:
+            await asyncio.shield(audit_task)
+        except asyncio.CancelledError:
+            try:
+                await audit_task
+            except Exception:
+                pass
+            raise
         if viewer.close_code not in {1000, 1001, 1005, 1006}:
             await _close(websocket, viewer.close_code or 1000, viewer.close_reason)

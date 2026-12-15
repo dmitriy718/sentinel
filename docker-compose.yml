@@ -33,7 +33,8 @@ x-core-service: &core-service
     SENTINEL_REDIS__TRANSIENT_URL: redis://redis-transient:6379/0
     SENTINEL_REDIS__TRANSIENT_PASSWORD_FILE: /mnt/sentinel-data/redis-secrets/redis-transient.password
     SENTINEL_SECURITY__SECRET_DIR: /mnt/sentinel-data/secrets
-    SENTINEL_ENVIRONMENT: production
+    SENTINEL_KEY_VAULT_DIR: /mnt/sentinel-data/secrets/key_vault
+    SENTINEL_ENVIRONMENT: ${SENTINEL_ENVIRONMENT:-production}
     PYTHONPATH: /opt/sentinel
     # Device identity for licensing comes from the host machine-id (read-only).
     SENTINEL_HOST_MACHINE_ID_FILE: /host/machine-id
@@ -77,6 +78,7 @@ services:
         /mnt/sentinel-data/timelapses
         /mnt/sentinel-data/faces
         /mnt/sentinel-data/false_positives
+        && install -d -o 10001 -g 10001 -m 0700 /mnt/sentinel-data/secrets/key_vault
         && install -d -o 10001 -g 999 -m 0750 /mnt/sentinel-data/redis-secrets
         && umask 077
         && for name in redis redis-transient; do
@@ -103,14 +105,22 @@ services:
         condition: service_completed_successfully
     networks:
       - backend
-    # The password comes from a generated secret file, never the environment.
+    # The password is written to a 0600 tmpfs config file instead of the
+    # command line so it never appears in /proc/<pid>/cmdline.
     entrypoint:
       - sh
       - -c
       - >-
-        exec redis-server --bind 0.0.0.0 --maxmemory 192mb
-        --maxmemory-policy noeviction --appendonly yes --appendfsync everysec
-        --requirepass "$$(cat /run/redis-secrets/redis.password)"
+        umask 077
+        && printf 'requirepass %s\n' "$$(cat /run/redis-secrets/redis.password)"
+        > /tmp/redis.conf
+        && exec redis-server /tmp/redis.conf
+        --bind 0.0.0.0
+        --dir /data
+        --maxmemory 192mb
+        --maxmemory-policy noeviction
+        --appendonly yes
+        --appendfsync everysec
     tmpfs:
       - /tmp:size=16m,noexec,nosuid
     volumes:

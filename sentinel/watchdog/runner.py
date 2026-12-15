@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import json
 import logging
-import time
+import signal
+import threading
 from pathlib import Path
 
 import redis
@@ -46,109 +47,128 @@ class MemoryRestartGate:
         return False
 
 
-def run_watchdog() -> None:
-    """Main watchdog loop. Runs forever, checking system health."""
+def run_watchdog(stop_event: threading.Event | None = None) -> None:
+    """Main watchdog loop. Monitors system health until SIGTERM/SIGINT."""
     config = load_config()
-    redis_client = redis.Redis.from_url(config.redis.url)
+    redis_client = redis.Redis.from_url(
+        config.redis.url,
+        socket_connect_timeout=5.0,
+        socket_timeout=5.0,
+    )
     last_backup_date = ""
     memory_restart_gate = MemoryRestartGate()
     nvml_governor = NVMLGovernor()
+    stop = stop_event or threading.Event()
+
+    if threading.current_thread() is threading.main_thread():
+        def _handle_stop(signum: int, _frame: object) -> None:
+            logger.info("Watchdog received signal %s; stopping cleanly", signum)
+            stop.set()
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
 
     logger.info("Watchdog started")
 
-    while True:
+    try:
+        while not stop.is_set():
+            try:
+                # 1. Check system health & update 1 Hz-compatible NVML PID state
+                health = get_system_health()
+                nvml_state = nvml_governor.step(health.gpu_temp_c)
+                nvml_governor.publish(redis_client, nvml_state)
+
+                # Publish health to Redis for API/dashboard
+                health_data = {
+                    "cpu_percent": health.cpu_percent,
+                    "memory_percent": health.memory_percent,
+                    "memory_used_mb": round(health.memory_used_mb),
+                    "disk_percent": health.disk_percent,
+                    "disk_used_gb": round(health.disk_used_gb, 1),
+                    "gpu_temp_c": health.gpu_temp_c,
+                    "cpu_temp_c": health.cpu_temp_c,
+                    "uptime_seconds": round(health.uptime_seconds),
+                    "safe_mode": False,
+                }
+                redis_client.set("sentinel:health", json.dumps(health_data), ex=30)
+
+                # 2. Thermal management (NVML PID sheds idle cameras smoothly; hard pause > 93C cutoff)
+                throttle = (
+                    "pause"
+                    if nvml_state.emergency_cutoff
+                    else check_thermal_throttle(health.gpu_temp_c)
+                )
+                if throttle == "pause" and not nvml_state.emergency_cutoff:
+                    # Between 90C and 93C cutoff, let VoI + NVML PID keep pinned emergencies alive
+                    throttle = "throttle"
+                if throttle == "pause":
+                    logger.critical(f"GPU temp {health.gpu_temp_c}°C — pausing inference")
+                    redis_client.publish("sentinel:control", json.dumps({
+                        "action": "throttle", "level": "pause"
+                    }))
+                    redis_client.set(
+                        "sentinel:control:throttle", "pause", ex=30
+                    )
+                elif throttle:
+                    logger.warning(f"GPU temp {health.gpu_temp_c}°C — throttle: {throttle}")
+                    redis_client.publish("sentinel:control", json.dumps({
+                        "action": "throttle", "level": throttle
+                    }))
+                    redis_client.set(
+                        "sentinel:control:throttle", throttle, ex=30
+                    )
+                else:
+                    redis_client.delete("sentinel:control:throttle")
+
+                # 3. Disk management
+                disk_status = check_disk_space(health.disk_percent)
+                if disk_status == "critical":
+                    logger.critical(
+                        "Disk %.0f%% full — pausing new clip writes; "
+                        "retention cleanup will preserve tenant boundaries",
+                        health.disk_percent,
+                    )
+                    redis_client.set(
+                        "sentinel:control:disable_clip_writes",
+                        "1",
+                        ex=60,
+                    )
+                elif disk_status == "cleanup":
+                    logger.warning(
+                        "Disk %.0f%% full — tenant retention cleanup is due",
+                        health.disk_percent,
+                    )
+                elif disk_status == "warn":
+                    logger.warning(f"Disk usage at {health.disk_percent:.0f}%")
+
+                # 4. Memory management
+                if memory_restart_gate.should_request(health.memory_percent):
+                    logger.warning(
+                        "Memory at %.0f%% — requesting a clean inference restart",
+                        health.memory_percent,
+                    )
+                    redis_client.set(
+                        "sentinel:control:restart_inference", "1", ex=30
+                    )
+
+                # 5. Nightly backup (once per day)
+                from datetime import datetime, timezone
+                now = datetime.now(timezone.utc)
+                today = now.strftime("%Y-%m-%d")
+
+                if now.hour == BACKUP_HOUR and today != last_backup_date:
+                    create_backup(str(Path(config.storage.clips_dir).resolve().parent))
+                    last_backup_date = today
+
+            except Exception as e:
+                logger.error(f"Watchdog error: {e}", exc_info=True)
+
+            stop.wait(CHECK_INTERVAL_S)
+    finally:
         try:
-            # 1. Check system health & update 1 Hz-compatible NVML PID state
-            health = get_system_health()
-            nvml_state = nvml_governor.step(health.gpu_temp_c)
-            nvml_governor.publish(redis_client, nvml_state)
-
-            # Publish health to Redis for API/dashboard
-            health_data = {
-                "cpu_percent": health.cpu_percent,
-                "memory_percent": health.memory_percent,
-                "memory_used_mb": round(health.memory_used_mb),
-                "disk_percent": health.disk_percent,
-                "disk_used_gb": round(health.disk_used_gb, 1),
-                "gpu_temp_c": health.gpu_temp_c,
-                "cpu_temp_c": health.cpu_temp_c,
-                "uptime_seconds": round(health.uptime_seconds),
-                "safe_mode": False,
-            }
-            redis_client.set("sentinel:health", json.dumps(health_data), ex=30)
-
-            # 2. Thermal management (NVML PID sheds idle cameras smoothly; hard pause > 93C cutoff)
-            throttle = (
-                "pause"
-                if nvml_state.emergency_cutoff
-                else check_thermal_throttle(health.gpu_temp_c)
-            )
-            if throttle == "pause" and not nvml_state.emergency_cutoff:
-                # Between 90C and 93C cutoff, let VoI + NVML PID keep pinned emergencies alive
-                throttle = "throttle"
-            if throttle == "pause":
-                logger.critical(f"GPU temp {health.gpu_temp_c}°C — pausing inference")
-                redis_client.publish("sentinel:control", json.dumps({
-                    "action": "throttle", "level": "pause"
-                }))
-                redis_client.set(
-                    "sentinel:control:throttle", "pause", ex=30
-                )
-            elif throttle:
-                logger.warning(f"GPU temp {health.gpu_temp_c}°C — throttle: {throttle}")
-                redis_client.publish("sentinel:control", json.dumps({
-                    "action": "throttle", "level": throttle
-                }))
-                redis_client.set(
-                    "sentinel:control:throttle", throttle, ex=30
-                )
-            else:
-                redis_client.delete("sentinel:control:throttle")
-
-            # 3. Disk management
-            disk_status = check_disk_space(health.disk_percent)
-            if disk_status == "critical":
-                logger.critical(
-                    "Disk %.0f%% full — pausing new clip writes; "
-                    "retention cleanup will preserve tenant boundaries",
-                    health.disk_percent,
-                )
-                redis_client.set(
-                    "sentinel:control:disable_clip_writes",
-                    "1",
-                    ex=60,
-                )
-            elif disk_status == "cleanup":
-                logger.warning(
-                    "Disk %.0f%% full — tenant retention cleanup is due",
-                    health.disk_percent,
-                )
-            elif disk_status == "warn":
-                logger.warning(f"Disk usage at {health.disk_percent:.0f}%")
-
-            # 4. Memory management
-            if memory_restart_gate.should_request(health.memory_percent):
-                logger.warning(
-                    "Memory at %.0f%% — requesting a clean inference restart",
-                    health.memory_percent,
-                )
-                redis_client.set(
-                    "sentinel:control:restart_inference", "1", ex=30
-                )
-
-            # 5. Nightly backup (once per day)
-            from datetime import datetime, timezone
-            now = datetime.now(timezone.utc)
-            today = now.strftime("%Y-%m-%d")
-
-            if now.hour == BACKUP_HOUR and today != last_backup_date:
-                create_backup(str(Path(config.storage.clips_dir).resolve().parent))
-                last_backup_date = today
-
-        except Exception as e:
-            logger.error(f"Watchdog error: {e}", exc_info=True)
-
-        time.sleep(CHECK_INTERVAL_S)
+            redis_client.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

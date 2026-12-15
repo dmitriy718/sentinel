@@ -406,109 +406,122 @@ class GOPForensicsCUDA:
         cuda_stream: torch.cuda.Stream | None = None,
         verify_manifest: bool = True,
         session_factory: Callable[[Path], Any] | None = None,
+        vram_ledger: Any | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.device_id = int(device_id)
         self.gpu_mem_limit_mb = int(gpu_mem_limit_mb)
+        self._vram_ledger = vram_ledger
+        if vram_ledger is not None:
+            from sentinel.gpu_runtime.vram_ledger import SLOT_RISK_FORENSIC_ORT  # noqa: PLC0415
 
-        # Enforce GPU-only execution unless a unit-test mock session_factory is injected
-        if session_factory is None:
-            self.gpu: GPUInfo | None = require_gpu(self.device_id)
-            self.device = torch.device(f"cuda:{self.device_id}")
-        else:
-            self.gpu = None
-            self.device = (
-                torch.device(f"cuda:{self.device_id}")
-                if torch.cuda.is_available()
-                else torch.device("cpu")
-            )
+            vram_ledger.reserve(SLOT_RISK_FORENSIC_ORT, "gop_forensics", self.gpu_mem_limit_mb)
 
-        if verify_manifest:
-            self.model_sha256 = verify_gop_forensics_artifact(self.model_path)
-        else:
-            self.model_sha256 = (
-                hashlib.sha256(self.model_path.read_bytes()).hexdigest()
-                if self.model_path.is_file()
-                else "0" * 64
-            )
+        try:
+            # Enforce GPU-only execution unless a unit-test mock session_factory is injected
+            if session_factory is None:
+                self.gpu: GPUInfo | None = require_gpu(self.device_id)
+                self.device = torch.device(f"cuda:{self.device_id}")
+            else:
+                self.gpu = None
+                self.device = (
+                    torch.device(f"cuda:{self.device_id}")
+                    if torch.cuda.is_available()
+                    else torch.device("cpu")
+                )
 
-        self._stream = cuda_stream
-        if self._stream is None and self.device.type == "cuda":
-            self._stream = torch.cuda.Stream(device=self.device)
-        self._workspace = _CUDAWorkspace(self.device)
+            if verify_manifest:
+                self.model_sha256 = verify_gop_forensics_artifact(self.model_path)
+            else:
+                self.model_sha256 = (
+                    hashlib.sha256(self.model_path.read_bytes()).hexdigest()
+                    if self.model_path.is_file()
+                    else "0" * 64
+                )
 
-        if session_factory is not None:
-            self.session = session_factory(self.model_path)
-        else:
-            try:
-                import onnxruntime as ort  # noqa: PLC0415
-            except ImportError as exc:
+            self._stream = cuda_stream
+            if self._stream is None and self.device.type == "cuda":
+                self._stream = torch.cuda.Stream(device=self.device)
+            self._workspace = _CUDAWorkspace(self.device)
+
+            if session_factory is not None:
+                self.session = session_factory(self.model_path)
+            else:
+                try:
+                    import onnxruntime as ort  # noqa: PLC0415
+                except ImportError as exc:
+                    raise GOPForensicsError(
+                        "onnxruntime-gpu is not installed in the inference runtime"
+                    ) from exc
+
+                sess_options = ort.SessionOptions()
+                sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+                sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                provider_options = {
+                    "device_id": str(self.device_id),
+                    "gpu_mem_limit": str(self.gpu_mem_limit_mb * 1024 * 1024),
+                    "arena_extend_strategy": "kSameAsRequested",
+                }
+                try:
+                    self.session = ort.InferenceSession(
+                        str(self.model_path),
+                        sess_options=sess_options,
+                        providers=[("CUDAExecutionProvider", provider_options)],
+                    )
+                except Exception as exc:
+                    raise GOPForensicsError(
+                        f"Failed to initialize ORT CUDAExecutionProvider session: {exc}"
+                    ) from exc
+
+            providers = list(self.session.get_providers())
+            if not providers or providers[0] != "CUDAExecutionProvider":
                 raise GOPForensicsError(
-                    "onnxruntime-gpu is not installed in the inference runtime"
-                ) from exc
+                    f"GOPForensicsCUDA requires CUDAExecutionProvider, got {providers!r}"
+                )
+            self.provider = providers[0]
+            self.input_name = self.session.get_inputs()[0].name
+            self.output_name = self.session.get_outputs()[0].name
 
-            sess_options = ort.SessionOptions()
-            sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-            sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            provider_options = {
-                "device_id": str(self.device_id),
-                "gpu_mem_limit": str(self.gpu_mem_limit_mb * 1024 * 1024),
-                "arena_extend_strategy": "kSameAsRequested",
+            # Pre-allocate static bucketed FP16 device buffers (<6 KB total VRAM) for zero-copy IOBinding
+            self._input_buffers: dict[int, torch.Tensor] = {
+                b: torch.zeros((b, FEATURE_DIM), device=self.device, dtype=torch.float16)
+                for b in BUCKETS
             }
-            try:
-                self.session = ort.InferenceSession(
-                    str(self.model_path),
-                    sess_options=sess_options,
-                    providers=[("CUDAExecutionProvider", provider_options)],
-                )
-            except Exception as exc:
-                raise GOPForensicsError(
-                    f"Failed to initialize ORT CUDAExecutionProvider session: {exc}"
-                ) from exc
-
-        providers = list(self.session.get_providers())
-        if not providers or providers[0] != "CUDAExecutionProvider":
-            raise GOPForensicsError(
-                f"GOPForensicsCUDA requires CUDAExecutionProvider, got {providers!r}"
+            self._output_buffers: dict[int, torch.Tensor] = {
+                b: torch.zeros((b, 1), device=self.device, dtype=torch.float16)
+                for b in BUCKETS
+            }
+            self._supports_iobinding = (
+                self.device.type == "cuda" and hasattr(self.session, "io_binding")
             )
-        self.provider = providers[0]
-        self.input_name = self.session.get_inputs()[0].name
-        self.output_name = self.session.get_outputs()[0].name
+            self._io_bindings: dict[int, Any] = {}
+            if self._supports_iobinding:
+                for b in BUCKETS:
+                    binding = self.session.io_binding()
+                    binding.bind_input(
+                        name=self.input_name,
+                        device_type="cuda",
+                        device_id=self.device_id,
+                        element_type=np.float16,
+                        shape=(b, FEATURE_DIM),
+                        buffer_ptr=self._input_buffers[b].data_ptr(),
+                    )
+                    binding.bind_output(
+                        name=self.output_name,
+                        device_type="cuda",
+                        device_id=self.device_id,
+                        element_type=np.float16,
+                        shape=(b, 1),
+                        buffer_ptr=self._output_buffers[b].data_ptr(),
+                    )
+                    self._io_bindings[b] = binding
+            self._probe_session()
+        except Exception:
+            if vram_ledger is not None:
+                from sentinel.gpu_runtime.vram_ledger import SLOT_RISK_FORENSIC_ORT  # noqa: PLC0415
 
-        # Pre-allocate static bucketed FP16 device buffers (<6 KB total VRAM) for zero-copy IOBinding
-        self._input_buffers: dict[int, torch.Tensor] = {
-            b: torch.zeros((b, FEATURE_DIM), device=self.device, dtype=torch.float16)
-            for b in BUCKETS
-        }
-        self._output_buffers: dict[int, torch.Tensor] = {
-            b: torch.zeros((b, 1), device=self.device, dtype=torch.float16)
-            for b in BUCKETS
-        }
-        self._supports_iobinding = (
-            self.device.type == "cuda" and hasattr(self.session, "io_binding")
-        )
-        self._io_bindings: dict[int, Any] = {}
-        if self._supports_iobinding:
-            for b in BUCKETS:
-                binding = self.session.io_binding()
-                binding.bind_input(
-                    name=self.input_name,
-                    device_type="cuda",
-                    device_id=self.device_id,
-                    element_type=np.float16,
-                    shape=(b, FEATURE_DIM),
-                    buffer_ptr=self._input_buffers[b].data_ptr(),
-                )
-                binding.bind_output(
-                    name=self.output_name,
-                    device_type="cuda",
-                    device_id=self.device_id,
-                    element_type=np.float16,
-                    shape=(b, 1),
-                    buffer_ptr=self._output_buffers[b].data_ptr(),
-                )
-                self._io_bindings[b] = binding
-        self._probe_session()
+                vram_ledger.release(SLOT_RISK_FORENSIC_ORT, "gop_forensics")
+            raise
 
     def _probe_session(self) -> None:
         probe_out = self.score_feature_batch(

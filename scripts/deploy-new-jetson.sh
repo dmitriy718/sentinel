@@ -40,8 +40,9 @@ done
 
 SLUG="$(printf '%s' "$CUSTOMER_NAME" |
   tr '[:upper:]' '[:lower:]' |
-  sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' |
-  cut -c1-64)"
+  sed -E 's/[^a-z0-9]+/-/g; s/^-+//' |
+  cut -c1-63 |
+  sed -E 's/-+$//')"
 [[ -n "$SLUG" ]] || { echo "Customer name did not produce a valid slug." >&2; exit 2; }
 
 if [[ -n "$PASSWORD_FILE" ]]; then
@@ -59,6 +60,7 @@ rsync -az --delete \
   --exclude='.git' --exclude='.venv' --exclude='node_modules' \
   --exclude='web/node_modules' --exclude='frontend/node_modules' \
   --exclude='.sentinel-data' --exclude='sentinel/reviews' \
+  --exclude='config/sentinel.yaml' \
   --exclude='nginx/ssl/*.key' --exclude='nginx/ssl/*.crt' \
   "${PROJECT_DIR}/" "${JETSON_HOST}:/opt/sentinel-deploy/"
 
@@ -69,19 +71,39 @@ ssh "$JETSON_HOST" '
     /mnt/sentinel-data/models /mnt/sentinel-data/logs \
     /mnt/sentinel-data/backups /mnt/sentinel-data/exports \
     /mnt/sentinel-data/secrets /mnt/sentinel-data/timelapses \
-    /mnt/sentinel-data/faces
+    /mnt/sentinel-data/faces /mnt/sentinel-data/false_positives
+  sudo install -d -o 10001 -g 10001 -m 0700 /mnt/sentinel-data/secrets/key_vault
+  cd /opt/sentinel-deploy
+  if [ ! -e config/sentinel.yaml ]; then
+    cp -n config/sentinel.yaml.example config/sentinel.yaml
+  fi
   install -d -m 0700 /opt/sentinel-deploy/nginx/ssl
   if [ ! -s /opt/sentinel-deploy/nginx/ssl/sentinel.crt ] ||
      [ ! -s /opt/sentinel-deploy/nginx/ssl/sentinel.key ]; then
     openssl req -x509 -nodes -days 825 -newkey rsa:3072 \
       -keyout /opt/sentinel-deploy/nginx/ssl/sentinel.key \
       -out /opt/sentinel-deploy/nginx/ssl/sentinel.crt \
-      -subj "/O=Sentinel/CN=sentinel.local" >/dev/null 2>&1
+      -subj "/O=Sentinel/CN=sentinel.local" \
+      -addext "subjectAltName=DNS:sentinel.local,DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
     chmod 0600 /opt/sentinel-deploy/nginx/ssl/sentinel.key
   fi
-  cd /opt/sentinel-deploy
   docker compose -f docker-compose.yml -f docker-compose.jetson.yml build --pull
   docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d
+  api_ready=0
+  i=0
+  while [ "$i" -lt 30 ]; do
+    if docker compose -f docker-compose.yml -f docker-compose.jetson.yml exec -T api \
+      python -c "import urllib.request; urllib.request.urlopen('\''http://127.0.0.1:8000/api/ready'\'', timeout=3)" >/dev/null 2>&1; then
+      api_ready=1
+      break
+    fi
+    i=$((i + 1))
+    sleep 2
+  done
+  if [ "$api_ready" -ne 1 ]; then
+    echo "Timed out waiting for Sentinel API readiness (/api/ready)." >&2
+    exit 1
+  fi
 '
 
 # Values below are deliberately expanded locally after strict allow-list

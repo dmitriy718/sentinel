@@ -37,6 +37,7 @@ from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
 from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.models.zone import Zone
+from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/privacy", tags=["privacy"])
 
@@ -54,6 +55,15 @@ async def export_my_data(
     if user.role != "owner" or not user.is_active:
         raise HTTPException(status_code=403, detail="Only tenant owners can export tenant data")
     tenant_id = user.tenant_id
+    await log_audit(
+        session,
+        tenant_id,
+        user.id,
+        action="privacy.export",
+        resource_type="tenant",
+        resource_id=str(tenant_id),
+    )
+    await session.commit()
     queries = {
         "tenant": select(Tenant).where(Tenant.id == tenant_id),
         "users": select(User).where(User.tenant_id == tenant_id),
@@ -170,12 +180,25 @@ async def export_my_data(
 
 
 def _privacy_record(record) -> dict:
-    """Serialize mapped columns while excluding reusable credentials."""
+    """Serialize mapped columns while excluding credentials and raw host filesystem paths."""
     hidden = {
         "password_hash",
         "refresh_token_hash",
         "secret",
         "s3_config_encrypted",
+        "secret_access_key_enc",
+        "mqtt_password_enc",
+        "client_secret",
+        "encrypted_embedding",
+        "source_uri",
+        "source_fingerprint",
+    }
+    host_path_fields = {
+        "file_path",
+        "thumbnail_path",
+        "local_path",
+        "clip_path",
+        "path",
     }
     data = {}
     for attribute in record.__mapper__.column_attrs:
@@ -184,7 +207,14 @@ def _privacy_record(record) -> dict:
             data[key] = "[redacted]"
             continue
         value = getattr(record, key)
-        if key == "notification_prefs":
+        if key in host_path_fields:
+            if not value:
+                data[key] = None
+            elif isinstance(value, str) and value.startswith("/api/"):
+                data[key] = value
+            else:
+                data[key] = "[redacted_path]"
+        elif key == "notification_prefs":
             data[key] = "[configured]" if value else None
         elif isinstance(value, datetime):
             data[key] = value.isoformat()
