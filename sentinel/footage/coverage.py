@@ -58,6 +58,14 @@ COVERAGE_OPS: dict[str, CoverageOp] = {
         "sentinel.api.motion_proposal", "update_motion_config", "UpdateMotionProposalRequest",
         body_param="payload", user_param="current_user", session_param="db",
     ),
+    "acoustic.update_config": CoverageOp(
+        "sentinel.api.acoustic", "update_acoustic_config", "UpdateAcousticConfigRequest",
+        body_param="payload", user_param="current_user", session_param="db",
+    ),
+    "s3.update_config": CoverageOp(
+        "sentinel.api.s3_archive", "update_s3_config", "UpdateS3ConfigRequest",
+        body_param="payload", user_param="current_user", session_param="db",
+    ),
 }
 
 

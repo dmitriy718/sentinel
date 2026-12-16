@@ -363,6 +363,19 @@ async def finalize_clip(
         )
         clip = result.scalar_one_or_none()
         if clip is None:
+            parent_alert_id = await session.scalar(
+                select(Alert.id)
+                .where(
+                    Alert.source_event_id == event.source_event_id,
+                    Alert.tenant_id == event.tenant_id,
+                    Alert.camera_id == event.camera_id,
+                )
+                .limit(1)
+            )
+            if parent_alert_id is None:
+                raise LookupError(
+                    f"Parent Alert for source_event_id={event.source_event_id} not yet committed"
+                )
             return False
         output = Path(clip_path)
         ready = (
@@ -429,13 +442,17 @@ async def finalize_clip(
                             source_event_id=event.source_event_id,
                         )
                         await session.commit()
-                except Exception:
+                except Exception as exc:
+                    await session.rollback()
+                    from sqlalchemy.exc import OperationalError  # noqa: PLC0415
+
+                    if isinstance(exc, OperationalError):
+                        raise
                     logger.exception(
                         "Could not seal provenance receipt for clip %s (event %s)",
                         clip.id,
                         event.source_event_id,
                     )
-                    await session.rollback()
         return ready
 
 
@@ -1038,6 +1055,20 @@ async def run_alert_worker(stop_event: asyncio.Event | None = None) -> None:
                 continue
 
             await reconcile_pending_clips(engine)
+            for name, task_ref in (
+                ("delivery", delivery_task),
+                ("face", face_task),
+                ("pattern", pattern_task),
+            ):
+                if task_ref.done() and not own_stop_event.is_set():
+                    exc = task_ref.exception() if not task_ref.cancelled() else None
+                    logger.error("Alert worker subtask %s exited unexpectedly: %r", name, exc)
+                    if name == "delivery":
+                        delivery_task = asyncio.create_task(_delivery_loop(engine), name="sentinel-outbound-delivery")
+                    elif name == "face":
+                        face_task = asyncio.create_task(run_face_event_loop(engine, face_redis, config), name="sentinel-face-events")
+                    elif name == "pattern":
+                        pattern_task = asyncio.create_task(run_pattern_event_loop(engine, pattern_redis, config), name="sentinel-pattern-events")
             try:
                 await trim_acknowledged_alerts(redis_client)
             except Exception:

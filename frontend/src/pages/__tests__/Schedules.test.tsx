@@ -6,7 +6,6 @@ import { server } from '../../test/mocks/server'
 import Schedules from '../Schedules'
 
 function renderSchedules() {
-  localStorage.setItem('token', 'mock-jwt-token')
   return render(
     <MemoryRouter>
       <Schedules />

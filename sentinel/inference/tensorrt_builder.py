@@ -7,6 +7,7 @@ or the Ultralytics TensorRT export backend with FP16/INT8 quantization and calib
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -269,7 +270,8 @@ def load_verified_engine_bytes(
 class TensorRTBuilder:
     """Asynchronous manager for TensorRT engine builds."""
 
-    _jobs: dict[str, EngineBuildJob] = {}
+    _jobs: OrderedDict[str, EngineBuildJob] = OrderedDict()
+    _max_jobs = 128
     _lock = threading.Lock()
 
     def __init__(self, models_dir: str | Path, *, vault: KeyVault | None = None):
@@ -407,6 +409,8 @@ class TensorRTBuilder:
 
         with self._lock:
             self._jobs[job_id] = job
+            while len(self._jobs) > self._max_jobs:
+                self._jobs.popitem(last=False)
 
         # Spawn background build thread
         thread = threading.Thread(

@@ -59,6 +59,9 @@ _USB_PATH_RE = re.compile(r"^(/dev/video\d+|\d+(?:@(dshow|msmf))?)$")
 # CSI device path: device index (integer string) or /dev/video path
 _CSI_PATH_RE = re.compile(r"^(\d+|/dev/video\d+)$")
 
+# Virtual simulator stream URI: virtual://<host>/<path> or sim://<host>/<path>
+_SIM_URI_RE = re.compile(r"^(virtual|sim)://[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._/-]*)?$")
+
 # Resolution format: WIDTHxHEIGHT
 _RESOLUTION_RE = re.compile(r"^\d{1,5}x\d{1,5}$")
 
@@ -79,8 +82,8 @@ class CameraCreate(BaseModel):
                 "hyphens, underscores, and periods"
             )
 
-        if self.source_type not in ("usb", "csi", "rtsp"):
-            raise ValueError("source_type must be usb, csi, or rtsp")
+        if self.source_type not in ("usb", "csi", "rtsp", "simulator"):
+            raise ValueError("source_type must be usb, csi, rtsp, or simulator")
 
         # Block SSRF via source_uri: strict format validation per source type
         uri = self.source_uri
@@ -103,6 +106,12 @@ class CameraCreate(BaseModel):
                 validate_rtsp_url(uri)
             except UnsafeURL as exc:
                 raise ValueError(str(exc)) from exc
+
+        if self.source_type == "simulator":
+            if not _SIM_URI_RE.match(uri):
+                raise ValueError(
+                    "Simulator source_uri must start with virtual:// or sim://"
+                )
 
         # Validate resolution format
         if not _RESOLUTION_RE.match(self.resolution):

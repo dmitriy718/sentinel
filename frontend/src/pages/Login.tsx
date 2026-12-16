@@ -20,9 +20,6 @@ export default function Login() {
 
     try {
       const { data } = await auth.login(email, password);
-      if (data.access_token) {
-        localStorage.setItem('token', data.access_token);
-      }
       navigate(data.password_change_required ? '/change-password' : '/');
     } catch (err: unknown) {
       const status = (err as { response?: { status?: number; data?: { detail?: unknown } } })?.response?.status;

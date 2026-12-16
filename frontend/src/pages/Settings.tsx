@@ -3,7 +3,8 @@ import {
   Camera, Plus, Bell, Info, Mail, MessageSquare, Send, Phone,
   Cpu, HardDrive, Sliders, Shield, CheckCircle,
   Loader2, ChevronDown, ChevronUp, ExternalLink, Lock,
-  Key, BellRing, X, Check, Settings2, Trash2, Search, Usb, Download, Sparkles
+  Key, BellRing, X, Check, Settings2, Trash2, Search, Usb, Download, Sparkles,
+  Users, UserPlus, UserX,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
@@ -14,10 +15,11 @@ import {
 } from '@/lib/passwordPolicy';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge, StatusDot } from '@/components/ui/Badge';
-import { useToast } from '@/components/ToastContext';
+import { useToast, useOptionalToast } from '@/components/ToastContext';
 import { PendingFootageChanges } from '@/components/PendingFootageChanges';
 import {
-  cameras as camerasApi, settings, systemApi, type Camera as CameraType,
+  auth, cameras as camerasApi, settings, systemApi, users as usersApi,
+  type AuthenticatedUser, type Camera as CameraType, type ManagedUser,
   type NotificationPrefs, type SystemConfig, type AccountInfo,
   type NotificationTypePrefs, type DetectedDevice, type SystemInfo,
   type CameraCommissioning, type ModelRecommendationResponse,
@@ -1489,6 +1491,7 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
 // ============================================================================
 function AccountTab() {
   const [account, setAccount] = useState<AccountInfo | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthenticatedUser | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -1497,6 +1500,9 @@ function AccountTab() {
       setAccount(data);
       setLoading(false);
     }).catch(() => setLoading(false));
+    auth.me().then(({ data }) => {
+      setCurrentUser(data);
+    }).catch(() => setCurrentUser(null));
     systemApi.info().then(({ data }) => {
       setSystemInfo(data);
     }).catch(() => setSystemInfo(null));
@@ -1505,6 +1511,10 @@ function AccountTab() {
   if (loading || !account) {
     return <div className="glass-card p-8 text-center text-slate-500">Loading account information...</div>;
   }
+
+  const canManageTeam = Boolean(
+    currentUser && (currentUser.role === 'owner' || currentUser.is_platform_admin),
+  );
 
   return (
     <div className="space-y-4">
@@ -1537,6 +1547,10 @@ function AccountTab() {
           </div>
         </CardContent>
       </Card>
+
+      {canManageTeam && currentUser && (
+        <TeamAccountsCard currentUser={currentUser} />
+      )}
 
       {/* Contact Horizon Services */}
       <Card variant="glass">
@@ -1582,6 +1596,359 @@ function AccountTab() {
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+function extractUserError(err: unknown, fallback: string): string {
+  const e = err as {
+    response?: { data?: { detail?: string | Array<{ msg?: string }> } };
+    message?: string;
+  };
+  const detail = e.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    return detail
+      .map((item) => (item.msg || '').replace(/^Value error,\s*/i, ''))
+      .filter(Boolean)
+      .join('. ') || fallback;
+  }
+  return e.message || fallback;
+}
+
+function TeamAccountsCard({ currentUser }: { currentUser: AuthenticatedUser }) {
+  const { addToast } = useOptionalToast();
+  const [userList, setUserList] = useState<ManagedUser[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [role, setRole] = useState<'owner' | 'admin' | 'viewer'>('viewer');
+  const [creating, setCreating] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [busyUserId, setBusyUserId] = useState<number | null>(null);
+
+  const fetchUsers = useCallback(async () => {
+    const { data } = await usersApi.list();
+    return data;
+  }, []);
+
+  const loadUsers = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const data = await fetchUsers();
+      setUserList(data);
+    } catch (err: unknown) {
+      setLoadError(extractUserError(err, 'Failed to load user accounts'));
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchUsers]);
+
+  useEffect(() => {
+    let active = true;
+    fetchUsers()
+      .then((data) => {
+        if (!active) return;
+        setUserList(data);
+        setLoadError(null);
+      })
+      .catch((err: unknown) => {
+        if (active) setLoadError(extractUserError(err, 'Failed to load user accounts'));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [fetchUsers]);
+
+  const hasActiveOwner = userList.some((u) => u.is_active && u.role === 'owner');
+  const effectiveRole: 'owner' | 'admin' | 'viewer' =
+    hasActiveOwner && role === 'owner' ? 'viewer' : role;
+
+  const handleCreateUser = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!email.trim() || !password) return;
+    setCreating(true);
+    setFormError(null);
+    try {
+      await usersApi.create({
+        email: email.trim(),
+        password,
+        role: effectiveRole,
+      });
+      setEmail('');
+      setPassword('');
+      setRole('viewer');
+      addToast('User account created', 'success');
+      await loadUsers();
+    } catch (err: unknown) {
+      const msg = extractUserError(err, 'Failed to create user account');
+      setFormError(msg);
+      addToast(msg, 'error');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleRoleChange = async (target: ManagedUser, nextRole: string) => {
+    if (nextRole === target.role) return;
+    setBusyUserId(target.id);
+    try {
+      await usersApi.update(target.id, { role: nextRole });
+      addToast(`Updated role for ${target.email}`, 'success');
+      await loadUsers();
+    } catch (err: unknown) {
+      addToast(extractUserError(err, 'Failed to update user role'), 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleToggleActive = async (target: ManagedUser, nextActive: boolean) => {
+    setBusyUserId(target.id);
+    try {
+      await usersApi.update(target.id, { is_active: nextActive });
+      addToast(
+        nextActive
+          ? `Reactivated ${target.email}`
+          : `Deactivated ${target.email}`,
+        'success',
+      );
+      await loadUsers();
+    } catch (err: unknown) {
+      addToast(extractUserError(err, 'Failed to update account status'), 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  return (
+    <Card variant="glass">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Users className="w-4 h-4 text-horizon-500" /> Team &amp; User Accounts
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div
+          className="rounded-lg p-3 text-xs text-slate-300"
+          style={{ background: 'rgba(15, 22, 35, 0.55)', border: '1px solid rgba(42, 53, 72, 0.5)' }}
+        >
+          {hasActiveOwner ? (
+            <span>
+              Create <strong className="text-slate-100">Admin</strong> or{' '}
+              <strong className="text-slate-100">Viewer</strong> accounts below. Promoting a second{' '}
+              <strong className="text-slate-100">Owner</strong> uses{' '}
+              <strong className="text-horizon-300">Dual-Control Footage Owners</strong> (under System &rarr; Footage Changes)
+              so existing owners approve shared footage custody.
+            </span>
+          ) : (
+            <span>
+              No active tenant <strong className="text-slate-100">Owner</strong> exists yet. You may bootstrap the
+              initial <strong className="text-horizon-300">Owner</strong> account below; adding a second owner afterwards
+              uses <strong className="text-horizon-300">Dual-Control Footage Owners</strong>.
+            </span>
+          )}
+        </div>
+
+        <form
+          onSubmit={handleCreateUser}
+          aria-label="Create user account"
+          className="rounded-lg border border-slate-800 bg-slate-950/40 p-4 space-y-3"
+        >
+          <p className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+            <UserPlus className="w-3.5 h-3.5 text-horizon-400" aria-hidden="true" />
+            Add User Account
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="team-user-email" className="section-label mb-1.5 block">
+                Email
+              </label>
+              <input
+                id="team-user-email"
+                name="email"
+                type="email"
+                autoComplete="off"
+                spellCheck={false}
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="operator@example.com"
+                className="input-field text-sm"
+                required
+              />
+            </div>
+            <div>
+              <label htmlFor="team-user-password" className="section-label mb-1.5 block">
+                Temporary Password
+              </label>
+              <input
+                id="team-user-password"
+                name="password"
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="12+ chars, upper/lower/digit/symbol"
+                className="input-field text-sm"
+                required
+              />
+            </div>
+            <div>
+              <label htmlFor="team-user-role" className="section-label mb-1.5 block">
+                Role
+              </label>
+              <select
+                id="team-user-role"
+                name="role"
+                value={effectiveRole}
+                onChange={(e) => setRole(e.target.value as 'owner' | 'admin' | 'viewer')}
+                className="input-field text-sm"
+              >
+                {!hasActiveOwner && (
+                  <option value="owner">Owner (initial tenant owner)</option>
+                )}
+                <option value="admin">Admin</option>
+                <option value="viewer">Viewer</option>
+              </select>
+            </div>
+          </div>
+
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+            >
+              {formError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <p className="text-xs text-slate-500">
+              New accounts require a private password rotation on first sign-in.
+            </p>
+            <button
+              type="submit"
+              disabled={creating || !email.trim() || !password}
+              className="btn-primary text-xs py-2 flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {creating ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              Create User
+            </button>
+          </div>
+        </form>
+
+        {loading ? (
+          <div className="py-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+            Loading user accounts...
+          </div>
+        ) : loadError ? (
+          <div role="alert" className="rounded-lg border border-red-500/25 bg-red-500/10 px-4 py-3 text-xs text-red-300">
+            {loadError}
+          </div>
+        ) : (
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Team user accounts"
+            className="overflow-x-auto rounded-lg border border-slate-800"
+          >
+            <table className="w-full text-left text-xs text-slate-300">
+              <thead className="bg-slate-900/80 text-[11px] uppercase tracking-wider text-slate-400">
+                <tr>
+                  <th scope="col" className="px-3 py-2.5">Email</th>
+                  <th scope="col" className="px-3 py-2.5">Role</th>
+                  <th scope="col" className="px-3 py-2.5">Status</th>
+                  <th scope="col" className="px-3 py-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80">
+                {userList.map((u) => {
+                  const isSelf = u.id === currentUser.id;
+                  const isBusy = busyUserId === u.id;
+                  const canEditRole =
+                    u.is_active && !isSelf && u.role !== 'owner' && !u.is_platform_admin;
+                  return (
+                    <tr key={u.id} className="bg-slate-950/30">
+                      <th scope="row" className="px-3 py-2.5 font-medium text-slate-200 whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          <span>{u.email}</span>
+                          {isSelf && <Badge variant="info">You</Badge>}
+                          {u.is_platform_admin && <Badge variant="medium">Platform Admin</Badge>}
+                        </div>
+                      </th>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        {canEditRole ? (
+                          <select
+                            aria-label={`Role for ${u.email}`}
+                            value={u.role}
+                            disabled={isBusy}
+                            onChange={(e) => void handleRoleChange(u, e.target.value)}
+                            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
+                          >
+                            <option value="admin">Admin</option>
+                            <option value="viewer">Viewer</option>
+                          </select>
+                        ) : (
+                          <span className="capitalize text-slate-300">{u.role}</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <Badge variant={u.is_active ? 'success' : 'offline'}>
+                          {u.is_active ? 'Active' : 'Inactive'}
+                        </Badge>
+                      </td>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        {u.is_active ? (
+                          <button
+                            type="button"
+                            disabled={isSelf || isBusy}
+                            aria-label={`Deactivate ${u.email}`}
+                            onClick={() => void handleToggleActive(u, false)}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                              isSelf
+                                ? 'cursor-not-allowed text-slate-600'
+                                : 'text-red-400 hover:bg-red-500/10',
+                            )}
+                          >
+                            {isBusy ? (
+                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <UserX className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            Deactivate
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            aria-label={`Reactivate ${u.email}`}
+                            onClick={() => void handleToggleActive(u, true)}
+                            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-emerald-400 hover:bg-emerald-500/10 transition-colors"
+                          >
+                            {isBusy && <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />}
+                            Reactivate
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 

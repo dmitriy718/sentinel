@@ -7,12 +7,14 @@ import hashlib
 import hmac
 import logging
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
+from cryptography.fernet import InvalidToken
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
+from sentinel.utils.security import decrypt_value, get_device_key
 
 logger = logging.getLogger("sentinel.storage.s3_archiver")
 
@@ -56,8 +58,12 @@ class S3SigV4Signer:
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
 
+        parsed = urlsplit(endpoint_url.strip())
+        base_scheme = parsed.scheme or "https"
+        host = parsed.netloc
+        base_path = parsed.path.rstrip("/")
         credential_scope = f"{date_stamp}/{self.region}/{self.service}/aws4_request"
-        canonical_uri = f"/{bucket}/{quote(key.lstrip('/'), safe='/')}"
+        canonical_uri = f"{base_path}/{bucket}/{quote(key.lstrip('/'), safe='/')}"
 
         canonical_querystring = urlencode(
             [
@@ -69,7 +75,6 @@ class S3SigV4Signer:
             ]
         )
 
-        host = endpoint_url.split("://")[-1].rstrip("/")
         canonical_headers = f"host:{host}\n"
         signed_headers = "host"
         payload_hash = "UNSIGNED-PAYLOAD"
@@ -87,7 +92,7 @@ class S3SigV4Signer:
         signing_key = self._get_signature_key(date_stamp)
         signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
 
-        return f"{endpoint_url.rstrip('/')}{canonical_uri}?{canonical_querystring}&X-Amz-Signature={signature}"
+        return f"{base_scheme}://{host}{canonical_uri}?{canonical_querystring}&X-Amz-Signature={signature}"
 
 
 class S3ArchivalEngine:
@@ -147,13 +152,28 @@ class S3ArchivalEngine:
         await db.refresh(meta)
         return meta
 
+    @staticmethod
+    def resolve_secret_access_key(raw_value: str) -> str:
+        """Decrypt Fernet-encrypted secret access keys cleanly before signing requests."""
+        if not raw_value:
+            return ""
+        if raw_value.startswith("gAAAA"):
+            try:
+                plain = decrypt_value(raw_value, get_device_key())
+            except (InvalidToken, ValueError) as exc:
+                raise RuntimeError("Stored S3 secret access key could not be decrypted") from exc
+            if not plain or plain == raw_value:
+                raise RuntimeError("Stored S3 secret access key could not be decrypted")
+            return plain
+        return raw_value
+
     def generate_streaming_url(
         self, config: S3ArchiveConfig, metadata: ArchivedClipMetadata, expires_seconds: int = 3600
     ) -> str:
         """Generate presigned S3 URL for metadata clip."""
         signer = S3SigV4Signer(
             access_key_id=config.access_key_id,
-            secret_access_key=config.secret_access_key_enc,
+            secret_access_key=self.resolve_secret_access_key(config.secret_access_key_enc),
             region=config.region_name,
         )
         return signer.generate_presigned_url(

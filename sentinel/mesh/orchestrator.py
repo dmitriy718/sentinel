@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import enum
 import logging
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -153,8 +155,13 @@ class MeshClusterOrchestrator:
         Distribute all tenant cameras evenly across healthy cluster nodes
         proportional to their capacity.
         """
-        # Fetch all cameras
-        cam_res = await db.execute(select(Camera).where(Camera.tenant_id == tenant_id))
+        # Fetch active non-deleted cameras
+        cam_res = await db.execute(
+            select(Camera).where(
+                Camera.tenant_id == tenant_id,
+                Camera.deleted_at.is_(None),
+            )
+        )
         cameras = cam_res.scalars().all()
         if not cameras:
             return []
@@ -285,5 +292,26 @@ class MeshClusterOrchestrator:
         return reassigned
 
 
-# Global Mesh Orchestrator Singleton
+# Tenant-isolated mesh orchestrator registry (prevents cross-tenant peer leakage).
+_TENANT_ORCHESTRATORS: OrderedDict[int, MeshClusterOrchestrator] = OrderedDict()
+_ORCHESTRATOR_LOCK = threading.Lock()
+MAX_TENANT_ORCHESTRATORS = 256
+
+
+def get_tenant_mesh_orchestrator(tenant_id: int) -> MeshClusterOrchestrator:
+    """Return an isolated ``MeshClusterOrchestrator`` scoped strictly to ``tenant_id``."""
+    tid = int(tenant_id)
+    with _ORCHESTRATOR_LOCK:
+        orch = _TENANT_ORCHESTRATORS.get(tid)
+        if orch is None:
+            while len(_TENANT_ORCHESTRATORS) >= MAX_TENANT_ORCHESTRATORS:
+                _TENANT_ORCHESTRATORS.popitem(last=False)
+            orch = MeshClusterOrchestrator(node_id=f"sentinel-t{tid}-node-01")
+            _TENANT_ORCHESTRATORS[tid] = orch
+        else:
+            _TENANT_ORCHESTRATORS.move_to_end(tid)
+        return orch
+
+
+# Global Mesh Orchestrator Singleton (retained for internal single-node helpers)
 global_mesh_orchestrator = MeshClusterOrchestrator()

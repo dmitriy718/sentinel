@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,8 +39,8 @@ class UpdateCellularConfigRequest(BaseModel):
 
 
 class RequestClipPayload(BaseModel):
-    alert_id: int
-    camera_id: int
+    alert_id: int = Field(..., ge=1)
+    camera_id: int = Field(..., ge=1)
 
 
 @router.get("/config", summary="Get cellular mode config")
@@ -222,6 +222,7 @@ async def request_clip(
 
 @router.get("/deferred-requests", summary="List deferred high-res clip requests")
 async def list_deferred_requests(
+    limit: int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -230,6 +231,7 @@ async def list_deferred_requests(
         select(DeferredClipRequest)
         .where(DeferredClipRequest.tenant_id == current_user.tenant_id)
         .order_by(DeferredClipRequest.id.desc())
+        .limit(limit)
     )
     requests = [r.to_dict() for r in res.scalars().all()]
     return {

@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +16,8 @@ from sentinel.api.deps import (
     require_ready_capability,
     require_write_access,
 )
+from sentinel.api.provenance import resolve_tenant_clip_path
+from sentinel.config import load_config
 from sentinel.models.plate_read import PlateRead, VehicleOfInterest
 from sentinel.models.user import User
 
@@ -42,10 +45,10 @@ class PlateReadResponse(BaseModel):
 
 
 class VOICreate(BaseModel):
-    plate_text: str
-    label: str
+    plate_text: str = Field(..., min_length=1, max_length=20)
+    label: str = Field(..., min_length=1, max_length=100)
     alert_on_sight: bool = True
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=500)
 
 
 class VOIResponse(BaseModel):
@@ -100,11 +103,45 @@ async def list_plate_reads(
             plate_text=r.plate_text,
             confidence=r.confidence,
             direction=r.direction,
-            thumbnail_path=r.thumbnail_path,
+            thumbnail_path=(
+                f"/api/alpr/reads/{r.id}/thumbnail"
+                if r.thumbnail_path
+                else None
+            ),
             created_at=r.created_at.isoformat() if r.created_at else "",
         )
         for r in result.scalars().all()
     ]
+
+
+@router.get("/reads/{read_id}/thumbnail")
+async def get_plate_read_thumbnail(
+    read_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Serve a confined license-plate crop thumbnail belonging to the caller's tenant."""
+    row = await session.scalar(
+        select(PlateRead).where(
+            PlateRead.id == read_id,
+            PlateRead.tenant_id == user.tenant_id,
+        )
+    )
+    if row is None or not row.thumbnail_path:
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+    resolved = resolve_tenant_clip_path(
+        row.thumbnail_path,
+        clips_dir=load_config().storage.clips_dir,
+        tenant_id=user.tenant_id,
+    )
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Thumbnail file not found")
+    media = "image/png" if resolved.suffix.lower() == ".png" else "image/jpeg"
+    return FileResponse(
+        resolved,
+        media_type=media,
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"},
+    )
 
 
 @router.get("/stats", response_model=PlateStatsResponse)

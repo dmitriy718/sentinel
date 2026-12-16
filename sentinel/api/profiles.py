@@ -19,6 +19,7 @@ from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
+from sentinel.patterns.policy import PATTERN_ZONE_TYPES
 from sentinel.profiles.templates import PROFILE_PRESENTATION, PROFILE_TEMPLATES
 from sentinel.utils.json_data import validate_json_data
 
@@ -184,9 +185,13 @@ async def list_profile_templates(
 async def _get_tenant_camera(
     camera_id: int, tenant_id: int, session: AsyncSession
 ) -> Camera:
-    """Return camera if it belongs to the tenant, else raise 404."""
+    """Return active camera if it belongs to the tenant, else raise 404."""
     result = await session.execute(
-        select(Camera).where(Camera.id == camera_id, Camera.tenant_id == tenant_id)
+        select(Camera).where(
+            Camera.id == camera_id,
+            Camera.tenant_id == tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     camera = result.scalar_one_or_none()
     if camera is None:
@@ -197,9 +202,12 @@ async def _get_tenant_camera(
 async def _get_profile_for_tenant(
     profile_id: int, tenant_id: int, session: AsyncSession
 ) -> CameraProfile:
-    """Return profile if the owning camera belongs to the tenant, else raise 404."""
+    """Return profile if the owning active camera belongs to the tenant, else raise 404."""
     cam_result = await session.execute(
-        select(Camera.id).where(Camera.tenant_id == tenant_id)
+        select(Camera.id).where(
+            Camera.tenant_id == tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     cam_ids = [row[0] for row in cam_result.all()]
 
@@ -499,7 +507,8 @@ async def replace_profile_zones(
     template = PROFILE_TEMPLATES.get(profile.template)
     if template is None:
         raise HTTPException(status_code=409, detail="Profile template is unavailable")
-    if not template.min_zones <= len(body) <= template.max_zones:
+    regular_items = [item for item in body if item.zone_type not in PATTERN_ZONE_TYPES]
+    if not template.min_zones <= len(regular_items) <= template.max_zones:
         raise HTTPException(
             status_code=422,
             detail=(
@@ -508,7 +517,7 @@ async def replace_profile_zones(
             ),
         )
     invalid_types = sorted(
-        {item.zone_type for item in body} - set(template.zone_types)
+        {item.zone_type for item in body} - (set(template.zone_types) | PATTERN_ZONE_TYPES)
     )
     if invalid_types:
         raise HTTPException(
@@ -536,7 +545,12 @@ async def replace_profile_zones(
     if gated is not None:
         return gated
 
-    await session.execute(delete(Zone).where(Zone.profile_id == profile.id))
+    await session.execute(
+        delete(Zone).where(
+            Zone.profile_id == profile.id,
+            ~Zone.zone_type.in_(PATTERN_ZONE_TYPES),
+        )
+    )
     replacements = [
         Zone(
             camera_id=profile.camera_id,
@@ -553,6 +567,7 @@ async def replace_profile_zones(
     await session.commit()
     for zone in replacements:
         await session.refresh(zone)
+    await _publish_zone_reload(profile.camera_id)
     return [
         {
             "id": zone.id,

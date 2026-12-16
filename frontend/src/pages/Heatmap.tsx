@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Flame, RefreshCw } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { cameras as camerasApi, heatmap as heatmapApi, type Camera, type HeatmapData } from '@/lib/api';
-import { useStreamTicket, getPreviewStreamUrl } from '@/hooks/useStreamTicket';
+import { useStreamTicket } from '@/hooks/useStreamTicket';
 import { cn } from '@/lib/utils';
 
 function HeatmapGrid({
@@ -13,16 +13,17 @@ function HeatmapGrid({
   backdropUrl?: string;
 }) {
   const max = Math.max(...data.grid_data.flat(), 1);
-  const [imgBroken, setImgBroken] = useState(false);
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  const showBackdrop = Boolean(backdropUrl && brokenUrl !== backdropUrl);
 
   return (
     <div>
       <div className="relative rounded-lg overflow-hidden bg-slate-950/70 p-0.5">
-        {backdropUrl && !imgBroken && (
+        {showBackdrop && backdropUrl && (
           <img
             src={backdropUrl}
             alt={`Camera ${data.camera_id} reference frame`}
-            onError={() => setImgBroken(true)}
+            onError={() => setBrokenUrl(backdropUrl)}
             className="absolute inset-0 w-full h-full object-cover opacity-35 pointer-events-none"
           />
         )}
@@ -75,7 +76,9 @@ export default function Heatmap() {
   const [loading, setLoading] = useState(true);
   const previewTicket = useStreamTicket(selectedCamera ?? 0, 'preview');
   const previewUrl =
-    selectedCamera !== null ? getPreviewStreamUrl(selectedCamera, previewTicket) : '';
+    selectedCamera !== null && previewTicket
+      ? `/api/stream/${selectedCamera}/preview?ticket=${encodeURIComponent(previewTicket)}`
+      : '';
 
   useEffect(() => {
     camerasApi.list().then(({ data }) => {

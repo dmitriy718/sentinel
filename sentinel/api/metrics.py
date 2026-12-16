@@ -21,8 +21,11 @@ router = APIRouter(tags=["metrics"])
     summary="Prometheus metrics exposition endpoint",
     response_class=Response,
 )
-async def get_prometheus_metrics() -> Response:
+async def get_prometheus_metrics(
+    current_user: User = Depends(get_current_user),
+) -> Response:
     """Standard Prometheus scrape endpoint formatted in Prometheus text format (version 0.0.4)."""
+    require_owner_or_admin(current_user)
     await sample_live_metrics()
     text_metrics = global_metrics_registry.generate_prometheus_text()
     return Response(content=text_metrics, media_type="text/plain; version=0.0.4; charset=utf-8")
@@ -44,8 +47,11 @@ async def get_metrics_summary(
     "/api/metrics/grafana-dashboard",
     summary="Get official pre-built Grafana dashboard JSON",
 )
-async def get_grafana_dashboard() -> dict[str, Any]:
+async def get_grafana_dashboard(
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
     """Retrieve official Sentinel Grafana Dashboard configuration."""
+    require_owner_or_admin(current_user)
     dashboard_path = Path(__file__).parent.parent.parent / "grafana" / "sentinel_dashboard.json"
     if dashboard_path.is_file():
         try:

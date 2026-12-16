@@ -168,7 +168,12 @@ class HomeAssistantBridgeManager:
         self, db: AsyncSession, tenant_id: int
     ) -> dict[str, dict[str, Any]]:
         config = await self.get_or_create_config(db, tenant_id)
-        res = await db.execute(select(Camera).where(Camera.tenant_id == tenant_id))
+        res = await db.execute(
+            select(Camera).where(
+                Camera.tenant_id == tenant_id,
+                Camera.deleted_at.is_(None),
+            )
+        )
         cameras = res.scalars().all()
 
         all_topics: dict[str, dict[str, Any]] = {}

@@ -467,6 +467,37 @@ async def verify_request_approval_signatures(
                     set(),
                     f"Detached owner signature verification failed for approval #{approval.id}",
                 )
+        else:
+            # Reject session-only signatures if the owner had an active registered key when signing
+            signed_naive = (
+                sig_row.signed_at.replace(tzinfo=None)
+                if getattr(sig_row, "signed_at", None) is not None and sig_row.signed_at.tzinfo is not None
+                else getattr(sig_row, "signed_at", None)
+            )
+            owner_keys_res = await session.execute(
+                select(OwnerApprovalKey).where(
+                    OwnerApprovalKey.tenant_id == request.tenant_id,
+                    OwnerApprovalKey.user_id == approval.user_id,
+                )
+            )
+            for k in owner_keys_res.scalars().all():
+                created_naive = (
+                    k.created_at.replace(tzinfo=None)
+                    if k.created_at.tzinfo is not None
+                    else k.created_at
+                )
+                revoked_naive = (
+                    k.revoked_at.replace(tzinfo=None)
+                    if k.revoked_at is not None and k.revoked_at.tzinfo is not None
+                    else k.revoked_at
+                )
+                if signed_naive is None or created_naive <= signed_naive:
+                    if k.is_active or (revoked_naive is not None and revoked_naive > signed_naive):
+                        return (
+                            False,
+                            set(),
+                            f"Owner {approval.user_id} had an active approval key at signing; detached signature required",
+                        )
 
         verified_users.add(approval.user_id)
 
@@ -574,8 +605,37 @@ def verify_provenance_receipt(
             f"Clip SHA-256 mismatch (recorded {receipt.clip_sha256}, observed {observed_clip_sha256})",
         )
     try:
+        payload = receipt.canonical_payload
+        if not isinstance(payload, dict):
+            return False, "Malformed receipt canonical_payload"
+        expected_bindings = {
+            "version": "e4-provenance-v1",
+            "tenant_id": int(receipt.tenant_id),
+            "camera_id": int(receipt.camera_id),
+            "alert_id": receipt.alert_id,
+            "source_event_id": receipt.source_event_id,
+            "clip_sha256": receipt.clip_sha256.lower(),
+            "gop_count": int(receipt.gop_count),
+            "gop_merkle_root": receipt.gop_merkle_root.lower(),
+            "sei_chain_head": receipt.sei_chain_head.lower(),
+            "sei_chain_valid": bool(receipt.sei_chain_valid),
+            "remux_mode": receipt.remux_mode,
+            "epoch_id": int(receipt.epoch_id),
+            "public_key_fingerprint": receipt.public_key_fingerprint,
+        }
+        for col_name, col_val in expected_bindings.items():
+            payload_val = payload.get(col_name)
+            if isinstance(col_val, str) and isinstance(payload_val, str) and col_name in {
+                "clip_sha256",
+                "gop_merkle_root",
+                "sei_chain_head",
+            }:
+                payload_val = payload_val.lower()
+            if payload_val != col_val:
+                return False, f"Receipt column {col_name!r} diverges from signed canonical payload"
+
         canonical_bytes = json.dumps(
-            receipt.canonical_payload, sort_keys=True, separators=(",", ":")
+            payload, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
         sig_raw = base64.b64decode(receipt.signature_b64)
         valid = active_rot.verify_bytes(

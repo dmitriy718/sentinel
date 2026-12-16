@@ -73,10 +73,10 @@ VALID_ROLES = {"admin", "owner", "viewer"}
 
 
 class UserCreate(BaseModel):
-    tenant_id: int
+    tenant_id: int | None = None
     email: str
     password: str
-    role: str = "owner"
+    role: str = "viewer"
 
     @model_validator(mode="after")
     def validate_role(self):
@@ -103,6 +103,17 @@ class UserCreate(BaseModel):
         if not result.valid:
             raise ValueError(password_policy_message(result))
         return value
+
+
+class UserUpdate(BaseModel):
+    role: str | None = None
+    is_active: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_role(self):
+        if self.role is not None and self.role not in {"admin", "viewer"}:
+            raise ValueError("role can only be updated to admin or viewer; use owner quorum for owner changes")
+        return self
 
 
 class UserResponse(BaseModel):
@@ -188,30 +199,48 @@ async def list_tenants(
 
 # --- User Management ---
 
+def _require_platform_or_tenant_owner(user: User) -> User:
+    if not user.is_active or (not user.is_platform_admin and user.role != "owner"):
+        raise HTTPException(
+            status_code=403,
+            detail="Platform administrator or tenant owner access required",
+        )
+    return user
+
+
 @router.post("/users", response_model=UserResponse, status_code=201)
 async def create_user(
     body: UserCreate,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    require_admin(user)
+    _require_platform_or_tenant_owner(user)
+    target_tenant_id = body.tenant_id if body.tenant_id is not None else user.tenant_id
+    if not user.is_platform_admin:
+        if target_tenant_id != user.tenant_id:
+            raise HTTPException(status_code=403, detail="Cannot manage users in another tenant")
+        if body.role == "owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Additional owners require footage owner promotion approval",
+            )
 
     # Verify tenant exists
-    result = await session.execute(select(Tenant).where(Tenant.id == body.tenant_id))
+    result = await session.execute(select(Tenant).where(Tenant.id == target_tenant_id))
     if result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Tenant not found")
 
     # Owners control footage under dual control. A platform administrator may
     # bootstrap a tenant's first owner but cannot add owners afterwards, which
     # would let the platform add its own approvers.
-    if body.role == "owner" and await active_owner_ids(session, body.tenant_id):
+    if body.role == "owner" and await active_owner_ids(session, target_tenant_id):
         raise HTTPException(
             status_code=403,
             detail="This tenant already has an owner; platform administrators cannot add more owners",
         )
 
     new_user = User(
-        tenant_id=body.tenant_id,
+        tenant_id=target_tenant_id,
         email=body.email,
         password_hash=hash_password(body.password),
         role=body.role,
@@ -220,10 +249,10 @@ async def create_user(
     session.add(new_user)
     await session.flush()
     await log_audit(
-        session, user.tenant_id, user.id,
+        session, target_tenant_id, user.id,
         action="user.create", resource_type="user",
         resource_id=str(new_user.id),
-        details={"email": body.email, "role": body.role, "tenant_id": body.tenant_id},
+        details={"email": body.email, "role": body.role, "tenant_id": target_tenant_id},
     )
     await session.commit()
     await session.refresh(new_user)
@@ -238,13 +267,95 @@ async def list_users(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    require_admin(user)
+    _require_platform_or_tenant_owner(user)
     query = select(User)
-    if tenant_id is not None:
-        query = query.where(User.tenant_id == tenant_id)
+    if user.is_platform_admin:
+        if tenant_id is not None:
+            query = query.where(User.tenant_id == tenant_id)
+    else:
+        if tenant_id is not None and tenant_id != user.tenant_id:
+            raise HTTPException(status_code=403, detail="Cannot list users of another tenant")
+        query = query.where(User.tenant_id == user.tenant_id, User.is_platform_admin.is_(False))
     query = query.limit(limit).offset(offset)
     result = await session.execute(query)
     return result.scalars().all()
+
+
+@router.patch("/users/{user_id}", response_model=UserResponse)
+async def update_user(
+    user_id: int,
+    body: UserUpdate,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    _require_platform_or_tenant_owner(user)
+    if user_id == user.id:
+        raise HTTPException(status_code=400, detail="Cannot modify your own account role or status here")
+
+    target = await session.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not user.is_platform_admin:
+        if target.tenant_id != user.tenant_id or target.is_platform_admin:
+            raise HTTPException(status_code=403, detail="Cannot modify this user")
+        if target.role == "owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Changing an owner's role or status requires the footage owner quorum workflow",
+            )
+    else:
+        if target.is_platform_admin and body.is_active is False:
+            remaining_result = await session.execute(
+                select(func.count(User.id)).where(
+                    User.is_platform_admin.is_(True),
+                    User.is_active.is_(True),
+                    User.id != target.id,
+                )
+            )
+            if (remaining_result.scalar() or 0) < 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot deactivate the last active platform administrator",
+                )
+        if target.role == "owner" and body.is_active is False and target.is_active:
+            remaining_owners = await active_owner_ids(session, target.tenant_id)
+            remaining_owners.discard(target.id)
+            if len(remaining_owners) <= 1:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Platform administrators cannot deactivate this owner",
+                )
+
+    changed = False
+    if body.role is not None and body.role != target.role:
+        if target.role == "owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Removing an owner requires the footage owner quorum workflow",
+            )
+        target.role = body.role
+        changed = True
+    if body.is_active is not None and body.is_active != target.is_active:
+        target.is_active = body.is_active
+        changed = True
+
+    if changed:
+        target.token_version += 1
+        await session.execute(
+            update(AuthSession)
+            .where(AuthSession.user_id == target.id, AuthSession.revoked_at.is_(None))
+            .values(revoked_at=datetime.now(timezone.utc))
+        )
+        await log_audit(
+            session, target.tenant_id, user.id,
+            action="user.update", resource_type="user",
+            resource_id=str(target.id),
+            details={"role": target.role, "is_active": target.is_active},
+        )
+        await session.commit()
+        await session.refresh(target)
+        await notify_user_sessions_changed(target.id)
+    return target
 
 
 @router.delete("/users/{user_id}", status_code=204)
@@ -253,7 +364,7 @@ async def delete_user(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    require_admin(user)
+    _require_platform_or_tenant_owner(user)
     if user_id == user.id:
         raise HTTPException(status_code=400, detail="Cannot delete yourself")
 
@@ -261,6 +372,14 @@ async def delete_user(
     target = result.scalar_one_or_none()
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
+    if not user.is_platform_admin:
+        if target.tenant_id != user.tenant_id or target.is_platform_admin:
+            raise HTTPException(status_code=403, detail="Cannot delete this user")
+        if target.role == "owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Removing an owner requires the footage owner quorum workflow",
+            )
 
     if target.is_platform_admin:
         remaining_result = await session.execute(

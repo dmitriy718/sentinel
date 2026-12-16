@@ -88,10 +88,14 @@ class LiveFaceStage:
         max_people: int = 4,
         clock: Callable[[], float] = time.monotonic,
         transient=None,
+        vram_ledger=None,
+        gpu_bus=None,
     ) -> None:
         self.detector = detector
         # redis-transient client for crops; None means crops are not sent.
         self._transient = transient
+        self.vram_ledger = vram_ledger
+        self.gpu_bus = gpu_bus
         self._last_box: dict[tuple[int, int], PersonBox] = {}
         self._last_crop: dict[tuple[int, int], float] = {}
         self._camera_crops: dict[int, list[float]] = {}
@@ -108,22 +112,48 @@ class LiveFaceStage:
 
     @classmethod
     def from_models_dir(
-        cls, models_dir: str, *, live_fps: float, max_people: int, device_id: int = 0, transient=None
+        cls,
+        models_dir: str,
+        *,
+        live_fps: float,
+        max_people: int,
+        device_id: int = 0,
+        transient=None,
+        vram_ledger=None,
+        gpu_bus=None,
     ):
         """Build the GPU detector, or a stage that explains why it is not running."""
         try:
-            from sentinel.faces.engine import FaceDetector, create_cuda_session  # noqa: PLC0415
+            from sentinel.faces.engine import FaceDetector  # noqa: PLC0415
             from sentinel.faces.model_manifest import DETECTOR_MODEL, resolve_face_models  # noqa: PLC0415
+            from sentinel.gpu_runtime.vram_ledger import get_default_vram_ledger  # noqa: PLC0415
 
+            ledger = vram_ledger or get_default_vram_ledger()
             path = resolve_face_models(models_dir)[DETECTOR_MODEL]
             detector = FaceDetector(
-                path, session_factory=lambda p: create_cuda_session(p, device_id=device_id)
+                path,
+                device_id=device_id,
+                vram_ledger=ledger,
             )
-            return cls(detector=detector, live_fps=live_fps, max_people=max_people, transient=transient)
+            return cls(
+                detector=detector,
+                live_fps=live_fps,
+                max_people=max_people,
+                transient=transient,
+                vram_ledger=ledger,
+                gpu_bus=gpu_bus,
+            )
         except Exception as exc:  # missing models, no onnxruntime-gpu, no CUDA
             reason = str(exc).splitlines()[0][:240] or exc.__class__.__name__
             logger.warning("Live face stage not running: %s", reason)
-            return cls(unavailable_reason=reason, live_fps=live_fps, max_people=max_people, transient=transient)
+            return cls(
+                unavailable_reason=reason,
+                live_fps=live_fps,
+                max_people=max_people,
+                transient=transient,
+                vram_ledger=vram_ledger,
+                gpu_bus=gpu_bus,
+            )
 
     @property
     def available(self) -> bool:
@@ -195,6 +225,9 @@ class LiveFaceStage:
             return
         if not people:
             return
+        if self.vram_ledger is not None:
+            if not self.vram_ledger.is_p2_gate_open(camera_id):
+                return
         now = self._clock()
         if now - self._last_run.get(camera_id, float("-inf")) < self._interval:
             return
@@ -224,12 +257,29 @@ class LiveFaceStage:
                 continue  # identity already known for this track; re-verified by the faces service
             x1, y1, x2, y2 = region
             crop = np.ascontiguousarray(frame[y1:y2, x1:x2])
+            if self.gpu_bus is not None and hasattr(self.gpu_bus, "register_p2_scratch"):
+                try:
+                    self.gpu_bus.register_p2_scratch(camera_id, "live_face_crop_cpu", crop)
+                except Exception:
+                    pass
+            if self.vram_ledger is not None:
+                try:
+                    self.vram_ledger.record_p2_kernel(camera_id, count=1)
+                except Exception:
+                    return
             started = time.perf_counter()
             try:
                 faces = self.detector.detect(crop)
             except Exception as exc:
                 trace.emit_throttled("face-error", 30.0, "face", f"face: detector error: {exc}"[:300])
                 continue
+            finally:
+                if self.vram_ledger is not None and self.gpu_bus is not None:
+                    # Also ensure P2 CUDA staging buffer exists & will be cudaMemsetAsync-zeroed on gate close.
+                    try:
+                        self.gpu_bus._ensure_p2_buffers(camera_id)
+                    except Exception:
+                        pass
             ms = (time.perf_counter() - started) * 1000
             best, why = pick_face_for_person(faces, person, region, height)
             if best is None:

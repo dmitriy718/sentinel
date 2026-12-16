@@ -13,19 +13,12 @@ import {
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
+import { PROFILE_TEMPLATES_META, PROFILE_TEMPLATE_NAMES } from "@/lib/patterns";
 import { profiles, type CameraProfile } from "@/lib/api";
 
-// ── Template display names ──────────────────────────────────────────────────
+// ── Template display names & icons (all 11 templates) ───────────────────────
 
-const TEMPLATE_NAMES: Record<string, string> = {
-  foot_traffic: "Foot Traffic",
-  restricted_area: "Restricted Area",
-  merchandise_watch: "Merchandise Watch",
-  parking: "Parking",
-  property_boundary: "Property Boundary",
-  anti_theft: "Anti-Theft",
-  weapons_scan: "Weapons Scan",
-};
+const TEMPLATE_NAMES: Record<string, string> = PROFILE_TEMPLATE_NAMES;
 
 // ── Confirmation Dialog ─────────────────────────────────────────────────────
 
@@ -299,10 +292,15 @@ export default function ProfileManager() {
                       </div>
                       <div className="flex items-center gap-3 mt-1 text-xs text-slate-500">
                         <span
-                          className="px-2 py-0.5 rounded-md"
+                          className="px-2 py-0.5 rounded-md inline-flex items-center gap-1"
                           style={{ background: "rgba(42, 53, 72, 0.5)" }}
                         >
-                          {TEMPLATE_NAMES[profile.template] || profile.template}
+                          {PROFILE_TEMPLATES_META[profile.template]?.icon && (
+                            <span aria-hidden="true">
+                              {PROFILE_TEMPLATES_META[profile.template].icon}
+                            </span>
+                          )}
+                          <span>{TEMPLATE_NAMES[profile.template] || profile.template}</span>
                         </span>
                         <span>
                           {profile.zone_count} zone

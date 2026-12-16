@@ -4,7 +4,6 @@ import { MemoryRouter } from 'react-router-dom'
 import ALPR from '../ALPR'
 
 function renderALPR() {
-  localStorage.setItem('token', 'mock-jwt-token')
   return render(
     <MemoryRouter>
       <ALPR />

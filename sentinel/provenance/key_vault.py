@@ -13,10 +13,12 @@ Eliminates plaintext ``NoEncryption()`` Ed25519 PEM files on disk:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import base64
 import ctypes
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import hmac
 import json
@@ -277,8 +279,51 @@ class KeyVault:
         self._epoch_id = 0
         self._epoch_ledger: dict[int, EpochPublicRecord] = {}
         self._current_public_key: ed25519.Ed25519PublicKey | None = None
+        self._sealed_mtime_ns: int | None = None
 
-        self._initialize_or_unseal()
+        with self._file_lock():
+            self._initialize_or_unseal()
+
+    @contextmanager
+    def _file_lock(self):
+        if not self._persistent:
+            yield
+            return
+        lock_path = self.key_dir / ".vault.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _sync_from_disk_if_rotated_locked(self) -> None:
+        """Reload sealed state and zeroize stale epoch seed if another process rotated epochs."""
+        if not self._persistent:
+            return
+        sealed_path = self.key_dir / SEALED_STATE_FILENAME
+        try:
+            st = sealed_path.stat()
+        except OSError:
+            return
+        if self._sealed_mtime_ns is not None and st.st_mtime_ns == self._sealed_mtime_ns:
+            return
+        with self._file_lock():
+            try:
+                st = sealed_path.stat()
+            except OSError:
+                return
+            if self._sealed_mtime_ns is not None and st.st_mtime_ns == self._sealed_mtime_ns:
+                return
+            old_seed = self._epoch_seed
+            if self._mlocked:
+                _try_munlock(old_seed)
+            self._epoch_seed = bytearray(32)
+            self._initialize_or_unseal()
+            zeroize_bytearray(old_seed)
 
     def _ensure_dir(self) -> bool:
         try:
@@ -358,6 +403,10 @@ class KeyVault:
                 sealed_path,
                 json.dumps(envelope, indent=2, sort_keys=True).encode("utf-8"),
             )
+            try:
+                self._sealed_mtime_ns = sealed_path.stat().st_mtime_ns
+            except OSError:
+                self._sealed_mtime_ns = None
         finally:
             zeroize_bytearray(plaintext)
 
@@ -401,6 +450,10 @@ class KeyVault:
             self._mlocked = _try_mlock(self._epoch_seed)
             pub = self._derive_epoch_public_key()
             self._current_public_key = pub
+            try:
+                self._sealed_mtime_ns = sealed_path.stat().st_mtime_ns
+            except OSError:
+                self._sealed_mtime_ns = None
             if self._epoch_id not in self._epoch_ledger:
                 prev_fp = (
                     self._epoch_ledger[self._epoch_id - 1].public_key_fingerprint
@@ -486,11 +539,13 @@ class KeyVault:
     @property
     def current_epoch_id(self) -> int:
         with self._lock:
+            self._sync_from_disk_if_rotated_locked()
             return self._epoch_id
 
     @property
     def public_key(self) -> ed25519.Ed25519PublicKey:
         with self._lock:
+            self._sync_from_disk_if_rotated_locked()
             if self._current_public_key is None:
                 raise KeyVaultError("KeyVault public key is not initialized")
             return self._current_public_key
@@ -591,7 +646,8 @@ class KeyVault:
 
     def rotate_epoch(self) -> EpochPublicRecord:
         """One-way ratchet ``S_{e+1} = HMAC-SHA256(S_e, 'sentinel-epoch-next-v1')`` and zeroize ``S_e``."""
-        with self._lock:
+        with self._lock, self._file_lock():
+            self._sync_from_disk_if_rotated_locked()
             old_seed_ref = self._epoch_seed
             prev_fp = self._epoch_ledger[self._epoch_id].public_key_fingerprint
             next_seed = bytearray(
@@ -623,6 +679,7 @@ class KeyVault:
     def sign_bytes(self, data: bytes) -> bytes:
         """Sign data with transient epoch Ed25519 key ``k_e`` and immediately zeroize ``k_e``."""
         with self._lock:
+            self._sync_from_disk_if_rotated_locked()
             sign_seed = bytearray(
                 hmac.new(bytes(self._epoch_seed), EPOCH_SIGN_DOMAIN, hashlib.sha256).digest()
             )
@@ -635,6 +692,7 @@ class KeyVault:
     def sign_with_epoch(self, data: bytes) -> tuple[int, bytes, str]:
         """Atomically return ``(epoch_id, signature_bytes, public_key_fingerprint)``."""
         with self._lock:
+            self._sync_from_disk_if_rotated_locked()
             sig = self.sign_bytes(data)
             rec = self._epoch_ledger[self._epoch_id]
             return self._epoch_id, sig, rec.public_key_fingerprint

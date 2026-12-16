@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +22,7 @@ from sentinel.config import load_config
 from sentinel.footage.actions import HANDLERS, _coverage
 from sentinel.footage.changes import change_request_response, create_change_request
 from sentinel.footage.coverage import COVERAGE_OPS, CoverageOp, gate_coverage_change
-from sentinel.footage.policy import require_footage_owner
+from sentinel.footage.policy import RETENTION_MAX_DAYS, RETENTION_MIN_DAYS, require_footage_owner
 from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.models.user import User
 from sentinel.storage.s3_archiver import S3SigV4Signer, global_s3_archiver
@@ -129,8 +130,10 @@ class UpdateS3ConfigRequest(BaseModel):
     access_key_id: str = Field(..., min_length=1, max_length=128)
     secret_access_key: str | None = Field(None, max_length=255)
     storage_class: str = Field("STANDARD", max_length=32)
-    retention_local_days: int = Field(7, ge=1, le=365)
-    retention_cloud_days: int = Field(90, ge=1, le=3650)
+    retention_local_days: int = Field(
+        RETENTION_MIN_DAYS, ge=RETENTION_MIN_DAYS, le=RETENTION_MAX_DAYS
+    )
+    retention_cloud_days: int = Field(90, ge=RETENTION_MIN_DAYS, le=3650)
     auto_offload_enabled: bool = True
     delete_local_after_upload: bool = False
 
@@ -170,7 +173,8 @@ async def update_s3_config(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any] | Response:
     """Update S3 bucket credentials, storage classes, and retention rules."""
-    require_owner_or_admin(current_user)
+    require_footage_owner(current_user)
+    require_strict_owner(current_user)
     if payload.access_key_id in _PLACEHOLDER_ACCESS_KEYS or (
         payload.secret_access_key is not None
         and payload.secret_access_key.strip() in _PLACEHOLDER_SECRETS
@@ -186,15 +190,25 @@ async def update_s3_config(
     enabling_delete_local = (
         payload.delete_local_after_upload and not config.delete_local_after_upload
     )
-    if payload.delete_local_after_upload:
-        require_footage_owner(current_user)
-        require_strict_owner(current_user)
+    decreasing_retention = (
+        payload.retention_local_days < config.retention_local_days
+        or payload.retention_cloud_days < config.retention_cloud_days
+    )
+    has_active_remote = bool(
+        config.access_key_id
+        and config.access_key_id not in _PLACEHOLDER_ACCESS_KEYS
+        and _resolve_s3_secret_optional(config) is not None
+    )
+    redirecting_active_bucket = has_active_remote and (
+        payload.endpoint_url != config.endpoint_url
+        or payload.bucket_name != config.bucket_name
+    )
 
     encrypted_secret: str | None = None
     if payload.secret_access_key:
         encrypted_secret = _encrypt_s3_secret(payload.secret_access_key)
 
-    if enabling_delete_local:
+    if enabling_delete_local or decreasing_retention or redirecting_active_bucket:
         safe_payload = (
             payload.model_copy(update={"secret_access_key": encrypted_secret})
             if encrypted_secret is not None
@@ -206,7 +220,7 @@ async def update_s3_config(
             "s3.update_config",
             target={},
             body=safe_payload,
-            summary=f"Enable delete_local_after_upload for bucket {payload.bucket_name}",
+            summary=f"Update S3 archival policy/target for bucket {payload.bucket_name}",
         )
         if gated is not None:
             return gated
@@ -277,19 +291,28 @@ async def test_s3_connection(
 
 @router.get("/clips", summary="List archived clip metadata")
 async def list_archived_clips(
+    limit: int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """List historical video clips with local/cloud tiering state."""
     res = await db.execute(
-        select(ArchivedClipMetadata).where(
-            ArchivedClipMetadata.tenant_id == current_user.tenant_id
-        )
+        select(ArchivedClipMetadata)
+        .where(ArchivedClipMetadata.tenant_id == current_user.tenant_id)
+        .order_by(ArchivedClipMetadata.id.desc())
+        .limit(limit)
     )
     clips = res.scalars().all()
+    is_owner = current_user.role == "owner" and not current_user.is_platform_admin
+    items: list[dict[str, Any]] = []
+    for c in clips:
+        d = c.to_dict()
+        if not is_owner and d.get("local_path"):
+            d["local_path"] = Path(str(d["local_path"])).name
+        items.append(d)
     return {
-        "total_archived_clips": len(clips),
-        "clips": [c.to_dict() for c in clips],
+        "total_archived_clips": len(items),
+        "clips": items,
     }
 
 

@@ -7,7 +7,6 @@ import { server } from '../../test/mocks/server'
 import Alerts from '../Alerts'
 
 function renderAlerts() {
-  localStorage.setItem('token', 'mock-jwt-token')
   return render(
     <MemoryRouter>
       <Alerts />

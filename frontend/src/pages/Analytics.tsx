@@ -12,7 +12,8 @@ import { StatCard } from '@/components/ui/StatCard';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { StatCardSkeleton } from '@/components/ui/Skeleton';
 import { formatAlertTypeLabel, patternStageForAlert } from '@/lib/patterns';
-import { analytics, systemApi, alerts as alertsApi, type SystemHealth, type Alert } from '@/lib/api';
+import api, { analytics, systemApi, alerts as alertsApi, type SystemHealth, type Alert } from '@/lib/api';
+import { useOptionalToast } from '@/components/ToastContext';
 
 interface AlertSummary {
   alert_type: string;
@@ -180,16 +181,17 @@ function SeverityDonutChart({ alerts }: { alerts: Alert[] }) {
 function ExportButton() {
   const [exporting, setExporting] = useState(false);
   const [done, setDone] = useState(false);
+  const toast = useOptionalToast();
 
   const handleExport = useCallback(async () => {
     setExporting(true);
     setDone(false);
     try {
-      const response = await fetch('/api/alerts/export?format=csv', {
-        credentials: 'same-origin',
+      const response = await api.get<Blob>('/alerts/export', {
+        params: { format: 'csv' },
+        responseType: 'blob',
       });
-      if (!response.ok) throw new Error('Export failed');
-      const blob = await response.blob();
+      const blob = response.data;
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -201,11 +203,11 @@ function ExportButton() {
       setDone(true);
       setTimeout(() => setDone(false), 2000);
     } catch {
-      // Silently handled -- the button resets
+      toast?.addToast('Unable to export CSV right now', 'error');
     } finally {
       setExporting(false);
     }
-  }, []);
+  }, [toast]);
 
   return (
     <button

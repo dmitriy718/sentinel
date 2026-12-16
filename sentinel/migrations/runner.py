@@ -413,6 +413,17 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             )
             applied_now.append("015")
 
+        if "016" not in applied:
+            await _migrate_016_integrity_and_schema_sync(connection)
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "016", "applied_at": _migration_timestamp()},
+            )
+            applied_now.append("016")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
@@ -460,8 +471,7 @@ async def _migrate_011_footage_integrity(connection, tables: set[str]) -> None:
         await connection.run_sync(
             lambda sync: MerkleAuditBlock.__table__.create(sync, checkfirst=True)
         )
-        return
-    if await _merkle_has_global_sequence_unique(connection):
+    elif await _merkle_has_global_sequence_unique(connection):
         index_names = await connection.run_sync(
             lambda sync: [
                 index["name"]
@@ -535,12 +545,18 @@ async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
         "CREATE TABLE IF NOT EXISTS maintenance_flags ("
         "key VARCHAR(64) PRIMARY KEY, created_at DATETIME NOT NULL)"
     )
-    # VACUUM cannot run inside this transaction; the worker runs it afterwards
-    # (with a free-space check) so overwritten embedding pages are rewritten.
-    await connection.execute(
-        text("INSERT OR IGNORE INTO maintenance_flags(key, created_at) VALUES ('vacuum_after_012', :now)"),
-        {"now": _migration_timestamp()},
-    )
+    # Schedule VACUUM after 012 only when legacy non-empty known_faces embeddings existed.
+    if "known_faces" in tables:
+        has_legacy_blobs = (
+            await connection.exec_driver_sql(
+                "SELECT 1 FROM known_faces WHERE length(embedding) > 0 LIMIT 1"
+            )
+        ).first() is not None
+        if has_legacy_blobs:
+            await connection.execute(
+                text("INSERT OR IGNORE INTO maintenance_flags(key, created_at) VALUES ('vacuum_after_012', :now)"),
+                {"now": _migration_timestamp()},
+            )
     for model in (
         Site,
         FaceSettings,
@@ -631,4 +647,24 @@ async def _migrate_015_provenance_and_indexes(connection) -> None:
     await connection.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_pattern_events_tenant_pattern_capture "
         "ON pattern_events(tenant_id, pattern, capture_ts)"
+    )
+
+
+async def _migrate_016_integrity_and_schema_sync(connection) -> None:
+    """Create any missing v3 ORM tables and missing unique constraint on face_recognition_log.source_event_id."""
+    from sentinel.models.base import Base  # noqa: PLC0415
+
+    # Ensure every v3 ORM model table is imported and registered on Base.metadata.
+    import sentinel.models  # noqa: F401, PLC0415
+    import sentinel.provenance.models  # noqa: F401, PLC0415
+
+    await connection.run_sync(lambda sync: Base.metadata.create_all(sync, checkfirst=True))
+    await _add_missing_columns(connection, FaceRecognitionLog)
+    await connection.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_face_recognition_log_source_event_id "
+        "ON face_recognition_log(source_event_id)"
+    )
+    await connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_alert_clips_recording_status "
+        "ON alert_clips(recording_status, created_at)"
     )

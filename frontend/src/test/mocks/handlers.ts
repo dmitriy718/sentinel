@@ -14,6 +14,16 @@ export const handlers = [
     return HttpResponse.json({ detail: 'Invalid credentials' }, { status: 401 })
   }),
 
+  http.post('/api/auth/refresh', () => {
+    return HttpResponse.json({
+      password_change_required: false,
+    })
+  }),
+
+  http.post('/api/auth/logout', () => {
+    return HttpResponse.json({ status: 'logged_out' })
+  }),
+
   http.get('/api/auth/me', () => {
     return HttpResponse.json({
       id: 1,
@@ -21,6 +31,58 @@ export const handlers = [
       role: 'owner',
       tenant_id: 1,
       is_active: true,
+      is_platform_admin: false,
+      password_change_required: false,
+    })
+  }),
+
+  http.get('/api/admin/users', () => {
+    return HttpResponse.json([
+      {
+        id: 1,
+        email: 'test@test.com',
+        role: 'owner',
+        tenant_id: 1,
+        is_active: true,
+        is_platform_admin: false,
+        password_change_required: false,
+      },
+      {
+        id: 2,
+        email: 'guard@test.com',
+        role: 'viewer',
+        tenant_id: 1,
+        is_active: true,
+        is_platform_admin: false,
+        password_change_required: false,
+      },
+    ])
+  }),
+
+  http.post('/api/admin/users', async ({ request }) => {
+    const body = (await request.json()) as { email: string; role?: string; tenant_id?: number }
+    return HttpResponse.json(
+      {
+        id: 3,
+        email: body.email,
+        role: body.role ?? 'viewer',
+        tenant_id: body.tenant_id ?? 1,
+        is_active: true,
+        is_platform_admin: false,
+        password_change_required: true,
+      },
+      { status: 201 },
+    )
+  }),
+
+  http.patch('/api/admin/users/:id', async ({ params, request }) => {
+    const body = (await request.json()) as { role?: string; is_active?: boolean }
+    return HttpResponse.json({
+      id: Number(params.id),
+      email: 'guard@test.com',
+      role: body.role ?? 'viewer',
+      tenant_id: 1,
+      is_active: body.is_active ?? true,
       is_platform_admin: false,
       password_change_required: false,
     })
@@ -368,34 +430,34 @@ export const handlers = [
   }),
 
   http.get('/api/profile-templates', () => {
-    const template = {
-      color: '#22c55e',
+    const base = {
       drawing_tool: 'rectangle_polygon',
-      zone_types: ['restricted'],
       min_zones: 1,
-      max_zones: 3,
+      max_zones: 4,
       instructions: 'Draw a zone.',
+      status: 'ready',
+      enabled: true,
       required_capability: null,
       requirement: null,
       minimum_accelerator_memory_mb: null,
+      status_detail: 'Ready with the active verified model',
     }
     return HttpResponse.json([
+      { ...base, key: 'foot_traffic', name: 'Foot Traffic', description: 'Count doorway crossings.', icon: '👣', color: '#22c55e', drawing_tool: 'line', zone_types: ['entry_line'] },
+      { ...base, key: 'restricted_area', name: 'Restricted Area', description: 'Alert when a person enters.', icon: '🚫', color: '#ef4444', max_zones: 3, zone_types: ['restricted'] },
+      { ...base, key: 'merchandise_watch', name: 'Merchandise Watch', description: 'Monitor merchandise areas.', icon: '🛍️', color: '#f59e0b', max_zones: 5, zone_types: ['merchandise'] },
+      { ...base, key: 'parking', name: 'Parking', description: 'Track parking spot occupancy.', icon: '🅿️', color: '#3b82f6', max_zones: 50, zone_types: ['parking_spot'] },
+      { ...base, key: 'property_boundary', name: 'Property Boundary', description: 'Monitor property perimeter.', icon: '🏠', color: '#06b6d4', max_zones: 2, zone_types: ['property'] },
+      { ...base, key: 'anti_theft', name: 'Anti-Theft', description: 'Monitor checkout and exit flow.', icon: '🛡️', color: '#8b5cf6', min_zones: 2, zone_types: ['checkout', 'exit_zone'] },
       {
-        ...template,
-        key: 'restricted_area',
-        name: 'Restricted Area',
-        description: 'Alert when a person enters.',
-        icon: '🚫',
-        status: 'ready',
-        enabled: true,
-        status_detail: 'Ready with the active verified model',
-      },
-      {
-        ...template,
+        ...base,
         key: 'weapons_scan',
         name: 'Weapons Scan',
         description: 'Detect weapons with a compatible model.',
         icon: '⚠️',
+        color: '#dc2626',
+        max_zones: 3,
+        zone_types: ['weapons_scan'],
         status: 'module_required',
         enabled: false,
         required_capability: 'weapon_detection',
@@ -403,6 +465,10 @@ export const handlers = [
         minimum_accelerator_memory_mb: 6144,
         status_detail: 'Provision an approved specialist weapon model',
       },
+      { ...base, key: 'queue_monitor', name: 'Queue Monitor', description: 'Monitor checkout queue length.', icon: '👥', color: '#14b8a6', max_zones: 6, zone_types: ['queue_zone'] },
+      { ...base, key: 'smoke_fire', name: 'Smoke & Fire', description: 'Detect smoke or flames.', icon: '🔥', color: '#f97316', zone_types: ['smoke_fire_zone'] },
+      { ...base, key: 'license_plate', name: 'License Plate Reader', description: 'Read license plates.', icon: '🚗', color: '#6366f1', zone_types: ['alpr_zone'] },
+      { ...base, key: 'face_recognition', name: 'Face Recognition', description: 'Scan consented face zones.', icon: '🙂', color: '#a855f7', zone_types: ['face_zone'] },
     ])
   }),
 

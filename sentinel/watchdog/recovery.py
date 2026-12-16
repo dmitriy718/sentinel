@@ -254,15 +254,30 @@ def create_backup(
             secrets_destination.mkdir(mode=0o700)
             _set_private_mode(secrets_destination, directory=True)
             for source in sorted(secrets_src.iterdir()):
-                if source.is_symlink() or not source.is_file():
+                if source.is_symlink():
                     continue
-                if source.stat().st_size > _MAX_SECRET_BYTES:
-                    raise ValueError(
-                        f"Secret file exceeds {_MAX_SECRET_BYTES} bytes: {source.name}"
-                    )
-                destination = secrets_destination / source.name
-                shutil.copy2(source, destination, follow_symlinks=False)
-                _set_private_mode(destination)
+                if source.is_file():
+                    if source.stat().st_size > _MAX_SECRET_BYTES:
+                        raise ValueError(
+                            f"Secret file exceeds {_MAX_SECRET_BYTES} bytes: {source.name}"
+                        )
+                    destination = secrets_destination / source.name
+                    shutil.copy2(source, destination, follow_symlinks=False)
+                    _set_private_mode(destination)
+                elif source.is_dir() and source.name == "key_vault":
+                    kv_dest = secrets_destination / "key_vault"
+                    kv_dest.mkdir(mode=0o700)
+                    _set_private_mode(kv_dest, directory=True)
+                    for kv_file in sorted(source.iterdir()):
+                        if kv_file.is_symlink() or not kv_file.is_file():
+                            continue
+                        if kv_file.stat().st_size > _MAX_SECRET_BYTES:
+                            raise ValueError(
+                                f"KeyVault file exceeds {_MAX_SECRET_BYTES} bytes: {kv_file.name}"
+                            )
+                        dest_file = kv_dest / kv_file.name
+                        shutil.copy2(kv_file, dest_file, follow_symlinks=False)
+                        _set_private_mode(dest_file)
 
         files = {
             path.relative_to(backup_path).as_posix(): _sha256_file(path)
@@ -380,8 +395,17 @@ def restore_backup(
             if not relative_name.startswith("secrets/"):
                 continue
             source = _safe_backup_member(root, relative_name)
-            destination = secrets_dir / Path(relative_name).name
-            temporary = secrets_dir / f".{destination.name}.restore.tmp"
+            rel_sub = Path(relative_name).relative_to("secrets")
+            if len(rel_sub.parts) == 1:
+                dest_dir = secrets_dir
+            elif len(rel_sub.parts) == 2 and rel_sub.parts[0] == "key_vault":
+                dest_dir = secrets_dir / "key_vault"
+                dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                _set_private_mode(dest_dir, directory=True)
+            else:
+                raise ValueError(f"Unsupported secrets member path: {relative_name}")
+            destination = dest_dir / rel_sub.name
+            temporary = dest_dir / f".{destination.name}.restore.tmp"
             shutil.copy2(source, temporary, follow_symlinks=False)
             _set_private_mode(temporary)
             staged.append((temporary, destination))

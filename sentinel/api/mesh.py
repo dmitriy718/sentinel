@@ -22,7 +22,10 @@ from sentinel.api.deps import (
     require_owner,
     require_platform_admin,
 )
-from sentinel.mesh.orchestrator import global_mesh_orchestrator
+from sentinel.mesh.orchestrator import (
+    get_tenant_mesh_orchestrator,
+    global_mesh_orchestrator,
+)
 from sentinel.models.mesh import MeshNode, MeshStreamLease
 from sentinel.models.user import User
 from sentinel.utils.security import get_device_key
@@ -154,10 +157,11 @@ async def list_mesh_nodes(
     )
     nodes = res.scalars().all()
 
+    orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
     return {
-        "leader_id": global_mesh_orchestrator.leader_id,
-        "current_term": global_mesh_orchestrator.current_term,
-        "local_node_id": global_mesh_orchestrator.node_id,
+        "leader_id": orch.leader_id,
+        "current_term": orch.current_term,
+        "local_node_id": orch.node_id,
         "total_nodes": len(nodes),
         "nodes": [
             {
@@ -184,23 +188,24 @@ async def register_mesh_node(
 ) -> dict[str, Any]:
     """Register a new edge appliance node into the local mesh cluster."""
     require_owner(current_user)
+    orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
 
-    global_mesh_orchestrator.record_heartbeat(
+    orch.record_heartbeat(
         node_id=payload.node_id,
         hostname=payload.hostname,
         ip_address=payload.ip_address,
         port=payload.port,
         capacity=payload.capacity,
         role=payload.role,
-        term=global_mesh_orchestrator.current_term,
+        term=orch.current_term,
     )
-    await global_mesh_orchestrator.sync_nodes_to_db(db, current_user.tenant_id)
+    await orch.sync_nodes_to_db(db, current_user.tenant_id)
 
     return {
         "node_id": payload.node_id,
         "status": "registered",
-        "leader_id": global_mesh_orchestrator.leader_id,
-        "term": global_mesh_orchestrator.current_term,
+        "leader_id": orch.leader_id,
+        "term": orch.current_term,
     }
 
 
@@ -213,7 +218,13 @@ async def node_heartbeat(
 ) -> dict[str, Any]:
     """Ingest periodic heartbeat from an authenticated peer cluster node."""
     await _verify_mesh_heartbeat_auth(request, payload, credentials, db)
-    global_mesh_orchestrator.record_heartbeat(
+    node_row = await db.scalar(select(MeshNode).where(MeshNode.node_id == payload.node_id).limit(1))
+    orch = (
+        get_tenant_mesh_orchestrator(node_row.tenant_id)
+        if node_row is not None
+        else global_mesh_orchestrator
+    )
+    orch.record_heartbeat(
         node_id=payload.node_id,
         hostname=payload.hostname,
         ip_address=payload.ip_address,
@@ -224,8 +235,8 @@ async def node_heartbeat(
     )
     return {
         "status": "acknowledged",
-        "leader_id": global_mesh_orchestrator.leader_id,
-        "term": global_mesh_orchestrator.current_term,
+        "leader_id": orch.leader_id,
+        "term": orch.current_term,
     }
 
 
@@ -263,7 +274,8 @@ async def rebalance_leases(
 ) -> dict[str, Any]:
     """Evenly distribute camera streams across all active cluster nodes."""
     require_owner(current_user)
-    leases = await global_mesh_orchestrator.rebalance_leases(db, current_user.tenant_id)
+    orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
+    leases = await orch.rebalance_leases(db, current_user.tenant_id)
 
     return {
         "rebalanced_count": len(leases),
@@ -279,7 +291,19 @@ async def trigger_failover(
 ) -> dict[str, Any]:
     """Evacuate all camera streams from an offline node to healthy peer nodes."""
     require_owner(current_user)
-    reassigned = await global_mesh_orchestrator.failover_node(
+    orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
+    tenant_node = await db.scalar(
+        select(MeshNode).where(
+            MeshNode.tenant_id == current_user.tenant_id,
+            MeshNode.node_id == payload.failed_node_id,
+        )
+    )
+    if tenant_node is None and payload.failed_node_id not in getattr(orch, "_nodes", {}):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Mesh node not found in tenant",
+        )
+    reassigned = await orch.failover_node(
         db=db,
         tenant_id=current_user.tenant_id,
         failed_node_id=payload.failed_node_id,
@@ -300,10 +324,11 @@ async def trigger_election(
 ) -> dict[str, Any]:
     """Trigger leader election across edge nodes."""
     require_owner(current_user)
-    won, msg = global_mesh_orchestrator.start_election()
+    orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
+    won, msg = orch.start_election()
     return {
         "election_successful": won,
-        "leader_id": global_mesh_orchestrator.leader_id,
-        "term": global_mesh_orchestrator.current_term,
+        "leader_id": orch.leader_id,
+        "term": orch.current_term,
         "message": msg,
     }

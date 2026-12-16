@@ -91,7 +91,13 @@ def coerce_mode(role: str, mode: str | None) -> str:
     return mode if mode in allowed_modes(role) else "guard"
 
 
-def origin_allowed(origin: str | None, host: str | None, allowed: list[str]) -> bool:
+def origin_allowed(
+    origin: str | None,
+    host: str | None,
+    allowed: list[str],
+    *,
+    require_https: bool = False,
+) -> bool:
     """Same-origin or explicitly allowlisted browser origin."""
     if not origin:
         return False
@@ -101,6 +107,10 @@ def origin_allowed(origin: str | None, host: str | None, allowed: list[str]) -> 
     normalized = f"{parts.scheme}://{parts.netloc}".lower()
     if normalized in {entry.rstrip("/").lower() for entry in allowed}:
         return True
+    if require_https and parts.scheme != "https":
+        host_only = (host or "").split(":")[0].strip().lower()
+        if host_only not in {"localhost", "127.0.0.1", "::1"}:
+            return False
     return bool(host) and parts.netloc.lower() == str(host).lower()
 
 
@@ -701,20 +711,40 @@ class CameraChannel:
                 viewer.offer_meta(text)
 
 
+_SHARED_MAIN_CLIENT = None
+_SHARED_MAIN_CLIENT_URL = None
+
+
 async def faces_state_for(camera_id: int) -> str | None:
     """"ok"/"stale" when face recognition is open for this camera, else None."""
     import json as _json  # noqa: PLC0415
 
+    from sentinel.config import load_config  # noqa: PLC0415
     from sentinel.faces.live import FACE_STATUS_KEY  # noqa: PLC0415
     from sentinel.faces.service import HEARTBEAT_KEY, read_heartbeat  # noqa: PLC0415
 
-    client = _main_redis_async()
+    global _SHARED_MAIN_CLIENT, _SHARED_MAIN_CLIENT_URL
+    url = load_config().redis.url
+    loop = asyncio.get_running_loop()
+    client = _SHARED_MAIN_CLIENT
+    close_after = False
+    if client is None or _SHARED_MAIN_CLIENT_URL != url or getattr(client, "_loop", None) is not loop:
+        client = _main_redis_async()
+        try:
+            client._loop = loop
+        except Exception:
+            pass
+        _SHARED_MAIN_CLIENT = client
+        _SHARED_MAIN_CLIENT_URL = url
     try:
         raw_status, raw_beat = await client.mget([FACE_STATUS_KEY, HEARTBEAT_KEY])
     except (redis_lib.RedisError, OSError):
+        _SHARED_MAIN_CLIENT = None
+        close_after = True
         return None
     finally:
-        await _close_quietly(client)
+        if close_after:
+            await _close_quietly(client)
     try:
         status = _json.loads(raw_status) if raw_status else {}
     except ValueError:

@@ -84,29 +84,31 @@ async def _require_tenant_camera(
 
 
 class CreateRuleGraphRequest(BaseModel):
-    camera_id: int = Field(..., description="Camera ID binding this visual rule")
-    name: str = Field(..., max_length=100, description="Human-readable rule name")
+    camera_id: int = Field(..., ge=1, description="Camera ID binding this visual rule")
+    name: str = Field(..., min_length=1, max_length=100, description="Human-readable rule name")
     description: str | None = Field(None, max_length=255, description="Rule description")
     graph_ast: dict[str, Any] = Field(..., description="Node-based Boolean rule graph AST")
     is_enabled: bool = Field(True, description="Enable rule evaluation")
-    cooldown_seconds: int = Field(30, ge=0, description="Cooldown interval between alerts")
-    severity: str = Field("warning", description="Severity level: info, warning, critical")
-    actions: list[str] | None = Field(None, description="Actions to execute upon trigger")
+    cooldown_seconds: int = Field(30, ge=0, le=86400, description="Cooldown interval between alerts")
+    severity: str = Field(
+        "warning", pattern=r"^(info|warning|critical)$", description="Severity level: info, warning, critical"
+    )
+    actions: list[str] | None = Field(None, max_length=16, description="Actions to execute upon trigger")
 
 
 class UpdateRuleGraphRequest(BaseModel):
-    name: str | None = Field(None, max_length=100)
+    name: str | None = Field(None, min_length=1, max_length=100)
     description: str | None = Field(None, max_length=255)
     graph_ast: dict[str, Any] | None = None
     is_enabled: bool | None = None
-    cooldown_seconds: int | None = None
-    severity: str | None = None
-    actions: list[str] | None = None
+    cooldown_seconds: int | None = Field(None, ge=0, le=86400)
+    severity: str | None = Field(None, pattern=r"^(info|warning|critical)$")
+    actions: list[str] | None = Field(None, max_length=16)
 
 
 class EvaluateRuleRequest(BaseModel):
     graph_ast: dict[str, Any] = Field(..., description="Rule graph AST to evaluate")
-    camera_id: int = Field(1, description="Camera ID")
+    camera_id: int = Field(1, ge=1, description="Camera ID")
     tracks: list[dict[str, Any]] = Field(..., max_length=256, description="List of track objects in scene")
 
 

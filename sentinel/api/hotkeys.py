@@ -11,7 +11,12 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.footage.coverage import gate_coverage_change
-from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner_or_admin,
+    require_write_access,
+)
 from sentinel.config import load_config
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
@@ -96,11 +101,14 @@ async def create_hotkey(
 ):
     """Create a new hotkey binding."""
     require_write_access(user)
+    require_owner_or_admin(user)
 
-    # Verify camera belongs to tenant
+    # Verify active camera belongs to tenant
     cam_result = await session.execute(
         select(Camera).where(
-            Camera.id == body.camera_id, Camera.tenant_id == user.tenant_id
+            Camera.id == body.camera_id,
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
         )
     )
     if cam_result.scalar_one_or_none() is None:
@@ -166,6 +174,7 @@ async def update_hotkey(
 ):
     """Update a hotkey binding."""
     require_write_access(user)
+    require_owner_or_admin(user)
     hotkey = await _get_hotkey(hotkey_id, user.tenant_id, session)
 
     if body.name is not None:
@@ -199,6 +208,7 @@ async def delete_hotkey(
 ):
     """Delete a hotkey binding."""
     require_write_access(user)
+    require_owner_or_admin(user)
     hotkey = await _get_hotkey(hotkey_id, user.tenant_id, session)
     await session.delete(hotkey)
     await session.commit()
@@ -207,6 +217,9 @@ async def delete_hotkey(
 @router.post("/trigger/{key_combo}", response_model=HotkeyTriggerResponse)
 async def trigger_hotkey(
     key_combo: str,
+    expected_hotkey_id: int | None = None,
+    expected_camera_id: int | None = None,
+    expected_profile_id: int | None = None,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -228,11 +241,19 @@ async def trigger_hotkey(
     if hotkey is None:
         raise HTTPException(status_code=404, detail="No hotkey binding found for this combo")
 
-    # Fetch camera and profile names for the response
+    if expected_hotkey_id is not None and hotkey.id != expected_hotkey_id:
+        raise HTTPException(status_code=409, detail="Hotkey binding changed before trigger; reload and retry")
+    if expected_camera_id is not None and hotkey.camera_id != expected_camera_id:
+        raise HTTPException(status_code=409, detail="Hotkey camera target changed before trigger; reload and retry")
+    if expected_profile_id is not None and hotkey.profile_id != expected_profile_id:
+        raise HTTPException(status_code=409, detail="Hotkey profile target changed before trigger; reload and retry")
+
+    # Fetch active camera and profile names for the response
     cam_result = await session.execute(
         select(Camera).where(
             Camera.id == hotkey.camera_id,
             Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
         )
     )
     camera = cam_result.scalar_one_or_none()
@@ -260,8 +281,16 @@ async def trigger_hotkey(
     # Switching profiles changes what the camera records: owner approval.
     if not profile.is_active:
         gated = await gate_coverage_change(
-            session, user, "hotkey.trigger",
-            target={"key_combo": key_combo}, summary=f"Hotkey {hotkey.name}: {profile.name}",
+            session,
+            user,
+            "hotkey.trigger",
+            target={
+                "key_combo": key_combo,
+                "expected_hotkey_id": hotkey.id,
+                "expected_camera_id": camera.id,
+                "expected_profile_id": profile.id,
+            },
+            summary=f"Hotkey {hotkey.name}: {profile.name}",
         )
         if gated is not None:
             return gated

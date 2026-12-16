@@ -5,6 +5,18 @@ const api = axios.create({
   withCredentials: true,
 });
 
+export function purgeLegacyLocalStorageTokens(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem('token');
+    localStorage.removeItem('refresh_token');
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+}
+
+purgeLegacyLocalStorageTokens();
+
 let isRefreshing = false;
 let pendingRequests: Array<{
   resolve: () => void;
@@ -77,21 +89,17 @@ api.interceptors.response.use(
         isRefreshing = true;
 
         try {
-          const refreshResp = await axios.post<LoginResponse>(
+          await axios.post<LoginResponse>(
             '/api/auth/refresh',
             {},
             { withCredentials: true },
           );
-          if (refreshResp.data?.access_token && typeof window !== 'undefined') {
-            localStorage.setItem('token', refreshResp.data.access_token);
-          }
+          purgeLegacyLocalStorageTokens();
           processQueue(null);
           return api(originalRequest);
         } catch (refreshError) {
           processQueue(refreshError);
-          if (typeof window !== 'undefined') {
-            localStorage.removeItem('token');
-          }
+          purgeLegacyLocalStorageTokens();
           if (window.location.pathname !== '/login') {
             window.location.href = '/login';
           }
@@ -110,8 +118,8 @@ api.interceptors.response.use(
 );
 
 export interface LoginResponse {
-  access_token: string;
-  refresh_token: string;
+  access_token?: string;
+  refresh_token?: string;
   password_change_required: boolean;
 }
 
@@ -249,25 +257,19 @@ export interface AccountInfo {
 export const auth = {
   login: async (email: string, password: string) => {
     const res = await api.post<LoginResponse>('/auth/login', { email, password });
-    if (res.data?.access_token && typeof window !== 'undefined') {
-      localStorage.setItem('token', res.data.access_token);
-    }
+    purgeLegacyLocalStorageTokens();
     return res;
   },
   refresh: async () => {
     const res = await api.post<LoginResponse>('/auth/refresh', {});
-    if (res.data?.access_token && typeof window !== 'undefined') {
-      localStorage.setItem('token', res.data.access_token);
-    }
+    purgeLegacyLocalStorageTokens();
     return res;
   },
   logout: async () => {
     try {
       return await api.post('/auth/logout', {});
     } finally {
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem('token');
-      }
+      purgeLegacyLocalStorageTokens();
     }
   },
   me: () => api.get<AuthenticatedUser>('/auth/me'),
@@ -396,6 +398,11 @@ export const alerts = {
   updateStatus: (id: number, status: string) =>
     api.patch(`/alerts/${id}/status?new_status=${status}`),
   receipt: (id: number) => api.get<EvidenceReceipt>(`/alerts/${id}/receipt`),
+  exportCsv: (params?: { format?: 'csv'; start?: string; end?: string }) =>
+    api.get<Blob>('/alerts/export', {
+      params: { format: 'csv', ...params },
+      responseType: 'blob',
+    }),
 };
 
 export interface DetectionSearchParams {
@@ -572,6 +579,17 @@ export interface NotificationTypePrefs {
   login_from_new_ip: boolean;
 }
 
+export type ManagedUser = AuthenticatedUser;
+
+export const users = {
+  list: (params?: { tenant_id?: number; limit?: number; offset?: number }) =>
+    api.get<ManagedUser[]>('/admin/users', { params }),
+  create: (data: { email: string; password: string; role: string; tenant_id?: number }) =>
+    api.post<ManagedUser>('/admin/users', data),
+  update: (userId: number, data: { role?: string; is_active?: boolean }) =>
+    api.patch<ManagedUser>(`/admin/users/${userId}`, data),
+};
+
 export const settings = {
   getNotifications: () => api.get<NotificationPrefs>('/settings/notifications'),
   updateNotifications: (data: NotificationPrefs) => api.put('/settings/notifications', data),
@@ -631,6 +649,7 @@ export interface Zone {
 
 export const profiles = {
   templates: () => api.get<ProfileTemplate[]>('/profile-templates'),
+  listTemplates: () => api.get<ProfileTemplate[]>('/profile-templates'),
   list: (cameraId: number) => api.get<CameraProfile[]>(`/cameras/${cameraId}/profiles`),
   create: (cameraId: number, data: { template: string; name?: string }) =>
     api.post<CameraProfile>(`/cameras/${cameraId}/profiles`, data),
@@ -677,7 +696,7 @@ export const zones = {
       config?: Record<string, unknown> | null;
       is_enabled?: boolean;
     }>,
-  ) => api.put<Zone[]>(`/profiles/${profileId}/zones`, data),
+  ) => api.put<Zone[] | FootageChangeAccepted>(`/profiles/${profileId}/zones`, data),
 };
 
 // --- Schedules ---

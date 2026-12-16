@@ -242,11 +242,20 @@ async def export_active_learning_dataset(
     import tempfile
     from pathlib import Path
     from fastapi.responses import FileResponse
+    from sentinel.config import load_config
     from sentinel.services.active_learning import ActiveLearningManager
 
+    exports_dir: Path | None = Path(load_config().storage.clips_dir).resolve().parent / "exports"
+    try:
+        exports_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        exports_dir = None
     manager = ActiveLearningManager()
     with tempfile.NamedTemporaryFile(
-        prefix=f"sentinel_al_t{user.tenant_id}_", suffix=".zip", delete=False
+        prefix=f"sentinel_al_t{user.tenant_id}_",
+        suffix=".zip",
+        dir=exports_dir,
+        delete=False,
     ) as tmp_handle:
         zip_path = Path(tmp_handle.name)
 

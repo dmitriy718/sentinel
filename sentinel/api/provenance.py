@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 import redis.asyncio as redis_async
 from sqlalchemy import func, select
@@ -42,6 +42,7 @@ from sentinel.provenance.models import (
 )
 from sentinel.provenance.quorum_sig import (
     register_owner_approval_key,
+    verify_owner_detached_signature,
     verify_provenance_receipt,
 )
 from sentinel.security.hardware_rot import global_hardware_rot
@@ -276,6 +277,13 @@ class RegisterOwnerKeyPayload(BaseModel):
     )
     algorithm: str = Field(default="Ed25519", max_length=32)
     label: str = Field(default="", max_length=128)
+    authorizing_signature_b64: str | None = Field(default=None, max_length=2048)
+    authorizing_key_id: str | None = Field(default=None, max_length=64)
+
+
+class RevokeOwnerKeyPayload(BaseModel):
+    authorizing_signature_b64: str | None = Field(default=None, max_length=2048)
+    authorizing_key_id: str | None = Field(default=None, max_length=64)
 
 
 class IssueWsTicketPayload(BaseModel):
@@ -531,6 +539,56 @@ async def rotate_rot_epoch(
     }
 
 
+def compute_owner_key_action_digest(
+    action: str, tenant_id: int, user_id: int, target: dict[str, Any]
+) -> str:
+    canonical = json.dumps(
+        {"action": action, "tenant_id": tenant_id, "user_id": user_id, "target": target},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+async def _require_existing_key_authorization(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    user_id: int,
+    action: str,
+    target: dict[str, Any],
+    signature_b64: str | None,
+    key_id: str | None,
+) -> None:
+    if not signature_b64:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Existing owner approval key signature required for key lifecycle changes",
+        )
+    stmt = select(OwnerApprovalKey).where(
+        OwnerApprovalKey.tenant_id == tenant_id,
+        OwnerApprovalKey.user_id == user_id,
+        OwnerApprovalKey.is_active.is_(True),
+    )
+    if key_id:
+        stmt = stmt.where(OwnerApprovalKey.key_id == key_id)
+    keys = list((await db.execute(stmt)).scalars().all())
+    if not keys:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Matching active owner approval key not found",
+        )
+    digest_hex = compute_owner_key_action_digest(action, tenant_id, user_id, target)
+    if not any(
+        verify_owner_detached_signature(k.algorithm, k.public_key_b64, digest_hex, signature_b64)
+        for k in keys
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid authorizing signature from existing owner approval key",
+        )
+
+
 @router.post("/owner-keys", summary="Register owner Ed25519/WebAuthn quorum approval key")
 async def create_owner_approval_key(
     payload: RegisterOwnerKeyPayload,
@@ -557,6 +615,16 @@ async def create_owner_approval_key(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"An owner may register at most {MAX_OWNER_KEYS_PER_USER} active approval keys",
+        )
+    if active_count > 0:
+        await _require_existing_key_authorization(
+            db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action="owner_key.enroll",
+            target={"algorithm": payload.algorithm, "public_key_b64": payload.public_key_b64},
+            signature_b64=payload.authorizing_signature_b64,
+            key_id=payload.authorizing_key_id,
         )
 
     try:
@@ -612,6 +680,9 @@ async def create_owner_approval_key(
 async def delete_owner_approval_key(
     key_id: str,
     request: Request,
+    payload: RevokeOwnerKeyPayload | None = Body(default=None),
+    x_authorizing_signature: str | None = Header(default=None, alias="X-Authorizing-Signature"),
+    x_authorizing_key_id: str | None = Header(default=None, alias="X-Authorizing-Key-Id"),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -631,6 +702,18 @@ async def delete_owner_approval_key(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Owner approval key not found",
         )
+
+    auth_sig = (payload.authorizing_signature_b64 if payload else None) or x_authorizing_signature
+    auth_kid = (payload.authorizing_key_id if payload else None) or x_authorizing_key_id
+    await _require_existing_key_authorization(
+        db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action="owner_key.revoke",
+        target={"key_id": key_id},
+        signature_b64=auth_sig,
+        key_id=auth_kid,
+    )
 
     row.is_active = False
     row.revoked_at = datetime.now(timezone.utc)

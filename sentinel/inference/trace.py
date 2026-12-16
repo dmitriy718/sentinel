@@ -59,7 +59,7 @@ class InferenceTrace:
         self._throttle[key] = now
         self.emit(stage, message, **data)
 
-    def emit(self, stage: str, message: str, **data: Any) -> None:
+    def emit(self, stage: str, message: str, /, **data: Any) -> None:
         if stage not in STAGES:
             raise ValueError(f"unknown trace stage: {stage}")
         fields = {

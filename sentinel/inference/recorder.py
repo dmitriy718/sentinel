@@ -7,6 +7,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -27,12 +28,14 @@ except ImportError:
     np = None
 
 from sentinel.provenance.gop_ring import (
+    GENESIS_GOP_HASH,
     CodecName,
     GOPRingBuffer,
     GOPSegment,
     inject_gop_sei_chain,
     remux_annexb_lossless,
 )
+from sentinel.security.hardware_rot import global_hardware_rot
 from sentinel.security.sei_watermark import SEIWatermarker, global_sei_watermarker
 
 logger = logging.getLogger("sentinel.inference.recorder")
@@ -356,6 +359,7 @@ class ClipRecorder:
 
     def _submit_recording(self, recording: _ActiveRecording) -> None:
         launch_now = False
+        evicted: _ActiveRecording | None = None
         with self._lock:
             self._idle_event.clear()
             if self._writes_in_flight < self._max_workers:
@@ -373,6 +377,22 @@ class ClipRecorder:
                     )
                 self._pending_queue.append(recording)
 
+        if evicted is not None and self._completion_callback is not None:
+            try:
+                self._completion_callback(
+                    set(evicted.source_event_ids),
+                    evicted.clip_path,
+                    evicted.thumbnail_path,
+                    0.0,
+                    0,
+                    "Clip writer queue saturated (evicted)",
+                )
+            except Exception:
+                logger.exception(
+                    "Evicted clip completion callback failed for camera %s",
+                    self.camera_id,
+                )
+
         if launch_now:
             self._dispatch_to_worker(recording)
 
@@ -380,12 +400,40 @@ class ClipRecorder:
         if recording.use_gop_remux and recording.gops:
             future = self._executor.submit(self._write_gop_clip, recording)
         else:
-            future = self._executor.submit(
-                self._write_clip,
-                recording.clip_path,
-                recording.frames,
-            )
+            future = self._executor.submit(self._write_reencoded_clip, recording)
         future.add_done_callback(lambda fut: self._on_worker_done(recording, fut))
+
+    def _write_reencoded_clip(self, recording: _ActiveRecording) -> None:
+        """Encode buffered frames into H.264 MP4 and record truthful clip provenance summary."""
+        self._write_clip(recording.clip_path, recording.frames)
+        output = Path(recording.clip_path)
+        if output.is_file() and output.stat().st_size > 0:
+            clip_sha256 = hashlib.sha256(output.read_bytes()).hexdigest()
+            try:
+                epoch_id = int(global_hardware_rot.vault.current_epoch_id)
+            except Exception:
+                epoch_id = 0
+            summary = ClipProvenanceSummary(
+                clip_path=recording.clip_path,
+                source_event_ids=frozenset(recording.source_event_ids),
+                remux_mode="reencoded_h264",
+                gop_count=0,
+                gop_merkle_root=clip_sha256,
+                sei_chain_head=GENESIS_GOP_HASH,
+                epoch_ids=(epoch_id,),
+            )
+            with self._lock:
+                self._provenance_by_clip[recording.clip_path] = summary
+                if len(self._provenance_by_clip) > 256:
+                    oldest_key = next(iter(self._provenance_by_clip))
+                    self._provenance_by_clip.pop(oldest_key, None)
+            if self._provenance_callback is not None:
+                try:
+                    self._provenance_callback(summary)
+                except Exception:
+                    logger.exception(
+                        "Provenance callback failed for camera %s", self.camera_id
+                    )
 
     def _on_worker_done(self, recording: _ActiveRecording, future: Future) -> None:
         exception = future.exception()
@@ -486,6 +534,7 @@ class ClipRecorder:
         # 1. Try high-performance direct ffmpeg pipe encoding
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is not None:
+            proc: subprocess.Popen[bytes] | None = None
             try:
                 proc = subprocess.Popen(
                     [
@@ -538,6 +587,19 @@ class ClipRecorder:
                 logger.warning(
                     "Direct ffmpeg pipe write failed (%s); trying fallback writer", e
                 )
+            finally:
+                if proc is not None:
+                    try:
+                        if proc.stdin and not proc.stdin.closed:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
+                    if proc.poll() is None:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
 
         # 2. Fallback to OpenCV VideoWriter
         first = cv2.imdecode(

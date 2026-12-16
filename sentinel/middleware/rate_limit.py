@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import ipaddress
 import logging
 import os
 import time
@@ -46,10 +48,41 @@ def _get_limit_for_path(path: str) -> tuple[str, int, int]:
     return "general", *_DEFAULT_LIMIT
 
 
+def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    raw = os.environ.get("SENTINEL_TRUSTED_PROXY_IPS", "127.0.0.1")
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_trusted_proxy(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in _trusted_proxy_networks())
+
+
 def _client_ip(request: Request) -> str:
-    # The application does not trust X-Forwarded-For directly. The reverse
-    # proxy/ASGI trusted-proxy configuration must establish request.client.
-    return (request.client.host if request.client else "unknown")[:64]
+    peer = (request.client.host if request.client else "").strip()
+    if not peer:
+        return "unknown"
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded and _is_trusted_proxy(peer):
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if not _is_trusted_proxy(hop):
+                return hop[:64]
+        if hops:
+            return hops[0][:64]
+    return peer[:64]
 
 
 def _local_enforce(key: str, maximum: int, window: int) -> tuple[int, int, int]:
@@ -94,6 +127,23 @@ def _rate_key(
 
 _last_redis_failure: float = 0.0
 _REDIS_COOLDOWN_SEC: float = 2.0
+_shared_redis_clients: dict[tuple[str, int], redis_async.Redis] = {}
+
+
+def _get_rate_limit_redis(url: str) -> redis_async.Redis:
+    loop_id = id(asyncio.get_running_loop())
+    key = (url, loop_id)
+    client = _shared_redis_clients.get(key)
+    if client is None:
+        if len(_shared_redis_clients) > 16:
+            _shared_redis_clients.clear()
+        client = redis_async.from_url(
+            url,
+            socket_connect_timeout=0.2,
+            socket_timeout=0.2,
+        )
+        _shared_redis_clients[key] = client
+    return client
 
 
 async def enforce_rate_limit(
@@ -118,11 +168,8 @@ async def enforce_rate_limit(
     if now - _last_redis_failure < _REDIS_COOLDOWN_SEC:
         current, remaining, retry_after = _local_enforce(local_key, maximum, window)
     else:
-        client = redis_async.from_url(
-            load_config().redis.url,
-            socket_connect_timeout=0.2,
-            socket_timeout=0.2,
-        )
+        url = load_config().redis.url
+        client = _get_rate_limit_redis(url)
         try:
             current = await client.incr(key)
             if current == 1:
@@ -131,16 +178,16 @@ async def enforce_rate_limit(
             retry_after = max(1, window - (int(time.time()) % window))
         except Exception:
             _last_redis_failure = time.monotonic()
+            _shared_redis_clients.pop((url, id(asyncio.get_running_loop())), None)
+            try:
+                await client.aclose()
+            except Exception:
+                pass
             # Authentication must remain protected during a Redis outage. Other
             # paths also receive the bounded local fallback, preserving appliance
             # availability without becoming unlimited.
             current, remaining, retry_after = _local_enforce(local_key, maximum, window)
             logger.warning("Redis rate limiter unavailable; using local fallback")
-        finally:
-            try:
-                await client.aclose()
-            except Exception:
-                pass
 
     if current > maximum:
         raise HTTPException(
@@ -155,13 +202,14 @@ async def auth_limiter(
     request: Request,
     *,
     identity: str | None = None,
+    limit_override: tuple[int, int] | None = None,
 ) -> tuple[int, int, int]:
     """Strict 5-per-minute throttle for authentication, password, SSO, and lead-capture routes."""
     return await enforce_rate_limit(
         request,
         identity=identity,
         group_override=f"auth:{request.url.path}",
-        limit_override=_AUTH_LIMIT,
+        limit_override=limit_override or _AUTH_LIMIT,
     )
 
 
@@ -172,17 +220,12 @@ async def clear_rate_limit(request: Request, *, identity: str) -> None:
     _local_attempts.pop(local_key, None)
     _, auth_local_key = _rate_key(request, f"auth:{request.url.path}", window, identity)
     _local_attempts.pop(auth_local_key, None)
-    client = redis_async.from_url(
-        load_config().redis.url,
-        socket_connect_timeout=0.5,
-        socket_timeout=0.5,
-    )
+    url = load_config().redis.url
+    client = _get_rate_limit_redis(url)
     try:
         await client.delete(key)
     except Exception:
-        pass
-    finally:
-        await client.aclose()
+        _shared_redis_clients.pop((url, id(asyncio.get_running_loop())), None)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

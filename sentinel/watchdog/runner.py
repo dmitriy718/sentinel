@@ -14,7 +14,7 @@ from pathlib import Path
 import redis
 
 from sentinel.config import load_config
-from sentinel.gpu_runtime.nvml_governor import NVMLGovernor
+from sentinel.gpu_runtime.nvml_governor import NVML_PID_REDIS_KEY, NVMLGovernor
 from sentinel.watchdog.health import (
     check_disk_space,
     check_memory_pressure,
@@ -73,10 +73,33 @@ def run_watchdog(stop_event: threading.Event | None = None) -> None:
     try:
         while not stop.is_set():
             try:
-                # 1. Check system health & update 1 Hz-compatible NVML PID state
+                # 1. Check system health & coordinate NVML PID state without clobbering inference GPU telemetry
                 health = get_system_health()
-                nvml_state = nvml_governor.step(health.gpu_temp_c)
-                nvml_governor.publish(redis_client, nvml_state)
+                effective_gpu_temp = health.gpu_temp_c
+                nvml_state = None
+                if effective_gpu_temp is not None:
+                    nvml_state = nvml_governor.step(effective_gpu_temp)
+                    nvml_governor.publish(redis_client, nvml_state)
+                else:
+                    try:
+                        raw_pid = redis_client.get(NVML_PID_REDIS_KEY)
+                        if isinstance(raw_pid, (bytes, bytearray)):
+                            raw_pid = raw_pid.decode("utf-8", errors="ignore")
+                        if raw_pid:
+                            pid_payload = json.loads(raw_pid)
+                            if (
+                                isinstance(pid_payload, dict)
+                                and pid_payload.get("temp_c") is not None
+                                and pid_payload.get("source") != "injected"
+                            ):
+                                effective_gpu_temp = float(pid_payload["temp_c"])
+                                emergency = bool(pid_payload.get("emergency_cutoff", False))
+                            else:
+                                emergency = False
+                        else:
+                            emergency = False
+                    except Exception:
+                        emergency = False
 
                 # Publish health to Redis for API/dashboard
                 health_data = {
@@ -85,24 +108,32 @@ def run_watchdog(stop_event: threading.Event | None = None) -> None:
                     "memory_used_mb": round(health.memory_used_mb),
                     "disk_percent": health.disk_percent,
                     "disk_used_gb": round(health.disk_used_gb, 1),
-                    "gpu_temp_c": health.gpu_temp_c,
+                    "gpu_temp_c": effective_gpu_temp,
                     "cpu_temp_c": health.cpu_temp_c,
                     "uptime_seconds": round(health.uptime_seconds),
                     "safe_mode": False,
                 }
                 redis_client.set("sentinel:health", json.dumps(health_data), ex=30)
 
-                # 2. Thermal management (NVML PID sheds idle cameras smoothly; hard pause > 93C cutoff)
-                throttle = (
-                    "pause"
-                    if nvml_state.emergency_cutoff
-                    else check_thermal_throttle(health.gpu_temp_c)
-                )
-                if throttle == "pause" and not nvml_state.emergency_cutoff:
-                    # Between 90C and 93C cutoff, let VoI + NVML PID keep pinned emergencies alive
-                    throttle = "throttle"
+                # 2. Thermal management (preserve inference NVML PID state when watchdog lacks NVML access)
+                if effective_gpu_temp is None:
+                    throttle = None
+                else:
+                    is_emergency = (
+                        nvml_state.emergency_cutoff
+                        if nvml_state is not None
+                        else emergency
+                    )
+                    throttle = (
+                        "pause"
+                        if is_emergency
+                        else check_thermal_throttle(effective_gpu_temp)
+                    )
+                    if throttle == "pause" and not is_emergency:
+                        # Between 90C and 93C cutoff, let VoI + NVML PID keep pinned emergencies alive
+                        throttle = "throttle"
                 if throttle == "pause":
-                    logger.critical(f"GPU temp {health.gpu_temp_c}°C — pausing inference")
+                    logger.critical(f"GPU temp {effective_gpu_temp}°C — pausing inference")
                     redis_client.publish("sentinel:control", json.dumps({
                         "action": "throttle", "level": "pause"
                     }))
@@ -110,14 +141,14 @@ def run_watchdog(stop_event: threading.Event | None = None) -> None:
                         "sentinel:control:throttle", "pause", ex=30
                     )
                 elif throttle:
-                    logger.warning(f"GPU temp {health.gpu_temp_c}°C — throttle: {throttle}")
+                    logger.warning(f"GPU temp {effective_gpu_temp}°C — throttle: {throttle}")
                     redis_client.publish("sentinel:control", json.dumps({
                         "action": "throttle", "level": throttle
                     }))
                     redis_client.set(
                         "sentinel:control:throttle", throttle, ex=30
                     )
-                else:
+                elif effective_gpu_temp is not None:
                     redis_client.delete("sentinel:control:throttle")
 
                 # 3. Disk management

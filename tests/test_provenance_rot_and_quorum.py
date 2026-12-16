@@ -521,17 +521,25 @@ async def test_raw_sqlite_approval_injection_fails_closed_and_ed25519_quorum_suc
         async for session in get_session(engine):
             owner1 = await session.get(User, owner1_id)
             owner2 = await session.get(User, owner2_id)
-            # Create request by owner2 signed with Ed25519, then approve by owner1 with WebAuthn-ES256
-            # First test missing signature rejection on owner1 create_change_request
+            # Keyed owner1 creating a request without signature leaves it pending at 0 approvals (no self-approval bypass)
+            req_es = await create_change_request(session, owner1, "recording.disable_clip_saving")
+            assert req_es.status == "pending"
+            # Missing signature rejection on owner1 approve_change_request (403)
             with pytest.raises(Exception) as exc_info:
-                await create_change_request(session, owner1, "recording.disable_clip_saving")
+                await approve_change_request(session, owner1, req_es.id)
             assert getattr(exc_info.value, "status_code", None) == 403
-            await session.rollback()
-
-            # Create pending request manually via owner2 with valid signature once ID is flushed:
-            # Instead, owner2 creates request? Wait: create_change_request flushes request.id before _record_approval,
-            # so let's verify approve_change_request with WebAuthn-ES256 on a second tenant or owner1!
-            _ = (owner2, es_key_id)
+            # Valid WebAuthn-ES256 signature approves cleanly
+            es_digest = compute_approval_canonical_digest(
+                req_es.id, tenant_id, "recording.disable_clip_saving", {}, owner1_id
+            )
+            es_sig = base64.b64encode(
+                p256_priv.sign(bytes.fromhex(es_digest), ec.ECDSA(hashes.SHA256()))
+            ).decode("ascii")
+            await approve_change_request(
+                session, owner1, req_es.id, signature_b64=es_sig, key_id=es_key_id
+            )
+            await session.commit()
+            _ = owner2
     finally:
         await engine.dispose()
 

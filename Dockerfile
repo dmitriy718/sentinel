@@ -29,7 +29,10 @@ RUN apt-get update \
     && mkdir -p /opt/sentinel /mnt/sentinel-data/analytics \
        /mnt/sentinel-data/clips /mnt/sentinel-data/models \
        /mnt/sentinel-data/logs /mnt/sentinel-data/backups \
-       /mnt/sentinel-data/exports /mnt/sentinel-data/secrets \
+       /mnt/sentinel-data/exports /mnt/sentinel-data/secrets/key_vault \
+       /mnt/sentinel-data/timelapses /mnt/sentinel-data/faces \
+       /mnt/sentinel-data/false_positives /mnt/sentinel-data/pattern-dpia \
+    && chmod 0700 /mnt/sentinel-data/secrets/key_vault \
     && chown -R sentinel:sentinel /opt/sentinel /mnt/sentinel-data
 
 COPY --from=dependencies /opt/sentinel/venv /opt/sentinel/venv

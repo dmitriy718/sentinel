@@ -6,7 +6,6 @@ allowing operators to search using natural English queries (e.g. "person in yell
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
 import struct
@@ -47,42 +46,53 @@ def _load_vision_language_model() -> str:
         if _model is not None:
             return _backend_type
 
-        # 1. Try SigLIP / OpenCLIP
+        # 1. Try SigLIP / OpenCLIP strictly from local offline cache (no runtime network fetches)
         try:
-            import open_clip
-            import torch
+            import os  # noqa: PLC0415
 
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            import open_clip  # noqa: PLC0415
+            import torch  # noqa: PLC0415
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("NL search CLIP model requires CUDA GPU (CPU fallback disabled)")
+            local_siglip = os.environ.get("SENTINEL_SIGLIP_WEIGHTS", "").strip()
+            if not local_siglip:
+                raise RuntimeError("Local offline SigLIP checkpoint (SENTINEL_SIGLIP_WEIGHTS) is not provisioned")
             model, _, preprocess = open_clip.create_model_and_transforms(
-                "ViT-B-16-SigLIP", pretrained="webli", device=device
+                "ViT-B-16-SigLIP", pretrained=local_siglip, device="cuda"
             )
             tokenizer = open_clip.get_tokenizer("ViT-B-16-SigLIP")
             _model = model
             _preprocess = preprocess
             _tokenize = tokenizer
             _backend_type = "siglip"
-            logger.info("Loaded SigLIP vision-language model on %s", device)
+            logger.info("Loaded offline SigLIP vision-language model on CUDA")
             return _backend_type
         except Exception:
             pass
 
-        # 2. Try standard OpenAI CLIP
+        # 2. Try local OpenAI CLIP checkpoint without downloads
         try:
-            import clip
-            import torch
+            import os  # noqa: PLC0415
 
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            _model, _preprocess = clip.load("ViT-B/32", device=device)
+            import clip  # noqa: PLC0415
+            import torch  # noqa: PLC0415
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("NL search CLIP model requires CUDA GPU (CPU fallback disabled)")
+            local_clip = os.environ.get("SENTINEL_CLIP_WEIGHTS", "").strip()
+            if not local_clip:
+                raise RuntimeError("Local offline CLIP checkpoint is not provisioned")
+            _model, _preprocess = clip.load(local_clip, device="cuda")
             _tokenize = clip.tokenize
             _backend_type = "clip"
-            logger.info("Loaded CLIP ViT-B/32 on %s", device)
+            logger.info("Loaded offline CLIP model on CUDA")
             return _backend_type
         except Exception:
             pass
 
-        # 3. Deterministic semantic hash fallback for offline / lightweight environments
-        _backend_type = "semantic_hash"
-        logger.info("Using deterministic semantic vector projection for natural language search")
+        # Fail closed cleanly rather than downloading unpinned weights or faking semantic search with random word hashes.
+        _backend_type = "unavailable"
         return _backend_type
 
 
@@ -92,8 +102,8 @@ def embed_frame(frame_rgb: Any) -> bytes | None:
 
     if backend in {"siglip", "clip"}:
         try:
-            import torch
-            from PIL import Image
+            import torch  # noqa: PLC0415
+            from PIL import Image  # noqa: PLC0415
 
             image = Image.fromarray(frame_rgb)
             image_input = _preprocess(image).unsqueeze(0)
@@ -101,10 +111,7 @@ def embed_frame(frame_rgb: Any) -> bytes | None:
             image_input = image_input.to(device)
 
             with torch.no_grad():
-                if backend == "siglip":
-                    features = _model.encode_image(image_input)
-                else:
-                    features = _model.encode_image(image_input)
+                features = _model.encode_image(image_input)
                 features = features / features.norm(dim=-1, keepdim=True)
 
             if np is not None:
@@ -116,24 +123,7 @@ def embed_frame(frame_rgb: Any) -> bytes | None:
             logger.exception("Failed to embed frame with %s", backend)
             return None
 
-    # Deterministic color and gradient projection for semantic_hash backend
-    try:
-        import cv2
-
-        resized = cv2.resize(frame_rgb, (32, 32))
-        hsv = cv2.cvtColor(resized, cv2.COLOR_RGB2HSV)
-        hist = cv2.calcHist([hsv], [0, 1], None, [16, 32], [0, 180, 0, 256]).flatten()
-        if np is not None:
-            norm = np.linalg.norm(hist)
-            if norm > 0:
-                hist = hist / norm
-            return hist.astype(np.float32).tobytes()
-        norm = math.sqrt(sum(float(x) * float(x) for x in hist))
-        norm_hist = [float(x) / norm for x in hist] if norm > 0 else [float(x) for x in hist]
-        return struct.pack(f"{len(norm_hist)}f", *norm_hist)
-    except Exception:
-        logger.exception("Failed to generate fallback frame embedding")
-        return None
+    return None
 
 
 def embed_text(query: str) -> Any:
@@ -142,17 +132,12 @@ def embed_text(query: str) -> Any:
 
     if backend in {"siglip", "clip"}:
         try:
-            import torch
+            import torch  # noqa: PLC0415
 
             device = next(_model.parameters()).device
-            if backend == "siglip":
-                text_input = _tokenize([query]).to(device)
-                with torch.no_grad():
-                    features = _model.encode_text(text_input)
-            else:
-                text_input = _tokenize([query]).to(device)
-                with torch.no_grad():
-                    features = _model.encode_text(text_input)
+            text_input = _tokenize([query]).to(device)
+            with torch.no_grad():
+                features = _model.encode_text(text_input)
 
             features = features / features.norm(dim=-1, keepdim=True)
             if np is not None:
@@ -162,26 +147,7 @@ def embed_text(query: str) -> Any:
             logger.exception("Failed to embed text query with %s", backend)
             return None
 
-    # Text semantic hashing projection matching color/concept keywords
-    words = query.lower().split()
-    if np is not None:
-        vec = np.zeros(EMBEDDING_DIM, dtype=np.float32)
-        for word in words:
-            digest = hashlib.sha256(word.encode("utf-8")).digest()
-            idx = int.from_bytes(digest[:2], "big") % EMBEDDING_DIM
-            vec[idx] += 1.0
-        norm = float(np.linalg.norm(vec))
-        return (vec / norm) if norm > 0 else vec
-
-    vec_list = [0.0] * EMBEDDING_DIM
-    for word in words:
-        digest = hashlib.sha256(word.encode("utf-8")).digest()
-        idx = int.from_bytes(digest[:2], "big") % EMBEDDING_DIM
-        vec_list[idx] += 1.0
-    norm = math.sqrt(sum(x * x for x in vec_list))
-    if norm > 0:
-        vec_list = [x / norm for x in vec_list]
-    return vec_list
+    return None
 
 
 def bytes_to_embedding(data: bytes) -> Any:

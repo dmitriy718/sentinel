@@ -8,14 +8,20 @@ from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.camera import Camera
 from sentinel.models.frame_embedding import FrameEmbedding
-from sentinel.services.nl_search import embed_text
 from sentinel.utils.security import hash_password
 
 
 @pytest.fixture
 async def authed_client_with_embeddings():
+    from unittest.mock import patch
+    import numpy as np
     from sentinel.main import app
     from sentinel.api.deps import get_db_session
+
+    def _test_embed_text(q: str) -> np.ndarray:
+        if "jacket" in q or "person" in q:
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        return np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
 
     engine = get_engine("sqlite+aiosqlite:///")
     async with engine.begin() as conn:
@@ -39,27 +45,25 @@ async def authed_client_with_embeddings():
         await session.flush()
 
         # Seed indexed frame embeddings
-        emb1 = embed_text("person in red jacket")
-        if emb1 is not None:
-            frame1 = FrameEmbedding(
-                tenant_id=tenant.id,
-                camera_id=camera.id,
-                embedding=emb1.tobytes(),
-                thumbnail_path="/tmp/test_person_red.jpg",
-                detected_objects=["person"],
-            )
-            session.add(frame1)
+        emb1 = _test_embed_text("person in red jacket")
+        frame1 = FrameEmbedding(
+            tenant_id=tenant.id,
+            camera_id=camera.id,
+            embedding=emb1.tobytes(),
+            thumbnail_path="/tmp/test_person_red.jpg",
+            detected_objects=["person"],
+        )
+        session.add(frame1)
 
-        emb2 = embed_text("white delivery truck")
-        if emb2 is not None:
-            frame2 = FrameEmbedding(
-                tenant_id=tenant.id,
-                camera_id=camera.id,
-                embedding=emb2.tobytes(),
-                thumbnail_path="/tmp/test_truck.jpg",
-                detected_objects=["truck"],
-            )
-            session.add(frame2)
+        emb2 = _test_embed_text("white delivery truck")
+        frame2 = FrameEmbedding(
+            tenant_id=tenant.id,
+            camera_id=camera.id,
+            embedding=emb2.tobytes(),
+            thumbnail_path="/tmp/test_truck.jpg",
+            detected_objects=["truck"],
+        )
+        session.add(frame2)
 
         await session.commit()
 
@@ -76,7 +80,8 @@ async def authed_client_with_embeddings():
     )
     token = login.json()["access_token"]
     client.headers["Authorization"] = f"Bearer {token}"
-    yield client
+    with patch("sentinel.services.nl_search.embed_text", side_effect=_test_embed_text):
+        yield client
     await client.aclose()
     app.dependency_overrides.pop(get_db_session, None)
 

@@ -63,6 +63,7 @@ async def init_db(
     tenant_name: str = "System Admin",
     tenant_slug: str = "system",
     tier: str = "admin",
+    role: str = "admin",
     platform_admin: bool = True,
 ) -> bool:
     """Create missing bootstrap records and return whether a user was created."""
@@ -70,6 +71,11 @@ async def init_db(
     tenant_name = tenant_name.strip()
     tenant_slug = tenant_slug.strip().lower()
     tier = tier.strip().lower()
+    role = role.strip().lower()
+    if role not in {"owner", "admin"}:
+        raise ValueError("Bootstrap user role must be 'owner' or 'admin'")
+    if role == "owner" and platform_admin:
+        raise ValueError("Platform administrators cannot be tenant owners (use --tenant-admin)")
     _validate_identity(
         email=email,
         tenant_name=tenant_name,
@@ -121,7 +127,7 @@ async def init_db(
                             tenant_id=tenant.id,
                             email=email,
                             password_hash=hash_password(admin_password),
-                            role="admin",
+                            role=role,
                             is_platform_admin=platform_admin,
                             password_change_required=True,
                         )
@@ -140,10 +146,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--tenant-name", default="System Admin")
     parser.add_argument("--tenant-slug", default="system")
     parser.add_argument("--tier", choices=sorted(_TIERS), default="admin")
+    parser.add_argument("--role", choices=("owner", "admin"), default="admin")
     parser.add_argument(
         "--tenant-admin",
         action="store_true",
-        help="Create an ordinary tenant administrator, not a fleet administrator",
+        help="Create a tenant user (admin or owner), not a fleet platform administrator",
     )
     return parser
 
@@ -169,6 +176,7 @@ def main() -> int:
                 tenant_name=args.tenant_name,
                 tenant_slug=args.tenant_slug,
                 tier=args.tier,
+                role=args.role,
                 platform_admin=not args.tenant_admin,
             )
         )

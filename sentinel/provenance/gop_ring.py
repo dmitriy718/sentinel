@@ -17,6 +17,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -474,16 +475,302 @@ def inject_gop_sei_chain(
     )
 
 
+def _mp4_extract_annexb_video(
+    bitstream: bytes,
+    codec: CodecName = "h264",
+) -> bytes | None:
+    """Extract an Annex-B elementary bitstream from an ISO-BMFF MP4 container.
+
+    Uses pure-Python ISO-BMFF ``moov``/``stbl`` + ``mdat`` parsing first (handling
+    standard ``avc1``/``avc3``/``hvc1``/``hev1`` tracks cleanly with zero external binary
+    dependencies), falling back to ``ffmpeg -c:v copy -bsf:v *_mp4toannexb`` when needed.
+    """
+    try:
+        annexb = _mp4_boxes_to_annexb(bitstream, codec=codec)
+        if annexb:
+            return annexb
+    except Exception:
+        pass
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return None
+    bsf = "hevc_mp4toannexb" if codec == "hevc" else "h264_mp4toannexb"
+    out_fmt = "hevc" if codec == "hevc" else "h264"
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "mp4",
+                "-i",
+                "pipe:0",
+                "-c:v",
+                "copy",
+                "-bsf:v",
+                bsf,
+                "-f",
+                out_fmt,
+                "pipe:1",
+            ],
+            input=bitstream,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except Exception:
+        pass
+    return None
+
+
+def _iter_iso_boxes(data: bytes, start: int = 0, end: int | None = None):
+    limit = len(data) if end is None else min(len(data), end)
+    pos = start
+    while pos + 8 <= limit:
+        size = struct.unpack(">I", data[pos : pos + 4])[0]
+        box_type = data[pos + 4 : pos + 8]
+        header_len = 8
+        if size == 1:
+            if pos + 16 > limit:
+                break
+            size = struct.unpack(">Q", data[pos + 8 : pos + 16])[0]
+            header_len = 16
+        elif size == 0:
+            size = limit - pos
+        if size < header_len or pos + size > limit:
+            break
+        yield box_type, pos + header_len, pos + size
+        pos += size
+
+
+def _find_iso_box(data: bytes, target: bytes, start: int = 0, end: int | None = None):
+    for btype, cstart, cend in _iter_iso_boxes(data, start, end):
+        if btype == target:
+            return cstart, cend
+    return None
+
+
+def _parse_avcc_param_sets(avcc: bytes) -> tuple[int, list[bytes]]:
+    if len(avcc) < 7:
+        return 4, []
+    nal_len_size = (avcc[4] & 0x03) + 1
+    params: list[bytes] = []
+    idx = 6
+    num_sps = avcc[5] & 0x1F
+    for _ in range(num_sps):
+        if idx + 2 > len(avcc):
+            return nal_len_size, params
+        slen = struct.unpack(">H", avcc[idx : idx + 2])[0]
+        idx += 2
+        if idx + slen > len(avcc):
+            return nal_len_size, params
+        params.append(avcc[idx : idx + slen])
+        idx += slen
+    if idx >= len(avcc):
+        return nal_len_size, params
+    num_pps = avcc[idx]
+    idx += 1
+    for _ in range(num_pps):
+        if idx + 2 > len(avcc):
+            break
+        plen = struct.unpack(">H", avcc[idx : idx + 2])[0]
+        idx += 2
+        if idx + plen > len(avcc):
+            break
+        params.append(avcc[idx : idx + plen])
+        idx += plen
+    return nal_len_size, params
+
+
+def _parse_hvcc_param_sets(hvcc: bytes) -> tuple[int, list[bytes]]:
+    if len(hvcc) < 23:
+        return 4, []
+    nal_len_size = (hvcc[21] & 0x03) + 1
+    num_arrays = hvcc[22]
+    idx = 23
+    params: list[bytes] = []
+    for _ in range(num_arrays):
+        if idx + 3 > len(hvcc):
+            break
+        num_nals = struct.unpack(">H", hvcc[idx + 1 : idx + 3])[0]
+        idx += 3
+        for _ in range(num_nals):
+            if idx + 2 > len(hvcc):
+                break
+            nlen = struct.unpack(">H", hvcc[idx : idx + 2])[0]
+            idx += 2
+            if idx + nlen > len(hvcc):
+                break
+            params.append(hvcc[idx : idx + nlen])
+            idx += nlen
+    return nal_len_size, params
+
+
+def _mp4_boxes_to_annexb(bitstream: bytes, *, codec: CodecName = "h264") -> bytes | None:
+    moov = _find_iso_box(bitstream, b"moov")
+    if moov is None:
+        return None
+    for btype, tstart, tend in _iter_iso_boxes(bitstream, *moov):
+        if btype != b"trak":
+            continue
+        mdia = _find_iso_box(bitstream, b"mdia", tstart, tend)
+        if mdia is None:
+            continue
+        hdlr = _find_iso_box(bitstream, b"hdlr", *mdia)
+        if hdlr is not None and (hdlr[1] - hdlr[0]) >= 12:
+            if bitstream[hdlr[0] + 8 : hdlr[0] + 12] != b"vide":
+                continue
+        minf = _find_iso_box(bitstream, b"minf", *mdia)
+        if minf is None:
+            continue
+        stbl = _find_iso_box(bitstream, b"stbl", *minf)
+        if stbl is None:
+            continue
+
+        stsd = _find_iso_box(bitstream, b"stsd", *stbl)
+        stsz = _find_iso_box(bitstream, b"stsz", *stbl)
+        stsc = _find_iso_box(bitstream, b"stsc", *stbl)
+        stco = _find_iso_box(bitstream, b"stco", *stbl)
+        co64 = _find_iso_box(bitstream, b"co64", *stbl)
+        if not (stsd and stsz and stsc and (stco or co64)):
+            continue
+
+        # Parse stsd first video sample entry -> avcC / hvcC
+        nal_len_size = 4
+        param_sets: list[bytes] = []
+        sstart, send = stsd
+        if sstart + 8 > send:
+            continue
+        for etype, estart, eend in _iter_iso_boxes(bitstream, sstart + 8, send):
+            if etype in (b"avc1", b"avc3", b"hvc1", b"hev1") and estart + 78 <= eend:
+                for ctype, cstart, cend in _iter_iso_boxes(bitstream, estart + 78, eend):
+                    if ctype == b"avcC":
+                        nal_len_size, param_sets = _parse_avcc_param_sets(bitstream[cstart:cend])
+                        break
+                    if ctype == b"hvcC":
+                        nal_len_size, param_sets = _parse_hvcc_param_sets(bitstream[cstart:cend])
+                        break
+                break
+        if nal_len_size not in (1, 2, 4):
+            continue
+
+        # Parse stsz sample sizes
+        sz_s, sz_e = stsz
+        if sz_s + 12 > sz_e:
+            continue
+        uniform_size, sample_count = struct.unpack(">II", bitstream[sz_s + 4 : sz_s + 12])
+        if uniform_size != 0:
+            sample_sizes = [uniform_size] * sample_count
+        else:
+            if sz_s + 12 + sample_count * 4 > sz_e:
+                continue
+            sample_sizes = list(
+                struct.unpack(f">{sample_count}I", bitstream[sz_s + 12 : sz_s + 12 + sample_count * 4])
+            )
+
+        # Parse stco / co64 chunk offsets
+        if stco is not None:
+            co_s, co_e = stco
+            cnt = struct.unpack(">I", bitstream[co_s + 4 : co_s + 8])[0]
+            chunk_offsets = list(struct.unpack(f">{cnt}I", bitstream[co_s + 8 : co_s + 8 + cnt * 4]))
+        else:
+            co_s, co_e = co64  # type: ignore[misc]
+            cnt = struct.unpack(">I", bitstream[co_s + 4 : co_s + 8])[0]
+            chunk_offsets = list(struct.unpack(f">{cnt}Q", bitstream[co_s + 8 : co_s + 8 + cnt * 8]))
+
+        # Parse stsc run table
+        sc_s, sc_e = stsc
+        sc_cnt = struct.unpack(">I", bitstream[sc_s + 4 : sc_s + 8])[0]
+        runs: list[tuple[int, int]] = []
+        for i in range(sc_cnt):
+            first_c, spc, _ = struct.unpack(
+                ">III", bitstream[sc_s + 8 + i * 12 : sc_s + 20 + i * 12]
+            )
+            runs.append((first_c, spc))
+
+        out = bytearray()
+
+        sample_idx = 0
+        for c_idx_0, offset in enumerate(chunk_offsets):
+            c_num = c_idx_0 + 1
+            spc = 1
+            for first_c, run_spc in runs:
+                if first_c <= c_num:
+                    spc = run_spc
+                else:
+                    break
+            cursor = offset
+            for _ in range(spc):
+                if sample_idx >= len(sample_sizes):
+                    break
+                slen = sample_sizes[sample_idx]
+                sample_idx += 1
+                sample_end = cursor + slen
+                if sample_end > len(bitstream):
+                    return None
+                sample_nals: list[bytes] = []
+                n_pos = cursor
+                has_param_in_sample = False
+                has_idr_in_sample = False
+                while n_pos + nal_len_size <= sample_end:
+                    n_size = int.from_bytes(bitstream[n_pos : n_pos + nal_len_size], "big")
+                    n_pos += nal_len_size
+                    if n_size <= 0 or n_pos + n_size > sample_end:
+                        return None
+                    raw_nal = bitstream[n_pos : n_pos + n_size]
+                    n_pos += n_size
+                    norm_nal = NAL_START_CODE_4 + raw_nal
+                    ntype = nal_unit_type(norm_nal, codec=codec)
+                    if _is_param_set(ntype, codec):
+                        has_param_in_sample = True
+                    elif _is_idr_nal(ntype, codec):
+                        has_idr_in_sample = True
+                    sample_nals.append(norm_nal)
+                if has_idr_in_sample and not has_param_in_sample:
+                    for p_nal in param_sets:
+                        out.extend(NAL_START_CODE_4)
+                        out.extend(p_nal)
+                for sn in sample_nals:
+                    out.extend(sn)
+                cursor = sample_end
+        if sample_idx > 0 and out:
+            return bytes(out)
+    return None
+
+
+def _find_start_code(bitstream: bytes, pos: int = 0) -> tuple[int, int] | None:
+    """Locate the first Annex-B 3- or 4-byte start code from ``pos``."""
+    idx = bitstream.find(NAL_START_CODE_3, pos)
+    if idx == -1:
+        return None
+    sc_start = idx - 1 if (idx > pos and bitstream[idx - 1] == 0x00) else idx
+    return sc_start, idx + 3
+
+
 def _extract_annexb_gop_nals_digests(
     bitstream: bytes,
     codec: CodecName = "h264",
 ) -> list[str] | None:
-    """If ``bitstream`` is an Annex-B elementary stream, reconstruct per-GOP video NAL SHA-256s."""
-    # Fast check: MP4 ISO-BMFF starts with size + 'ftyp' box rather than Annex-B start code
+    """Reconstruct per-GOP video NAL SHA-256s from Annex-B or ISO-BMFF MP4 streams."""
     if len(bitstream) >= 8 and bitstream[4:8] in (b"ftyp", b"moov", b"mdat", b"free"):
-        return None
-    if not (bitstream.startswith(NAL_START_CODE_4) or bitstream.startswith(NAL_START_CODE_3)):
-        return None
+        annexb = _mp4_extract_annexb_video(bitstream, codec=codec)
+        if not annexb:
+            return None
+        bitstream = annexb
+    else:
+        first_sc = _find_start_code(bitstream, 0)
+        if first_sc is None:
+            return None
+        leading = bitstream[: first_sc[0]]
+        if leading.strip(b"\x00"):
+            return None
+        if first_sc[0] > 0:
+            bitstream = bitstream[first_sc[0] :]
 
     nals = parse_annexb_nals(bitstream, codec=codec)
     if not nals:
@@ -549,7 +836,17 @@ def verify_gop_sei_chain(
         )
 
     annexb_digests = _extract_annexb_gop_nals_digests(bitstream, codec=codec)
-    if annexb_digests is not None and len(annexb_digests) != len(gop_watermarks):
+    if annexb_digests is None:
+        return GOPChainVerification(
+            valid=False,
+            gop_count=len(gop_watermarks),
+            gop_merkle_root=None,
+            sei_chain_head=None,
+            epochs_seen=(),
+            corrupted_gop_seq=0,
+            reason="Unable to extract verifiable video GOP NAL digests from bitstream",
+        )
+    if len(annexb_digests) != len(gop_watermarks):
         return GOPChainVerification(
             valid=False,
             gop_count=len(gop_watermarks),
@@ -624,7 +921,7 @@ def verify_gop_sei_chain(
         last_mono_ns = mono_ns
 
         nals_sha256 = str(manifest.get("nals_sha256", "")).lower()
-        if annexb_digests is not None and annexb_digests[idx] != nals_sha256:
+        if annexb_digests[idx] != nals_sha256:
             return GOPChainVerification(
                 valid=False,
                 gop_count=len(gop_watermarks),

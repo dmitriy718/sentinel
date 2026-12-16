@@ -23,9 +23,15 @@ from sentinel.api.deps import (
     create_refresh_token,
     get_current_user,
     get_db_session,
+    set_auth_cookies,
     token_digest,
 )
-from sentinel.auth.sso import OIDCClient, SSOAuthenticationError, global_sso_manager
+from sentinel.auth.sso import (
+    OIDCClient,
+    SSOAuthenticationError,
+    global_sso_manager,
+    validate_sso_endpoint_url,
+)
 from sentinel.config import load_config
 from sentinel.footage.policy import require_footage_owner
 from sentinel.middleware.rate_limit import auth_limiter
@@ -33,6 +39,7 @@ from sentinel.models.auth_session import AuthSession
 from sentinel.models.sso import SSOProvider
 from sentinel.models.user import User
 from sentinel.utils.audit import log_audit
+from sentinel.utils.network import UnsafeURL
 from sentinel.utils.security import encrypt_value, get_device_key
 
 logger = logging.getLogger("sentinel.api.sso")
@@ -114,6 +121,8 @@ def verify_and_consume_sso_state(
     state_token: str | None,
     expected_provider_id: int,
     redirect_uri: str = "",
+    *,
+    require_redirect_match: bool = True,
 ) -> None:
     """Validate HMAC signature, 300s TTL, provider_id binding, and single-use replay protection."""
     if not state_token or not (16 <= len(state_token) <= 512):
@@ -141,7 +150,9 @@ def verify_and_consume_sso_state(
     if age < -30 or age > SSO_STATE_TTL_SECONDS:
         raise SSOAuthenticationError("SSO state token expired")
 
-    if redirect_uri and not hmac.compare_digest(redir_hash, _redirect_digest(redirect_uri)):
+    if (require_redirect_match or redirect_uri) and not hmac.compare_digest(
+        redir_hash, _redirect_digest(redirect_uri or "")
+    ):
         raise SSOAuthenticationError("SSO state redirect_uri mismatch")
 
     now_mono = time.monotonic()
@@ -244,6 +255,30 @@ async def configure_sso_provider(
 ) -> dict[str, Any]:
     """Register an enterprise OIDC/SAML SSO provider (owner only)."""
     require_footage_owner(current_user)
+    for field_name, raw_url in (
+        ("issuer_url", payload.issuer_url),
+        ("authorization_endpoint", payload.authorization_endpoint),
+        ("token_endpoint", payload.token_endpoint),
+        ("userinfo_endpoint", payload.userinfo_endpoint),
+        ("jwks_uri", payload.jwks_uri),
+        ("saml_metadata_url", payload.saml_metadata_url),
+    ):
+        if raw_url:
+            try:
+                await validate_sso_endpoint_url(raw_url)
+            except UnsafeURL as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid {field_name}: {exc}",
+                ) from exc
+    if payload.saml_acs_url and not payload.saml_acs_url.startswith("/"):
+        try:
+            await validate_sso_endpoint_url(payload.saml_acs_url)
+        except UnsafeURL as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid saml_acs_url: {exc}",
+            ) from exc
     encrypted_secret = (
         encrypt_value(payload.client_secret, get_device_key())
         if payload.client_secret
@@ -375,6 +410,7 @@ async def initiate_sso_authorize(
 async def sso_callback(
     payload: SSOCallbackRequest,
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Exchange authorization code or signed SAMLResponse for Sentinel session tokens."""
@@ -394,7 +430,12 @@ async def sso_callback(
         validated_redirect = validate_sso_redirect_uri(payload.redirect_uri, request)
 
     try:
-        verify_and_consume_sso_state(payload.state, provider.id, validated_redirect)
+        verify_and_consume_sso_state(
+            payload.state,
+            provider.id,
+            validated_redirect,
+            require_redirect_match=(provider.provider_type == "oidc"),
+        )
         if provider.provider_type == "oidc":
             if not payload.code:
                 raise SSOAuthenticationError("Missing authorization code for OIDC provider")
@@ -479,6 +520,7 @@ async def sso_callback(
         session_id=auth_session.id,
         jti=refresh_jti,
     )
+    set_auth_cookies(response, request, access_token, refresh_token)
 
     return {
         "access_token": access_token,

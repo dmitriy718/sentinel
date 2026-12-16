@@ -76,6 +76,11 @@ class HardwareRootOfTrust:
             "tpm_2_0_present": self._tpm_present,
             "tpm_sealed_active": bool(self.vault.tpm_sealed_active),
             "tegra_secure_boot_fused": self._fuse_secure_boot,
+            "hardware_type": (
+                "TPM 2.0"
+                if self.vault.tpm_sealed_active
+                else "Software Forward-Secure Ratchet"
+            ),
             "key_algorithm": "Ed25519",
             "key_type": (
                 "Hardware-Bound HSM"

@@ -86,8 +86,9 @@ def test_active_learning_manager_record_feedback(tmp_path):
     """Verify false positive feedback creates structured active learning record."""
     manager = ActiveLearningManager(tmp_path)
     
-    # Create fake frame
-    fake_frame = tmp_path / "test_thumb.jpg"
+    # Create fake frame inside tenant's confined clips directory
+    fake_frame = tmp_path / "clips" / "1" / "test_thumb.jpg"
+    fake_frame.parent.mkdir(parents=True, exist_ok=True)
     fake_frame.write_bytes(b"dummy_jpeg_bytes")
 
     submission = FeedbackSubmission(
@@ -122,7 +123,8 @@ def test_active_learning_manager_record_feedback(tmp_path):
 def test_active_learning_export_yolo_zip(tmp_path):
     """Verify exporting dataset generates valid YOLO-formatted ZIP archive."""
     manager = ActiveLearningManager(tmp_path)
-    fake_frame = tmp_path / "test_thumb.jpg"
+    fake_frame = tmp_path / "clips" / "1" / "test_thumb.jpg"
+    fake_frame.parent.mkdir(parents=True, exist_ok=True)
     fake_frame.write_bytes(b"dummy_jpeg_bytes")
 
     submission = FeedbackSubmission(

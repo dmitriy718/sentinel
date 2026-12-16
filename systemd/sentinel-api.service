@@ -12,6 +12,7 @@ ExecStart=/opt/sentinel/venv/bin/uvicorn sentinel.main:app --host 127.0.0.1 --po
 Restart=on-failure
 RestartSec=5
 Environment=SENTINEL_CONFIG_PATH=/opt/sentinel/config/sentinel.yaml
+Environment=YOLO_CONFIG_DIR=/tmp MPLCONFIGDIR=/tmp XDG_CACHE_HOME=/tmp SENTINEL_SECURITY__SECRET_DIR=/mnt/sentinel-data/secrets SENTINEL_KEY_VAULT_DIR=/mnt/sentinel-data/secrets/key_vault
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
@@ -24,10 +25,10 @@ RestrictSUIDSGID=true
 LockPersonality=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/mnt/sentinel-data /var/lib/sentinel
+ReadWritePaths=/mnt/sentinel-data -/var/lib/sentinel
 # Footage is evidence. The API records owner-approved change requests; only
 # the alert worker and inference services may write or delete footage.
-ReadOnlyPaths=/mnt/sentinel-data/clips -/mnt/sentinel-data/timelapses
+ReadOnlyPaths=-/mnt/sentinel-data/clips -/mnt/sentinel-data/timelapses
 TasksMax=256
 MemoryMax=768M
 StandardOutput=journal+console

@@ -696,8 +696,13 @@ class PatternStage:
             frame_for_job: np.ndarray | None = frame
             if use_gpu_bus:
                 get_gpu_frame = getattr(worker_gpu_bus, "get_frame_rgb_gpu", None)
-                if callable(get_gpu_frame) and get_gpu_frame(camera_id) is not None:
-                    frame_for_job = None
+                if callable(get_gpu_frame):
+                    try:
+                        has_slot = get_gpu_frame(camera_id, expected_seq=seq) is not None
+                    except TypeError:
+                        has_slot = get_gpu_frame(camera_id) is not None
+                    if has_slot:
+                        frame_for_job = None
             job = build_job(
                 camera_id,
                 seq,

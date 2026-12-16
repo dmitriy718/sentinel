@@ -47,24 +47,34 @@ def compute_block_hash(
 
 
 class MerkleTree:
-    """Binary Merkle Tree for cryptographic inclusion proofs and epoch sealing."""
+    """RFC 6962 domain-separated binary Merkle Tree (no odd-leaf duplication collisions)."""
+
+    @staticmethod
+    def _hash_leaf(leaf_value: str) -> str:
+        return hashlib.sha256(b"\x00" + leaf_value.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _hash_node(left: str, right: str) -> str:
+        return hashlib.sha256(b"\x01" + left.encode("utf-8") + right.encode("utf-8")).hexdigest()
 
     def __init__(self, leaf_hashes: list[str]) -> None:
         if not leaf_hashes:
             raise ValueError("Cannot construct MerkleTree with empty leaves")
-        self.leaves = list(leaf_hashes)
+        self.raw_leaves = list(leaf_hashes)
+        self.leaves = [self._hash_leaf(h) for h in leaf_hashes]
         self.levels: list[list[str]] = [self.leaves]
         self._build()
 
     def _build(self) -> None:
         current = self.leaves
         while len(current) > 1:
-            next_level = []
+            next_level: list[str] = []
             for i in range(0, len(current), 2):
-                left = current[i]
-                right = current[i + 1] if i + 1 < len(current) else current[i]
-                combined = hashlib.sha256(f"{left}{right}".encode("utf-8")).hexdigest()
-                next_level.append(combined)
+                if i + 1 < len(current):
+                    next_level.append(self._hash_node(current[i], current[i + 1]))
+                else:
+                    # Promote trailing odd node cleanly so [A, B, C] != [A, B, C, C]
+                    next_level.append(current[i])
             self.levels.append(next_level)
             current = next_level
 
@@ -78,34 +88,29 @@ class MerkleTree:
         if leaf_index < 0 or leaf_index >= len(self.leaves):
             raise IndexError(f"Leaf index {leaf_index} out of range")
 
-        proof = []
+        proof: list[dict[str, str]] = []
         idx = leaf_index
         for level in self.levels[:-1]:
             is_right = idx % 2 == 1
             sibling_idx = idx - 1 if is_right else idx + 1
             if sibling_idx < len(level):
-                sibling_hash = level[sibling_idx]
-            else:
-                sibling_hash = level[idx]  # Odd duplication
-
-            proof.append({
-                "position": "left" if is_right else "right",
-                "hash": sibling_hash,
-            })
+                proof.append({
+                    "position": "left" if is_right else "right",
+                    "hash": level[sibling_idx],
+                })
             idx //= 2
         return proof
 
     @staticmethod
     def verify_proof(leaf_hash: str, proof: list[dict[str, str]], expected_root: str) -> bool:
-        """Verify that a leaf hash belongs to the Merkle tree with given root."""
-        current = leaf_hash
+        """Verify that a leaf hash belongs to the domain-separated Merkle tree with given root."""
+        current = MerkleTree._hash_leaf(leaf_hash)
         for step in proof:
             sibling = step["hash"]
             if step["position"] == "left":
-                combined = f"{sibling}{current}"
+                current = MerkleTree._hash_node(sibling, current)
             else:
-                combined = f"{current}{sibling}"
-            current = hashlib.sha256(combined.encode("utf-8")).hexdigest()
+                current = MerkleTree._hash_node(current, sibling)
         return current == expected_root
 
 
@@ -284,6 +289,7 @@ class MerkleAuditEngine:
         merkle_root = tree.root
 
         # Find latest epoch index before signing so epoch_index is cryptographically bound
+        # and enforce contiguous non-overlapping seal ranges.
         latest_seal_res = await db.execute(
             select(MerkleEpochSeal)
             .where(MerkleEpochSeal.tenant_id == tenant_id)
@@ -291,6 +297,10 @@ class MerkleAuditEngine:
             .limit(1)
         )
         latest_seal = latest_seal_res.scalar_one_or_none()
+        if latest_seal is not None and start_seq <= latest_seal.end_sequence:
+            raise ValueError(
+                f"Overlapping epoch seal range [{start_seq}, {end_seq}] overlaps prior seal up to {latest_seal.end_sequence}"
+            )
         next_epoch = (latest_seal.epoch_index + 1) if latest_seal else 1
 
         # Anchor KeyVault public epoch ledger and sign bound epoch tuple atomically

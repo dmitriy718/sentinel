@@ -6,10 +6,15 @@ import { MemoryRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { http, HttpResponse } from 'msw';
 import { server } from '../../test/mocks/server';
 import { ToastProvider } from '@/components/Toast';
+import { purgeLegacyLocalStorageTokens } from '@/lib/api';
 import Layout from '@/components/Layout';
 import Sidebar from '@/components/Sidebar';
+import ProvenanceSealBadge from '@/components/live/ProvenanceSealBadge';
 import SetupWizard from '../SetupWizard';
 import People from '../People';
+import NLSearch from '../NLSearch';
+import ZoneEditor from '../ZoneEditor';
+import Settings from '../Settings';
 
 // Mock react-konva with accessible DOM elements so ZoneCanvas keyboard & prop sync
 // behavior can be verified in jsdom without native canvas bindings.
@@ -179,5 +184,133 @@ describe('Phoenix Drill #1 Frontend Remediations', () => {
     // Sidebar shows link to /people even though face_recognition ready === false
     const peopleLink = screen.getByRole('link', { name: 'People' });
     expect(peopleLink).toHaveAttribute('href', '/people');
+  });
+
+  it('Drill-2 P1-6: ProvenanceSealBadge labels software forward-ratchet vs TPM 2.0 honestly', () => {
+    const { rerender } = render(
+      <ProvenanceSealBadge
+        provenance={{ epochId: 3, verified: true, backendType: 'software_forward_ratchet', tpmPresent: false, lossless: false }}
+      />,
+    );
+    expect(screen.getByText('Forward-ratchet epoch #3')).toBeInTheDocument();
+    expect(screen.getByText('Clip receipt')).toBeInTheDocument();
+
+    rerender(
+      <ProvenanceSealBadge
+        provenance={{ epochId: 4, verified: true, backendType: 'tpm2', tpmPresent: true, lossless: true }}
+      />,
+    );
+    expect(screen.getByText('TPM 2.0 RoT epoch #4')).toBeInTheDocument();
+    expect(screen.getByText('SEI lossless')).toBeInTheDocument();
+  });
+
+  it('Drill-2 P1-5: NLSearch renders zero-result empty state cleanly', async () => {
+    server.use(
+      http.get('/api/cameras', () => HttpResponse.json([{ id: 1, name: 'Lobby' }])),
+      http.get('/api/nl-search', () =>
+        HttpResponse.json({
+          query: 'delivery truck',
+          results: [],
+          total_frames_searched: 120,
+          clip_available: true,
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <MemoryRouter>
+          <NLSearch />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    await user.type(screen.getByPlaceholderText("Describe what you're looking for..."), 'delivery truck');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+    expect(await screen.findByText('No matching frames found')).toBeInTheDocument();
+  });
+
+  it('Drill-2 P1-3 & P1-4: ZoneEditor opens queue_monitor template and Settings clears legacy tokens + renders Team & User Accounts', async () => {
+    server.use(
+      http.get('/api/cameras/1/profiles', () =>
+        HttpResponse.json([
+          {
+            id: 11,
+            camera_id: 1,
+            name: 'Checkout Queue',
+            template: 'queue_monitor',
+            is_active: true,
+            is_default: false,
+            config: {},
+            zones: [],
+          },
+        ]),
+      ),
+      http.get('/api/zones', () => HttpResponse.json([])),
+      http.get('/api/profile-templates', () =>
+        HttpResponse.json([
+          {
+            id: 'queue_monitor',
+            name: 'Queue Monitor',
+            description: 'Measure checkout wait times',
+            zone_type: 'checkout',
+            zone_label: 'Queue Area',
+            detection_classes: ['person'],
+            color: '#8b5cf6',
+            max_zones: 4,
+            min_zones: 1,
+            default_config: {},
+          },
+        ]),
+      ),
+      http.get('/api/auth/me', () =>
+        HttpResponse.json({
+          id: 1,
+          email: 'owner@sentinel.local',
+          role: 'owner',
+          is_platform_admin: false,
+          tenant_id: 1,
+          must_change_password: false,
+        }),
+      ),
+      http.get('/api/admin/users', () =>
+        HttpResponse.json([
+          {
+            id: 1,
+            email: 'owner@sentinel.local',
+            role: 'owner',
+            is_platform_admin: false,
+            is_active: true,
+            tenant_id: 1,
+          },
+        ]),
+      ),
+    );
+
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/cameras/1/profiles/11/edit']}>
+          <Routes>
+            <Route path="/cameras/:id/profiles/:profileId/edit" element={<ZoneEditor />} />
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    expect(await screen.findByText(/Checkout Queue/)).toBeInTheDocument();
+
+    localStorage.setItem('token', 'legacy-leak');
+    purgeLegacyLocalStorageTokens();
+    expect(localStorage.getItem('token')).toBeNull();
+
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/settings']}>
+          <Settings />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    const accountTab = await screen.findByRole('tab', { name: /Account/i });
+    await user.click(accountTab);
+    expect(await screen.findByText(/Team & User Accounts/i)).toBeInTheDocument();
   });
 });

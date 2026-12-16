@@ -110,16 +110,20 @@ class ByteTrack(Track):
 
 
 def box_to_xyah(box) -> np.ndarray:
-    x1, y1, x2, y2 = (float(v) for v in box)
-    w = max(x2 - x1, 1e-3)
-    h = max(y2 - y1, 1e-3)
-    return np.array([x1 + w / 2.0, y1 + h / 2.0, w / h, h])
+    x1, y1, x2, y2 = box[0], box[1], box[2], box[3]
+    w = max(float(x2) - float(x1), 1e-3)
+    h = max(float(y2) - float(y1), 1e-3)
+    return np.array([float(x1) + w / 2.0, float(y1) + h / 2.0, w / h, h])
 
 
 def xyah_to_box(xyah) -> tuple[float, float, float, float]:
-    cx, cy, a, h = (float(v) for v in xyah[:4])
-    w = a * h
-    return cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0
+    cx = float(xyah[0])
+    cy = float(xyah[1])
+    h = float(xyah[3])
+    w = float(xyah[2]) * h
+    hw = w * 0.5
+    hh = h * 0.5
+    return cx - hw, cy - hh, cx + hw, cy + hh
 
 
 def kalman_initiate(measurement: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -344,24 +348,31 @@ def greedy_assignment(cost: np.ndarray, limit: float) -> list[tuple[int, int]]:
 
 def connected_components(adjacency: np.ndarray) -> list[tuple[list[int], list[int]]]:
     """Components of a bipartite graph given its (rows × cols) boolean adjacency."""
-    n, _m = adjacency.shape
+    n, m = adjacency.shape
     rows_idx, cols_idx = np.nonzero(adjacency)
-    parent: dict[int, int] = {}
+    if rows_idx.size == 0:
+        return []
+    parent = list(range(n + m))
 
     def find(x: int) -> int:
         root = x
-        while parent.get(root, root) != root:
+        while parent[root] != root:
             root = parent[root]
-        while parent.get(x, x) != root:
+        while parent[x] != root:
             parent[x], x = root, parent[x]
         return root
 
-    for r, c in zip(rows_idx.tolist(), cols_idx.tolist()):
+    r_list = rows_idx.tolist()
+    c_list = cols_idx.tolist()
+    for r, c in zip(r_list, c_list):
         a, b = find(r), find(n + c)
         if a != b:
-            parent[max(a, b)] = min(a, b)
+            if a < b:
+                parent[b] = a
+            else:
+                parent[a] = b
     groups: dict[int, tuple[set[int], set[int]]] = {}
-    for r, c in zip(rows_idx.tolist(), cols_idx.tolist()):
+    for r, c in zip(r_list, c_list):
         rows, cols = groups.setdefault(find(r), (set(), set()))
         rows.add(r)
         cols.add(c)
@@ -470,14 +481,22 @@ class ByteTracker:
     def _match(self, tracks: list[ByteTrack], dets: list[dict], min_iou: float) -> list[tuple[int, int]]:
         if not tracks or not dets:
             return []
-        tboxes = np.array([xyah_to_box(t.mean) for t in tracks])
+        tmean = np.stack([t.mean[:4] for t in tracks])
+        hw = tmean[:, 2] * tmean[:, 3] * 0.5
+        hh = tmean[:, 3] * 0.5
+        tboxes = np.column_stack([tmean[:, 0] - hw, tmean[:, 1] - hh, tmean[:, 0] + hw, tmean[:, 1] + hh])
         dboxes = np.array([[d["x1"], d["y1"], d["x2"], d["y2"]] for d in dets], dtype=float)
         ious = iou_matrix(tboxes, dboxes)
         cost = 1.0 - ious
         limit = 1.0 - min_iou + 1e-9
         pairs: list[tuple[int, int]] = []
         for rows, cols in connected_components(ious > 0):
-            sub = cost[rows][:, cols]
+            if len(rows) == 1 and len(cols) == 1:
+                r, c = rows[0], cols[0]
+                if cost[r, c] < limit:
+                    pairs.append((r, c))
+                continue
+            sub = cost[np.ix_(rows, cols)]
             if len(rows) + len(cols) > GREEDY_FALLBACK_BOXES:
                 self.greedy_fallbacks += 1
                 self.last_greedy_fallbacks += 1

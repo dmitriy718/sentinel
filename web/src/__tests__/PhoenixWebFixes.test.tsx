@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Input, SelectField } from '@/components/ui/Input';
 import { DemoForm } from '@/components/forms/DemoForm';
+import { formatApiError } from '@/lib/validation';
 
 const postMarketingFormMock = vi.fn();
 
@@ -83,5 +84,18 @@ describe('Phoenix Drill #1 Marketing App Fixes', () => {
         cameras: '1-2',
       }),
     );
+  });
+
+  it('Drill-2 P0-3: formatApiError formats FastAPI 422 validation arrays without [object Object]', () => {
+    const body = JSON.stringify({
+      detail: [
+        { type: 'value_error', loc: ['body', 'email'], msg: 'Value error, Invalid work email' },
+        { type: 'string_too_short', loc: ['body', 'name'], msg: 'String should have at least 2 characters' },
+      ],
+    });
+    const formatted = formatApiError(422, body);
+    expect(formatted).not.toContain('[object Object]');
+    expect(formatted).toContain('Invalid work email');
+    expect(formatted).toContain('String should have at least 2 characters');
   });
 });

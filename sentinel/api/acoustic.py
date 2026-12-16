@@ -6,7 +6,7 @@ import asyncio
 import base64
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,8 +15,11 @@ from sentinel.api.deps import (
     get_current_user,
     get_db_session,
     require_owner,
+    require_strict_owner,
     require_write_access,
 )
+from sentinel.footage.coverage import gate_coverage_change
+from sentinel.footage.policy import require_footage_owner
 from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
 from sentinel.models.alert import Alert
 from sentinel.models.camera import Camera
@@ -108,13 +111,17 @@ async def get_acoustic_config(
     return cfg.to_dict()
 
 
-@router.put("/config/{camera_id}", summary="Update camera acoustic detection configuration")
+@router.put(
+    "/config/{camera_id}",
+    summary="Update camera acoustic detection configuration",
+    response_model=None,
+)
 async def update_acoustic_config(
     camera_id: int,
     payload: UpdateAcousticConfigRequest,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
-) -> dict[str, Any]:
+) -> dict[str, Any] | Response:
     """Update camera audio anomaly sensitivity and classification targets."""
     require_write_access(current_user)
     require_owner(current_user)
@@ -127,6 +134,23 @@ async def update_acoustic_config(
         )
     )
     cfg = cfg_res.scalar_one_or_none()
+    weakening = cfg is not None and (
+        (cfg.is_enabled and not payload.is_enabled)
+        or (payload.min_confidence_threshold > cfg.min_confidence_threshold)
+    )
+    if weakening:
+        require_footage_owner(current_user)
+        require_strict_owner(current_user)
+        gated = await gate_coverage_change(
+            db,
+            current_user,
+            "acoustic.update_config",
+            target={"camera_id": camera_id},
+            body=payload,
+            summary=f"Weaken or disable acoustic detection on camera {camera_id}",
+        )
+        if gated is not None:
+            return gated
     if not cfg:
         cfg = AcousticConfig(tenant_id=current_user.tenant_id, camera_id=camera_id)
         db.add(cfg)

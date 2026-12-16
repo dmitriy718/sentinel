@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Coroutine
 
 from starlette.requests import HTTPConnection
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from sqlalchemy import select
@@ -243,7 +243,7 @@ def require_write_access(user: User) -> User:
 
 def require_owner(user: User) -> User:
     """Reserve destructive tenant operations for owners and platform admins."""
-    if user.role not in {"owner", "admin"} and not user.is_platform_admin:
+    if not user.is_active or (user.role != "owner" and not user.is_platform_admin):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Owner access required"
         )
@@ -285,3 +285,32 @@ def require_platform_admin(user: User) -> User:
 def token_digest(value: str) -> str:
     """Return a non-reversible digest suitable for refresh-token storage."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def set_auth_cookies(
+    response: Response,
+    request: Request,
+    access_token: str,
+    refresh_token: str,
+) -> None:
+    """Set same-site HttpOnly cookies for browser clients."""
+    config = load_config()
+    secure = (config.environment == "production") or (request.url.scheme == "https")
+    response.set_cookie(
+        "sentinel_access",
+        access_token,
+        max_age=config.security.access_token_expire_minutes * 60,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        path="/api",
+    )
+    response.set_cookie(
+        "sentinel_refresh",
+        refresh_token,
+        max_age=config.security.refresh_token_expire_days * 86400,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        path="/api/auth",
+    )

@@ -19,10 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sentinel.api.deps import (
     get_current_user,
     get_db_session,
-    require_owner,
     require_owner_or_admin,
+    require_strict_owner,
 )
+from sentinel.footage.policy import require_footage_owner
 from sentinel.models.audit_chain import MerkleAuditBlock, MerkleEpochSeal
+from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.security.merkle_audit import (
     MerkleTree,
@@ -126,8 +128,9 @@ async def seal_merkle_epoch(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Seal a range of audit blocks into a signed Merkle Root (owner/admin only)."""
-    require_owner(current_user)
+    """Seal a range of audit blocks into a signed Merkle Root (tenant owner only)."""
+    require_footage_owner(current_user)
+    require_strict_owner(current_user)
     if payload.end_sequence < payload.start_sequence:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -209,6 +212,8 @@ async def get_inclusion_proof(
 
     tree = MerkleTree(leaf_hashes)
     proof = tree.get_proof(leaf_idx)
+    seal_verified = global_merkle_engine.verify_epoch_seal(seal) if seal is not None else None
+    inclusion_ok = MerkleTree.verify_proof(target_block.block_hash, proof, tree.root)
 
     return {
         "sequence_number": sequence_number,
@@ -218,7 +223,8 @@ async def get_inclusion_proof(
         "block_hash": target_block.block_hash,
         "merkle_root": tree.root,
         "proof_path": proof,
-        "valid": MerkleTree.verify_proof(target_block.block_hash, proof, tree.root),
+        "seal_verified": seal_verified,
+        "valid": inclusion_ok and (seal_verified if seal_verified is not None else True),
     }
 
 
@@ -241,6 +247,7 @@ def _decode_and_verify_watermarks_sync(video_b64: str) -> list[dict[str, Any]]:
 @router.post("/watermark/verify", summary="Verify SEI NAL watermark in video stream")
 async def verify_video_watermark(
     payload: VerifyWatermarkRequest,
+    db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Extract and cryptographically verify all SEI watermarks within a video bitstream."""
@@ -255,6 +262,32 @@ async def verify_video_watermark(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid base64 video payload",
         ) from None
+
+    referenced_cameras: set[int] = set()
+    for res_item in results:
+        manifest = res_item.get("manifest") or {}
+        wm_tid = manifest.get("tenant_id")
+        if wm_tid is not None and int(wm_tid) != int(current_user.tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Watermark belongs to another tenant",
+            )
+        wm_cam = manifest.get("camera_id")
+        if wm_cam is not None:
+            referenced_cameras.add(int(wm_cam))
+    if referenced_cameras:
+        owned_rows = await db.execute(
+            select(Camera.id).where(
+                Camera.tenant_id == current_user.tenant_id,
+                Camera.id.in_(referenced_cameras),
+            )
+        )
+        owned_ids = {int(cid) for cid in owned_rows.scalars().all()}
+        if not referenced_cameras.issubset(owned_ids):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Watermark references a camera outside the authenticated tenant",
+            )
 
     return {
         "watermarks_found": len(results),

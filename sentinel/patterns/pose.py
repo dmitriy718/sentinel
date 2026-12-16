@@ -224,6 +224,12 @@ class PoseEngine:
     def infer(self, inputs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Run N normalized HWC crops; returns SimCC x (N,17,384) and y (N,17,512)."""
         n = inputs.shape[0]
+        expected_x, expected_y = POSE_MODEL.output_shapes
+        if n == 0:
+            return (
+                np.zeros((0, *expected_x), dtype=np.float32),
+                np.zeros((0, *expected_y), dtype=np.float32),
+            )
         xs, ys = [], []
         for start in range(0, n, MAX_BATCH):
             chunk = inputs[start : start + MAX_BATCH]
@@ -506,20 +512,46 @@ class PoseWorker:
             return
         started = time.perf_counter()
         try:
-            if self.gpu_bus is not None and (
-                job.frame_bgr is not None
-                or self.gpu_bus.get_frame_rgb_gpu(job.camera_id) is not None
-            ):
-                keypoints, scores, _ = self.gpu_bus.run_pose_iobinding(
-                    job.camera_id,
-                    job.boxes,
-                    self.engine,
-                    frame_bgr=job.frame_bgr,
-                )
+            gpu_frame = None
+            if self.gpu_bus is not None and job.frame_bgr is None:
+                try:
+                    gpu_frame = self.gpu_bus.get_frame_rgb_gpu(
+                        job.camera_id, expected_seq=job.seq
+                    )
+                except TypeError:
+                    gpu_frame = self.gpu_bus.get_frame_rgb_gpu(job.camera_id)
+
+            if self.gpu_bus is not None and (job.frame_bgr is not None or gpu_frame is not None):
+                try:
+                    keypoints, scores, _ = self.gpu_bus.run_pose_iobinding(
+                        job.camera_id,
+                        job.boxes,
+                        self.engine,
+                        frame_bgr=job.frame_bgr,
+                        expected_seq=job.seq,
+                    )
+                except TypeError:
+                    keypoints, scores, _ = self.gpu_bus.run_pose_iobinding(
+                        job.camera_id,
+                        job.boxes,
+                        self.engine,
+                        frame_bgr=job.frame_bgr,
+                    )
+            elif job.frame_bgr is None and job.inputs.shape[0] == 0:
+                # Stale GPU-bus job whose camera was removed or whose frame slot rotated before execution.
+                self.counters.dropped["queue"] += len(job.keys)
+                return
             else:
                 simcc_x, simcc_y = self.engine.infer(job.inputs)
                 keypoints, scores = decode_simcc(simcc_x, simcc_y, job.centers, job.scales)
         except Exception as exc:  # ORT/CUDA runtime errors
+            if (
+                job.frame_bgr is None
+                and job.inputs.shape[0] == 0
+                and "ring slot" in str(exc).lower()
+            ):
+                self.counters.dropped["queue"] += len(job.keys)
+                return
             self.counters.dropped["error"] += len(job.keys)
             self.breaker.record_error(str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__)
             logger.warning("Pose inference failed: %s", self.breaker.last_error)

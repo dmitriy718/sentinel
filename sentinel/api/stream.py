@@ -33,10 +33,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.config import load_config
+from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.utils.transient_redis import (
@@ -53,6 +54,8 @@ TICKET_PREFIX = "sentinel:stream_ticket:"
 _LOCAL_TICKET_LIMIT = 1024
 _MJPEG_POLL_S = 0.05
 _MJPEG_KEEPALIVE_S = 2.0
+_MJPEG_MAX_DURATION_S = 300.0
+_MJPEG_RECHECK_INTERVAL_S = 15.0
 _PREVIEW_DEMAND_TTL = 5
 
 TicketPurpose = Literal["stream", "preview", "live"]
@@ -88,7 +91,7 @@ class _LocalTicketStore:
             self._purge(now)
             self._entries[key] = (value, now + ttl)
 
-    def get(self, key: str) -> str | None:
+    def get(self, key: str, *, consume: bool = False) -> str | None:
         now = time.monotonic()
         with self._lock:
             entry = self._entries.get(key)
@@ -98,6 +101,8 @@ class _LocalTicketStore:
             if expires_at <= now:
                 del self._entries[key]
                 return None
+            if consume:
+                del self._entries[key]
             return value
 
     def clear(self) -> None:
@@ -151,15 +156,16 @@ def issue_ticket(payload: dict[str, Any]) -> str:
 def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[str, Any]:
     """Validate a ticket for ``camera_id``/``purpose`` and return its payload.
 
-    Live tickets are consumed atomically (``GETDEL``) on first presentation,
-    whatever the outcome, and are never looked up in the memory fallback.
+    ``live`` and ``stream`` tickets are consumed atomically (``GETDEL``) on first
+    presentation. ``live`` tickets are never stored in or read from memory.
     """
     key = f"{TICKET_PREFIX}{ticket}"
     raw: bytes | str | None = None
+    single_use = purpose in ("live", "stream")
     client = None
     try:
         client = ticket_redis()
-        raw = client.getdel(key) if purpose == "live" else client.get(key)
+        raw = client.getdel(key) if single_use else client.get(key)
     except redis_lib.RedisError as exc:
         if purpose == "live":
             raise TicketError(503, "Live view is unavailable while the runtime broker is down") from exc
@@ -171,7 +177,7 @@ def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[s
             except Exception:
                 pass
     if not raw and purpose != "live":
-        raw = local_tickets.get(key)
+        raw = local_tickets.get(key, consume=single_use)
     if not raw:
         raise TicketError(401, "Invalid or expired stream ticket")
     try:
@@ -188,12 +194,17 @@ def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[s
     return payload
 
 
-def _consume_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> int:
-    """HTTP wrapper: return the ticket's tenant or raise ``HTTPException``."""
+def _consume_ticket_payload(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[str, Any]:
+    """HTTP wrapper: return the redeemed ticket payload or raise ``HTTPException``."""
     try:
-        return int(redeem_ticket(ticket, camera_id, purpose)["tenant_id"])
+        return redeem_ticket(ticket, camera_id, purpose)
     except TicketError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+def _consume_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> int:
+    """HTTP wrapper: return the ticket's tenant or raise ``HTTPException``."""
+    return int(_consume_ticket_payload(ticket, camera_id, purpose)["tenant_id"])
 
 
 class StreamTicketRequest(BaseModel):
@@ -224,19 +235,19 @@ async def create_stream_ticket(
     if camera_result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Camera not found")
 
+    claims = getattr(request.state, "token_payload", None) or {}
     payload: dict[str, Any] = {
         "user_id": user.id,
         "tenant_id": user.tenant_id,
         "camera_id": body.camera_id,
         "purpose": body.purpose,
+        "token_version": user.token_version,
+        "sid": claims.get("sid"),
     }
     if body.purpose == "live":
-        claims = getattr(request.state, "token_payload", None) or {}
         payload.update(
             {
                 "role": user.role,
-                "token_version": user.token_version,
-                "sid": claims.get("sid"),
                 "exp": claims.get("exp"),
                 "issued_at": time.time(),
             }
@@ -325,21 +336,71 @@ async def _latest_still(camera_id: int) -> bytes | None:
             pass
 
 
-async def _mjpeg_generator(camera_id: int) -> AsyncGenerator[bytes, None]:
+async def _stream_still_authorized(
+    db_bind: Any,
+    camera_id: int,
+    ticket_payload: dict[str, Any] | None,
+) -> bool:
+    if db_bind is None:
+        return True
+    try:
+        maker = async_sessionmaker(bind=db_bind, expire_on_commit=False)
+        async with maker() as db:
+            cam_exists = await db.scalar(
+                select(Camera.id).where(Camera.id == camera_id, Camera.deleted_at.is_(None))
+            )
+            if cam_exists is None:
+                return False
+            if ticket_payload and ticket_payload.get("user_id") is not None:
+                user_row = await db.get(User, int(ticket_payload["user_id"]))
+                if user_row is None or not user_row.is_active:
+                    return False
+                if (
+                    ticket_payload.get("token_version") is not None
+                    and user_row.token_version != int(ticket_payload["token_version"])
+                ):
+                    return False
+                sid = ticket_payload.get("sid")
+                if sid is not None:
+                    sess_row = await db.get(AuthSession, int(sid))
+                    if sess_row is None or sess_row.revoked_at is not None:
+                        return False
+    except Exception:
+        return True
+    return True
+
+
+async def _mjpeg_generator(
+    camera_id: int,
+    *,
+    ticket_payload: dict[str, Any] | None = None,
+    db_bind: Any = None,
+    max_duration_s: float = _MJPEG_MAX_DURATION_S,
+) -> AsyncGenerator[bytes, None]:
     """Yield MJPEG parts from the still refreshed by the capture reader.
 
     While the stream is open it keeps a demand key alive so the reader
-    refreshes the still at 5 fps instead of its idle 1 fps.
+    refreshes the still at 5 fps instead of its idle 1 fps, enforces a bounded
+    session duration (default 300s), and periodically re-validates revocation
+    and camera deletion.
     """
     client = get_transient_redis_async()
     key = legacy_frame_key(camera_id)
     demand_key = legacy_frame_demand_key(camera_id)
+    started_at = time.monotonic()
+    last_recheck = started_at
     last_frame: bytes | None = None
     last_sent = 0.0
     last_demand = 0.0
     try:
         while True:
             now = time.monotonic()
+            if max_duration_s > 0 and (now - started_at) >= max_duration_s:
+                break
+            if now - last_recheck >= _MJPEG_RECHECK_INTERVAL_S:
+                last_recheck = now
+                if not await _stream_still_authorized(db_bind, camera_id, ticket_payload):
+                    break
             try:
                 if now - last_demand >= 2.0:
                     await client.set(demand_key, b"1", ex=_PREVIEW_DEMAND_TTL)
@@ -393,11 +454,12 @@ async def stream_camera(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Setup MJPEG stream of raw frames (zone editor and camera setup)."""
-    tenant_id = await asyncio.to_thread(_consume_ticket, ticket, camera_id, "stream")
+    ticket_payload = await asyncio.to_thread(_consume_ticket_payload, ticket, camera_id, "stream")
+    tenant_id = int(ticket_payload["tenant_id"])
     await _get_owned_camera(session, camera_id, tenant_id)
     await _require_still(camera_id)
     return StreamingResponse(
-        _mjpeg_generator(camera_id),
+        _mjpeg_generator(camera_id, ticket_payload=ticket_payload, db_bind=session.bind),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers=_SVG_SANDBOX_HEADERS,
     )
@@ -429,11 +491,12 @@ async def preview_stream(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Stream setup frames published by the capture reader."""
-    tenant_id = await asyncio.to_thread(_consume_ticket, ticket, camera_id, "preview")
+    ticket_payload = await asyncio.to_thread(_consume_ticket_payload, ticket, camera_id, "preview")
+    tenant_id = int(ticket_payload["tenant_id"])
     await _get_owned_camera(session, camera_id, tenant_id)
     await _require_still(camera_id)
     return StreamingResponse(
-        _mjpeg_generator(camera_id),
+        _mjpeg_generator(camera_id, ticket_payload=ticket_payload, db_bind=session.bind),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers=_SVG_SANDBOX_HEADERS,
     )

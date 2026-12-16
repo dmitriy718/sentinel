@@ -79,6 +79,7 @@ const ZONE_COLORS: Record<string, string> = {
   pattern_dwell: '#a855f7',
 };
 const ALERT_RED = '#ef4444';
+const WELFARE_TEAL = '#14b8a6';
 const SHOCKWAVE_MS = 900;
 const NAME_FRESH_MS = 3000;
 const GENERIC_LABELS = new Set(['Known', 'New', LIVE_COPY.knownPerson]);
@@ -439,6 +440,7 @@ export function renderOverlay<I extends DrawableImage>(
   // Alerts: critical, non-flood alerts get one shockwave + vignette outside
   // Guard; Guard and reduced motion get a static red outline instead.
   for (const alert of snapshot.alerts) {
+    const isWelfare = alert.type === 'pattern:person_down';
     const box = alert.trackId !== null ? mapped.get(alert.trackId) : undefined;
     const dramatic = alert.severity === 'critical' && !alert.flood && animate;
     if (dramatic && !state.shockwaves.has(alert.event) && state.consumeShockwave(alert.event)) {
@@ -449,19 +451,19 @@ export function renderOverlay<I extends DrawableImage>(
       const progress = (now - started) / SHOCKWAVE_MS;
       const cx = box ? (box[0] + box[2]) / 2 : width / 2;
       const cy = box ? (box[1] + box[3]) / 2 : height / 2;
-      ctx.strokeStyle = withAlpha(ALERT_RED, 0.8 * (1 - progress));
+      ctx.strokeStyle = withAlpha(isWelfare ? WELFARE_TEAL : ALERT_RED, 0.8 * (1 - progress));
       ctx.lineWidth = 3;
       ctx.beginPath();
       ctx.arc(cx, cy, 20 + progress * Math.max(width, height) * 0.35, 0, Math.PI * 2);
       ctx.stroke();
       const vignette = Math.abs(Math.sin(progress * Math.PI * 2)) * 0.35;  // two pulses
       const edge = ctx.createRadialGradient(width / 2, height / 2, Math.min(width, height) * 0.4, width / 2, height / 2, Math.max(width, height) * 0.7);
-      edge.addColorStop(0, 'rgba(239,68,68,0)');
-      edge.addColorStop(1, `rgba(239,68,68,${vignette})`);
+      edge.addColorStop(0, isWelfare ? 'rgba(20,184,166,0)' : 'rgba(239,68,68,0)');
+      edge.addColorStop(1, isWelfare ? `rgba(20,184,166,${vignette})` : `rgba(239,68,68,${vignette})`);
       ctx.fillStyle = edge;
       ctx.fillRect(0, 0, width, height);
     } else if (box) {
-      ctx.strokeStyle = ALERT_RED;
+      ctx.strokeStyle = isWelfare ? WELFARE_TEAL : ALERT_RED;
       ctx.lineWidth = 2;
       ctx.strokeRect(box[0] - 6, box[1] - 6, box[2] - box[0] + 12, box[3] - box[1] + 12);
     }

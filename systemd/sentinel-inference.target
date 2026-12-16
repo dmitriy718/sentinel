@@ -1,6 +1,7 @@
 [Unit]
 Description=Sentinel AI — Shared Multi-Camera Inference Runtime
-After=network.target redis-server.service
+After=network.target redis-server.service sentinel-redis-transient.service
+Wants=sentinel-inference.service sentinel-faces.service
 
 [Install]
 WantedBy=multi-user.target

@@ -71,8 +71,21 @@ ssh "$JETSON_HOST" '
     /mnt/sentinel-data/models /mnt/sentinel-data/logs \
     /mnt/sentinel-data/backups /mnt/sentinel-data/exports \
     /mnt/sentinel-data/secrets /mnt/sentinel-data/timelapses \
-    /mnt/sentinel-data/faces /mnt/sentinel-data/false_positives
+    /mnt/sentinel-data/faces /mnt/sentinel-data/false_positives \
+    /mnt/sentinel-data/pattern-dpia
   sudo install -d -o 10001 -g 10001 -m 0700 /mnt/sentinel-data/secrets/key_vault
+  sudo install -d -o 10001 -g 999 -m 0750 /mnt/sentinel-data/redis-secrets
+  data_vol="${SENTINEL_DATA_VOLUME:-sentinel_sentinel-data}"
+  if ! docker volume inspect "$data_vol" >/dev/null 2>&1; then
+    docker volume create \
+      --driver local \
+      --opt type=none \
+      --opt o=bind \
+      --opt device=/mnt/sentinel-data \
+      --label com.docker.compose.project=sentinel \
+      --label com.docker.compose.volume=sentinel-data \
+      "$data_vol" >/dev/null
+  fi
   cd /opt/sentinel-deploy
   if [ ! -e config/sentinel.yaml ]; then
     cp -n config/sentinel.yaml.example config/sentinel.yaml

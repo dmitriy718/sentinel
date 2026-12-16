@@ -86,13 +86,23 @@ class FaceEventPersister:
         except Exception:
             pass
 
+    @staticmethod
+    def seen_key(msg_id: str) -> str:
+        return f"sentinel:faces:seen:{messages.EVENT_PURPOSE}:{msg_id}"
+
     async def open(self, fields: dict) -> messages.Envelope:
         env = messages.open_envelope(messages.EVENT_PURPOSE, fields, allowed_types=EVENT_TYPES)
-        if self.redis is not None:
-            key = f"sentinel:faces:seen:{messages.EVENT_PURPOSE}:{env.msg_id}"
-            if not await self.redis.set(key, "1", nx=True, ex=messages.REPLAY_TTL_SECONDS):
-                raise messages.MessageRejected("replayed message")
+        if self.redis is not None and await self.redis.exists(self.seen_key(env.msg_id)):
+            raise messages.MessageRejected("replayed message")
         return env
+
+    async def mark_committed(self, msg_id: str) -> None:
+        if self.redis is not None:
+            await self.redis.set(
+                self.seen_key(msg_id),
+                "1",
+                ex=messages.REPLAY_TTL_SECONDS,
+            )
 
     async def persist(self, session: AsyncSession, env: messages.Envelope) -> PersistOutcome:
         ctx = await load_camera_context(session, env.camera_id, faces_enabled=self.faces_enabled)

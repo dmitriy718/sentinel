@@ -28,7 +28,9 @@ copies on the inference hot path:
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -426,9 +428,13 @@ class GPURoiTensorBus:
         self.device = torch.device(f"cuda:{self.device_index}")
         self.streams = self._allocate_prioritized_streams()
 
-        # Per-camera pinned host upload buffers & GPU RGB uint8 ring slots (3, H, W).
-        self._pinned_staging: dict[tuple[int, int, int], Any] = {}
-        self._gpu_frame_ring: dict[int, Any] = {}
+        # Thread safety across main inference loop and async PoseWorker thread.
+        self._lock = threading.RLock()
+
+        # Per-camera pinned host upload buffers & bounded 2-slot GPU RGB uint8 ring (seq, (3,H,W)).
+        self._pinned_staging: OrderedDict[tuple[int, int, int], tuple[Any, Any]] = OrderedDict()
+        self._gpu_frame_ring: dict[int, deque[tuple[int, Any]]] = {}
+        self._mono_seq: dict[int, int] = {}
 
         # Static pre-allocated FP32 CUDA buckets for RTMPose-t (1, 2, 4, 8, 16)
         expected_x, expected_y = (17, 384), (17, 512)
@@ -489,7 +495,9 @@ class GPURoiTensorBus:
     def p3_stream(self) -> Any:
         return self.streams["P3"]
 
-    def upload_frame_bgr(self, camera_id: int, frame_bgr: np.ndarray) -> Any:
+    def upload_frame_bgr(
+        self, camera_id: int, frame_bgr: np.ndarray, *, seq: int | None = None
+    ) -> Any:
         """Upload BGR ``uint8`` frame once via pinned DMA memory and permute to RGB ``(3,H,W)`` on GPU."""
         if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
             raise ValueError(f"Expected HxWx3 BGR frame, got {frame_bgr.shape}")
@@ -497,25 +505,55 @@ class GPURoiTensorBus:
         cam = int(camera_id)
         h, w, _ = frame_bgr.shape
         key = (cam, h, w)
-        staging = self._pinned_staging.get(key)
-        if staging is None:
-            if len(self._pinned_staging) >= self.max_cameras * 2:
-                self._pinned_staging.clear()
-            staging = torch.empty((h, w, 3), dtype=torch.uint8, pin_memory=True)
-            self._pinned_staging[key] = staging
-
         src = np.ascontiguousarray(frame_bgr, dtype=np.uint8)
-        staging.numpy()[:] = src
-        with torch.cuda.stream(self.p0_stream):
-            gpu_bgr = staging.to(device=self.device, non_blocking=True)
-            # BGR -> RGB permutation completely on GPU.
-            rgb_chw = gpu_bgr.permute(2, 0, 1)[[2, 1, 0]].contiguous()
-        self._gpu_frame_ring[cam] = rgb_chw
-        self.frames_uploaded += 1
-        return rgb_chw
+        with self._lock:
+            entry = self._pinned_staging.get(key)
+            if entry is None:
+                while len(self._pinned_staging) >= self.max_cameras * 2:
+                    _, (_, old_ev) = self._pinned_staging.popitem(last=False)
+                    if old_ev is not None:
+                        old_ev.synchronize()
+                staging = torch.empty((h, w, 3), dtype=torch.uint8, pin_memory=True)
+                dma_event = torch.cuda.Event()
+                self._pinned_staging[key] = (staging, dma_event)
+            else:
+                staging, dma_event = entry
+                self._pinned_staging.move_to_end(key)
+                if dma_event is not None:
+                    dma_event.synchronize()
 
-    def get_frame_rgb_gpu(self, camera_id: int) -> Any | None:
-        return self._gpu_frame_ring.get(int(camera_id))
+            staging.numpy()[:] = src
+            with torch.cuda.stream(self.p0_stream):
+                gpu_bgr = staging.to(device=self.device, non_blocking=True)
+                if dma_event is not None:
+                    dma_event.record(self.p0_stream)
+                # BGR -> RGB permutation completely on GPU.
+                rgb_chw = gpu_bgr.permute(2, 0, 1)[[2, 1, 0]].contiguous()
+            next_seq = (
+                int(seq)
+                if seq is not None
+                else int(self._mono_seq.get(cam, 0)) + 1
+            )
+            self._mono_seq[cam] = max(next_seq, int(self._mono_seq.get(cam, 0)))
+            slots = self._gpu_frame_ring.setdefault(cam, deque(maxlen=2))
+            slots.append((next_seq, rgb_chw))
+            self.frames_uploaded += 1
+            return rgb_chw
+
+    def get_frame_rgb_gpu(
+        self, camera_id: int, *, expected_seq: int | None = None
+    ) -> Any | None:
+        with self._lock:
+            slots = self._gpu_frame_ring.get(int(camera_id))
+            if not slots:
+                return None
+            if expected_seq is None:
+                return slots[-1][1]
+            target = int(expected_seq)
+            for slot_seq, rgb_chw in reversed(slots):
+                if slot_seq == target:
+                    return rgb_chw
+            return None
 
     def warp_pose_rois(
         self,
@@ -523,29 +561,31 @@ class GPURoiTensorBus:
         boxes: Sequence[Sequence[float]],
         *,
         frame_bgr: np.ndarray | None = None,
+        expected_seq: int | None = None,
     ) -> tuple[Any, np.ndarray, np.ndarray, int]:
         """Warp ``N <= 16`` person ROIs on ``P1`` stream into a contiguous CUDA bucket tensor."""
         torch = self._torch
         cam = int(camera_id)
-        if frame_bgr is not None:
-            rgb_chw = self.upload_frame_bgr(cam, frame_bgr)
-        else:
-            rgb_chw = self._gpu_frame_ring.get(cam)
-            if rgb_chw is None:
-                raise RuntimeError(f"No uploaded GPU frame in ring slot for camera {cam}")
+        with self._lock:
+            if frame_bgr is not None:
+                rgb_chw = self.upload_frame_bgr(cam, frame_bgr, seq=expected_seq)
+            else:
+                rgb_chw = self.get_frame_rgb_gpu(cam, expected_seq=expected_seq)
+                if rgb_chw is None:
+                    raise RuntimeError(f"No uploaded GPU frame in ring slot for camera {cam}")
 
-        b_size = bucket_size(len(boxes))
-        out_buf = self._pose_in_buckets[b_size]
-        self.p1_stream.wait_stream(self.p0_stream)
-        with torch.cuda.stream(self.p1_stream):
-            batch_cuda, centers, scales, valid_n = warp_pose_rois_tensor(
-                rgb_chw,
-                boxes,
-                bucket=b_size,
-                out_buffer=out_buf,
-            )
-        self.last_bucket = b_size
-        return batch_cuda, centers, scales, valid_n
+            b_size = bucket_size(len(boxes))
+            out_buf = self._pose_in_buckets[b_size]
+            self.p1_stream.wait_stream(self.p0_stream)
+            with torch.cuda.stream(self.p1_stream):
+                batch_cuda, centers, scales, valid_n = warp_pose_rois_tensor(
+                    rgb_chw,
+                    boxes,
+                    bucket=b_size,
+                    out_buffer=out_buf,
+                )
+            self.last_bucket = b_size
+            return batch_cuda, centers, scales, valid_n
 
     def run_pose_iobinding(
         self,
@@ -554,6 +594,7 @@ class GPURoiTensorBus:
         pose_engine: Any,
         *,
         frame_bgr: np.ndarray | None = None,
+        expected_seq: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, float]:
         """End-to-end GPU pose pipeline: upload -> ``grid_sample`` -> ORT ``IOBinding`` -> GPU SimCC decode."""
         if not boxes:
@@ -565,8 +606,6 @@ class GPURoiTensorBus:
         torch = self._torch
         started = time.perf_counter()
         cam = int(camera_id)
-        if frame_bgr is not None:
-            self.upload_frame_bgr(cam, frame_bgr)
 
         session = getattr(pose_engine, "session", pose_engine)
         input_name = getattr(pose_engine, "input_name", None) or session.get_inputs()[0].name
@@ -576,34 +615,39 @@ class GPURoiTensorBus:
 
         all_kps: list[np.ndarray] = []
         all_scores: list[np.ndarray] = []
-        for start in range(0, len(boxes), MAX_BATCH):
-            chunk = boxes[start : start + MAX_BATCH]
-            batch_cuda, centers, scales, valid_n = self.warp_pose_rois(cam, chunk)
-            b_size = int(batch_cuda.shape[0])
-            out_x = self._pose_out_x_buckets[b_size]
-            out_y = self._pose_out_y_buckets[b_size]
-
-            run_ort_iobinding_cuda(
-                session,
-                input_name,
-                output_names,
-                batch_cuda,
-                (out_x, out_y),
-                device_id=self.device_index,
-                producer_stream=self.p1_stream,
-            )
-            with torch.cuda.stream(self.p1_stream):
-                kps, scores = decode_simcc_tensor(
-                    out_x,
-                    out_y,
-                    centers,
-                    scales,
-                    valid_n=valid_n,
+        with self._lock:
+            if frame_bgr is not None:
+                self.upload_frame_bgr(cam, frame_bgr, seq=expected_seq)
+            for start in range(0, len(boxes), MAX_BATCH):
+                chunk = boxes[start : start + MAX_BATCH]
+                batch_cuda, centers, scales, valid_n = self.warp_pose_rois(
+                    cam, chunk, expected_seq=expected_seq
                 )
-            self.p1_stream.synchronize()
-            all_kps.append(kps)
-            all_scores.append(scores)
-            self.pose_batches_bound += 1
+                b_size = int(batch_cuda.shape[0])
+                out_x = self._pose_out_x_buckets[b_size]
+                out_y = self._pose_out_y_buckets[b_size]
+
+                run_ort_iobinding_cuda(
+                    session,
+                    input_name,
+                    output_names,
+                    batch_cuda,
+                    (out_x, out_y),
+                    device_id=self.device_index,
+                    producer_stream=self.p1_stream,
+                )
+                with torch.cuda.stream(self.p1_stream):
+                    kps, scores = decode_simcc_tensor(
+                        out_x,
+                        out_y,
+                        centers,
+                        scales,
+                        valid_n=valid_n,
+                    )
+                self.p1_stream.synchronize()
+                all_kps.append(kps)
+                all_scores.append(scores)
+                self.pose_batches_bound += 1
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self.last_pose_iobind_ms = elapsed_ms
@@ -611,28 +655,36 @@ class GPURoiTensorBus:
 
     # ── P2 consent-gated face ROI warps (160x160 & 112x112) ───────────────
 
+    def register_p2_scratch(
+        self, camera_id: int, slot_label: str, array_or_tensor: Any
+    ) -> None:
+        """Register an active P2 biometric staging buffer so gate close zeroizes it."""
+        with self._lock:
+            self.vram_ledger.register_p2_buffer(int(camera_id), slot_label, array_or_tensor)
+
     def _ensure_p2_buffers(self, camera_id: int) -> tuple[Any, Any]:
-        torch = self._torch
-        cam = int(camera_id)
-        det_buf = self._p2_det_buffers.get(cam)
-        align_buf = self._p2_align_buffers.get(cam)
-        if det_buf is None:
-            det_buf = torch.zeros(
-                (MAX_BATCH, 3, FACE_DET_SIZE, FACE_DET_SIZE),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            self._p2_det_buffers[cam] = det_buf
-            self.vram_ledger.register_p2_buffer(cam, "p2_yunet_160", det_buf)
-        if align_buf is None:
-            align_buf = torch.zeros(
-                (MAX_BATCH, 3, FACE_ALIGN_SIZE, FACE_ALIGN_SIZE),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            self._p2_align_buffers[cam] = align_buf
-            self.vram_ledger.register_p2_buffer(cam, "p2_sface_112", align_buf)
-        return det_buf, align_buf
+        with self._lock:
+            torch = self._torch
+            cam = int(camera_id)
+            det_buf = self._p2_det_buffers.get(cam)
+            align_buf = self._p2_align_buffers.get(cam)
+            if det_buf is None:
+                det_buf = torch.zeros(
+                    (MAX_BATCH, 3, FACE_DET_SIZE, FACE_DET_SIZE),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self._p2_det_buffers[cam] = det_buf
+                self.vram_ledger.register_p2_buffer(cam, "p2_yunet_160", det_buf)
+            if align_buf is None:
+                align_buf = torch.zeros(
+                    (MAX_BATCH, 3, FACE_ALIGN_SIZE, FACE_ALIGN_SIZE),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self._p2_align_buffers[cam] = align_buf
+                self.vram_ledger.register_p2_buffer(cam, "p2_sface_112", align_buf)
+            return det_buf, align_buf
 
     def warp_face_p2_head_rois(
         self,
@@ -649,51 +701,52 @@ class GPURoiTensorBus:
         torch = self._torch
         import torch.nn.functional as F  # noqa: PLC0415
 
-        if frame_bgr is not None:
-            rgb_chw = self.upload_frame_bgr(cam, frame_bgr)
-        else:
-            rgb_chw = self._gpu_frame_ring.get(cam)
-            if rgb_chw is None:
-                raise RuntimeError(f"No uploaded GPU frame in ring slot for camera {cam}")
+        with self._lock:
+            if frame_bgr is not None:
+                rgb_chw = self.upload_frame_bgr(cam, frame_bgr)
+            else:
+                rgb_chw = self.get_frame_rgb_gpu(cam)
+                if rgb_chw is None:
+                    raise RuntimeError(f"No uploaded GPU frame in ring slot for camera {cam}")
 
-        det_buf, _ = self._ensure_p2_buffers(cam)
-        n = min(len(head_regions), MAX_BATCH)
-        if n == 0:
-            return det_buf[:0]
+            det_buf, _ = self._ensure_p2_buffers(cam)
+            n = min(len(head_regions), MAX_BATCH)
+            if n == 0:
+                return det_buf[:0]
 
-        _, src_h, src_w = rgb_chw.shape
-        matrices = []
-        for x1, y1, x2, y2 in head_regions[:n]:
-            rw = max(1.0, float(x2 - x1))
-            rh = max(1.0, float(y2 - y1))
-            scale = min(FACE_DET_SIZE / rw, FACE_DET_SIZE / rh)
-            matrices.append(
-                [
-                    [scale, 0.0, -float(x1) * scale],
-                    [0.0, scale, -float(y1) * scale],
-                ]
-            )
-        self.p2_stream.wait_stream(self.p0_stream)
-        with torch.cuda.stream(self.p2_stream):
-            theta = cv2_affine_to_grid_theta(
-                matrices,
-                src_h=int(src_h),
-                src_w=int(src_w),
-                dst_h=FACE_DET_SIZE,
-                dst_w=FACE_DET_SIZE,
-                device=self.device,
-            )
-            grid = F.affine_grid(
-                theta, size=(n, 3, FACE_DET_SIZE, FACE_DET_SIZE), align_corners=False
-            )
-            # YuNet expects BGR 0..255 float32
-            bgr_f32 = rgb_chw[[2, 1, 0]].to(dtype=torch.float32).unsqueeze(0).expand(n, -1, -1, -1)
-            warped = F.grid_sample(
-                bgr_f32, grid, mode="bilinear", padding_mode="zeros", align_corners=False
-            )
-            det_buf.zero_()
-            det_buf[:n].copy_(warped)
-        return det_buf[:n]
+            _, src_h, src_w = rgb_chw.shape
+            matrices = []
+            for x1, y1, x2, y2 in head_regions[:n]:
+                rw = max(1.0, float(x2 - x1))
+                rh = max(1.0, float(y2 - y1))
+                scale = min(FACE_DET_SIZE / rw, FACE_DET_SIZE / rh)
+                matrices.append(
+                    [
+                        [scale, 0.0, -float(x1) * scale],
+                        [0.0, scale, -float(y1) * scale],
+                    ]
+                )
+            self.p2_stream.wait_stream(self.p0_stream)
+            with torch.cuda.stream(self.p2_stream):
+                theta = cv2_affine_to_grid_theta(
+                    matrices,
+                    src_h=int(src_h),
+                    src_w=int(src_w),
+                    dst_h=FACE_DET_SIZE,
+                    dst_w=FACE_DET_SIZE,
+                    device=self.device,
+                )
+                grid = F.affine_grid(
+                    theta, size=(n, 3, FACE_DET_SIZE, FACE_DET_SIZE), align_corners=False
+                )
+                # YuNet expects BGR 0..255 float32
+                bgr_f32 = rgb_chw[[2, 1, 0]].to(dtype=torch.float32).unsqueeze(0).expand(n, -1, -1, -1)
+                warped = F.grid_sample(
+                    bgr_f32, grid, mode="bilinear", padding_mode="zeros", align_corners=False
+                )
+                det_buf.zero_()
+                det_buf[:n].copy_(warped)
+            return det_buf[:n]
 
     def warp_face_p2_aligned_112(
         self,
@@ -709,60 +762,73 @@ class GPURoiTensorBus:
         torch = self._torch
         import torch.nn.functional as F  # noqa: PLC0415
 
-        if frame_bgr is not None:
-            rgb_chw = self.upload_frame_bgr(cam, frame_bgr)
-        else:
-            rgb_chw = self._gpu_frame_ring.get(cam)
-            if rgb_chw is None:
-                raise RuntimeError(f"No uploaded GPU frame in ring slot for camera {cam}")
+        with self._lock:
+            if frame_bgr is not None:
+                rgb_chw = self.upload_frame_bgr(cam, frame_bgr)
+            else:
+                rgb_chw = self.get_frame_rgb_gpu(cam)
+                if rgb_chw is None:
+                    raise RuntimeError(f"No uploaded GPU frame in ring slot for camera {cam}")
 
-        _, align_buf = self._ensure_p2_buffers(cam)
-        n = min(len(umeyama_matrices_2x3), MAX_BATCH)
-        if n == 0:
-            return align_buf[:0]
+            _, align_buf = self._ensure_p2_buffers(cam)
+            n = min(len(umeyama_matrices_2x3), MAX_BATCH)
+            if n == 0:
+                return align_buf[:0]
 
-        _, src_h, src_w = rgb_chw.shape
-        self.p2_stream.wait_stream(self.p0_stream)
-        with torch.cuda.stream(self.p2_stream):
-            theta = cv2_affine_to_grid_theta(
-                umeyama_matrices_2x3[:n],
-                src_h=int(src_h),
-                src_w=int(src_w),
-                dst_h=FACE_ALIGN_SIZE,
-                dst_w=FACE_ALIGN_SIZE,
-                device=self.device,
-            )
-            grid = F.affine_grid(
-                theta, size=(n, 3, FACE_ALIGN_SIZE, FACE_ALIGN_SIZE), align_corners=False
-            )
-            rgb_f32 = rgb_chw.to(dtype=torch.float32).unsqueeze(0).expand(n, -1, -1, -1)
-            warped = F.grid_sample(
-                rgb_f32, grid, mode="bilinear", padding_mode="zeros", align_corners=False
-            )
-            align_buf.zero_()
-            align_buf[:n].copy_(warped)
-        return align_buf[:n]
+            _, src_h, src_w = rgb_chw.shape
+            self.p2_stream.wait_stream(self.p0_stream)
+            with torch.cuda.stream(self.p2_stream):
+                theta = cv2_affine_to_grid_theta(
+                    umeyama_matrices_2x3[:n],
+                    src_h=int(src_h),
+                    src_w=int(src_w),
+                    dst_h=FACE_ALIGN_SIZE,
+                    dst_w=FACE_ALIGN_SIZE,
+                    device=self.device,
+                )
+                grid = F.affine_grid(
+                    theta, size=(n, 3, FACE_ALIGN_SIZE, FACE_ALIGN_SIZE), align_corners=False
+                )
+                rgb_f32 = rgb_chw.to(dtype=torch.float32).unsqueeze(0).expand(n, -1, -1, -1)
+                warped = F.grid_sample(
+                    rgb_f32, grid, mode="bilinear", padding_mode="zeros", align_corners=False
+                )
+                align_buf.zero_()
+                align_buf[:n].copy_(warped)
+            return align_buf[:n]
 
     def on_face_gate_decision(self, camera_id: int, gate_open: bool):
         """Propagate gate state to ledger, triggering ``cudaMemsetAsync`` wipe on ``P2`` stream."""
-        return self.vram_ledger.on_face_gate_decision(
-            int(camera_id),
-            bool(gate_open),
-            p2_stream=self.p2_stream,
-        )
+        with self._lock:
+            return self.vram_ledger.on_face_gate_decision(
+                int(camera_id),
+                bool(gate_open),
+                p2_stream=self.p2_stream,
+            )
 
     def forget_camera(self, camera_id: int) -> None:
         cam = int(camera_id)
-        self._gpu_frame_ring.pop(cam, None)
-        self.vram_ledger.unregister_p2_camera(cam, p2_stream=self.p2_stream)
-        self._p2_det_buffers.pop(cam, None)
-        self._p2_align_buffers.pop(cam, None)
+        with self._lock:
+            self._gpu_frame_ring.pop(cam, None)
+            self._mono_seq.pop(cam, None)
+            for key in [k for k in self._pinned_staging if k[0] == cam]:
+                _, ev = self._pinned_staging.pop(key)
+                if ev is not None:
+                    ev.synchronize()
+            self.vram_ledger.unregister_p2_camera(cam, p2_stream=self.p2_stream)
+            self._p2_det_buffers.pop(cam, None)
+            self._p2_align_buffers.pop(cam, None)
 
     def shutdown(self) -> None:
-        self.vram_ledger.zeroize_all_p2(reason="bus_shutdown", p2_stream=self.p2_stream)
-        self._gpu_frame_ring.clear()
-        self._pinned_staging.clear()
-        self._p2_det_buffers.clear()
-        self._p2_align_buffers.clear()
-        self.vram_ledger.release(SLOT_RTMPOSE_ORT, "tensor_bus_pose_buckets")
-        self.vram_ledger.release(SLOT_FACE_ORT_P2, "tensor_bus_p2_ring")
+        with self._lock:
+            self.vram_ledger.zeroize_all_p2(reason="bus_shutdown", p2_stream=self.p2_stream)
+            self._gpu_frame_ring.clear()
+            self._mono_seq.clear()
+            for _, ev in self._pinned_staging.values():
+                if ev is not None:
+                    ev.synchronize()
+            self._pinned_staging.clear()
+            self._p2_det_buffers.clear()
+            self._p2_align_buffers.clear()
+            self.vram_ledger.release(SLOT_RTMPOSE_ORT, "tensor_bus_pose_buckets")
+            self.vram_ledger.release(SLOT_FACE_ORT_P2, "tensor_bus_p2_ring")

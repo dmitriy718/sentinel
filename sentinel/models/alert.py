@@ -65,6 +65,9 @@ class Alert(Base):
 
 class AlertClip(Base):
     __tablename__ = "alert_clips"
+    __table_args__ = (
+        Index("ix_alert_clips_recording_status", "recording_status", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     alert_id: Mapped[int] = mapped_column(Integer, ForeignKey("alerts.id"), nullable=False, index=True)

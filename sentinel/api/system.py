@@ -211,9 +211,34 @@ async def get_system_info(
     user: User = Depends(get_current_user),
 ):
     """Return the application version and actual host hardware profile."""
+    hw = await asyncio.to_thread(collect_hardware_info)
+    if not hw.get("gpu") or not hw.get("gpu_memory_mb"):
+        try:
+            config = load_config()
+            r = redis_async.from_url(
+                config.redis.url, socket_connect_timeout=0.5, socket_timeout=0.5
+            )
+            try:
+                raw_status = await r.get("sentinel:inference:status")
+            finally:
+                await r.aclose()
+            if raw_status:
+                inf_status = json.loads(raw_status)
+                inf_gpu = inf_status.get("gpu") if isinstance(inf_status, dict) else None
+                if isinstance(inf_gpu, dict):
+                    gpu_name = _clean_hardware_name(str(inf_gpu.get("name") or ""))
+                    if gpu_name and not hw.get("gpu"):
+                        hw["gpu"] = gpu_name
+                        parts = [hw["cpu"], gpu_name, f"{hw['memory_gb']} GB RAM"]
+                        hw["hardware_profile"] = " · ".join(p for p in parts if p)
+                    mem_mb = int(inf_gpu.get("total_memory_mb") or 0)
+                    if mem_mb > 0 and not hw.get("gpu_memory_mb"):
+                        hw["gpu_memory_mb"] = mem_mb
+        except Exception:
+            pass
     return SystemInfoResponse(
         version=request.app.version,
-        **collect_hardware_info(),
+        **hw,
     )
 
 
@@ -424,6 +449,11 @@ async def build_tensorrt_engine(
     )
 
     from sentinel.inference.tensorrt_builder import TensorRTBuilder
+    if shutil.which("trtexec") is None:
+        raise HTTPException(
+            status_code=503,
+            detail="TensorRT compiler (trtexec) is not available on this node",
+        )
     builder = TensorRTBuilder(config.storage.models_dir)
     job = builder.start_build(
         model_name=body.model_name,
@@ -790,8 +820,15 @@ async def get_storage_estimate(
         effective_alerts = alerts_per_day
 
     clips_root = Path(config.storage.clips_dir)
-    await asyncio.to_thread(clips_root.mkdir, parents=True, exist_ok=True)
-    disk = await asyncio.to_thread(psutil.disk_usage, str(clips_root))
+    probe_path = clips_root
+    try:
+        while not probe_path.exists() and probe_path != probe_path.parent:
+            probe_path = probe_path.parent
+        disk = await asyncio.to_thread(psutil.disk_usage, str(probe_path))
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503, detail="Storage volume is not accessible"
+        ) from exc
     # Tenant quota is already returned in settings; obtain it without exposing
     # other tenant data through this operational endpoint.
     from sentinel.models.tenant import Tenant

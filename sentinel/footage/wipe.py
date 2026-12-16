@@ -27,7 +27,7 @@ from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
-from sentinel.models.cellular import DeferredClipRequest
+from sentinel.models.cellular import CellularModeConfig, DeferredClipRequest
 from sentinel.models.face import (
     FaceRecognitionLog,
     FaceRelease,
@@ -40,6 +40,7 @@ from sentinel.models.face import (
 )
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.frame_embedding import FrameEmbedding
+from sentinel.models.ha_bridge import HABridgeConfig
 from sentinel.models.heatmap import HeatmapData
 from sentinel.models.hotkey import HotkeyBinding
 from sentinel.models.incident import Incident, IncidentAlert
@@ -58,7 +59,8 @@ from sentinel.models.pattern import (
 from sentinel.models.plate_read import PlateRead, VehicleOfInterest
 from sentinel.models.reid import CameraHandover, CameraTopologyEdge, GlobalTrack
 from sentinel.models.rule_graph import VisualRuleGraph
-from sentinel.models.s3_archive import ArchivedClipMetadata
+from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
+from sentinel.models.sso import SSOIdentityLink, SSOProvider
 from sentinel.models.schedule import ProfileSchedule
 from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.tenant import Tenant
@@ -280,6 +282,36 @@ async def wipe_tenant_footage(
         await session.execute(
             delete(CameraProfile).where(CameraProfile.camera_id.in_(cam_id_subq))
         )
+        await session.execute(
+            delete(ArchivedClipMetadata).where(ArchivedClipMetadata.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(S3ArchiveConfig).where(S3ArchiveConfig.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(HABridgeConfig).where(HABridgeConfig.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(CellularModeConfig).where(CellularModeConfig.tenant_id == tenant_id)
+        )
+        sso_provider_subq = select(SSOProvider.id).where(SSOProvider.tenant_id == tenant_id)
+        await session.execute(
+            delete(SSOIdentityLink).where(
+                or_(
+                    SSOIdentityLink.user_id.in_(user_id_subq),
+                    SSOIdentityLink.provider_id.in_(sso_provider_subq),
+                )
+            )
+        )
+        await session.execute(delete(SSOProvider).where(SSOProvider.tenant_id == tenant_id))
+        try:
+            from sentinel.provenance.models import OwnerApprovalKey  # noqa: PLC0415
+
+            await session.execute(
+                delete(OwnerApprovalKey).where(OwnerApprovalKey.tenant_id == tenant_id)
+            )
+        except Exception:
+            pass
         await session.execute(delete(Camera).where(Camera.tenant_id == tenant_id))
         await session.execute(delete(Site).where(Site.tenant_id == tenant_id))
 
@@ -441,17 +473,44 @@ async def _purge_tenant_redis(
         for pattern in patterns:
             async for key in client.scan_iter(match=pattern, count=100):
                 keys.add(key)
+        keys.add(f"sentinel:faces:gallery:{tenant_id}:version")
         for camera_id in camera_ids:
             keys.update(
                 {
                     f"sentinel:camera_tenant:{camera_id}",
                     f"sentinel:heartbeat:{camera_id}",
                     f"sentinel:preview:{camera_id}",
+                    f"sentinel:trace:{camera_id}",
                 }
             )
         if keys:
             await client.delete(*keys)
         await _clear_transient_camera_keys(camera_ids)
+
+        # Clean volatile face & pattern streams for wiped cameras.
+        cam_id_set = {int(cid) for cid in camera_ids}
+        if cam_id_set:
+            for stream_key in ("sentinel:faces:events", "sentinel:patterns"):
+                last_sid = "-"
+                while True:
+                    s_entries = await client.xrange(stream_key, min=last_sid, max="+", count=250)
+                    if last_sid != "-" and s_entries and s_entries[0][0] == last_sid:
+                        s_entries = s_entries[1:]
+                    if not s_entries:
+                        break
+                    del_sids = []
+                    for sid, sfields in s_entries:
+                        try:
+                            scam = sfields.get("camera_id")
+                            if scam is not None and int(scam) in cam_id_set:
+                                del_sids.append(sid)
+                        except (TypeError, ValueError):
+                            pass
+                    if del_sids:
+                        await client.xdel(stream_key, *del_sids)
+                    last_sid = s_entries[-1][0]
+                    if len(s_entries) < 249:
+                        break
 
         # Remove queued events belonging to the tenant. Chunked reads avoid
         # loading a long-lived appliance stream into RAM.

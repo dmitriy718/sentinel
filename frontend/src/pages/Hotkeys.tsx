@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Keyboard, Plus, Trash2, ToggleLeft, ToggleRight } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
+import { useOptionalToast } from '@/components/ToastContext';
 import { cameras as camerasApi, profiles as profilesApi, hotkeys as hotkeysApi, type Camera, type CameraProfile, type HotkeyBinding } from '@/lib/api';
 
 const SUGGESTED_COMBOS = [
@@ -12,6 +13,7 @@ const SUGGESTED_COMBOS = [
 ];
 
 export default function Hotkeys() {
+  const toast = useOptionalToast();
   const [cameraList, setCameraList] = useState<Camera[]>([]);
   const [hotkeyList, setHotkeyList] = useState<HotkeyBinding[]>([]);
   const [profileMap, setProfileMap] = useState<Record<number, CameraProfile[]>>({});
@@ -49,24 +51,39 @@ export default function Hotkeys() {
 
   async function handleCreate() {
     if (!name.trim() || !keyCombo || !selectedCamera || !selectedProfile) return;
-    await hotkeysApi.create({
-      name, key_combo: keyCombo,
-      camera_id: selectedCamera as number,
-      profile_id: selectedProfile as number,
-    });
-    setShowForm(false);
-    setName(''); setKeyCombo(''); setSelectedCamera(''); setSelectedProfile('');
-    loadData();
+    try {
+      await hotkeysApi.create({
+        name, key_combo: keyCombo,
+        camera_id: selectedCamera as number,
+        profile_id: selectedProfile as number,
+      });
+      setShowForm(false);
+      setName(''); setKeyCombo(''); setSelectedCamera(''); setSelectedProfile('');
+      await loadData();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      toast?.addToast(detail || 'Failed to create hotkey binding', 'error');
+    }
   }
 
   async function handleToggle(hotkey: HotkeyBinding) {
-    await hotkeysApi.update(hotkey.id, { is_enabled: !hotkey.is_enabled });
-    loadData();
+    try {
+      await hotkeysApi.update(hotkey.id, { is_enabled: !hotkey.is_enabled });
+      await loadData();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      toast?.addToast(detail || 'Failed to update hotkey binding', 'error');
+    }
   }
 
   async function handleDelete(id: number) {
-    await hotkeysApi.delete(id);
-    loadData();
+    try {
+      await hotkeysApi.delete(id);
+      await loadData();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      toast?.addToast(detail || 'Failed to delete hotkey binding', 'error');
+    }
   }
 
   function handleRecordKey(e: React.KeyboardEvent) {

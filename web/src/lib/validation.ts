@@ -119,7 +119,19 @@ export function formatApiError(status: number, body?: string): string {
   if (status === 422 && body) {
     try {
       const parsed = JSON.parse(body);
-      if (parsed.detail) return String(parsed.detail);
+      if (Array.isArray(parsed.detail)) {
+        const msgs = parsed.detail
+          .map((item: unknown) => {
+            if (typeof item === 'string') return item;
+            if (item && typeof item === 'object' && 'msg' in item) {
+              return String((item as { msg?: unknown }).msg ?? '').replace(/^Value error,\s*/i, '');
+            }
+            return '';
+          })
+          .filter(Boolean);
+        if (msgs.length > 0) return msgs.join('; ');
+      }
+      if (typeof parsed.detail === 'string' && parsed.detail.trim()) return parsed.detail;
     } catch { /* use default */ }
   }
   if (status >= 400 && status < 500) {

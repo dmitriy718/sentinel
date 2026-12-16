@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sentinel.footage.actions import HANDLERS, _coverage
 from sentinel.footage.coverage import COVERAGE_OPS, CoverageOp, gate_coverage_change
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.api.profiles import _publish_zone_reload
 from sentinel.constants import VALID_ZONE_TYPES
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
@@ -66,6 +67,106 @@ def _polygon_area(polygon: list[list[float]]) -> float:
 # Zones larger than this are almost certainly accidental (user drew a
 # rectangle over the entire camera view instead of a specific area).
 _MAX_ZONE_AREA = 0.80
+_EXCLUSION_GRID_N = 200
+
+
+def _segments_intersect(
+    a1: list[float], a2: list[float], b1: list[float], b2: list[float]
+) -> bool:
+    """Return True if closed segments [a1, a2] and [b1, b2] intersect."""
+    ax1, ay1 = float(a1[0]), float(a1[1])
+    ax2, ay2 = float(a2[0]), float(a2[1])
+    bx1, by1 = float(b1[0]), float(b1[1])
+    bx2, by2 = float(b2[0]), float(b2[1])
+    if max(ax1, ax2) < min(bx1, bx2) or max(bx1, bx2) < min(ax1, ax2):
+        return False
+    if max(ay1, ay2) < min(by1, by2) or max(by1, by2) < min(ay1, ay2):
+        return False
+
+    def _orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    def _on_seg(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> bool:
+        return min(px, rx) - 1e-12 <= qx <= max(px, rx) + 1e-12 and min(py, ry) - 1e-12 <= qy <= max(py, ry) + 1e-12
+
+    o1 = _orient(ax1, ay1, ax2, ay2, bx1, by1)
+    o2 = _orient(ax1, ay1, ax2, ay2, bx2, by2)
+    o3 = _orient(bx1, by1, bx2, by2, ax1, ay1)
+    o4 = _orient(bx1, by1, bx2, by2, ax2, ay2)
+    eps = 1e-12
+    if ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and (
+        (o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)
+    ):
+        return True
+    if abs(o1) <= eps and _on_seg(ax1, ay1, bx1, by1, ax2, ay2):
+        return True
+    if abs(o2) <= eps and _on_seg(ax1, ay1, bx2, by2, ax2, ay2):
+        return True
+    if abs(o3) <= eps and _on_seg(bx1, by1, ax1, ay1, bx2, by2):
+        return True
+    if abs(o4) <= eps and _on_seg(bx1, by1, ax2, ay2, bx2, by2):
+        return True
+    return False
+
+
+def _has_self_intersection(polygon: list[list[float]]) -> bool:
+    n = len(polygon)
+    if n < 4:
+        return False
+    for i in range(n):
+        a1, a2 = polygon[i], polygon[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue  # Adjacent closing edges share vertex 0
+            if _segments_intersect(a1, a2, polygon[j], polygon[(j + 1) % n]):
+                return True
+    return False
+
+
+def _point_in_polygon(x: float, y: float, poly: list[list[float]]) -> bool:
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if (yi > y) != (yj > y):
+            x_inter = (xj - xi) * (y - yi) / ((yj - yi) or 1e-18) + xi
+            if x < x_inter:
+                inside = not inside
+        j = i
+    return inside
+
+
+def _polygon_union_area(polygons: list[list[list[float]]], grid_n: int = _EXCLUSION_GRID_N) -> float:
+    """Estimate exact 2D union area fraction over a deterministic ``grid_n x grid_n`` grid."""
+    valid_polys = [p for p in polygons if len(p) >= 3]
+    if not valid_polys:
+        return 0.0
+    prepared = [
+        (
+            p,
+            min(float(pt[0]) for pt in p),
+            max(float(pt[0]) for pt in p),
+            min(float(pt[1]) for pt in p),
+            max(float(pt[1]) for pt in p),
+        )
+        for p in valid_polys
+    ]
+    covered = 0
+    inv_n = 1.0 / grid_n
+    for gy in range(grid_n):
+        cy = (gy + 0.5) * inv_n
+        row_polys = [item for item in prepared if item[3] <= cy <= item[4]]
+        if not row_polys:
+            continue
+        for gx in range(grid_n):
+            cx = (gx + 0.5) * inv_n
+            for poly, x0, x1, _y0, _y1 in row_polys:
+                if x0 <= cx <= x1 and _point_in_polygon(cx, cy, poly):
+                    covered += 1
+                    break
+    return covered / float(grid_n * grid_n)
 
 
 def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
@@ -98,6 +199,9 @@ def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
     for i in range(1, len(polygon)):
         if polygon[i] == polygon[i - 1]:
             raise ValueError(f"polygon has duplicate consecutive points at index {i}")
+
+    if zone_type != "entry_line" and _has_self_intersection(polygon):
+        raise ValueError("polygon edges must not self-intersect")
 
     # Reject zones that cover too much of the frame (likely accidental).
     # Lines (entry_line) are exempt since they have no area.
@@ -133,9 +237,8 @@ async def _enforce_cumulative_exclusion_area(
     if exclude_zone_id is not None:
         query = query.where(Zone.id != exclude_zone_id)
     existing_polygons = (await session.execute(query)).scalars().all()
-    total_area = sum(
-        _polygon_area(poly) for poly in existing_polygons if isinstance(poly, list)
-    ) + _polygon_area(new_polygon)
+    all_polys = [poly for poly in existing_polygons if isinstance(poly, list)] + [new_polygon]
+    total_area = _polygon_union_area(all_polys)
     if total_area >= _MAX_ZONE_AREA - 1e-9:
         raise HTTPException(
             status_code=422,
@@ -281,14 +384,18 @@ async def create_zone(
             status_code=422,
             detail="Zone type is not allowed by this profile template",
         )
-    count_result = await session.execute(
-        select(func.count(Zone.id)).where(Zone.profile_id == profile.id)
-    )
-    if (count_result.scalar() or 0) >= template.max_zones:
-        raise HTTPException(
-            status_code=409,
-            detail=f"This profile supports at most {template.max_zones} zones",
+    if body.zone_type not in PATTERN_ZONE_TYPES:
+        count_result = await session.execute(
+            select(func.count(Zone.id)).where(
+                Zone.profile_id == profile.id,
+                ~Zone.zone_type.in_(PATTERN_ZONE_TYPES),
+            )
         )
+        if (count_result.scalar() or 0) >= template.max_zones:
+            raise HTTPException(
+                status_code=409,
+                detail=f"This profile supports at most {template.max_zones} zones",
+            )
 
     if body.zone_type == "pattern_exclusion":
         if body.is_enabled:
@@ -331,6 +438,7 @@ async def create_zone(
     )
     await session.commit()
     await session.refresh(zone)
+    await _publish_zone_reload(zone.camera_id)
     return zone
 
 
@@ -455,6 +563,7 @@ async def update_zone(
     )
     await session.commit()
     await session.refresh(zone)
+    await _publish_zone_reload(zone.camera_id)
     return zone
 
 
@@ -496,5 +605,7 @@ async def delete_zone(
         resource_id=str(zone.id),
         details={"camera_id": zone.camera_id, "zone_type": zone.zone_type, "name": zone.name},
     )
+    cam_id_deleted = zone.camera_id
     await session.delete(zone)
     await session.commit()
+    await _publish_zone_reload(cam_id_deleted)

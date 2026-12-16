@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -24,7 +24,7 @@ class SSOProvider(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     issuer_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
     client_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    client_secret: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    client_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
     authorization_endpoint: Mapped[str | None] = mapped_column(String(255), nullable=True)
     token_endpoint: Mapped[str | None] = mapped_column(String(255), nullable=True)
     userinfo_endpoint: Mapped[str | None] = mapped_column(String(255), nullable=True)

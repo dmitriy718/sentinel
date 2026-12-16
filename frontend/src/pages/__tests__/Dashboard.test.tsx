@@ -10,7 +10,6 @@ vi.mock('@/components/live/AIVisionPlayer', () => ({
 }))
 
 function renderDashboard() {
-  localStorage.setItem('token', 'mock-jwt-token')
   return render(
     <MemoryRouter>
       <Dashboard />

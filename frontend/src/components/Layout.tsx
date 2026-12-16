@@ -8,7 +8,13 @@ import MobileNav from './MobileNav';
 import HotkeyToast from './HotkeyToast';
 import { FootageChangeNotifier } from './FootageChangeNotifier';
 import { useHotkeyListener } from '@/hooks/useHotkeys';
-import { auth, cameras as camerasApi, onboarding, SETUP_DISMISSED_EVENT } from '@/lib/api';
+import {
+  auth,
+  cameras as camerasApi,
+  onboarding,
+  purgeLegacyLocalStorageTokens,
+  SETUP_DISMISSED_EVENT,
+} from '@/lib/api';
 
 export default function Layout() {
   const [authState, setAuthState] = useState<'checking' | 'authenticated' | 'password-change' | 'anonymous'>('checking');
@@ -19,10 +25,38 @@ export default function Layout() {
   const [needsSetup, setNeedsSetup] = useState(false);
 
   useEffect(() => {
+    purgeLegacyLocalStorageTokens();
     const handleDismiss = () => setNeedsSetup(false);
     window.addEventListener(SETUP_DISMISSED_EVENT, handleDismiss);
     return () => window.removeEventListener(SETUP_DISMISSED_EVENT, handleDismiss);
   }, []);
+
+  useEffect(() => {
+    if (authState !== 'authenticated') return;
+    let lastRefreshAt = Date.now();
+    const REFRESH_INTERVAL_MS = 600_000;
+    const VISIBILITY_MIN_ELAPSED_MS = 300_000;
+
+    const runRefresh = () => {
+      lastRefreshAt = Date.now();
+      void auth.refresh().catch(() => {});
+    };
+
+    const timer = window.setInterval(runRefresh, REFRESH_INTERVAL_MS);
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === 'visible'
+        && Date.now() - lastRefreshAt > VISIBILITY_MIN_ELAPSED_MS
+      ) {
+        runRefresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [authState]);
 
   useEffect(() => {
     let active = true;

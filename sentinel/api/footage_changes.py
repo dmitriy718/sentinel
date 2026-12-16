@@ -58,7 +58,10 @@ async def list_footage_changes(
         "approvals_required": approvals_required(len(owners)),
         "requests": [
             await serialize_change_request(
-                session, request, approved_by=approvals_by_request.get(request.id, [])
+                session,
+                request,
+                approved_by=approvals_by_request.get(request.id, []),
+                for_user_id=user.id,
             )
             for request in requests
         ],
@@ -93,7 +96,7 @@ async def approve_footage_change(
     await session.commit()
     # Database-only changes apply as soon as the last required owner approves.
     await run_inline_if_ready(session, request)
-    return await serialize_change_request(session, request)
+    return await serialize_change_request(session, request, for_user_id=user.id)
 
 
 @router.post("/{request_id}/reject", summary="Reject or stop a footage change (owner)")
@@ -104,7 +107,7 @@ async def reject_footage_change(
 ) -> dict[str, Any]:
     request = await reject_change_request(session, user, request_id)
     await session.commit()
-    return await serialize_change_request(session, request)
+    return await serialize_change_request(session, request, for_user_id=user.id)
 
 
 owners_router = APIRouter(prefix="/api/footage/owners", tags=["footage"])

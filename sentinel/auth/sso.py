@@ -7,6 +7,7 @@ import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import html
 import logging
 import secrets
 import threading
@@ -23,8 +24,14 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.config import load_config
 from sentinel.models.sso import SSOIdentityLink, SSOProvider
 from sentinel.models.user import User
+from sentinel.utils.network import (
+    UnsafeURL,
+    validate_public_webhook_destination,
+    validate_webhook_url_syntax,
+)
 from sentinel.utils.security import decrypt_value, get_device_key, hash_password
 
 logger = logging.getLogger("sentinel.auth.sso")
@@ -40,15 +47,57 @@ class SSOAuthenticationError(ValueError):
     """Raised when OIDC or SAML 2.0 IdP verification fails."""
 
 
+_SAML_EMAIL_ATTRIBUTES = frozenset(
+    {
+        "email",
+        "mail",
+        "emailaddress",
+        "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
+        "urn:oid:0.9.2342.19200300.100.1.3",
+    }
+)
+
+
+async def validate_sso_endpoint_url(url: str) -> str:
+    """Validate OIDC/SAML remote endpoint URLs against SSRF and plaintext transport in production."""
+    cleaned = validate_webhook_url_syntax(url)
+    parsed = urllib.parse.urlsplit(cleaned)
+    cfg = load_config()
+    if cfg.environment == "production" and parsed.scheme.lower() != "https":
+        raise UnsafeURL("SSO endpoints must use HTTPS in production")
+    try:
+        await validate_public_webhook_destination(cleaned)
+    except UnsafeURL as exc:
+        host = (parsed.hostname or "").lower()
+        if (
+            str(exc) == "Webhook hostname could not be resolved"
+            and cfg.environment != "production"
+            and parsed.scheme.lower() == "https"
+        ):
+            return cleaned
+        if (
+            host.endswith((".internal", ".local", ".test"))
+            and cfg.environment != "production"
+            and parsed.scheme.lower() == "https"
+        ):
+            return cleaned
+        raise
+    return cleaned
+
+
 def resolve_provider_secret(provider: SSOProvider) -> str:
-    """Decrypt ``SSOProvider.client_secret`` with legacy plaintext fallback."""
+    """Decrypt ``SSOProvider.client_secret`` with controlled legacy plaintext fallback."""
     raw = provider.client_secret
     if not raw:
         return ""
-    try:
-        return decrypt_value(raw, get_device_key())
-    except Exception:
-        return raw
+    if raw.startswith("gAAAA"):
+        try:
+            return decrypt_value(raw, get_device_key())
+        except Exception as exc:
+            raise SSOAuthenticationError("Failed to decrypt SSO provider secret") from exc
+    if load_config().environment == "production":
+        raise SSOAuthenticationError("Unencrypted SSO provider secret is forbidden in production")
+    return raw
 
 
 def clear_saml_replay_cache() -> None:
@@ -167,6 +216,10 @@ class OIDCClient:
         )
         if not endpoint:
             raise SSOAuthenticationError("OIDC token endpoint is not configured")
+        try:
+            endpoint = await validate_sso_endpoint_url(endpoint)
+        except UnsafeURL as exc:
+            raise SSOAuthenticationError(f"Unsafe OIDC token endpoint: {exc}") from exc
 
         data = {
             "grant_type": "authorization_code",
@@ -208,13 +261,17 @@ class OIDCClient:
         """Fetch claims from OIDC userinfo endpoint (fails closed)."""
         if not provider.userinfo_endpoint:
             raise SSOAuthenticationError("OIDC userinfo endpoint is not configured")
+        try:
+            userinfo_url = await validate_sso_endpoint_url(provider.userinfo_endpoint)
+        except UnsafeURL as exc:
+            raise SSOAuthenticationError(f"Unsafe OIDC userinfo endpoint: {exc}") from exc
         if not access_token:
             raise SSOAuthenticationError("Missing OIDC access token")
 
         headers = {"Authorization": f"Bearer {access_token}"}
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                res = await client.get(provider.userinfo_endpoint, headers=headers)
+                res = await client.get(userinfo_url, headers=headers)
         except Exception as exc:
             logger.warning("OIDC userinfo transport error for provider %s", provider.id)
             raise SSOAuthenticationError("OIDC userinfo request failed") from exc
@@ -243,11 +300,13 @@ class SAMLClient:
     @staticmethod
     def generate_sp_metadata(entity_id: str, acs_url: str) -> str:
         """Produce standard SAML 2.0 SP EntityDescriptor XML."""
+        safe_entity = html.escape(entity_id, quote=True)
+        safe_acs = html.escape(acs_url, quote=True)
         return f"""<?xml version="1.0" encoding="UTF-8"?>
-<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{entity_id}">
+<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{safe_entity}">
   <md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
     <md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>
-    <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="{acs_url}" index="1"/>
+    <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="{safe_acs}" index="1"/>
   </md:SPSSODescriptor>
 </md:EntityDescriptor>"""
 
@@ -314,6 +373,9 @@ class SAMLClient:
         *,
         idp_secret_or_pem: str | None = None,
         check_replay: bool = True,
+        expected_issuer: str | None = None,
+        expected_audience: str | None = None,
+        expected_recipient: str | None = None,
     ) -> dict[str, Any]:
         """Verify and extract subject and attributes from a signed SAMLResponse XML payload."""
         if not saml_response_b64 or len(saml_response_b64) > MAX_SAML_RESPONSE_LEN:
@@ -421,6 +483,18 @@ class SAMLClient:
                         raise SSOAuthenticationError("SAML assertion has expired (NotOnOrAfter)")
                     ttl = max(60.0, (noa_dt - now_utc).total_seconds() + SAML_CLOCK_SKEW_SECONDS)
                     expiry_epoch = min(expiry_epoch, time.monotonic() + ttl)
+                if tag == "SubjectConfirmationData" and expected_recipient:
+                    rec = (elem.attrib.get("Recipient") or "").strip()
+                    if rec and rec.rstrip("/") != expected_recipient.rstrip("/"):
+                        raise SSOAuthenticationError("SAML SubjectConfirmationData Recipient mismatch")
+            elif tag == "Issuer" and expected_issuer:
+                issuer_text = (elem.text or "").strip()
+                if issuer_text and issuer_text.rstrip("/") != expected_issuer.rstrip("/"):
+                    raise SSOAuthenticationError("SAML Issuer mismatch")
+            elif tag == "Audience" and expected_audience:
+                aud_text = (elem.text or "").strip()
+                if aud_text and aud_text.rstrip("/") != expected_audience.rstrip("/"):
+                    raise SSOAuthenticationError("SAML Audience mismatch")
 
         assertion_id = (assertion.attrib.get("ID") or root.attrib.get("ID") or "").strip()
         if not assertion_id:
@@ -456,7 +530,7 @@ class SAMLClient:
                 val_elem = elem.find("{*}AttributeValue")
                 if val_elem is not None and val_elem.text:
                     attributes[name] = val_elem.text.strip()
-                    if "email" in name.lower() and "@" in val_elem.text:
+                    if name.strip().lower() in _SAML_EMAIL_ATTRIBUTES and "@" in val_elem.text:
                         email = val_elem.text.strip()
 
         if not email or "@" not in email:
@@ -499,6 +573,8 @@ class SSOManager:
         email = str(userinfo.get("email") or "").lower().strip()
         if not email or "@" not in email:
             raise SSOAuthenticationError("OIDC identity provider did not return a valid email address")
+        if "email_verified" in userinfo and userinfo.get("email_verified") is not True:
+            raise SSOAuthenticationError("OIDC identity provider did not verify user email")
 
         return await self._provision_or_link_user(db, provider, external_sub, email, userinfo)
 
@@ -513,6 +589,9 @@ class SSOManager:
         parsed = self.saml.parse_saml_response(
             saml_response_b64,
             idp_secret_or_pem=idp_key,
+            expected_issuer=provider.issuer_url,
+            expected_audience=provider.saml_entity_id,
+            expected_recipient=provider.saml_acs_url,
         )
         external_sub = parsed["subject"]
         email = parsed["email"].lower().strip()
@@ -568,9 +647,9 @@ class SSOManager:
         if user is not None:
             if not user.is_active:
                 raise SSOAuthenticationError("User account is inactive")
-            if user.role == "owner" or user.is_platform_admin:
+            if user.role in {"owner", "admin"} or user.is_platform_admin:
                 raise SSOAuthenticationError(
-                    "SSO cannot sign in to owner or platform administrator accounts"
+                    "SSO cannot auto-link unlinked administrator, owner, or platform admin accounts"
                 )
 
         if user is None:

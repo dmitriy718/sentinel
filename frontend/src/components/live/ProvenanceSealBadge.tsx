@@ -12,6 +12,10 @@ export interface ProvenanceSealInfo {
   spliceScore?: number | null;
   /** Whether lossless Annex-B packet copy is active. */
   lossless?: boolean;
+  /** Signing backend identifier from `/api/trust/provenance/epochs`. */
+  backendType?: string;
+  /** Whether hardware TPM 2.0 sealing is active on this host. */
+  tpmPresent?: boolean;
 }
 
 export interface ProvenanceSealBadgeProps {
@@ -64,7 +68,11 @@ export default function ProvenanceSealBadge({
         <ShieldAlert className="h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
       )}
       <span className="font-semibold">
-        {provenance.verified ? `RoT epoch #${provenance.epochId}` : 'Unverified seal'}
+        {provenance.verified
+          ? provenance.tpmPresent && provenance.backendType === 'tpm2'
+            ? `TPM 2.0 RoT epoch #${provenance.epochId}`
+            : `Forward-ratchet epoch #${provenance.epochId}`
+          : 'Unverified seal'}
       </span>
       {!compact && (
         <>
@@ -75,7 +83,7 @@ export default function ProvenanceSealBadge({
                 ? `SEI ${provenance.gopCount} GOP`
                 : provenance.lossless
                   ? 'SEI lossless'
-                  : 'SEI chain'}
+                  : 'Clip receipt'}
             </span>
           </span>
           {clampedSplice !== null && (

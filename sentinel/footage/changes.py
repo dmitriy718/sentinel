@@ -26,12 +26,16 @@ from sentinel.footage.policy import (
     active_owner_ids,
     approvals_required,
     as_utc,
+    is_footage_owner,
     require_footage_owner,
     utcnow,
 )
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.user import User
-from sentinel.provenance.quorum_sig import record_detached_approval_signature
+from sentinel.provenance.quorum_sig import (
+    compute_approval_canonical_digest,
+    record_detached_approval_signature,
+)
 from sentinel.security.merkle_audit import global_merkle_engine
 
 PENDING = "pending"
@@ -168,6 +172,7 @@ ACTIONS: dict[str, ActionSpec] = {
     "camera.delete": ActionSpec("Remove a camera", _coverage_params, inline=True),
     "motion.update_config": ActionSpec("Change a camera's frame sampling", _coverage_params, inline=True),
     "hotkey.trigger": ActionSpec("Switch a camera profile with a hotkey", _coverage_params, inline=True),
+    "acoustic.update_config": ActionSpec("Weaken or disable acoustic anomaly detection", _coverage_params, inline=True),
     "faces.auto_enroll.enable": ActionSpec(
         "Turn on automatic face enrollment at consented cameras",
         _auto_enroll_params, inline=True, privacy_sensitive=True,
@@ -356,7 +361,6 @@ async def _record_approval(
             and first is not None
             and now - first >= PRIVACY_COOLING_OFF
         ):
-            existing.decision = CONFIRMED  # re-confirmation after the cooling-off period
             approval_row = existing
         elif spec.privacy_sensitive and len(owners_now) <= 1 and user.id in owners_now:
             raise HTTPException(
@@ -372,16 +376,20 @@ async def _record_approval(
         approval_row = FootageChangeApproval(
             request_id=request.id, user_id=user.id, decision="approve"
         )
-        session.add(approval_row)
-    await session.flush()
-    await record_detached_approval_signature(
-        session,
-        request=request,
-        approval=approval_row,
-        user=user,
-        signature_b64=signature_b64,
-        key_id=key_id,
-    )
+    async with session.begin_nested():
+        if existing is not None:
+            approval_row.decision = CONFIRMED  # re-confirmation after the cooling-off period
+        else:
+            session.add(approval_row)
+        await session.flush()
+        await record_detached_approval_signature(
+            session,
+            request=request,
+            approval=approval_row,
+            user=user,
+            signature_b64=signature_b64,
+            key_id=key_id,
+        )
     owners, approvers, admins, reconfirmed = await quorum_inputs(session, request)
     quorum = evaluate_quorum(
         request.action, request.params, owners, approvers, request.required_approvals,
@@ -506,14 +514,34 @@ async def create_change_request(
     session.add(request)
     await session.flush()
     await _chain(session, request, "footage.change_requested", user.id)
-    await _record_approval(
-        session,
-        request,
-        user,
-        now,
-        signature_b64=signature_b64,
-        key_id=key_id,
-    )
+    has_registered_key = False
+    if signature_b64 is None and is_footage_owner(user):
+        from sentinel.provenance.models import (  # noqa: PLC0415
+            OwnerApprovalKey,
+            ensure_provenance_tables,
+        )
+
+        await ensure_provenance_tables(session)
+        active_key = await session.scalar(
+            select(OwnerApprovalKey.id)
+            .where(
+                OwnerApprovalKey.tenant_id == user.tenant_id,
+                OwnerApprovalKey.user_id == user.id,
+                OwnerApprovalKey.is_active.is_(True),
+            )
+            .limit(1)
+        )
+        has_registered_key = active_key is not None
+
+    if not has_registered_key:
+        await _record_approval(
+            session,
+            request,
+            user,
+            now,
+            signature_b64=signature_b64,
+            key_id=key_id,
+        )
     return request
 
 
@@ -599,8 +627,9 @@ async def serialize_change_request(
     request: FootageChangeRequest,
     *,
     approved_by: list[int] | None = None,
+    for_user_id: int | None = None,
 ) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "id": request.id,
         "action": request.action,
         "description": ACTIONS[request.action].description if request.action in ACTIONS else request.action,
@@ -621,6 +650,15 @@ async def serialize_change_request(
         "result": request.result,
         "failure_reason": request.failure_reason,
     }
+    if for_user_id is not None:
+        data["canonical_digest"] = compute_approval_canonical_digest(
+            request.id,
+            request.tenant_id,
+            request.action,
+            dict(request.params or {}),
+            for_user_id,
+        )
+    return data
 
 
 async def change_request_response(

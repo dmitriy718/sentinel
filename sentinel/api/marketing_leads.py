@@ -94,6 +94,7 @@ class DemoRequestPayload(BaseModel):
     phone: str | None = Field(default=None, max_length=40)
     cameras: str | int | None = Field(default=None)
     camera_count: int | None = Field(default=None, ge=0, le=10000)
+    plan: str | None = Field(default=None, max_length=64)
     message: str | None = Field(default=None, max_length=2000)
     notes: str | None = Field(default=None, max_length=2000)
     source: str | None = Field(default=None, max_length=64)
@@ -106,7 +107,7 @@ class DemoRequestPayload(BaseModel):
             raise ValueError("Name cannot be blank")
         return cleaned
 
-    @field_validator("business", "company", "organization", "phone", "message", "notes", "source")
+    @field_validator("business", "company", "organization", "phone", "plan", "message", "notes", "source")
     @classmethod
     def _validate_optional(cls, value: str | None) -> str | None:
         if value is None:

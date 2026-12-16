@@ -450,7 +450,10 @@ async def test_trust_byok_forgery_and_cross_tenant_provenance_blocked(multi_tena
         assert sei_cross.status_code in (403, 404)
 
         # OwnerApprovalKey cap <= 5 + DELETE revocation
+        from sentinel.api.provenance import compute_owner_key_action_digest
+
         created_key_ids: list[str] = []
+        created_priv_keys: list[Ed25519PrivateKey] = []
         for idx in range(5):
             kp = Ed25519PrivateKey.generate()
             pem = (
@@ -458,12 +461,27 @@ async def test_trust_byok_forgery_and_cross_tenant_provenance_blocked(multi_tena
                 .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
                 .decode()
             )
+            payload: dict = {"algorithm": "Ed25519", "public_key_b64": pem, "label": f"YubiKey-{idx}"}
+            if created_priv_keys:
+                unauthed_kr = await c_a.post("/api/trust/provenance/owner-keys", json=payload)
+                assert unauthed_kr.status_code == 403
+                digest_hex = compute_owner_key_action_digest(
+                    "owner_key.enroll",
+                    ids["t1"],
+                    ids["owner1"],
+                    {"algorithm": "Ed25519", "public_key_b64": pem},
+                )
+                payload["authorizing_signature_b64"] = base64.b64encode(
+                    created_priv_keys[0].sign(bytes.fromhex(digest_hex))
+                ).decode()
+                payload["authorizing_key_id"] = created_key_ids[0]
             kr = await c_a.post(
                 "/api/trust/provenance/owner-keys",
-                json={"algorithm": "Ed25519", "public_key_b64": pem, "label": f"YubiKey-{idx}"},
+                json=payload,
             )
             assert kr.status_code == 200
             created_key_ids.append(kr.json()["key_id"])
+            created_priv_keys.append(kp)
 
         kp6 = Ed25519PrivateKey.generate()
         pem6 = (
@@ -477,7 +495,22 @@ async def test_trust_byok_forgery_and_cross_tenant_provenance_blocked(multi_tena
         )
         assert kr6.status_code == 409
 
-        del_kr = await c_a.delete(f"/api/trust/provenance/owner-keys/{created_key_ids[0]}")
+        unauth_del_kr = await c_a.delete(f"/api/trust/provenance/owner-keys/{created_key_ids[0]}")
+        assert unauth_del_kr.status_code == 403
+        rev_digest_hex = compute_owner_key_action_digest(
+            "owner_key.revoke",
+            ids["t1"],
+            ids["owner1"],
+            {"key_id": created_key_ids[0]},
+        )
+        rev_sig = base64.b64encode(
+            created_priv_keys[0].sign(bytes.fromhex(rev_digest_hex))
+        ).decode()
+        del_kr = await c_a.request(
+            "DELETE",
+            f"/api/trust/provenance/owner-keys/{created_key_ids[0]}",
+            json={"authorizing_signature_b64": rev_sig, "authorizing_key_id": created_key_ids[0]},
+        )
         assert del_kr.status_code == 200 and del_kr.json()["revoked"] is True
 
         # Issue ws-ticket as owner1, verify owner2 cannot consume owner1's ticket
@@ -739,11 +772,22 @@ async def test_multi_tenant_idor_and_rbac_across_onvif_simulator_rules_reid_acou
     cam_b1 = ids["cam_b1"]
     cam_a1 = ids["cam_a1"]
 
-    # Start simulator on Tenant B's camera as Tenant B owner
+    # Start simulator on a virtual Tenant B camera (and confirm physical RTSP cam_b1 is blocked with 409)
     async with multi_tenant_env["make_client"]("owner_b") as c_b:
-        start_b = await c_b.post(
+        phys_block = await c_b.post(
             "/api/simulator/start",
             json={"camera_id": cam_b1, "scenario": "perimeter_intrusion", "fps": 15, "width": 640, "height": 360},
+        )
+        assert phys_block.status_code == 409
+        sim_cam_b = await c_b.post(
+            "/api/cameras",
+            json={"name": "Bravo Sim Cam", "source_type": "simulator", "source_uri": "virtual://bravo.local/sim"},
+        )
+        assert sim_cam_b.status_code == 201
+        sim_cam_b_id = sim_cam_b.json()["id"]
+        start_b = await c_b.post(
+            "/api/simulator/start",
+            json={"camera_id": sim_cam_b_id, "scenario": "perimeter_intrusion", "fps": 15, "width": 640, "height": 360},
         )
         assert start_b.status_code == 200
 
@@ -751,9 +795,9 @@ async def test_multi_tenant_idor_and_rbac_across_onvif_simulator_rules_reid_acou
         # Tenant A owner attempts cross-tenant stop/PTZ/rules/reid/acoustic/cellular against Tenant B's camera & alert
         async with multi_tenant_env["make_client"]("owner1") as c_a:
             # 1. Simulator stop MUST return 404 BEFORE stopping Tenant B's active simulation!
-            stop_cross = await c_a.post("/api/simulator/stop", json={"camera_id": cam_b1})
+            stop_cross = await c_a.post("/api/simulator/stop", json={"camera_id": sim_cam_b_id})
             assert stop_cross.status_code == 404
-            assert global_virtual_stream_simulator.is_active(cam_b1) is True
+            assert global_virtual_stream_simulator.is_active(sim_cam_b_id) is True
 
             # 2. ONVIF PTZ move/presets against Tenant B camera -> 404; /probe redacts password
             assert (
@@ -869,7 +913,7 @@ async def test_multi_tenant_idor_and_rbac_across_onvif_simulator_rules_reid_acou
                 await c_v.post("/api/cellular/request-clip", json={"camera_id": cam_a1, "alert_id": ids["alert_a"]})
             ).status_code == 403
     finally:
-        global_virtual_stream_simulator.stop_simulation(cam_b1)
+        global_virtual_stream_simulator.stop_simulation(sim_cam_b_id)
 
 
 @pytest.mark.asyncio

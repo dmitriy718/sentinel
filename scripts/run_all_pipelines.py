@@ -171,6 +171,7 @@ class SharedInferenceRuntime:
         self._ledger_publish_at = 0.0
         self.face_stage = None
         self.pattern_stage = None
+        self.gop_forensics = None
         self._pattern_status_at = 0.0
         self._status_at = 0.0
         import redis as redis_sync
@@ -291,6 +292,8 @@ class SharedInferenceRuntime:
             max_people=faces.max_people_per_frame,
             device_id=self.gpu.device_index if self.gpu else 0,
             transient=get_transient_redis(self.config, socket_timeout=0.5),
+            vram_ledger=self.vram_ledger,
+            gpu_bus=self.gpu_bus,
         )
         if self.face_stage.available:
             logger.info("Live face detection ready on GPU %s", self._device_label)
@@ -307,6 +310,30 @@ class SharedInferenceRuntime:
         )
         if self.pattern_stage.available:
             logger.info("Early Warning pattern stage ready on GPU %s", self._device_label)
+
+    def _init_gop_forensics(self) -> None:
+        models_dir = Path(self.config.storage.models_dir)
+        candidates = (
+            models_dir / "provenance" / "gop_forensics_fp16.onnx",
+            models_dir / "gop_forensics_fp16.onnx",
+        )
+        model_path = next((p for p in candidates if p.is_file()), None)
+        if model_path is None:
+            self.gop_forensics = None
+            return
+        try:
+            from sentinel.provenance.gop_forensics_cuda import GOPForensicsCUDA
+
+            self.gop_forensics = GOPForensicsCUDA(
+                model_path,
+                device_id=self.gpu.device_index if self.gpu else 0,
+                vram_ledger=self.vram_ledger,
+                verify_manifest=True,
+            )
+            logger.info("GOP forensics CUDA head ready (%s)", model_path.name)
+        except Exception:
+            logger.warning("GOP forensics initialization unavailable", exc_info=True)
+            self.gop_forensics = None
 
     def _refresh_pattern_settings(self) -> None:
         if self.pattern_stage is None or not self.cameras:
@@ -417,6 +444,7 @@ class SharedInferenceRuntime:
         for runtime in self.cameras.values():
             runtime.pipeline.face_stage = self.face_stage
             runtime.pipeline.pattern_stage = self.pattern_stage
+            runtime.pipeline.gop_forensics = self.gop_forensics
             if self._loaded_model_sha256 is not None:
                 runtime.pipeline._loaded_model_sha256 = self._loaded_model_sha256
             if self._loaded_trt_hmac is not None:
@@ -483,6 +511,7 @@ class SharedInferenceRuntime:
         self.live_demand.start()
         self._init_face_stage()
         self._init_pattern_stage()
+        self._init_gop_forensics()
         try:
             while self.running:
                 now = time.monotonic()
@@ -684,7 +713,9 @@ class SharedInferenceRuntime:
                         runtime.last_seq = captured.seq
                         if self.gpu_bus is not None:
                             try:
-                                self.gpu_bus.upload_frame_bgr(camera_id, captured.frame)
+                                self.gpu_bus.upload_frame_bgr(
+                                    camera_id, captured.frame, seq=captured.seq
+                                )
                             except Exception:
                                 logger.debug("GPU tensor bus upload skipped", exc_info=True)
                         runtime.pipeline.process_result(
@@ -738,12 +769,12 @@ class SharedInferenceRuntime:
                 if sleep_needed > 0.003:
                     time.sleep(sleep_needed)
         finally:
+            if self.pattern_stage is not None:
+                self.pattern_stage.stop()
             if self.gpu_bus is not None:
                 self.gpu_bus.shutdown()
             else:
                 self.vram_ledger.zeroize_all_p2(reason="runtime_shutdown")
-            if self.pattern_stage is not None:
-                self.pattern_stage.stop()
             for runtime in self.cameras.values():
                 self._close_camera(runtime)
             self.cameras.clear()

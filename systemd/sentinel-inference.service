@@ -17,6 +17,7 @@ StandardError=journal+console
 Environment=CUDA_VISIBLE_DEVICES=0
 Environment=ONNXRUNTIME_LOG_SEVERITY_LEVEL=3
 Environment=SENTINEL_CONFIG_PATH=/opt/sentinel/config/sentinel.yaml
+Environment=YOLO_CONFIG_DIR=/tmp MPLCONFIGDIR=/tmp XDG_CACHE_HOME=/tmp SENTINEL_SECURITY__SECRET_DIR=/mnt/sentinel-data/secrets SENTINEL_KEY_VAULT_DIR=/mnt/sentinel-data/secrets/key_vault
 
 # Allow access to all devices the user's groups permit (video group owns GPU devices)
 DevicePolicy=auto
@@ -32,7 +33,7 @@ LockPersonality=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077
-ReadWritePaths=/mnt/sentinel-data /var/lib/sentinel
+ReadWritePaths=/mnt/sentinel-data -/var/lib/sentinel
 TasksMax=512
 MemoryMax=5G
 

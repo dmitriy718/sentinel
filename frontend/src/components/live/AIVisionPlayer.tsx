@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, Video } from 'lucide-react';
+import { AlertTriangle, HeartPulse, Video } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { stream, type Zone } from '@/lib/api';
 import { LiveEngine, type HudStats, type TimelineTick } from '@/lib/live/engine';
@@ -125,7 +125,7 @@ export default function AIVisionPlayer({
   const [stale, setStale] = useState(false);
   const [relayDown, setRelayDown] = useState(false);
   const [hasVideo, setHasVideo] = useState(false);
-  const [banner, setBanner] = useState<{ text: string; severity: string } | null>(null);
+  const [banner, setBanner] = useState<{ text: string; severity: string; type?: string } | null>(null);
   const [patternLayer, setPatternLayer] = useState<PatternLayer | null>(null);
   const [ribbon, setRibbon] = useState<{ buckets: RibbonBucket[]; ticks: TimelineTick[]; now: number }>(() => ({
     buckets: [], ticks: [], now: Date.now() / 1000,
@@ -251,7 +251,7 @@ export default function AIVisionPlayer({
         setRelayDown(snapshot.relayDown);
         setHasVideo(snapshot.frame !== null);
         const alert = snapshot.alerts[snapshot.alerts.length - 1];
-        setBanner(alert ? { text: alert.text, severity: alert.severity } : null);
+        setBanner(alert ? { text: alert.text, severity: alert.severity, type: alert.type } : null);
         setPatternLayer(snapshot.pattern ?? null);
         setRibbon({ buckets: [...engine.ribbon], ticks: [...engine.ticks], now: Date.now() / 1000 });
         if (link) {
@@ -380,11 +380,19 @@ export default function AIVisionPlayer({
           <div
             className={cn(
               'absolute inset-x-2 bottom-2 z-10 flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-semibold',
-              banner.severity === 'critical' ? 'border-red-500/60 bg-red-950/85 text-red-100' : 'border-amber-500/50 bg-slate-950/85 text-amber-100',
+              banner.type === 'pattern:person_down'
+                ? 'border-teal-400/60 bg-teal-950/85 text-teal-100'
+                : banner.severity === 'critical'
+                  ? 'border-red-500/60 bg-red-950/85 text-red-100'
+                  : 'border-amber-500/50 bg-slate-950/85 text-amber-100',
             )}
             role="alert"
           >
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            {banner.type === 'pattern:person_down' ? (
+              <HeartPulse className="h-3.5 w-3.5 shrink-0 text-teal-300" aria-hidden />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            )}
             <span className="truncate">{banner.text}</span>
             <Link to={`/alerts?camera_id=${cameraId}`} className="ml-auto whitespace-nowrap underline-offset-2 hover:underline">
               {LIVE_COPY.alertOpen}

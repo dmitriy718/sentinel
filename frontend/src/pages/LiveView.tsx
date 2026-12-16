@@ -70,7 +70,9 @@ export default function LiveView() {
         setProvenanceSeal({
           epochId: data.current_epoch_id,
           verified: data.epochs.length > 0 || data.current_epoch_id >= 0,
-          lossless: true,
+          backendType: data.backend_type,
+          tpmPresent: Boolean(data.tpm_2_0_present),
+          lossless: false,
         });
       })
       .catch(() => {

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -19,7 +19,7 @@ class Webhook(Base):
     )
     url: Mapped[str] = mapped_column(String(1000), nullable=False)
     events: Mapped[list] = mapped_column(JSON, default=list)
-    secret: Mapped[str] = mapped_column(String(255), nullable=False)
+    secret: Mapped[str] = mapped_column(Text, nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     failure_count: Mapped[int] = mapped_column(Integer, default=0)
     last_triggered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

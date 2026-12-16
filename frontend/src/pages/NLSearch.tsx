@@ -155,8 +155,26 @@ export default function NLSearch() {
         </Card>
       )}
 
-      {/* Results */}
-      {hasSearched && clipAvailable && (
+      {/* Results or Empty / Unprovisioned Notice */}
+      {hasSearched && !searchError && !clipAvailable && (
+        <Card variant="glass">
+          <CardContent>
+            <div className="flex items-start gap-3 py-4">
+              <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+              <div>
+                <p className="text-sm text-amber-400 font-medium">
+                  Semantic frame search is not provisioned on this appliance
+                </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  Provision local CLIP/SigLIP weights on the GPU inference node to search frame embeddings.
+                </p>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {hasSearched && !searchError && (clipAvailable || results.length > 0) && (
         <div className="space-y-3">
           <p className="text-xs text-slate-500">
             {results.length} results from {totalSearched} frames searched

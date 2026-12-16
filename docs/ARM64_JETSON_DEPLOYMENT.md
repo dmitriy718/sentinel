@@ -17,10 +17,10 @@ CI validates the `linux/arm64` `sentinel-core` image under QEMU emulation and li
 - NVIDIA Jetson Orin (Orin Nano 8 GB, Orin NX 8/16 GB, or AGX Orin) flashed with **JetPack 6.1 (L4T 36.4)**
 - Working `nvidia-container-runtime` verified with NVIDIA's `l4t` / `pytorch:24.12-py3-igpu` container
 - **Docker Engine 26+** and Docker Compose v2 (`volume.subpath` support is required by `docker-compose.yml` for read-only `clips` and `timelapses` mounts in `api`)
-- NVMe SSD (strongly recommended over microSD) mounted for Docker volumes / `/mnt/sentinel-data`
+- NVMe SSD (strongly recommended over microSD) mounted at `/mnt/sentinel-data` and bound to the `sentinel_sentinel-data` Docker named volume (`SENTINEL_DATA_VOLUME`, configured automatically by `scripts/provision.sh` and `scripts/deploy-new-jetson.sh` so Docker Engine `26+` `volume.subpath` read-only mounts remain enforced on `clips`, `timelapses`, and `redis-secrets`)
 - Active cooling fan profile and verified `nvpmodel` power mode
 - Synchronized system clock (UTC / NTP) and intact `/etc/machine-id` (mounted read-only at `/host/machine-id:ro` for stable host-bound licensing)
-- TLS certificate and key in `nginx/ssl/sentinel.crt` and `nginx/ssl/sentinel.key`
+- TLS certificate and key in `nginx/ssl/sentinel.crt` and `nginx/ssl/sentinel.key` (generated automatically by `scripts/provision.sh`, or manually via `openssl req -x509` before `docker compose up -d`)
 
 ---
 
@@ -28,6 +28,28 @@ CI validates the `linux/arm64` `sentinel-core` image under QEMU emulation and li
 
 ```bash
 cp -n config/sentinel.yaml.example config/sentinel.yaml
+
+# Optional: bind-back the named volume to an NVMe SSD mounted at /mnt/sentinel-data:
+sudo install -d -o 10001 -g 10001 -m 0750 /mnt/sentinel-data
+if ! docker volume inspect "${SENTINEL_DATA_VOLUME:-sentinel_sentinel-data}" >/dev/null 2>&1; then
+  docker volume create --driver local --opt type=none --opt o=bind \
+    --opt device=/mnt/sentinel-data \
+    --label com.docker.compose.project=sentinel \
+    --label com.docker.compose.volume=sentinel-data \
+    "${SENTINEL_DATA_VOLUME:-sentinel_sentinel-data}"
+fi
+
+# Bootstrap a local TLS certificate if not already provisioned:
+install -d -m 0700 nginx/ssl
+if [ ! -s nginx/ssl/sentinel.crt ] || [ ! -s nginx/ssl/sentinel.key ]; then
+  openssl req -x509 -nodes -days 825 -newkey rsa:3072 \
+    -keyout nginx/ssl/sentinel.key \
+    -out nginx/ssl/sentinel.crt \
+    -subj "/O=Sentinel/CN=sentinel.local" \
+    -addext "subjectAltName=DNS:sentinel.local,DNS:localhost,IP:127.0.0.1"
+  chmod 0600 nginx/ssl/sentinel.key
+fi
+
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml build
 docker compose -f docker-compose.yml -f docker-compose.jetson.yml up data-init
 ```

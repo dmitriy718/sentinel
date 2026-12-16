@@ -111,17 +111,34 @@ async def _delete_incident(
 
 
 async def _purge_cameras(
-    session: AsyncSession, request: FootageChangeRequest, _config: SentinelConfig
+    session: AsyncSession, request: FootageChangeRequest, config: SentinelConfig
 ) -> dict[str, Any]:
+    # Preserve soft-deleted cameras that still carry legal-hold biometric log evidence.
+    held_cam_ids = set(
+        (
+            await session.execute(
+                select(FaceRecognitionLog.camera_id)
+                .join(Camera, Camera.id == FaceRecognitionLog.camera_id)
+                .where(
+                    Camera.tenant_id == request.tenant_id,
+                    Camera.deleted_at.isnot(None),
+                    FaceRecognitionLog.legal_hold.is_(True),
+                )
+                .distinct()
+            )
+        ).scalars().all()
+    )
     rows = (
         await session.execute(
             select(Camera.id, Camera.name).where(
-                Camera.tenant_id == request.tenant_id, Camera.deleted_at.isnot(None)
+                Camera.tenant_id == request.tenant_id,
+                Camera.deleted_at.isnot(None),
+                *([Camera.id.notin_(held_cam_ids)] if held_cam_ids else []),
             )
         )
     ).all()
     if not rows:
-        return {"purged": 0}
+        return {"purged": 0, "skipped_legal_hold": len(held_cam_ids)}
 
     for cam_id, cam_name in rows:
         await log_audit(
@@ -131,8 +148,11 @@ async def _purge_cameras(
             details={"name": cam_name, "change_request_id": request.id},
         )
 
+    purge_cam_ids = [r[0] for r in rows]
     cam_id_subq = select(Camera.id).where(
-        Camera.tenant_id == request.tenant_id, Camera.deleted_at.isnot(None)
+        Camera.tenant_id == request.tenant_id,
+        Camera.deleted_at.isnot(None),
+        Camera.id.in_(purge_cam_ids),
     )
     zone_id_subq = select(Zone.id).where(Zone.camera_id.in_(cam_id_subq))
     pattern_event_subq = select(PatternEvent.id).where(
@@ -171,8 +191,24 @@ async def _purge_cameras(
     await session.execute(
         delete(PatternCameraSettings).where(PatternCameraSettings.camera_id.in_(cam_id_subq))
     )
+    face_thumb_refs = [
+        ref
+        for ref in (
+            await session.execute(
+                select(FaceRecognitionLog.thumbnail_path).where(
+                    FaceRecognitionLog.camera_id.in_(cam_id_subq),
+                    FaceRecognitionLog.legal_hold.is_(False),
+                    FaceRecognitionLog.thumbnail_path.isnot(None),
+                )
+            )
+        ).scalars().all()
+        if ref
+    ]
     await session.execute(
-        delete(FaceRecognitionLog).where(FaceRecognitionLog.camera_id.in_(cam_id_subq))
+        delete(FaceRecognitionLog).where(
+            FaceRecognitionLog.camera_id.in_(cam_id_subq),
+            FaceRecognitionLog.legal_hold.is_(False),
+        )
     )
     await session.execute(
         delete(CameraCalibration).where(CameraCalibration.camera_id.in_(cam_id_subq))
@@ -242,10 +278,23 @@ async def _purge_cameras(
     )
     await session.execute(
         delete(Camera).where(
-            Camera.tenant_id == request.tenant_id, Camera.deleted_at.isnot(None)
+            Camera.tenant_id == request.tenant_id,
+            Camera.deleted_at.isnot(None),
+            Camera.id.in_(purge_cam_ids),
         )
     )
-    return {"purged": len(rows)}
+    if face_thumb_refs:
+        from sentinel.faces.crypto import delete_media  # noqa: PLC0415
+
+        for ref in face_thumb_refs:
+            try:
+                delete_media(config.storage.faces_dir, request.tenant_id, "log", ref)
+            except Exception:
+                pass
+    result: dict[str, Any] = {"purged": len(rows)}
+    if held_cam_ids:
+        result["skipped_legal_hold"] = len(held_cam_ids)
+    return result
 
 
 async def _reclaim_archived(
@@ -404,5 +453,6 @@ for _action in (
     "zone.update", "zone.delete", "profile.update", "profile.activate", "profile.apply",
     "profile.replace_zones", "profile.delete", "schedule.create", "schedule.update",
     "schedule.delete", "camera.delete", "motion.update_config", "hotkey.trigger",
+    "acoustic.update_config", "s3.update_config",
 ):
     HANDLERS[_action] = _coverage

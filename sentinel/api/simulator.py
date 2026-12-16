@@ -81,7 +81,27 @@ async def start_simulation(
     require_owner(current_user)
 
     # Verify camera exists and belongs to caller's tenant before starting stream
-    await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
+    camera = await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
+
+    cfg_res = await db.execute(
+        select(VirtualStreamConfig).where(
+            VirtualStreamConfig.tenant_id == current_user.tenant_id,
+            VirtualStreamConfig.camera_id == payload.camera_id,
+        )
+    )
+    cfg = cfg_res.scalar_one_or_none()
+    if (
+        camera.source_type in ("usb", "csi")
+        or (
+            cfg is None
+            and camera.source_type != "simulator"
+            and not str(camera.source_uri or "").startswith(("virtual://", "sim://"))
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Simulator cannot be attached to a real physical camera",
+        )
 
     # Start memory simulator
     sim = global_virtual_stream_simulator.start_simulation(
@@ -91,15 +111,6 @@ async def start_simulation(
         width=payload.width,
         height=payload.height,
     )
-
-    # Persist config
-    cfg_res = await db.execute(
-        select(VirtualStreamConfig).where(
-            VirtualStreamConfig.tenant_id == current_user.tenant_id,
-            VirtualStreamConfig.camera_id == payload.camera_id,
-        )
-    )
-    cfg = cfg_res.scalar_one_or_none()
     if not cfg:
         cfg = VirtualStreamConfig(
             tenant_id=current_user.tenant_id,

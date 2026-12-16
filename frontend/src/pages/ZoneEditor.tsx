@@ -3,85 +3,51 @@ import { useParams, useNavigate } from "react-router-dom";
 import { ArrowLeft, Save, Loader2, AlertTriangle, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ZoneCanvas, { type ZoneShape } from "@/components/ZoneCanvas";
+import { useOptionalToast } from "@/components/ToastContext";
 import { useStreamTicket, getStreamUrl, getPreviewStreamUrl } from "@/hooks/useStreamTicket";
-import { PATTERN_CATALOG, PATTERN_KEYS, ZONE_COLORS } from "@/lib/patterns";
 import {
+  PATTERN_CATALOG,
+  PATTERN_KEYS,
+  PROFILE_TEMPLATES_META,
+  ZONE_COLORS,
+  type ProfileTemplateMeta,
+} from "@/lib/patterns";
+import {
+  isPendingApproval,
   profiles,
   zones as zonesApi,
   type CameraProfile,
+  type ProfileTemplate,
   type Zone,
 } from "@/lib/api";
 
-// ── Template data (mirrors CameraSetup) ─────────────────────────────────────
+// ── Template data (authoritative 11-template catalog merged with /api/profile-templates) ──
 
-interface TemplateInfo {
-  key: string;
-  name: string;
-  drawingTool: "rectangle" | "line";
-  zoneTypes: string[];
-  minZones?: number;
-  maxZones: number;
-  instructions: string;
+type TemplateInfo = ProfileTemplateMeta;
+
+const TEMPLATES: Record<string, TemplateInfo> = PROFILE_TEMPLATES_META;
+
+function mergeTemplateFromApi(
+  key: string,
+  apiTemplates: ProfileTemplate[] | null | undefined,
+): TemplateInfo | null {
+  const fallback = TEMPLATES[key];
+  const fromApi = apiTemplates?.find((item) => item.key === key);
+  if (!fromApi && !fallback) return null;
+  if (!fromApi) return fallback;
+  return {
+    key: fromApi.key,
+    name: fromApi.name || fallback?.name || fromApi.key,
+    description: fromApi.description || fallback?.description || "",
+    icon: fromApi.icon || fallback?.icon || "◫",
+    color: fromApi.color || fallback?.color || "#94a3b8",
+    drawingTool: fromApi.drawing_tool === "line" ? "line" : "rectangle",
+    zoneTypes: fromApi.zone_types?.length ? fromApi.zone_types : (fallback?.zoneTypes ?? ["restricted"]),
+    minZones: fromApi.min_zones ?? fallback?.minZones ?? 1,
+    maxZones: fromApi.max_zones ?? fallback?.maxZones ?? 4,
+    instructions: fromApi.instructions || fallback?.instructions || "Draw a detection zone.",
+  };
 }
-
-const TEMPLATES: Record<string, TemplateInfo> = {
-  foot_traffic: {
-    key: "foot_traffic",
-    name: "Foot Traffic",
-    drawingTool: "line",
-    zoneTypes: ["entry_line"],
-    maxZones: 4,
-    instructions: "Tap two points across the doorway to create a counting line.",
-  },
-  restricted_area: {
-    key: "restricted_area",
-    name: "Restricted Area",
-    drawingTool: "rectangle",
-    zoneTypes: ["restricted"],
-    maxZones: 3,
-    instructions: "Draw a rectangle over the restricted area.",
-  },
-  merchandise_watch: {
-    key: "merchandise_watch",
-    name: "Merchandise Watch",
-    drawingTool: "rectangle",
-    zoneTypes: ["merchandise"],
-    maxZones: 5,
-    instructions: "Outline the merchandise display area.",
-  },
-  parking: {
-    key: "parking",
-    name: "Parking",
-    drawingTool: "rectangle",
-    zoneTypes: ["parking_spot"],
-    maxZones: 50,
-    instructions: "Draw a rectangle over each parking spot.",
-  },
-  property_boundary: {
-    key: "property_boundary",
-    name: "Property Boundary",
-    drawingTool: "rectangle",
-    zoneTypes: ["property"],
-    maxZones: 2,
-    instructions: "Outline the property boundary.",
-  },
-  anti_theft: {
-    key: "anti_theft",
-    name: "Anti-Theft",
-    drawingTool: "rectangle",
-    zoneTypes: ["checkout", "exit_zone"],
-    maxZones: 4,
-    instructions: "First outline checkout, then each exit.",
-  },
-  weapons_scan: {
-    key: "weapons_scan",
-    name: "Weapons Scan",
-    drawingTool: "rectangle",
-    zoneTypes: ["weapons_scan"],
-    maxZones: 3,
-    instructions: "Draw a rectangle over the scan area.",
-  },
-};
 
 const PATTERN_ZONE_TYPES = new Set(["pattern_exclusion", "pattern_dwell"]);
 
@@ -103,6 +69,7 @@ function zoneToShape(zone: Zone): ZoneShape {
 export default function ZoneEditor() {
   const { id, profileId } = useParams<{ id: string; profileId: string }>();
   const navigate = useNavigate();
+  const { addToast } = useOptionalToast();
   const cameraId = Number(id);
   const numProfileId = Number(profileId);
   const streamTicket = useStreamTicket(cameraId, "stream");
@@ -127,9 +94,10 @@ export default function ZoneEditor() {
 
     async function fetchData() {
       try {
-        const [profilesRes, zonesRes] = await Promise.all([
+        const [profilesRes, zonesRes, templatesRes] = await Promise.all([
           profiles.list(cameraId),
           zonesApi.list({ profile_id: numProfileId }),
+          profiles.listTemplates().catch(() => null),
         ]);
 
         if (cancelled) return;
@@ -142,7 +110,7 @@ export default function ZoneEditor() {
         }
 
         setProfile(found);
-        setTemplate(TEMPLATES[found.template] ?? null);
+        setTemplate(mergeTemplateFromApi(found.template, templatesRes?.data));
         setOriginalZones(zonesRes.data);
 
         // Convert API zones to ZoneShape format (normalized 0-1 coords)
@@ -182,7 +150,7 @@ export default function ZoneEditor() {
       const origPatternZones = originalZones.filter((z) => PATTERN_ZONE_TYPES.has(z.zone_type));
 
       if (template && templateShapes.length >= (template.minZones ?? (template.key === "anti_theft" ? 2 : 1))) {
-        await zonesApi.replaceProfile(
+        const replaceRes = await zonesApi.replaceProfile(
           numProfileId,
           templateShapes.map((shape) => ({
             id: originalIds.has(shape.id) ? Number(shape.id) : undefined,
@@ -192,6 +160,18 @@ export default function ZoneEditor() {
             config: shape.config ?? null,
           })),
         );
+        const pendingApproval =
+          replaceRes.status === 202 ||
+          isPendingApproval(replaceRes) ||
+          (!Array.isArray(replaceRes.data) &&
+            typeof replaceRes.data === "object" &&
+            replaceRes.data !== null &&
+            (replaceRes.data as { status?: string }).status === "pending");
+        if (pendingApproval) {
+          addToast("Zone coverage change submitted for dual-owner approval", "info");
+          navigate(`/cameras/${cameraId}/profiles`);
+          return;
+        }
         // replaceProfile replaces all profile zones; recreate Early Warning zones via /api/zones.
         for (const pShape of patternShapes) {
           const fallbackConfig =
@@ -246,7 +226,7 @@ export default function ZoneEditor() {
       setError(e.response?.data?.detail || "Failed to save zones. Please try again.");
       setSaving(false);
     }
-  }, [originalZones, currentZones, template, numProfileId, cameraId, navigate]);
+  }, [originalZones, currentZones, template, numProfileId, cameraId, navigate, addToast]);
 
   // ── Determine drawing tool ──
   const drawingTool: "rectangle" | "polygon" | "line" =

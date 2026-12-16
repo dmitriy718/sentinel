@@ -6,8 +6,24 @@ from sentinel.storage.false_positives import save_false_positive, export_yolo_da
 
 
 def test_save_false_positive(tmp_path: Path):
-    # Create a fake thumbnail
-    thumb = tmp_path / "thumb.jpg"
+    # Create a fake thumbnail inside confined clips dir (outside paths must be rejected)
+    outside_thumb = tmp_path / "outside.jpg"
+    outside_thumb.write_bytes(b"\xff\xd8\xff\xe0fake jpeg data")
+    assert (
+        save_false_positive(
+            alert_id=41,
+            camera_id=1,
+            thumbnail_path=str(outside_thumb),
+            bbox={"x1": 10, "y1": 20, "x2": 100, "y2": 200},
+            class_name="person",
+            confidence=0.75,
+            data_dir=str(tmp_path),
+        )
+        is None
+    )
+
+    thumb = tmp_path / "clips" / "thumb.jpg"
+    thumb.parent.mkdir(parents=True, exist_ok=True)
     thumb.write_bytes(b"\xff\xd8\xff\xe0fake jpeg data")
 
     result = save_false_positive(

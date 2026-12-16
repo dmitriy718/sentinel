@@ -1024,6 +1024,7 @@ class DetectionPipeline:
                     "gop_count": prov_summary.gop_count,
                     "gop_merkle_root": prov_summary.gop_merkle_root,
                     "sei_chain_head": prov_summary.sei_chain_head,
+                    "sei_chain_valid": bool(prov_summary.gop_count > 0),
                     "epoch_id": prov_summary.epoch_ids[-1] if prov_summary.epoch_ids else 0,
                     "gop_forensic_score": self._last_gop_forensic_score,
                     "model_sha256": self._loaded_model_sha256,

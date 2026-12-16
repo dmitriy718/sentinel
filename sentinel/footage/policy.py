@@ -38,7 +38,11 @@ def is_footage_owner(user: User) -> bool:
     Admins and platform administrators are deliberately excluded: footage is
     evidence and is read-only to everyone except the tenant's owners.
     """
-    return bool(user.is_active) and user.role == FOOTAGE_OWNER_ROLE
+    return (
+        bool(user.is_active)
+        and user.role == FOOTAGE_OWNER_ROLE
+        and not bool(getattr(user, "is_platform_admin", False))
+    )
 
 
 def require_footage_owner(user: User) -> User:
@@ -61,6 +65,7 @@ async def active_owner_ids(session: AsyncSession, tenant_id: int) -> set[int]:
             User.tenant_id == tenant_id,
             User.role == FOOTAGE_OWNER_ROLE,
             User.is_active.is_(True),
+            User.is_platform_admin.is_(False),
         )
     )
     return set(result.scalars().all())

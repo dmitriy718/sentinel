@@ -8,7 +8,6 @@ import { server } from '../../test/mocks/server'
 import Settings from '../Settings'
 
 function renderSettings() {
-  localStorage.setItem('token', 'mock-jwt-token')
   return render(
     <MemoryRouter>
       <ToastProvider>

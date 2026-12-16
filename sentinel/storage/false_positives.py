@@ -64,13 +64,32 @@ def save_false_positive(
         logger.warning(f"Could not create false positive directory {fp_dir}: {exc}")
         return None
 
-    # Copy the thumbnail frame
-    if thumbnail_path and Path(thumbnail_path).exists():
-        dest_image = record_dir / "frame.jpg"
-        # Source footage is read-only (0440). Copy contents only, not the
-        # mode, so re-marking the same alert can overwrite its training copy.
-        dest_image.unlink(missing_ok=True)
-        shutil.copyfile(thumbnail_path, dest_image)
+    # Copy the thumbnail frame ONLY after verifying strict non-symlink containment in tenant clips_dir
+    if thumbnail_path:
+        src = Path(thumbnail_path)
+        clips_root = (Path(data_dir) / "clips").resolve()
+        tenant_clips_root = (clips_root / str(tenant_id)).resolve() if tenant_id is not None else clips_root
+        try:
+            if src.is_symlink():
+                raise ValueError("Symlink thumbnail rejected")
+            resolved_src = src.resolve()
+            resolved_src.relative_to(tenant_clips_root)
+            is_valid_src = resolved_src.is_file()
+        except Exception:
+            logger.warning(
+                "Rejected thumbnail path outside tenant clips boundary for alert %s",
+                alert_id,
+            )
+            return None
+        if is_valid_src:
+            dest_image = record_dir / "frame.jpg"
+            # Source footage is read-only (0440). Copy contents only, not the
+            # mode, so re-marking the same alert can overwrite its training copy.
+            dest_image.unlink(missing_ok=True)
+            shutil.copyfile(resolved_src, dest_image)
+        else:
+            logger.warning(f"No thumbnail for false positive alert {alert_id}")
+            return None
     else:
         logger.warning(f"No thumbnail for false positive alert {alert_id}")
         return None

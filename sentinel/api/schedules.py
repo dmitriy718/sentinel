@@ -98,10 +98,12 @@ async def create_schedule(
 ):
     require_write_access(user)
 
-    # Verify camera belongs to tenant
+    # Verify active camera belongs to tenant
     cam_result = await session.execute(
         select(Camera).where(
-            Camera.id == body.camera_id, Camera.tenant_id == user.tenant_id
+            Camera.id == body.camera_id,
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
         )
     )
     if cam_result.scalar_one_or_none() is None:
@@ -144,8 +146,13 @@ async def list_schedules(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    query = select(ProfileSchedule).where(
-        ProfileSchedule.tenant_id == user.tenant_id
+    query = (
+        select(ProfileSchedule)
+        .join(Camera, Camera.id == ProfileSchedule.camera_id)
+        .where(
+            ProfileSchedule.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
     )
     if camera_id is not None:
         query = query.where(ProfileSchedule.camera_id == camera_id)
@@ -219,9 +226,12 @@ async def _get_schedule(
     schedule_id: int, tenant_id: int, session: AsyncSession
 ) -> ProfileSchedule:
     result = await session.execute(
-        select(ProfileSchedule).where(
+        select(ProfileSchedule)
+        .join(Camera, Camera.id == ProfileSchedule.camera_id)
+        .where(
             ProfileSchedule.id == schedule_id,
             ProfileSchedule.tenant_id == tenant_id,
+            Camera.deleted_at.is_(None),
         )
     )
     schedule = result.scalar_one_or_none()

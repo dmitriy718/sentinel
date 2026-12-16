@@ -407,6 +407,186 @@ export function formatConfirmedRateBanner(ratePercent: number, nEvents: number, 
   return `≈${Math.round(ratePercent)}% of similar alerts here were confirmed (N=${nEvents}, calibrated ${formatShortDate(calibratedDate)})`;
 }
 
+export interface ProfileTemplateMeta {
+  key: string;
+  name: string;
+  description: string;
+  icon: string;
+  color: string;
+  drawingTool: 'rectangle' | 'line';
+  zoneTypes: string[];
+  minZones: number;
+  maxZones: number;
+  instructions: string;
+}
+
+/**
+ * Authoritative fallback metadata for all 11 built-in Sentinel camera profile
+ * templates (plus legacy aliases), mirroring `sentinel/profiles/templates.py`.
+ */
+export const PROFILE_TEMPLATES_META: Record<string, ProfileTemplateMeta> = {
+  foot_traffic: {
+    key: 'foot_traffic',
+    name: 'Foot Traffic',
+    description: 'Count people entering and exiting through doorways.',
+    icon: '👣',
+    color: '#22c55e',
+    drawingTool: 'line',
+    zoneTypes: ['entry_line'],
+    minZones: 1,
+    maxZones: 4,
+    instructions: 'Tap two points across the doorway to create a counting line.',
+  },
+  restricted_area: {
+    key: 'restricted_area',
+    name: 'Restricted Area',
+    description: 'Get alerted when anyone enters a restricted zone.',
+    icon: '🚫',
+    color: '#ef4444',
+    drawingTool: 'rectangle',
+    zoneTypes: ['restricted'],
+    minZones: 1,
+    maxZones: 3,
+    instructions: 'Draw a rectangle over the restricted area. Use Advanced mode for irregular shapes.',
+  },
+  merchandise_watch: {
+    key: 'merchandise_watch',
+    name: 'Merchandise Watch',
+    description: 'Monitor areas for loitering near high-value merchandise.',
+    icon: '🛍️',
+    color: '#f59e0b',
+    drawingTool: 'rectangle',
+    zoneTypes: ['merchandise'],
+    minZones: 1,
+    maxZones: 5,
+    instructions: 'Outline the merchandise display area you want to monitor.',
+  },
+  parking: {
+    key: 'parking',
+    name: 'Parking',
+    description: 'Track parking spot occupancy in real time.',
+    icon: '🅿️',
+    color: '#3b82f6',
+    drawingTool: 'rectangle',
+    zoneTypes: ['parking_spot'],
+    minZones: 1,
+    maxZones: 50,
+    instructions: 'Draw a rectangle over each parking spot.',
+  },
+  property_boundary: {
+    key: 'property_boundary',
+    name: 'Property Boundary',
+    description: 'Detect people or vehicles within your property perimeter.',
+    icon: '🏠',
+    color: '#06b6d4',
+    drawingTool: 'rectangle',
+    zoneTypes: ['property'],
+    minZones: 1,
+    maxZones: 2,
+    instructions: 'Outline the property boundary you want to monitor after hours.',
+  },
+  anti_theft: {
+    key: 'anti_theft',
+    name: 'Anti-Theft',
+    description: 'Alert when someone exits without passing through checkout.',
+    icon: '🛡️',
+    color: '#8b5cf6',
+    drawingTool: 'rectangle',
+    zoneTypes: ['checkout', 'exit_zone'],
+    minZones: 2,
+    maxZones: 4,
+    instructions: 'First, outline the checkout/POS area. Then outline each exit door.',
+  },
+  weapons_scan: {
+    key: 'weapons_scan',
+    name: 'Weapons Scan',
+    description: 'Critical alert on weapon detection with a compatible model.',
+    icon: '⚠️',
+    color: '#dc2626',
+    drawingTool: 'rectangle',
+    zoneTypes: ['weapons_scan'],
+    minZones: 1,
+    maxZones: 3,
+    instructions: 'Draw a rectangle over the area to scan for weapons.',
+  },
+  queue_monitor: {
+    key: 'queue_monitor',
+    name: 'Queue Monitor',
+    description: 'Alert when checkout lines get too long. Track wait times.',
+    icon: '👥',
+    color: '#14b8a6',
+    drawingTool: 'rectangle',
+    zoneTypes: ['queue_zone'],
+    minZones: 1,
+    maxZones: 6,
+    instructions: 'Draw a rectangle over each checkout line or waiting area.',
+  },
+  smoke_fire: {
+    key: 'smoke_fire',
+    name: 'Smoke & Fire',
+    description: 'Detect smoke or flames via camera. Triggers critical safety alerts.',
+    icon: '🔥',
+    color: '#f97316',
+    drawingTool: 'rectangle',
+    zoneTypes: ['smoke_fire_zone'],
+    minZones: 1,
+    maxZones: 4,
+    instructions: 'Draw a rectangle over the area to monitor for smoke or fire.',
+  },
+  license_plate: {
+    key: 'license_plate',
+    name: 'License Plate Reader',
+    description: 'Read and log license plates from parking lot cameras.',
+    icon: '🚗',
+    color: '#6366f1',
+    drawingTool: 'rectangle',
+    zoneTypes: ['alpr_zone'],
+    minZones: 1,
+    maxZones: 4,
+    instructions: 'Draw a rectangle over the lane or area where plates are visible.',
+  },
+  face_recognition: {
+    key: 'face_recognition',
+    name: 'Face Recognition',
+    description: 'Identify known faces and alert on banned individuals or VIPs.',
+    icon: '🙂',
+    color: '#a855f7',
+    drawingTool: 'rectangle',
+    zoneTypes: ['face_zone'],
+    minZones: 1,
+    maxZones: 4,
+    instructions: 'Draw a rectangle over the area where faces should be scanned (e.g., entrance, counter).',
+  },
+  occupancy: {
+    key: 'occupancy',
+    name: 'Occupancy',
+    description: 'Monitor room or zone occupancy against capacity thresholds.',
+    icon: '🏢',
+    color: '#0ea5e9',
+    drawingTool: 'rectangle',
+    zoneTypes: ['occupancy_zone'],
+    minZones: 1,
+    maxZones: 6,
+    instructions: 'Draw a rectangle around each area whose occupancy should be counted.',
+  },
+  loitering: {
+    key: 'loitering',
+    name: 'Loitering',
+    description: 'Detect extended dwell time inside a monitored zone.',
+    icon: '⏱️',
+    color: '#eab308',
+    drawingTool: 'rectangle',
+    zoneTypes: ['loitering_zone'],
+    minZones: 1,
+    maxZones: 5,
+    instructions: 'Outline the area where extended dwell time should trigger an alert.',
+  },
+};
+
+export const PROFILE_TEMPLATE_NAMES: Record<string, string> = Object.fromEntries(
+  Object.entries(PROFILE_TEMPLATES_META).map(([key, meta]) => [key, meta.name]),
+);
+
 export const ZONE_COLORS: Record<string, string> = {
   restricted: '#ef4444',
   entry_line: '#22c55e',
@@ -416,6 +596,12 @@ export const ZONE_COLORS: Record<string, string> = {
   property: '#06b6d4',
   exit_zone: '#f97316',
   weapons_scan: '#dc2626',
+  queue_zone: '#14b8a6',
+  smoke_fire_zone: '#f97316',
+  alpr_zone: '#6366f1',
+  face_zone: '#a855f7',
+  occupancy_zone: '#0ea5e9',
+  loitering_zone: '#eab308',
   pattern_exclusion: '#14b8a6',
   pattern_dwell: '#a855f7',
 };

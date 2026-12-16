@@ -8,13 +8,25 @@ This guide walks through an end-to-end Sentinel 3.0 deployment: installing the G
 
 ### Prerequisites
 - **Hardware:** An x86-64 Linux server with an NVIDIA GPU (NVIDIA driver `580+` and NVIDIA Container Toolkit) or an ARM64 NVIDIA Jetson Orin running JetPack `6.1` (see [ARM64 & Jetson Deployment](ARM64_JETSON_DEPLOYMENT.md)). **Sentinel never runs AI inference on the CPU.**
-- **Docker:** Docker Engine `26+` (required for read-only footage volume subpaths) and Docker Compose v2.
-- **TLS:** Place `sentinel.crt` and `sentinel.key` in `nginx/ssl/`.
+- **Docker:** Docker Engine `26+` (required for read-only footage volume subpaths) and Docker Compose v2. By default, Docker manages persistent data inside the named volume `sentinel_sentinel-data` (`SENTINEL_DATA_VOLUME`). If you mount a dedicated NVMe SSD at `/mnt/sentinel-data`, bind-back the named volume once before `docker compose up data-init` (`docker volume create --driver local --opt type=none --opt o=bind --opt device=/mnt/sentinel-data --label com.docker.compose.project=sentinel --label com.docker.compose.volume=sentinel-data sentinel_sentinel-data`).
+- **TLS:** Place `sentinel.crt` and `sentinel.key` in `nginx/ssl/` (or bootstrap a self-signed appliance certificate below before starting Nginx).
 
 ### Build, bootstrap, and provision offline models
 
 ```bash
 cp -n config/sentinel.yaml.example config/sentinel.yaml
+
+# Bootstrap a local TLS certificate if you do not have an enterprise cert yet:
+install -d -m 0700 nginx/ssl
+if [ ! -s nginx/ssl/sentinel.crt ] || [ ! -s nginx/ssl/sentinel.key ]; then
+  openssl req -x509 -nodes -days 825 -newkey rsa:3072 \
+    -keyout nginx/ssl/sentinel.key \
+    -out nginx/ssl/sentinel.crt \
+    -subj "/O=Sentinel/CN=sentinel.local" \
+    -addext "subjectAltName=DNS:sentinel.local,DNS:localhost,IP:127.0.0.1"
+  chmod 0600 nginx/ssl/sentinel.key
+fi
+
 docker compose build
 docker compose up data-init
 
@@ -92,9 +104,11 @@ When USB webcams are plugged into a desktop or thin client near an entrance whil
 2. On the Linux computer with the USB cameras (`ffmpeg` and Python 3.10+ required):
 
    ```bash
-   python3 camera_bridge.py list       # verify V4L2 video capture nodes
-   python3 camera_bridge.py run        # or: python3 camera_bridge.py install (systemd --user service)
+   python3 camera_bridge.py list                                   # verify V4L2 video capture nodes
+   python3 camera_bridge.py run --api-bind 0.0.0.0:9997            # or: python3 camera_bridge.py install --api-bind 0.0.0.0:9997
    ```
+
+   (`camera_bridge.py` binds MediaMTX's control API to `127.0.0.1:9997` by default; pass `--api-bind <lan-or-tailscale-ip>:9997` or `0.0.0.0:9997` on a private LAN/Tailscale host so Sentinel's wizard can query `/v3/paths/list`.)
 
    On first run, `camera_bridge.py` downloads MediaMTX `v1.22.1`, verifies its pinned SHA-256 digest, generates random credentials in `~/.config/sentinel-bridge/bridge.json` (`0600`), and prints the bridge IP address, username (`sentinel`), and password (`python3 camera_bridge.py show` reprints them anytime).
 3. Enter the address, `sentinel`, and password in the wizard and click **Find cameras** (`POST /api/camera-bridge/discover`). Select the discovered `cam1`, `cam2`, … streams to add them (`POST /api/camera-bridge/add`). See [Camera Bridge](CAMERA_BRIDGE.md) for firewall and tuning details.

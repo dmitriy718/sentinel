@@ -198,31 +198,37 @@ async def _enforce_one_tenant(session, clips_root: Path, tenant_id: int, retenti
         },
         commit=True,
     )
-    stale_result = await session.execute(
-        select(AlertClip)
-        .join(Alert, Alert.id == AlertClip.alert_id)
-        .where(
-            Alert.tenant_id == tenant_id,
-            AlertClip.recording_status == "ready",
-        )
-        .order_by(AlertClip.created_at)
-        .limit(256)
-    )
-    stale_clips = stale_result.scalars().all()
-    existence = await asyncio.to_thread(
-        lambda: [
-            Path(clip.file_path).is_file()
-            for clip in stale_clips
-        ]
-    )
+    last_clip_id = 0
     changed = False
-    for clip, exists in zip(stale_clips, existence, strict=True):
-        if exists:
-            continue
-        clip.recording_status = "pruned"
-        clip.failure_reason = "Removed by retention policy"
-        clip.size_bytes = 0
-        changed = True
+    while True:
+        stale_result = await session.execute(
+            select(AlertClip)
+            .join(Alert, Alert.id == AlertClip.alert_id)
+            .where(
+                Alert.tenant_id == tenant_id,
+                AlertClip.recording_status == "ready",
+                AlertClip.id > last_clip_id,
+            )
+            .order_by(AlertClip.id.asc())
+            .limit(256)
+        )
+        stale_clips = stale_result.scalars().all()
+        if not stale_clips:
+            break
+        last_clip_id = stale_clips[-1].id
+        existence = await asyncio.to_thread(
+            lambda batch=stale_clips: [
+                Path(clip.file_path).is_file()
+                for clip in batch
+            ]
+        )
+        for clip, exists in zip(stale_clips, existence, strict=True):
+            if exists:
+                continue
+            clip.recording_status = "pruned"
+            clip.failure_reason = "Removed by retention policy"
+            clip.size_bytes = 0
+            changed = True
     if changed:
         await session.commit()
     # Early Warning: shadow/timeline-only events and clips, samples, orphan DPIAs.
@@ -266,18 +272,17 @@ async def run_due_maintenance(
 ) -> None:
     """Run due work without adding another resident Python service."""
     now = time.monotonic()
-    if now - state.vacuum_at >= 60 * 60:
-        state.vacuum_at = now
-        await vacuum_if_pending(engine, config)
-    if now - state.schedules_at >= 60:
-        state.schedules_at = now
-        await check_schedules(engine, config)
-    if now - state.heatmaps_at >= 15 * 60:
-        state.heatmaps_at = now
-        await flush_heatmaps(engine, config)
-    if now - state.footage_changes_at >= 60:
-        state.footage_changes_at = now
-        await run_due_footage_changes(engine, config)
-    if now - state.retention_at >= 24 * 60 * 60:
-        state.retention_at = now
-        await enforce_tenant_retention(engine, config)
+    tasks = (
+        ("vacuum_at", 60 * 60, vacuum_if_pending),
+        ("schedules_at", 60, check_schedules),
+        ("heatmaps_at", 15 * 60, flush_heatmaps),
+        ("footage_changes_at", 60, run_due_footage_changes),
+        ("retention_at", 24 * 60 * 60, enforce_tenant_retention),
+    )
+    for attr, interval_s, fn in tasks:
+        if now - getattr(state, attr) >= interval_s:
+            setattr(state, attr, now)
+            try:
+                await fn(engine, config)
+            except Exception:
+                logger.exception("Maintenance task %s failed; continuing remaining tasks", fn.__name__)

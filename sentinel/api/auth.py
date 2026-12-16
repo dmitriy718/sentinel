@@ -197,8 +197,22 @@ async def refresh_token(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Rotate a valid refresh token and revoke the old value."""
-    await auth_limiter(request)
     presented_token = body.refresh_token or request.cookies.get("sentinel_refresh")
+    is_valid_jwt = False
+    if presented_token:
+        try:
+            decode_token(presented_token, expected_type="refresh")
+            is_valid_jwt = True
+        except HTTPException:
+            is_valid_jwt = False
+    if presented_token and is_valid_jwt:
+        await auth_limiter(
+            request,
+            identity=token_digest(presented_token)[:12],
+            limit_override=(15, 60),
+        )
+    else:
+        await auth_limiter(request)
     if not presented_token:
         raise HTTPException(status_code=401, detail="Refresh token is required")
     payload = decode_token(presented_token, expected_type="refresh")

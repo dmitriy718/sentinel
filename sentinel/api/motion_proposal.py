@@ -36,7 +36,7 @@ class UpdateMotionProposalRequest(BaseModel):
 
 
 class EvaluateFramePayload(BaseModel):
-    camera_id: int
+    camera_id: int = Field(..., ge=1)
     image_base64: str | None = Field(
         None, max_length=24_000_000
     )  # If none, synthetic frame is evaluated

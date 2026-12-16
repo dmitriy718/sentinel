@@ -5,13 +5,24 @@ import pytest
 
 @pytest.mark.asyncio
 async def test_simulator_api_lifecycle(authed_client):
-    # 1. Create a camera
+    # 1. Create a virtual simulator camera (and confirm physical USB cam is rejected)
+    phys_res = await authed_client.post(
+        "/api/cameras",
+        json={"name": "Physical USB Cam", "source_type": "usb", "source_uri": "/dev/video9"},
+    )
+    assert phys_res.status_code == 201
+    phys_block = await authed_client.post(
+        "/api/simulator/start",
+        json={"camera_id": phys_res.json()["id"], "scenario": "perimeter_intrusion"},
+    )
+    assert phys_block.status_code == 409
+
     cam_res = await authed_client.post(
         "/api/cameras",
         json={
             "name": "Simulated Perimeter Cam",
-            "source_type": "rtsp",
-            "source_uri": "rtsp://mock.local/live",
+            "source_type": "simulator",
+            "source_uri": "virtual://mock.local/live",
         },
     )
     assert cam_res.status_code == 201

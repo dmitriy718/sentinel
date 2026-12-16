@@ -106,7 +106,7 @@ async def natural_language_search(
         query=q,
         results=[NLSearchResult(**r) for r in safe_results],
         total_frames_searched=total_searched,
-        clip_available=len(safe_results) > 0,
+        clip_available=any(bool(r.get("thumbnail_path")) for r in safe_results),
         message="Search completed successfully" if safe_results else "No matching keyframes found",
     )
 
@@ -146,7 +146,12 @@ async def index_alert_keyframe(
         raise HTTPException(status_code=404, detail="Thumbnail file not found on disk")
 
     # Generate embedding
-    import cv2
+    try:
+        import cv2
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503, detail="Image decoder (OpenCV) is not available in this service"
+        ) from exc
 
     img_bgr = await asyncio.to_thread(cv2.imread, str(thumb_path))
     if img_bgr is None:

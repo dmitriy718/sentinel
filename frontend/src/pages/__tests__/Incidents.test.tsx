@@ -8,7 +8,6 @@ import { ToastProvider } from '../../components/Toast'
 import Incidents from '../Incidents'
 
 function renderIncidents() {
-  localStorage.setItem('token', 'mock-jwt-token')
   return render(
     <MemoryRouter>
       <ToastProvider>

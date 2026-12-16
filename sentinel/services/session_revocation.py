@@ -14,6 +14,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy import event, inspect
 from sqlalchemy.orm import Session
@@ -27,6 +28,9 @@ _PENDING_KEY = "sentinel_revoked_user_ids"
 _subscribers: list[Callable[[set[int]], None]] = []
 _lock = threading.Lock()
 _installed = False
+_publish_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="revocation-pub")
+_sync_redis_client = None
+_sync_redis_url = None
 
 
 def subscribe(callback: Callable[[set[int]], None]) -> Callable[[], None]:
@@ -55,25 +59,25 @@ def notify(user_ids: Iterable[int], *, remote: bool = True) -> None:
         except Exception:
             logger.debug("Revocation subscriber failed", exc_info=True)
     if remote:
-        threading.Thread(
-            target=_publish_remote, args=(ids,), name="revocation-publish", daemon=True
-        ).start()
+        _publish_pool.submit(_publish_remote, ids)
 
 
 def _publish_remote(ids: set[int]) -> None:
+    global _sync_redis_client, _sync_redis_url
     try:
         import redis
 
         from sentinel.config import load_config
 
-        client = redis.Redis.from_url(
-            load_config().redis.url, socket_connect_timeout=1, socket_timeout=1
-        )
-        try:
-            client.publish(REVOCATION_CHANNEL, json.dumps(sorted(ids)))
-        finally:
-            client.close()
+        url = load_config().redis.url
+        client = _sync_redis_client
+        if client is None or _sync_redis_url != url:
+            client = redis.Redis.from_url(url, socket_connect_timeout=1, socket_timeout=1)
+            _sync_redis_client = client
+            _sync_redis_url = url
+        client.publish(REVOCATION_CHANNEL, json.dumps(sorted(ids)))
     except Exception:
+        _sync_redis_client = None
         logger.debug("Revocation broadcast failed; periodic re-checks still apply", exc_info=True)
 
 

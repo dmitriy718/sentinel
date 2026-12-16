@@ -424,8 +424,10 @@ def read_heartbeat(raw, *, now: float | None = None, max_age: float = 30.0) -> d
 
 
 def main() -> None:  # pragma: no cover - exercised by the Docker E2E
+    import threading
+
     from sentinel.config import load_config
-    from sentinel.faces.engine import FaceEmbedder, create_cuda_session
+    from sentinel.faces.engine import FaceEmbedder
     from sentinel.faces.gallery import gallery_version, load_gallery
     from sentinel.faces.gates import load_camera_context
     from sentinel.faces.model_manifest import EMBEDDER_MODEL, face_models_dir, resolve_face_models
@@ -439,16 +441,49 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
 
     setup_logging()
     config = load_config()
-    while True:
+    stop_requested = False
+
+    def _request_stop(*_) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _request_stop)
+        signal.signal(signal.SIGINT, _request_stop)
+
+    def _idle_sleep(seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while not stop_requested and time.monotonic() < deadline:
+            time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+
+    if not config.faces.enabled:
+        logger.info("Faces service idling cleanly because faces.enabled=false")
+        while not stop_requested:
+            _idle_sleep(30.0)
+        return
+
+    from sentinel.faces.model_manifest import FaceModelError  # noqa: PLC0415
+    from sentinel.inference.gpu import configure_gpu_vram_ledger  # noqa: PLC0415
+
+    embedder = None
+    while not stop_requested:
         try:
             gpu = require_gpu(0)
+            vram_ledger = configure_gpu_vram_ledger(gpu, apply_hardware_caps=True)
+            path = resolve_face_models(face_models_dir(config))[EMBEDDER_MODEL]
+            embedder = FaceEmbedder(
+                path,
+                device_id=gpu.device_index,
+                vram_ledger=vram_ledger,
+            )
+            logger.info("Faces service ready on GPU %s", gpu.name)
             break
-        except GPUUnavailableError as exc:
-            logger.critical("Faces service stopped: %s. Sentinel never runs inference on CPU.", exc)
-            time.sleep(30)
-    path = resolve_face_models(face_models_dir(config))[EMBEDDER_MODEL]
-    embedder = FaceEmbedder(path, session_factory=lambda p: create_cuda_session(p, device_id=gpu.device_index))
-    logger.info("Faces service ready on GPU %s", gpu.name)
+        except (GPUUnavailableError, FaceModelError, ImportError, RuntimeError) as exc:
+            logger.warning("Faces service standby (%s); re-checking in 30 s", exc)
+            _idle_sleep(30.0)
+
+    if stop_requested or embedder is None:
+        return
 
     loop = asyncio.new_event_loop()
     engine = get_engine(config.database.url)
@@ -479,23 +514,32 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
     )
 
     def stop(*_):
+        _request_stop()
         service.running = False
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
     last_beat = 0.0
-    while service.running:
-        try:
-            service.ensure_group()
-            while service.running:
-                service.poll_once(block_ms=1000)
-                now = time.monotonic()
-                if now - last_beat >= HEARTBEAT_EVERY_S:
-                    last_beat = now
-                    service.heartbeat()
-                    service.prune_tracks()
-        except redis.RedisError as exc:
-            logger.warning("Faces service Redis error (%s); retrying in 2 s", exc)
-            time.sleep(2)
-    loop.run_until_complete(engine.dispose())
-    loop.close()
+    try:
+        while service.running and not stop_requested:
+            try:
+                service.ensure_group()
+                while service.running and not stop_requested:
+                    service.poll_once(block_ms=1000)
+                    now = time.monotonic()
+                    if now - last_beat >= HEARTBEAT_EVERY_S:
+                        last_beat = now
+                        service.heartbeat()
+                        service.prune_tracks()
+            except redis.RedisError as exc:
+                logger.warning("Faces service Redis error (%s); retrying in 2 s", exc)
+                _idle_sleep(2.0)
+    finally:
+        for sock in (main_redis, transient):
+            try:
+                sock.close()
+            except Exception:
+                pass
+        loop.run_until_complete(engine.dispose())
+        loop.close()

@@ -28,6 +28,7 @@ import json
 import os
 import platform
 import secrets
+import shlex
 import shutil
 import socket
 import struct
@@ -67,7 +68,12 @@ class Camera:
 def detect_cameras() -> list[Camera]:
     """Video capture nodes only (skips metadata nodes UVC cameras also expose)."""
     found: list[Camera] = []
-    for node in sorted(Path("/dev").glob("video*"), key=lambda p: int(p.name[5:] or 0)):
+    numeric_nodes: list[Path] = []
+    for node in Path("/dev").glob("video*"):
+        if not node.name[5:].isdigit():
+            continue
+        numeric_nodes.append(node)
+    for node in sorted(numeric_nodes, key=lambda p: int(p.name[5:])):
         try:
             fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
         except OSError:
@@ -163,11 +169,28 @@ def _ffmpeg_command(camera: Camera, path: str, state: dict, width: int, height: 
     )
 
 
-def write_config(cameras: list[Camera], state: dict, width: int, height: int, fps: int) -> Path:
+def _normalize_api_address(api_bind: str) -> str:
+    cleaned = api_bind.strip() or f"127.0.0.1:{API_PORT}"
+    if cleaned.startswith("["):
+        return cleaned if "]:" in cleaned else f"{cleaned}:{API_PORT}"
+    if ":" not in cleaned:
+        return f"{cleaned}:{API_PORT}"
+    return cleaned
+
+
+def write_config(
+    cameras: list[Camera],
+    state: dict,
+    width: int,
+    height: int,
+    fps: int,
+    api_bind: str = f"127.0.0.1:{API_PORT}",
+) -> Path:
+    api_address = _normalize_api_address(api_bind)
     lines = [
         "logLevel: info",
         "api: yes",
-        f"apiAddress: :{API_PORT}",
+        f"apiAddress: {api_address}",
         "rtsp: yes",
         f"rtspAddress: :{RTSP_PORT}",
         "rtmp: no",
@@ -242,7 +265,7 @@ def cmd_run(args) -> None:
     if not cameras:
         raise SystemExit("No cameras detected; nothing to share.")
     state = _state()
-    config = write_config(cameras, state, args.width, args.height, args.fps)
+    config = write_config(cameras, state, args.width, args.height, args.fps, args.api_bind)
     binary = ensure_mediamtx()
     for index, camera in enumerate(cameras, start=1):
         print(f"Sharing cam{index}: {camera.name} ({camera.device})")
@@ -258,7 +281,7 @@ def cmd_install(args) -> None:
     unit.write_text(
         "[Unit]\nDescription=Sentinel Camera Bridge\nAfter=network-online.target\n\n"
         "[Service]\n"
-        f"ExecStart={sys.executable} {script} run --width {args.width} --height {args.height} --fps {args.fps}\n"
+        f"ExecStart={sys.executable} {script} run --width {args.width} --height {args.height} --fps {args.fps} --api-bind {shlex.quote(args.api_bind)}\n"
         "Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
     )
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
@@ -276,6 +299,11 @@ def main() -> None:
         p.add_argument("--width", type=int, default=1280)
         p.add_argument("--height", type=int, default=720)
         p.add_argument("--fps", type=int, default=15)
+        p.add_argument(
+            "--api-bind",
+            default=f"127.0.0.1:{API_PORT}",
+            help=f"MediaMTX control API bind address (default: 127.0.0.1:{API_PORT}; pass <lan-ip>:{API_PORT} for remote wizard discovery)",
+        )
         p.set_defaults(func=func)
     args = parser.parse_args()
     args.func(args)

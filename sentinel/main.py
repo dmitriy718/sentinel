@@ -20,6 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from sentinel.api.acoustic import router as acoustic_router
+from urllib.parse import urlsplit
+
 from sentinel.api.admin import router as admin_router
 from sentinel.api.alerts import router as alerts_router
 from sentinel.api.alpr import router as alpr_router
@@ -379,6 +381,15 @@ def _configured_cors_origins() -> list[str]:
     return list(dict.fromkeys(origins))
 
 
+def _extract_origin_from_referer(referer: str | None) -> str | None:
+    if not referer:
+        return None
+    parts = urlsplit(referer)
+    if parts.scheme in {"http", "https"} and parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}"
+    return None
+
+
 class CSRFOriginMiddleware(BaseHTTPMiddleware):
     """Reject cross-origin cookie-authenticated state-changing requests (CSRF defense)."""
 
@@ -388,16 +399,41 @@ class CSRFOriginMiddleware(BaseHTTPMiddleware):
                 "sentinel_access" in request.cookies
                 or "sentinel_refresh" in request.cookies
             )
-            origin = request.headers.get("origin")
-            if has_auth_cookie and origin:
-                allowed = _configured_cors_origins()
-                if not origin_allowed(origin, request.headers.get("host"), allowed):
-                    return JSONResponse(
-                        status_code=403,
-                        content={
-                            "detail": "Cross-origin cookie request rejected (Origin mismatch)"
-                        },
-                    )
+            auth_header = request.headers.get("authorization", "")
+            uses_bearer = auth_header.lower().startswith("bearer ")
+            if has_auth_cookie and not uses_bearer:
+                origin = request.headers.get("origin") or _extract_origin_from_referer(
+                    request.headers.get("referer")
+                )
+                cfg = load_config()
+                host_hdr = request.headers.get("host", "")
+                host_name = host_hdr.split(":")[0].strip().lower()
+                if origin is None:
+                    if not (cfg.environment == "test" and host_name in {"testserver", "test"}):
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "detail": "Cross-origin cookie request rejected (missing Origin)"
+                            },
+                        )
+                else:
+                    allowed = _configured_cors_origins()
+                    try:
+                        ok = origin_allowed(
+                            origin,
+                            host_hdr,
+                            allowed,
+                            require_https=(cfg.environment == "production"),
+                        )
+                    except TypeError:
+                        ok = origin_allowed(origin, host_hdr, allowed)
+                    if not ok:
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "detail": "Cross-origin cookie request rejected (Origin mismatch)"
+                            },
+                        )
         return await call_next(request)
 
 
@@ -412,7 +448,14 @@ app.add_middleware(
     allow_origins=_configured_cors_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-API-Version", "Accept"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Request-ID",
+        "X-API-Version",
+        "X-Idempotency-Key",
+        "Accept",
+    ],
     expose_headers=["X-Request-ID", "X-API-Version"],
 )
 

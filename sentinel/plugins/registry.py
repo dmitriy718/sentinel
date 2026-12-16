@@ -40,6 +40,7 @@ logger = logging.getLogger("sentinel.plugins.registry")
 
 CUDA_EP = "CUDAExecutionProvider"
 DEFAULT_PLUGIN_VRAM_MB = 128
+MAX_TENANT_PLUGIN_VRAM_MB = 256
 DEFAULT_PLUGIN_SLA_MS = 15.0
 MAX_PLUGIN_SLA_MS = 250.0
 DEFAULT_MAX_SLA_BREACHES = 3
@@ -490,6 +491,18 @@ class PluginRegistry:
         key = _scope_key(manifest.plugin_id, tenant_id)
         prev_inst = self._instances.get(key)
         prev_state = self._sandbox.get(key)
+
+        if tenant_id is not None:
+            tid_int = int(tenant_id)
+            used_vram = sum(
+                state.vram_mb
+                for s_key, state in self._sandbox.items()
+                if state.tenant_id == tid_int and s_key != key
+            )
+            if used_vram + vram_mb > MAX_TENANT_PLUGIN_VRAM_MB:
+                raise PluginSandboxError(
+                    f"Tenant plugin VRAM quota exceeded ({used_vram + vram_mb}MB > {MAX_TENANT_PLUGIN_VRAM_MB}MB)"
+                )
 
         # Deterministic 1,024 MB plugin sandbox reservation in VRAMLedger.
         try:
