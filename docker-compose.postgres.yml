@@ -1,0 +1,54 @@
+###############################################################################
+# Sentinel 4.0 PostgreSQL 17 High-Availability Overlay (F4.20)
+# Usage: docker compose -f docker-compose.yml -f docker-compose.postgres.yml up
+###############################################################################
+services:
+  postgres:
+    image: postgres:17.2-alpine
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    networks:
+      - backend
+    environment:
+      POSTGRES_DB: sentinel
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: ${SENTINEL_PG_PASSWORD:-sentinel_pg_change_me}
+    tmpfs:
+      - /var/run/postgresql:size=32m,nosuid
+      - /tmp:size=32m,noexec,nosuid
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinel"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+
+  api:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SENTINEL_DATABASE__URL: postgresql+asyncpg://sentinel:${SENTINEL_PG_PASSWORD:-sentinel_pg_change_me}@postgres:5432/sentinel
+
+  worker:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SENTINEL_DATABASE__URL: postgresql+asyncpg://sentinel:${SENTINEL_PG_PASSWORD:-sentinel_pg_change_me}@postgres:5432/sentinel
+
+volumes:
+  postgres-data:

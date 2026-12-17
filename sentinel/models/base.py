@@ -29,7 +29,7 @@ class Base(DeclarativeBase):
 
 
 def get_engine(url: str, echo: bool = False) -> AsyncEngine:
-    """Create an async SQLAlchemy engine with safe SQLite defaults."""
+    """Create an async SQLAlchemy engine with safe SQLite/PostgreSQL HA defaults."""
     if url.startswith("sqlite") and ":memory:" not in url and not url.endswith(":///"):
         from pathlib import Path
 
@@ -40,7 +40,17 @@ def get_engine(url: str, echo: bool = False) -> AsyncEngine:
             except OSError:
                 pass
 
-    engine = create_async_engine(url, echo=echo, pool_pre_ping=True)
+    engine_kwargs: dict = {"echo": echo, "pool_pre_ping": True}
+    if url.startswith("postgresql"):
+        engine_kwargs.update(
+            {
+                "pool_size": 12,
+                "max_overflow": 24,
+                "pool_recycle": 1800,
+            }
+        )
+
+    engine = create_async_engine(url, **engine_kwargs)
     if url.startswith("sqlite"):
         @event.listens_for(engine.sync_engine, "connect")
         def _configure_sqlite(dbapi_connection, _connection_record) -> None:

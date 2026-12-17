@@ -26,8 +26,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sentinel-client-python"
-version = "1.0.0"
-description = "Official Python Async Client for Sentinel AI Edge Vision Appliance"
+version = "4.0.0"
+description = "Official Python Async Client for Sentinel 4.0 AI Edge Vision Appliance"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -126,6 +126,26 @@ class SentinelClient:
         res.raise_for_status()
         return [Alert(**a) for a in res.json()]
 
+    async def verify_c2pa(self, mp4_base64: str) -> Dict[str, Any]:
+        res = await self._http.post("/api/trust/provenance/verify-c2pa", json={"mp4_base64": mp4_base64})
+        res.raise_for_status()
+        return res.json()
+
+    async def predict_handover(
+        self, camera_id: int, centroid_xy: List[float], velocity_xy: List[float]
+    ) -> Dict[str, Any]:
+        res = await self._http.post(
+            "/api/reid/predict-handover",
+            json={"camera_id": camera_id, "centroid_xy": centroid_xy, "velocity_xy": velocity_xy},
+        )
+        res.raise_for_status()
+        return res.json()
+
+    async def list_ota_bundles(self) -> Dict[str, Any]:
+        res = await self._http.get("/api/fleet/ota/bundles")
+        res.raise_for_status()
+        return res.json()
+
     async def close(self) -> None:
         await self._http.aclose()
 
@@ -143,8 +163,8 @@ class SentinelClient:
 
         files["package.json"] = """{
   "name": "@sentinel-ai/client",
-  "version": "1.0.0",
-  "description": "Official TypeScript/JavaScript Client SDK for Sentinel AI",
+  "version": "4.0.0",
+  "description": "Official TypeScript/JavaScript Client SDK for Sentinel 4.0 AI",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
@@ -242,6 +262,16 @@ export class SentinelClient {
       headers: this.getHeaders(),
     });
     if (!res.ok) throw new Error(`Failed to get system status: ${res.statusText}`);
+    return res.json();
+  }
+
+  async verifyC2pa(mp4Base64: string): Promise<Record<string, unknown>> {
+    const res = await fetch(`${this.baseUrl}/api/trust/provenance/verify-c2pa`, {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify({ mp4_base64: mp4Base64 }),
+    });
+    if (!res.ok) throw new Error(`Failed to verify C2PA: ${res.statusText}`);
     return res.json();
   }
 

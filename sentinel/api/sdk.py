@@ -20,7 +20,8 @@ async def get_sdk_stats(
     """Retrieve supported SDK languages and features."""
     return {
         "supported_languages": ["python", "typescript", "go"],
-        "generator_version": "1.0.0",
+        "generator_version": "4.0.0",
+        "sdk_version": "4.0.0",
         "features": [
             "Typed asynchronous HTTP client",
             "Automatic JWT Bearer token injection",
