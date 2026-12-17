@@ -6,6 +6,30 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [4.0.0] - 2026-12-17
+
+### Summary
+
+Sentinel **4.0.0** delivers 20 major subsystems (`F4.01`–`F4.20`) spanning zero-copy DLPack decode/NVENC WHEP streaming, optical tamper forensics, clean-room COCO RTMPose-t commercial model transition, causal ST-GCN precursor forecasting, metric 3D volumetric zones, co-resident-safe Edge VLM triage, cross-camera handover prediction, mmWave radar & thermal LWIR + real ONVIF SOAP PTZ arbitration, MiniFASNet PAD anti-spoofing, GPU GCC-PHAT acoustic DOA, C2PA 2.1 JUMBF + RFC 3161 TSA, hybrid post-quantum signatures & `TPM2_Quote`, DP-FedAvg federated priors, zero-knowledge E2EE GF(256) Shamir relay, signed OTA canary rollbacks, GPU `PrivacyRedactor` DisclosurePacks, 3D Digital Twin + Replay Wall, PostgreSQL 17 HA pooling (`docker-compose.postgres.yml`), and database migrations `017`–`022`. See `docs/releases/4.0.0.md`.
+
+### Added
+
+- **Media & GPU Pipeline (`F4.01`–`F4.03`):**
+  - `sentinel/inference/zero_copy_decode.py` & `GPURoiTensorBus.ingest_dlpack`: NVDEC / GStreamer NVMM / nvJPEG zero-copy decode with BT.709 NV12/RGBA GPU conversion, pre-inference GPU polygon privacy masks, and `SLOT_MEDIA_CODECS` VRAM budgeting (`config.inference.decode_backend`, `nvdec_max_surfaces`).
+  - `sentinel/inference/live_nvenc.py`, `nginx/mediamtx.yml`, `/api/internal/mediamtx/auth`: demand-gated NVENC RTSP -> MediaMTX WHEP gateway with RBSP-escaped SEI monotonic PTS UUID sync (`resolveSeiPtsSync`) and seamless WebSocket fallback.
+  - `sentinel/inference/tamper_cuda.py` & `sentinel/services/quiet_coalescer.py`: P3 GPU Laplacian/entropy/SSIM tamper forensics gated by `QuietCoalescer` hysteresis (`>= 2.0 s`) to eliminate transient glitches.
+- **Core Intelligence & Clean-Room Models (`F4.04`–`F4.08`):**
+  - `scripts/train_coco_rtmpose.py` & `scripts/verify_clean_embedder.py`: Apache-2.0 COCO-2017 RTMPose-t exporter refusing non-commercial datasets plus dual-model partitioned `Gallery` with legacy `FaceSuppressionTemplate` shadow retention.
+  - `sentinel/patterns/stgcn.py`: Strictly left-padded causal ST-GCN precursor forecaster on COCO-17 skeletons with zero future leakage and zero face imports.
+  - `sentinel/inference/depth_stage.py`, `point_in_3d_zone`, & `/api/digital-twin/calibrate-depth`: affine metric depth calibration and `solvePnP` 3D deprojection.
+  - `sentinel/services/edge_vlm.py` & `POST /api/incidents/{id}/vlm-triage`: co-resident-safe offline Edge VLM triage enforcing `<= 8 GB` exclusivity, face-box masking, and `BANNED_WORDS` redaction.
+  - `sentinel/services/crosscam_predictor.py` & `POST /api/reid/predict-handover`: exit-boundary kinematic handover forecasting.
+- **Sensors, Liveness, Trust & Platform (`F4.09`–`F4.20`):**
+  - `sentinel/sensors/radar_mmwave.py`, `sentinel/sensors/thermal_lwir.py`, `sentinel/services/onvif_ptz.py`, `sentinel/faces/pad.py`, `sentinel/sensors/acoustic_doa.py`: mmWave radar (`radar_only_privacy`), LWIR thermal radiometry + WS-Security ONVIF PTZ slew arbitrator, MiniFASNet P2 PAD liveness gate (`p2_minifasnet_80` zeroization), and PyTorch GPU GCC-PHAT acoustic DOA (`/api/acoustic/doa`).
+  - `sentinel/provenance/c2pa_tsa.py`, `sentinel/security/pq_tpm_quote.py`, `sentinel/federated/dp_fedavg.py`, `sentinel/security/e2ee_relay.py`, `frontend/src/lib/crypto/shamirE2ee.ts`, `sentinel/fleet/ota.py`, `sentinel/inference/privacy_redactor.py`, `DigitalTwin3DCanvas.tsx`, `IncidentReplayWall.tsx`, `docker-compose.postgres.yml`, migrations `017`–`022`, and `4.0.0` SDKs.
+
+---
+
 ## [3.0.0] - 2026-12-15
 
 ### Summary

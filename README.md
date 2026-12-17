@@ -2,9 +2,13 @@
 
 Sentinel is a local-first AI camera operations, physical-event early warning, and consented identity platform for Linux servers, Windows workstations, and ARM64 NVIDIA Jetson edge appliances. Every frame, perception packet, biometric template, and evidence clip stays on your hardware under cryptographic audit and dual-owner control.
 
-Current release: **3.0.0**
+Current release: **4.0.0**
 
-## What's in Sentinel 3.0
+## What's in Sentinel 4.0
+
+- **All 20 Sentinel 4.0 Enhancements (`F4.01`–`F4.20`):** Zero-copy DLPack GPU decode with pre-inference privacy masking, opt-in NVENC + MediaMTX WHEP live streaming with SEI PTS sync and WebSocket fallback, P3 optical tamper forensics under calm hysteresis, clean-room COCO RTMPose-t exporter & dual-model face gallery transition, causal ST-GCN precursor forecasting, affine metric depth + PnP 3D volumetric zones, co-resident-safe post-incident Edge VLM triage, `CrossCamPredictor` exit handover forecasting, 60 GHz mmWave radar with `radar_only_privacy`, radiometric LWIR thermal + WS-Security ONVIF PTZ slew arbitration, MiniFASNet P2 anti-spoofing PAD gate, PyTorch GPU GCC-PHAT acoustic DOA, C2PA 2.1 JUMBF + async RFC 3161 TSA, hybrid Ed25519/ML-DSA-65 + `TPM2_Quote`, differentially private DP-FedAvg kinematics calibration, zero-knowledge E2EE GF(256) Shamir relay, signed TUF OTA canary rollbacks, selective GPU `PrivacyRedactor` DisclosurePacks, React Three Fiber 3D Digital Twin + synchronized Incident Replay Wall, and PostgreSQL 17 HA pooling + `4.0.0` SDKs. See [Sentinel 4.0.0 Release Notes](docs/releases/4.0.0.md).
+
+### Baseline Architecture (carried forward and hardened in 4.0.0)
 
 - **Strict GPU-only inference policy:** Detection, face recognition, and pose estimation run exclusively on NVIDIA GPUs — CUDA 13.0 PyTorch wheels + ONNX Runtime `CUDAExecutionProvider` on x86-64 (driver 580+, Turing through Blackwell / RTX 50-series), or JetPack 6.1 CUDA/TensorRT on Jetson Orin. **Sentinel never runs AI inference on the CPU.** If no usable CUDA GPU is proven at startup (`require_gpu`), `inference` and `faces` remain idle and publish `gpu_unavailable` while the dashboard, recorded footage, and administration stay online.
 - **First-Run Camera Wizard & Camera Bridge:** Guided onboarding (`/setup`) discovers ONVIF/RTSP IP cameras, local USB/V4L2 or DirectShow webcams, and USB cameras plugged into another computer on your LAN or Tailscale network via the zero-dependency `scripts/camera_bridge.py` helper (pinned, SHA-256-verified MediaMTX RTSP publisher).
@@ -57,6 +61,12 @@ Prerequisites: Docker Engine 26+ (required for read-only volume subpaths) with C
 
    # Direct host USB/V4L2 webcam attached to the Sentinel server:
    SENTINEL_VIDEO_DEVICE=/dev/video0 docker compose -f docker-compose.yml -f docker-compose.camera.yml up -d
+
+   # High-Availability PostgreSQL 17 backend:
+   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+
+   # Optional low-latency MediaMTX WHEP streaming gateway:
+   docker compose --profile whep up -d
    ```
 
 4. For **NVIDIA Jetson Orin (JetPack 6.1)**:
@@ -147,7 +157,7 @@ Open `http://127.0.0.1:8000` (or run `cd frontend && npm run dev` on `http://loc
 ```bash
 python -m ruff check sentinel scripts tests
 python scripts/check_release.py
-python scripts/package_release.py --out-dir dist/release-3.0.0
+python scripts/package_release.py --out-dir dist/release-4.0.0
 SENTINEL_ENV=test python -m pytest -m "not real_model"
 
 # On a CUDA GPU host with provisioned face and pose models:
