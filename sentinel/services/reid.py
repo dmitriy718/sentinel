@@ -254,6 +254,9 @@ class CrossCameraTracker:
         self.feature_momentum = feature_momentum
         self.extractor = ReIDFeatureExtractor()
         self.handover_manager = CrossCameraHandoverManager()
+        from sentinel.services.crosscam_predictor import CrossCamPredictor
+
+        self.predictor = CrossCamPredictor(self.handover_manager)
         # active_tracks: tenant_id -> {global_id: ActiveTrackRecord}
         self._active_tracks: dict[int, dict[str, ActiveTrackRecord]] = {}
 
@@ -325,6 +328,10 @@ class CrossCameraTracker:
 
         if best_track is not None:
             # Matched existing global track
+            if best_handover:
+                self.predictor.observe_handover(
+                    best_track.last_seen_camera_id, camera_id, transit_sec
+                )
             best_track.total_sightings += 1
             best_track.last_seen_camera_id = camera_id
             best_track.last_seen_at = timestamp

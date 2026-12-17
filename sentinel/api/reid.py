@@ -292,3 +292,43 @@ async def get_reid_stats(
         "total_cross_camera_handovers": handovers,
         "tracked_classes": list({t.label for t in tracks}),
     }
+
+
+class PredictHandoverRequest(BaseModel):
+    camera_id: int
+    centroid_xy: tuple[float, float]
+    velocity_xy: tuple[float, float]
+
+
+@router.post("/predict-handover", summary="Predict cross-camera exit handover (F4.08)")
+async def predict_handover(
+    payload: PredictHandoverRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Rank downstream cameras for an exiting track (strictly tenant camera scoped)."""
+    await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
+    tenant_edges = _tenant_topology.get(current_user.tenant_id, {})
+    allowed_targets = {
+        to_cam for (from_cam, to_cam) in tenant_edges if from_cam == payload.camera_id
+    }
+    preds = global_cross_camera_tracker.predictor.predict_handover(
+        camera_id=payload.camera_id,
+        centroid_xy=payload.centroid_xy,
+        velocity_xy=payload.velocity_xy,
+        allowed_targets=allowed_targets,
+    )
+    return {
+        "camera_id": payload.camera_id,
+        "predictions": [
+            {
+                "target_camera_id": p.target_camera_id,
+                "probability": p.probability,
+                "eta_min_s": p.eta_min_s,
+                "eta_max_s": p.eta_max_s,
+                "prewarm_window_s": p.prewarm_window_s,
+                "exit_edge": p.exit_edge,
+            }
+            for p in preds
+        ],
+    }
