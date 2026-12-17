@@ -290,3 +290,62 @@ async def project_points(
         "projected_points": projected_points,
         "projected_bboxes": projected_bboxes,
     }
+
+
+class CalibrateDepthRequest(BaseModel):
+    camera_id: int
+    floor_plan_id: int
+    fx: float = Field(..., gt=10.0)
+    fy: float = Field(..., gt=10.0)
+    cx: float = Field(..., ge=0.0)
+    cy: float = Field(..., ge=0.0)
+    relative_depths: list[float] = Field(..., min_length=2)
+    metric_ground_truths_m: list[float] = Field(..., min_length=2)
+
+
+@router.post("/calibrate-depth", summary="Calibrate affine metric depth & intrinsics (F4.06)")
+async def calibrate_depth(
+    payload: CalibrateDepthRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Fit metric depth affine scale ``(a, b)`` + intrinsics onto ``CameraCalibration``."""
+    import json
+    import numpy as np
+    from sentinel.inference.depth_stage import fit_affine_metric_scale
+
+    require_write_access(current_user)
+    require_owner(current_user)
+
+    res = await db.execute(
+        select(CameraCalibration).where(
+            CameraCalibration.tenant_id == current_user.tenant_id,
+            CameraCalibration.camera_id == payload.camera_id,
+            CameraCalibration.floor_plan_id == payload.floor_plan_id,
+        )
+    )
+    calib = res.scalar_one_or_none()
+    if calib is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera calibration not found")
+
+    if len(payload.relative_depths) != len(payload.metric_ground_truths_m):
+        raise HTTPException(status_code=422, detail="Depth sample lengths must match")
+    scale_a, scale_b, rmse_m = fit_affine_metric_scale(
+        np.asarray(payload.relative_depths, dtype=np.float64),
+        np.asarray(payload.metric_ground_truths_m, dtype=np.float64),
+    )
+    calib.intrinsics_json = json.dumps(
+        {"fx": payload.fx, "fy": payload.fy, "cx": payload.cx, "cy": payload.cy}
+    )
+    calib.depth_scale_a = scale_a
+    calib.depth_scale_b = scale_b
+    calib.residual_rmse_m = rmse_m
+    await db.commit()
+    return {
+        "camera_id": payload.camera_id,
+        "floor_plan_id": payload.floor_plan_id,
+        "depth_scale_a": round(scale_a, 6),
+        "depth_scale_b": round(scale_b, 6),
+        "residual_rmse_m": round(rmse_m, 6),
+        "calibration_valid": rmse_m <= 0.5,
+    }

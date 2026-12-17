@@ -25,6 +25,25 @@ def point_in_polygon(x: float, y: float, polygon: list[list[float]]) -> bool:
     return inside
 
 
+def point_in_3d_zone(
+    x: float,
+    y: float,
+    world_xyz: tuple[float, float, float] | None,
+    zone: dict,
+) -> bool:
+    """Volumetric 3D zone test: 2D polygon check plus ``z_min_m <= z <= z_max_m`` when calibrated."""
+    poly = zone.get("polygon") or []
+    if len(poly) < 3 or not point_in_polygon(x, y, poly):
+        return False
+    mode = str(zone.get("zone_mode", "2d_ground")).lower()
+    if mode != "3d_volumetric" or world_xyz is None:
+        return True
+    z_m = float(world_xyz[2])
+    z_min = float(zone.get("z_min_m", 0.0) if zone.get("z_min_m") is not None else 0.0)
+    z_max = float(zone.get("z_max_m", 3.5) if zone.get("z_max_m") is not None else 3.5)
+    return z_min <= z_m <= z_max
+
+
 def _cross_product_sign(
     ax: float, ay: float, bx: float, by: float, px: float, py: float
 ) -> float:

@@ -43,7 +43,7 @@ from sentinel.inference.recorder import ClipRecorder
 from sentinel.inference.trace import InferenceTrace
 from sentinel.inference.bytetrack import ByteTracker
 from sentinel.inference.tracker import CentroidTracker
-from sentinel.inference.zones import point_in_polygon
+from sentinel.inference.zones import point_in_3d_zone
 from sentinel.services.heatmap import record_detection
 
 logger = logging.getLogger("sentinel.inference.pipeline")
@@ -157,9 +157,10 @@ class DetectionPipeline:
         self.pattern_stage = None
         # Optional ORT-CUDA GOP DCT forensic head, attached by runtime (None = off).
         self.gop_forensics = None
-        # Optional F4.03 GPU optical tamper monitor + shared calm coalescer
+        # Optional F4.03 GPU optical tamper monitor + shared calm coalescer + F4.06 depth stage
         self.tamper_stage = None
         self.quiet_coalescer = None
+        self.depth_stage = None
         self._last_gop_forensic_score: float | None = None
         self._loaded_model_sha256: str | None = None
         self._loaded_trt_hmac: str | None = None
@@ -659,11 +660,12 @@ class DetectionPipeline:
                 )
 
             # 0. Smoke/fire detection (always, regardless of zones)
+            world_xyz = getattr(self, "_last_world_xyz", {}).get((round(cx, 2), round(cy, 2))) if hasattr(self, "_last_world_xyz") else None
             if class_name in self.SAFETY_CLASSES:
                 matching_safety_zones = [
                     zone
                     for zone in safety_zones
-                    if point_in_polygon(cx, cy, zone["polygon"])
+                    if point_in_3d_zone(cx, cy, world_xyz, zone)
                 ]
                 if not safety_zones:
                     matching_safety_zones = [None]
@@ -680,7 +682,7 @@ class DetectionPipeline:
             # 1. Zone intrusions (only real polygon zones, not counting lines)
             if class_name in self.DETECT_ALL_CLASSES:
                 for zone in alert_zones:
-                    if point_in_polygon(cx, cy, zone["polygon"]):
+                    if point_in_3d_zone(cx, cy, world_xyz, zone):
                         self._trigger_alert(
                             frame=frame,
                             alert_type="intrusion",
@@ -695,7 +697,7 @@ class DetectionPipeline:
                 matching_weapon_zones = [
                     zone
                     for zone in weapon_zones
-                    if point_in_polygon(cx, cy, zone["polygon"])
+                    if point_in_3d_zone(cx, cy, world_xyz, zone)
                 ]
                 if not weapon_zones:
                     matching_weapon_zones = [None]
