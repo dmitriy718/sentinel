@@ -157,6 +157,9 @@ class DetectionPipeline:
         self.pattern_stage = None
         # Optional ORT-CUDA GOP DCT forensic head, attached by runtime (None = off).
         self.gop_forensics = None
+        # Optional F4.03 GPU optical tamper monitor + shared calm coalescer
+        self.tamper_stage = None
+        self.quiet_coalescer = None
         self._last_gop_forensic_score: float | None = None
         self._loaded_model_sha256: str | None = None
         self._loaded_trt_hmac: str | None = None
@@ -405,6 +408,23 @@ class DetectionPipeline:
                 instant = 1.0 / interval
                 self._ai_fps = instant if self._ai_fps == 0 else self._ai_fps * 0.8 + instant * 0.2
         self._last_infer_at = now
+        if self.tamper_stage is not None:
+            t_res = self.tamper_stage.analyze(self.camera_id, frame)
+            if t_res.emit_alert and t_res.tamper_type != "none":
+                self.trace.emit_throttled(
+                    f"tamper:{t_res.tamper_type}",
+                    30.0,
+                    "tamper",
+                    f"optical tamper confirmed: {t_res.tamper_type} (ssim={t_res.ssim_ref:.2f})",
+                )
+                self._trigger_alert(
+                    frame=frame,
+                    alert_type=f"tamper_{t_res.tamper_type}",
+                    class_name="tamper",
+                    confidence=1.0,
+                    bbox={"x1": 0.0, "y1": 0.0, "x2": float(frame.shape[1]), "y2": float(frame.shape[0])},
+                    zone_id=None,
+                )
         self._trace_detections(result, infer_ms=infer_ms, device=device)
         frame_started = time.monotonic()
         self.recorder.feed_frame(frame)
