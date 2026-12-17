@@ -1,9 +1,3 @@
-from setuptools import find_packages, setup
-from sentinel.version import __version__
+from setuptools import setup
 
-setup(
-    name="sentinel",
-    version=__version__,
-    packages=find_packages(),
-    python_requires=">=3.10",
-)
+setup(python_requires=">=3.12")

@@ -41,6 +41,14 @@ COPY --chown=sentinel:sentinel sentinel/ ./sentinel/
 COPY --chown=sentinel:sentinel scripts/ ./scripts/
 COPY --chown=sentinel:sentinel config/sentinel.yaml.example ./config/sentinel.yaml.example
 
+ARG SENTINEL_VERSION=3.0.0
+LABEL org.opencontainers.image.title="sentinel-core" \
+      org.opencontainers.image.description="Sentinel by Horizon control plane (API, worker, watchdog)" \
+      org.opencontainers.image.version="${SENTINEL_VERSION}" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.vendor="Horizon Services" \
+      org.opencontainers.image.source="https://github.com/dmitriy718/sentinel"
+
 USER sentinel
 EXPOSE 8000
 

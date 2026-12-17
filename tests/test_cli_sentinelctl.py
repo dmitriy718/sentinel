@@ -10,6 +10,9 @@ def test_sentinelctl_version(capsys):
     captured = capsys.readouterr()
     assert f"Sentinel AI Platform: v{__version__}" in captured.out
     assert "NVIDIA DeepStream" in captured.out
+    assert "Front-Line Face Recognition" in captured.out
+    assert "Early Warning Physical Events" in captured.out
+    assert "Two-Owner Dual-Control Footage" in captured.out
     assert "Acoustic Anomaly Detection" in captured.out
 
 

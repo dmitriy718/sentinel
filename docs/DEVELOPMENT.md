@@ -152,9 +152,11 @@ docker run --rm --read-only --tmpfs /tmp:size=64m sentinel-core:test \
 
 docker run --rm --read-only --tmpfs /tmp:size=64m sentinel-inference:test \
   python -c "import torch, cv2, ultralytics, onnxruntime; from sentinel.version import __version__; print(__version__, torch.__version__, torch.version.cuda, onnxruntime.__version__)"
+# 5. Distribution packaging (wheel, sdist, sanitized deploy bundle, SHA256SUMS)
+python scripts/package_release.py --out-dir dist/release-3.0.0
 ```
 
-`scripts/check_release.py` asserts that `sentinel/version.py` (`__version__`), `frontend/package.json`, `web/package.json`, and the `sentinel-core` / `sentinel-inference` image tags in `docker-compose.yml` are all identical.
+`scripts/check_release.py` asserts that `sentinel/version.py` (`__version__`), `pyproject.toml`, `setup.py`, `Dockerfile*` (`ARG SENTINEL_VERSION`), `frontend/package.json`, `web/package.json`, and the image tags in `docker-compose.yml` / `docker-compose.jetson.yml` are all synchronized, and that `LICENSE`, `THIRD_PARTY_NOTICES.md`, `MANIFEST.in`, and `sentinel/web/static/index.html` exist. See [docs/DISTRIBUTION.md](DISTRIBUTION.md).
 
 ---
 

@@ -132,6 +132,8 @@ Open `http://127.0.0.1:8000` (or run `cd frontend && npm run dev` on `http://loc
 - [Sentinel 3.0.0 Upgrade & Rollback](docs/releases/3.0.0-upgrade-and-rollback.md) — Pre-upgrade backup, migrations `011`–`013`, deferred `VACUUM`, and rollback switches (`inference.tracker`, `faces.enabled`, `patterns.enabled`)
 
 ### Feature, privacy & security references
+- [Capability Matrix](docs/CAPABILITY_MATRIX.md) — Sentinel 3.0.0 feature contracts, GPU-only baseline, and camera profile visibility rules
+- [Packaging & Mass Distribution](docs/DISTRIBUTION.md) — Reproducible Python wheels/sdists, sanitized `sentinel-deploy` tarballs, OCI image labels, `SHA256SUMS`, and commercial release gates
 - [Technical Reference](docs/TECHNICAL_REFERENCE.md) — Container & network topology, GPU pipeline, ByteTrack + RTMPose-t + YuNet/SFace architecture, HKDF stream signing, migrations, and full 3.0 API surface
 - [Face Recognition & Privacy](docs/FACE_RECOGNITION_AND_PRIVACY.md) — Jurisdiction gates, release rosters, provisional auto-enrollment, encryption at rest/in transit, retention, and erasure
 - [Early Warning: Physical Events](docs/EARLY_WARNING.md) — Observable physical-event catalog, SOP playbooks, welfare checks, shadow pilots, site calibration, DPIA workflow, and identity-isolation guarantees
@@ -140,11 +142,12 @@ Open `http://127.0.0.1:8000` (or run `cd frontend && npm run dev` on `http://loc
 - [Development Guide](docs/DEVELOPMENT.md) — Hash-locked environments, `real_model` GPU tests, frontend build pipeline, and CI checks
 - [Knowledge Base](docs/knowledge-base/README.md) — Operator handbook (also searchable in-app at `/knowledge-base`)
 
-## Engineering checks
+## Engineering & packaging checks
 
 ```bash
 python -m ruff check sentinel scripts tests
 python scripts/check_release.py
+python scripts/package_release.py --out-dir dist/release-3.0.0
 SENTINEL_ENV=test python -m pytest -m "not real_model"
 
 # On a CUDA GPU host with provisioned face and pose models:

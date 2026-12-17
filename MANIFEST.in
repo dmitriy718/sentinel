@@ -1,0 +1,27 @@
+include LICENSE
+include THIRD_PARTY_NOTICES.md
+include README.md
+include CHANGELOG.md
+include .env.example
+include pyproject.toml
+include setup.py
+include pytest.ini
+include requirements-*.txt
+include requirements-*.lock
+include docker-compose.yml
+include docker-compose.camera.yml
+include docker-compose.jetson.yml
+include Dockerfile
+include Dockerfile.inference
+include Dockerfile.jetson
+include nginx/sentinel.conf
+include config/*.example
+recursive-include config/templates *
+recursive-include systemd *.service *.target
+recursive-include scripts *.py *.sh
+recursive-include sentinel/web/static *
+recursive-include sentinel/migrations *
+recursive-include grafana *
+
+global-exclude __pycache__ *.py[cod] *.db *.db-wal *.db-shm *.key *.pem *.p12 *.pfx .env
+exclude config/sentinel.yaml

@@ -169,7 +169,7 @@ Generated on branch `feat/panel-top3-advances` (PR `#7`, built on Drill #1 commi
    - **Exact owner action:** Enable Dependabot, CodeQL/code scanning, and secret scanning in GitHub repository Settings -> Security.
    - **Verification:** Confirm alerts/scanning tabs report green on `dmitriy718/sentinel`.
 3. **Owner Model Provenance Sign-Off & Site Calibration**
-   - **Why it remains:** Site operators must explicitly verify/sign off model artifact hashes (`docs/security/MODEL_PROVENANCE.md`) and hardware deployment keys per production site.
+   - **Why it remains:** Site operators must explicitly verify/sign off model artifact hashes (`docs/legal/MODEL_PROVENANCE.md`) and hardware deployment keys per production site.
    - **Already completed:** SHA-256 checksums, strict GPU provider checks, Ed25519 owner quorum keys, and GOP provenance pipeline verified end-to-end.
    - **Exact owner action:** Review and record operator sign-off on model provenance manifest before commercial multi-site rollout.
    - **Verification:** Run `scripts/check_release.py` and confirm owner approval keys registered via `/api/trust/provenance/owner-keys`.

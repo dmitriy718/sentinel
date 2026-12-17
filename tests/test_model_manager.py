@@ -84,10 +84,11 @@ def test_tensorrt_export_uses_unified_precision_option(tmp_path, monkeypatch):
     ultralytics.YOLO = FakeYOLO
     monkeypatch.setitem(sys.modules, "ultralytics", ultralytics)
 
-    engine_path = manager.export_to_engine("test-model", "fp16")
+    engine_path = manager.export_to_engine("test-model", "fp16", workspace_mb=2048)
 
     assert engine_path.name == "test-model_fp16.engine"
     assert export_options["quantize"] == 16
+    assert export_options["workspace"] == 2.0
     assert "half" not in export_options
     assert "int8" not in export_options
     assert manager.verify_provenance(engine_path)["parent_sha256"]

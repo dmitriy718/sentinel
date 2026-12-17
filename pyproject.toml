@@ -1,0 +1,90 @@
+[build-system]
+requires = ["setuptools>=84.2.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentinel"
+dynamic = ["version"]
+description = "Sentinel by Horizon: local-first GPU AI camera operations, Early Warning, face identity, and dual-control evidence platform"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.12"
+authors = [{ name = "Horizon Services" }]
+keywords = [
+  "sentinel",
+  "computer-vision",
+  "cuda",
+  "edge-ai",
+  "jetson",
+  "surveillance",
+  "security",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Information Technology",
+  "Intended Audience :: System Administrators",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Video :: Capture",
+  "Topic :: Security",
+]
+dependencies = [
+  "fastapi>=0.139.2",
+  "uvicorn[standard]>=0.51.0",
+  "python-multipart>=0.0.32",
+  "aiofiles>=25.1.0",
+  "SQLAlchemy[asyncio]>=2.0.51",
+  "greenlet>=3.2.4",
+  "aiosqlite>=0.22.1",
+  "PyJWT>=2.15.0",
+  "passlib[bcrypt]>=1.7.4",
+  "bcrypt>=4.0.1",
+  "cryptography>=49.0.0",
+  "python-telegram-bot>=22.8",
+  "twilio>=9.10.9",
+  "aiosmtplib>=5.1.2",
+  "httpx>=0.28.1",
+  "redis>=8.0.1",
+  "psutil>=7.2.2",
+  "PyYAML>=6.0.3",
+  "pydantic>=2.13.4",
+  "pydantic-settings>=2.14.2",
+  "numpy>=2.4.4",
+]
+
+[project.optional-dependencies]
+gpu = [
+  "Pillow>=13.0.0",
+  "ultralytics>=8.4.102",
+  "onnxruntime-gpu>=1.32.0",
+  "opencv-python>=5.0.0.93; platform_system == 'Windows'",
+  "opencv-python-headless>=5.0.0.93; platform_system == 'Linux'",
+]
+dev = [
+  "pytest>=9.1.1",
+  "pytest-asyncio>=1.4.0",
+  "pytest-cov>=7.1.0",
+  "fakeredis>=2.36.2",
+  "ruff>=0.15.22",
+]
+
+[project.scripts]
+sentinelctl = "sentinel.cli.sentinelctl:main"
+
+[project.urls]
+Homepage = "https://github.com/dmitriy718/sentinel"
+Repository = "https://github.com/dmitriy718/sentinel"
+Changelog = "https://github.com/dmitriy718/sentinel/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.dynamic]
+version = { attr = "sentinel.version.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["sentinel*"]
+exclude = ["tests*", "frontend*", "web*", "docs*"]

@@ -51,7 +51,7 @@ def _download_face_model(spec: FaceModelSpec, target_dir: Path) -> Path:
     target = target_dir / spec.filename
     staging = target_dir / f".{spec.filename}.{os.getpid()}.part"
     request = urllib.request.Request(
-        spec.url, headers={"User-Agent": "Sentinel-model-provisioner/2.2"}
+        spec.url, headers={"User-Agent": "Sentinel-model-provisioner/3.0"}
     )
     digest = hashlib.sha256()
     size = 0
@@ -355,6 +355,7 @@ def main() -> int:
                 model_name=model_name,
                 precision=args.precision,
                 imgsz=recommendation.input_size if recommendation else config.inference.input_size,
+                workspace_mb=args.workspace_mb,
             )
             print(f"TensorRT Engine Built: {engine_path}")
             print(f"Engine SHA-256: {manager.calculate_sha256(engine_path)}")

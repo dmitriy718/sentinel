@@ -321,8 +321,9 @@ class ModelManager:
         precision: str = "fp16",
         imgsz: int = 640,
         calibration_data: str | None = None,
+        workspace_mb: int | None = None,
     ) -> Path:
-        """Export YOLO model to TensorRT engine (must run on Jetson)."""
+        """Export YOLO model to a host-specific TensorRT engine (CUDA / Jetson)."""
         engine_path = self.get_engine_path(model_name, precision)
         if engine_path.exists():
             self.verify_checksum(engine_path)
@@ -340,13 +341,16 @@ class ModelManager:
             raise ValueError(
                 "INT8 export requires a representative calibration dataset"
             )
-        model.export(
-            format="engine",
-            quantize=quantize,
-            data=calibration_data,
-            imgsz=imgsz,
-            device=0,
-        )
+        export_kwargs: dict[str, object] = {
+            "format": "engine",
+            "quantize": quantize,
+            "data": calibration_data,
+            "imgsz": imgsz,
+            "device": 0,
+        }
+        if workspace_mb is not None:
+            export_kwargs["workspace"] = max(float(workspace_mb) / 1024.0, 0.25)
+        model.export(**export_kwargs)
 
         exported = pt_path.with_suffix(".engine")
         if exported.exists() and exported != engine_path:

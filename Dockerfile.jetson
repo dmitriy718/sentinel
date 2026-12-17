@@ -34,5 +34,13 @@ WORKDIR /opt/sentinel
 COPY --chown=sentinel:sentinel sentinel/ ./sentinel/
 COPY --chown=sentinel:sentinel scripts/ ./scripts/
 
+ARG SENTINEL_VERSION=3.0.0
+LABEL org.opencontainers.image.title="sentinel-inference-jetson" \
+      org.opencontainers.image.description="Sentinel by Horizon Jetson Orin (JetPack 6.1) GPU inference runtime" \
+      org.opencontainers.image.version="${SENTINEL_VERSION}" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.vendor="Horizon Services" \
+      org.opencontainers.image.source="https://github.com/dmitriy718/sentinel"
+
 USER sentinel
 CMD ["python", "scripts/run_all_pipelines.py"]
