@@ -789,3 +789,21 @@ async def redeem_provenance_ws_ticket(
             detail="Provenance ticket is invalid, expired, or already consumed",
         )
     return {"consumed": True, "claims": claims}
+
+
+class VerifyC2PARequest(BaseModel):
+    mp4_base64: str = Field(..., min_length=16, max_length=32_000_000)
+
+
+@router.post("/verify-c2pa", summary="Verify C2PA JUMBF container signature and clip hash (F4.13)")
+async def verify_c2pa_clip(
+    payload: VerifyC2PARequest,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    from sentinel.provenance.c2pa_tsa import verify_c2pa_bundle
+
+    try:
+        mp4_bytes = base64.b64decode(payload.mp4_base64)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid base64 MP4 payload") from exc
+    return verify_c2pa_bundle(mp4_bytes)
