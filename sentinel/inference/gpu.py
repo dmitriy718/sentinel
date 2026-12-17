@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import asdict, dataclass
+from typing import Any
 
 logger = logging.getLogger("sentinel.inference.gpu")
 
@@ -97,7 +99,9 @@ def read_status(raw: bytes | str | None) -> dict | None:
 def configure_gpu_vram_ledger(
     gpu: GPUInfo,
     *,
+    role: str = "inference",
     apply_hardware_caps: bool = True,
+    redis_client: Any = None,
 ):
     """Install and enforce the deterministic 8 GB VRAM ledger for ``gpu``."""
     from sentinel.gpu_runtime.vram_ledger import (
@@ -106,11 +110,20 @@ def configure_gpu_vram_ledger(
         reset_default_vram_ledger,
     )
 
+    is_jetson = os.path.exists("/etc/nv_tegra_release")
+    is_inference = role != "faces"
     ledger = VRAMLedger(
         total_memory_mb=gpu.total_memory_mb,
         device_index=gpu.device_index,
-        apply_hardware_caps=apply_hardware_caps,
+        is_jetson=is_jetson,
+        apply_hardware_caps=bool(apply_hardware_caps and is_inference),
     )
-    ledger.reserve(SLOT_YOLO_PYTORCH, "ultralytics_yolo", ledger.slot_cap_mb(SLOT_YOLO_PYTORCH))
+    if is_inference:
+        ledger.coordinate_redis_slot(
+            redis_client,
+            SLOT_YOLO_PYTORCH,
+            "ultralytics_yolo",
+            ledger.slot_cap_mb(SLOT_YOLO_PYTORCH),
+        )
     reset_default_vram_ledger(ledger)
     return ledger

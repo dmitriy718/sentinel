@@ -72,7 +72,7 @@ patterns:
   loop_p95_target_ms: 120.0
   cooldown_s: 30.0
   shadow_events_per_camera_hour: 60
-  pose_gpu_mem_limit_mb: 512
+  pose_gpu_mem_limit_mb: 448
   employee_notice_states: ["CT", "NY", "DE", "CA"]
 
 # AI Vision live view. Each camera has one capture reader thread in the

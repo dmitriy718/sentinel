@@ -469,7 +469,11 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
     while not stop_requested:
         try:
             gpu = require_gpu(0)
-            vram_ledger = configure_gpu_vram_ledger(gpu, apply_hardware_caps=True)
+            vram_ledger = configure_gpu_vram_ledger(
+                gpu,
+                role="faces",
+                apply_hardware_caps=False,
+            )
             path = resolve_face_models(face_models_dir(config))[EMBEDDER_MODEL]
             embedder = FaceEmbedder(
                 path,

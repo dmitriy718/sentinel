@@ -38,6 +38,43 @@ def compute_gop_chain_digest(
     return hashlib.sha256(preimage).hexdigest()
 
 
+def _rbsp_to_ebsp(rbsp: bytes) -> bytes:
+    """Apply H.264/HEVC Annex-B emulation-prevention escaping (insert ``0x03``)."""
+    out = bytearray()
+    zeros = 0
+    for byte in rbsp:
+        if zeros >= 2 and byte <= 0x03:
+            out.append(0x03)
+            zeros = 0
+        out.append(byte)
+        if byte == 0x00:
+            zeros += 1
+        else:
+            zeros = 0
+    return bytes(out)
+
+
+def _ebsp_to_rbsp(ebsp: bytes) -> bytes:
+    """Strip Annex-B emulation-prevention ``0x03`` bytes back to raw RBSP."""
+    out = bytearray()
+    zeros = 0
+    i = 0
+    n = len(ebsp)
+    while i < n:
+        byte = ebsp[i]
+        if zeros >= 2 and byte == 0x03 and i + 1 < n and ebsp[i + 1] <= 0x03:
+            i += 1
+            zeros = 0
+            continue
+        out.append(byte)
+        if byte == 0x00:
+            zeros += 1
+        else:
+            zeros = 0
+        i += 1
+    return bytes(out)
+
+
 def _wrap_sei_user_data_nal(
     payload_bytes: bytes,
     *,
@@ -64,7 +101,7 @@ def _wrap_sei_user_data_nal(
     else:
         # H.264 1-byte NAL header: forbidden_zero_bit=0, nal_ref_idc=0, nal_unit_type=6 -> 0x06
         nal_header = b"\x06"
-    return NAL_START_CODE_4 + nal_header + bytes(sei_payload)
+    return NAL_START_CODE_4 + nal_header + _rbsp_to_ebsp(bytes(sei_payload))
 
 
 class SEIWatermarker:
@@ -178,7 +215,8 @@ class SEIWatermarker:
 
             data_start = pos + len(SENTINEL_SEI_UUID)
             try:
-                chunk = bitstream[data_start : data_start + 8192]
+                raw_slice = bitstream[data_start : data_start + 65536]
+                chunk = _ebsp_to_rbsp(raw_slice)
                 closing_brace = chunk.find(b"}\x80")
                 if closing_brace != -1:
                     decoded = json.loads(chunk[: closing_brace + 1].decode("utf-8"))

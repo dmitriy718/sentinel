@@ -150,7 +150,7 @@ class PoseEngine:
         model_path: Path | str,
         *,
         device_id: int = 0,
-        gpu_mem_limit_mb: int = 512,
+        gpu_mem_limit_mb: int = 448,
         vram_ledger: Any | None = None,
         session_factory: Callable[[Path], Any] | None = None,
         verify: bool = True,

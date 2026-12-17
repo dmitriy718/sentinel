@@ -1,16 +1,17 @@
 """Deterministic 8 GB VRAM Ledger and Hardware P2 Biometric Buffer Zeroization.
 
-Partitions an 8 GB class NVIDIA GPU (such as the RTX 5060) deterministically at
+Partitions an 8 GB class NVIDIA GPU (such as the RTX 5060) or Jetson Orin deterministically at
 process initialization so PyTorch and ONNX Runtime CUDA arenas never fragment
 into one another or trigger periodic ``torch.cuda.empty_cache()`` global sync
 stalls:
 
-* ``yolo_pytorch``      : 2,800 MB (enforced via ``set_per_process_memory_fraction``)
-* ``rtmpose_ort``       :   512 MB (ORT ``gpu_mem_limit``, ``kSameAsRequested``)
-* ``face_ort_p2``       :   384 MB (ORT ``gpu_mem_limit``, ``kSameAsRequested``)
-* ``risk_forensic_ort`` :   512 MB (ORT ``gpu_mem_limit``, ``kSameAsRequested``)
-* ``plugin_sandbox``    : 1,024 MB (capped per-plugin + aggregate sandbox budget)
-* CUDA Context & Guard  : >= 2,400 MB (2,960 MB on 8,192 MB; 2,475 MB on 7,707 MB)
+* ``yolo_pytorch``      : 2,048 MB (1,344 MB on 8 GB Jetson)
+* ``rtmpose_ort``       :   448 MB (320 MB on 8 GB Jetson)
+* ``face_ort_p2``       :   384 MB (288 MB on 8 GB Jetson)
+* ``risk_forensic_ort`` :   768 MB (384 MB on 8 GB Jetson)
+* ``media_codecs``      :   384 MB (256 MB on 8 GB Jetson)
+* ``plugin_sandbox``    :   384 MB (192 MB on 8 GB Jetson)
+* CUDA Context & Guard  : >= 3,291 MB on 7,707 MB dGPU (3,776 MB on 8,192 MB)
 
 Privacy invariant (P2): Biometric ROI scratch buffers are bound to per-camera
 compliance gates. Whenever a camera's gate closes,
@@ -24,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -34,25 +36,40 @@ logger = logging.getLogger("sentinel.gpu_runtime.vram_ledger")
 
 LEDGER_REDIS_KEY = "sentinel:gpu_runtime:ledger"
 LEDGER_REDIS_TTL_S = 15
+SENTINEL_GPU_RESERVATION_KEY = "sentinel:gpu:ledger:{gpu_uuid}"
+SENTINEL_GPU_LEASE_TTL_S = 60
 
 NOMINAL_TOTAL_VRAM_MB = 8192
 MIN_8GB_GUARD_HEADROOM_MB = 2400
 MIN_VIABLE_VRAM_MB = 2048
+MIN_VLM_CORESIDENT_TOTAL_MB = 14000
 
 SLOT_YOLO_PYTORCH = "yolo_pytorch"
 SLOT_RTMPOSE_ORT = "rtmpose_ort"
 SLOT_FACE_ORT_P2 = "face_ort_p2"
 SLOT_RISK_FORENSIC_ORT = "risk_forensic_ort"
+SLOT_MEDIA_CODECS = "media_codecs"
 SLOT_PLUGIN_SANDBOX = "plugin_sandbox"
 
 NOMINAL_SLOT_CAPS_MB: dict[str, int] = {
-    SLOT_YOLO_PYTORCH: 2800,
-    SLOT_RTMPOSE_ORT: 512,
+    SLOT_YOLO_PYTORCH: 2048,
+    SLOT_RTMPOSE_ORT: 448,
     SLOT_FACE_ORT_P2: 384,
-    SLOT_RISK_FORENSIC_ORT: 512,
-    SLOT_PLUGIN_SANDBOX: 1024,
+    SLOT_RISK_FORENSIC_ORT: 768,
+    SLOT_MEDIA_CODECS: 384,
+    SLOT_PLUGIN_SANDBOX: 384,
 }
-NOMINAL_WORKLOAD_SUM_MB = sum(NOMINAL_SLOT_CAPS_MB.values())  # 5,232 MB
+NOMINAL_WORKLOAD_SUM_MB = sum(NOMINAL_SLOT_CAPS_MB.values())  # 4,416 MB
+
+JETSON_8GB_SLOT_CAPS_MB: dict[str, int] = {
+    SLOT_YOLO_PYTORCH: 1344,
+    SLOT_RTMPOSE_ORT: 320,
+    SLOT_FACE_ORT_P2: 288,
+    SLOT_RISK_FORENSIC_ORT: 384,
+    SLOT_MEDIA_CODECS: 256,
+    SLOT_PLUGIN_SANDBOX: 192,
+}
+JETSON_8GB_WORKLOAD_SUM_MB = sum(JETSON_8GB_SLOT_CAPS_MB.values())  # 2,784 MB
 
 
 class VRAMAllocationError(RuntimeError):
@@ -100,22 +117,35 @@ class ZeroizationReceipt:
     receipt_hash: str
 
 
-def _compute_partition_caps(total_memory_mb: int) -> tuple[dict[str, int], int]:
+def _compute_partition_caps(
+    total_memory_mb: int,
+    *,
+    is_jetson: bool = False,
+) -> tuple[dict[str, int], int]:
     """Compute slot caps and CUDA Context & Guard headroom for ``total_memory_mb``."""
     total_mb = int(total_memory_mb)
     if total_mb < MIN_VIABLE_VRAM_MB:
         raise VRAMAllocationError(
             f"GPU total memory {total_mb} MB is below minimum viable {MIN_VIABLE_VRAM_MB} MB"
         )
+    if is_jetson and total_mb <= 9216:
+        if total_mb >= JETSON_8GB_WORKLOAD_SUM_MB + 1024:
+            caps = dict(JETSON_8GB_SLOT_CAPS_MB)
+            return caps, total_mb - JETSON_8GB_WORKLOAD_SUM_MB
+        scale = max(1024, total_mb - 1024) / float(JETSON_8GB_WORKLOAD_SUM_MB)
+        caps = {
+            slot: max(64, int(cap * scale))
+            for slot, cap in JETSON_8GB_SLOT_CAPS_MB.items()
+        }
+        return caps, max(0, total_mb - sum(caps.values()))
+
     # Physical 8 GB RTX 5060 cards report 7,707..8,192 MB usable after VBIOS/bar carveout.
-    # Whenever total_mb >= 5,232 + 2,400 = 7,632 MB, keep exact nominal slot caps and assign
-    # all remaining memory (>= 2,400 MB) to CUDA Context & Guard headroom.
     if total_mb >= NOMINAL_WORKLOAD_SUM_MB + MIN_8GB_GUARD_HEADROOM_MB:
         caps = dict(NOMINAL_SLOT_CAPS_MB)
         guard_mb = total_mb - NOMINAL_WORKLOAD_SUM_MB
         return caps, guard_mb
 
-    # Smaller GPUs (< 7,632 MB): preserve the >= 29.3% guard ratio cleanly.
+    # Smaller discrete GPUs (< 6,816 MB): preserve the >= 29.3% guard ratio cleanly.
     guard_ratio = MIN_8GB_GUARD_HEADROOM_MB / float(NOMINAL_TOTAL_VRAM_MB)
     target_guard = max(512, int(round(total_mb * guard_ratio)))
     available_for_slots = max(1024, total_mb - target_guard)
@@ -172,20 +202,26 @@ class VRAMLedger:
         total_memory_mb: int = NOMINAL_TOTAL_VRAM_MB,
         *,
         device_index: int = 0,
+        is_jetson: bool = False,
         apply_hardware_caps: bool = False,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.total_memory_mb = int(total_memory_mb)
         self.device_index = int(device_index)
+        self.is_jetson = bool(is_jetson)
         self._clock = clock
         self._lock = threading.RLock()
 
-        caps, guard_mb = _compute_partition_caps(self.total_memory_mb)
+        caps, guard_mb = _compute_partition_caps(
+            self.total_memory_mb,
+            is_jetson=self.is_jetson,
+        )
         self.guard_headroom_mb = int(guard_mb)
         self._slots: dict[str, VRAMSlot] = {
             name: VRAMSlot(name=name, cap_mb=cap)
             for name, cap in caps.items()
         }
+        self._vlm_allocations: dict[str, int] = {}
         self.pytorch_memory_fraction: float | None = None
 
         # P2 biometric gate & buffer tracking (fail-closed by default).
@@ -203,11 +239,15 @@ class VRAMLedger:
         cls,
         device_index: int = 0,
         *,
+        is_jetson: bool | None = None,
         apply_hardware_caps: bool = True,
         default_total_mb: int = NOMINAL_TOTAL_VRAM_MB,
     ) -> "VRAMLedger":
         """Construct a ledger sized to physical CUDA VRAM when a GPU is active."""
         total_mb = default_total_mb
+        detected_jetson = (
+            os.path.exists("/etc/nv_tegra_release") if is_jetson is None else bool(is_jetson)
+        )
         try:
             import torch  # noqa: PLC0415
 
@@ -221,6 +261,7 @@ class VRAMLedger:
         return cls(
             total_memory_mb=total_mb,
             device_index=device_index,
+            is_jetson=detected_jetson,
             apply_hardware_caps=apply_hardware_caps,
         )
 
@@ -238,7 +279,8 @@ class VRAMLedger:
     @property
     def allocated_mb(self) -> int:
         with self._lock:
-            return int(sum(s.allocated_mb for s in self._slots.values()))
+            slot_sum = int(sum(s.allocated_mb for s in self._slots.values()))
+            return slot_sum + int(sum(self._vlm_allocations.values()))
 
     @property
     def max_allocatable_mb(self) -> int:
@@ -318,6 +360,139 @@ class VRAMLedger:
         with self._lock:
             target = self.slot(slot)
             return int(target.allocations.pop(tag, 0))
+
+    def coordinate_redis_slot(
+        self,
+        redis_client: Any,
+        slot: str,
+        tag: str,
+        mb: int,
+        *,
+        gpu_uuid: str | None = None,
+    ) -> int:
+        """Coordinate a slot reservation across processes (`inference` + `faces`) via Redis."""
+        requested = int(mb)
+        if requested <= 0:
+            raise VRAMAllocationError(f"Reservation for {slot}:{tag} must be > 0 MB")
+        if not tag or not str(tag).strip():
+            raise VRAMAllocationError("Reservation tag must be non-empty")
+        if redis_client is None:
+            return self.reserve(slot, tag, requested)
+
+        key = SENTINEL_GPU_RESERVATION_KEY.format(
+            gpu_uuid=gpu_uuid or f"gpu-{self.device_index}"
+        )
+        field = f"{slot}|{tag}"
+        with self._lock:
+            slot_cap = self.slot_cap_mb(slot)
+            max_global = self.max_allocatable_mb
+            for _attempt in range(8):
+                try:
+                    with redis_client.pipeline() as pipe:
+                        pipe.watch(key)
+                        raw_map = pipe.hgetall(key) or {}
+                        slot_other = 0
+                        global_other = 0
+                        for raw_k, raw_v in raw_map.items():
+                            k = raw_k.decode("utf-8") if isinstance(raw_k, bytes) else str(raw_k)
+                            v = int(raw_v)
+                            if k == field:
+                                continue
+                            global_other += v
+                            k_slot = k.split("|", 1)[0]
+                            if k_slot == slot:
+                                slot_other += v
+                        if slot_other + requested > slot_cap:
+                            pipe.unwatch()
+                            raise VRAMAllocationError(
+                                f"Cross-process VRAM ledger slot {slot!r} exhausted: "
+                                f"requested {requested} MB for {tag!r} "
+                                f"(would reach {slot_other + requested}/{slot_cap} MB)"
+                            )
+                        if global_other + requested > max_global:
+                            pipe.unwatch()
+                            raise VRAMAllocationError(
+                                f"Global cross-process VRAM budget exhausted: "
+                                f"{global_other + requested} MB > {max_global} MB"
+                            )
+                        pipe.multi()
+                        pipe.hset(key, field, requested)
+                        pipe.expire(key, SENTINEL_GPU_LEASE_TTL_S)
+                        pipe.execute()
+                        self.reserve(slot, tag, requested)
+                        return requested
+                except VRAMAllocationError:
+                    raise
+                except Exception:
+                    # Retry on WatchError race; let unexpected errors bubble after last attempt.
+                    if _attempt == 7:
+                        raise
+            raise VRAMAllocationError(f"Failed to coordinate Redis VRAM lease for {field}")
+
+    def release_redis_slot(
+        self,
+        redis_client: Any,
+        slot: str,
+        tag: str,
+        *,
+        gpu_uuid: str | None = None,
+    ) -> int:
+        """Release a cross-process Redis lease and local slot reservation."""
+        freed = self.release(slot, tag)
+        if redis_client is not None:
+            key = SENTINEL_GPU_RESERVATION_KEY.format(
+                gpu_uuid=gpu_uuid or f"gpu-{self.device_index}"
+            )
+            try:
+                redis_client.hdel(key, f"{slot}|{tag}")
+            except Exception:
+                logger.debug("Could not remove Redis VRAM lease %s|%s", slot, tag, exc_info=True)
+        return freed
+
+    def allocate_vlm(
+        self,
+        tag: str,
+        mb: int,
+        *,
+        suspend_mode: bool = False,
+    ) -> int:
+        """Reserve VRAM for Edge VLM (F4.07) honoring 8 GB exclusivity rules."""
+        requested = int(mb)
+        if requested <= 0:
+            raise VRAMAllocationError(f"VLM reservation must be > 0 MB (got {mb})")
+        with self._lock:
+            yolo_active = self.slot(SLOT_YOLO_PYTORCH).allocated_mb > 0
+            pose_active = self.slot(SLOT_RTMPOSE_ORT).allocated_mb > 0
+            if self.total_memory_mb < MIN_VLM_CORESIDENT_TOTAL_MB:
+                if yolo_active or pose_active or not suspend_mode:
+                    raise VRAMAllocationError(
+                        "Edge VLM co-residency is forbidden on <=8 GB GPUs while live YOLO/Pose "
+                        "is active; enable Incident Triage Suspend Mode or >=14 GB GPU SKU"
+                    )
+                existing = self._vlm_allocations.get(tag, 0)
+                non_vlm = int(sum(s.allocated_mb for s in self._slots.values()))
+                vlm_other = int(sum(self._vlm_allocations.values())) - existing
+                if non_vlm + vlm_other + requested > self.max_allocatable_mb:
+                    raise VRAMAllocationError(
+                        f"Suspended 8 GB VRAM budget exhausted: {non_vlm + vlm_other + requested} "
+                        f"> {self.max_allocatable_mb} MB"
+                    )
+            else:
+                existing = self._vlm_allocations.get(tag, 0)
+                available = self.total_memory_mb - MIN_8GB_GUARD_HEADROOM_MB
+                new_total = self.allocated_mb - existing + requested
+                if new_total > available:
+                    raise VRAMAllocationError(
+                        f"VLM reservation {requested} MB exceeds >=14 GB available budget "
+                        f"({new_total} > {available} MB)"
+                    )
+            self._vlm_allocations[tag] = requested
+            return requested
+
+    def release_vlm(self, tag: str) -> int:
+        """Release an Edge VLM reservation."""
+        with self._lock:
+            return int(self._vlm_allocations.pop(tag, 0))
 
     # ── P2 biometric buffer lifecycle & hardware zeroization ─────────────
 

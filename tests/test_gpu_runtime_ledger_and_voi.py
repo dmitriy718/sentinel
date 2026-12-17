@@ -60,19 +60,19 @@ def test_vram_ledger_deterministic_8gb_and_7707mb_partition_and_overallocation_r
 ):
     ledger_8192 = VRAMLedger(total_memory_mb=8192, device_index=0)
     snap = ledger_8192.snapshot()
-    assert snap["slots"][SLOT_YOLO_PYTORCH]["cap_mb"] == 2800
-    assert snap["slots"][SLOT_RTMPOSE_ORT]["cap_mb"] == 512
+    assert snap["slots"][SLOT_YOLO_PYTORCH]["cap_mb"] == 2048
+    assert snap["slots"][SLOT_RTMPOSE_ORT]["cap_mb"] == 448
     assert snap["slots"][SLOT_FACE_ORT_P2]["cap_mb"] == 384
-    assert snap["slots"][SLOT_RISK_FORENSIC_ORT]["cap_mb"] == 512
-    assert snap["slots"][SLOT_PLUGIN_SANDBOX]["cap_mb"] == 1024
-    assert snap["guard_headroom_mb"] == 2960
+    assert snap["slots"][SLOT_RISK_FORENSIC_ORT]["cap_mb"] == 768
+    assert snap["slots"][SLOT_PLUGIN_SANDBOX]["cap_mb"] == 384
+    assert snap["guard_headroom_mb"] == 3776
     assert snap["guard_headroom_mb"] >= 2400
 
     # Physical RTX 5060 reporting 7,707 MB usable VRAM preserves >= 2,400 MB guard headroom
     ledger_7707 = VRAMLedger(total_memory_mb=7707, device_index=0)
-    assert ledger_7707.guard_headroom_mb == 2475
+    assert ledger_7707.guard_headroom_mb == 3291
     assert ledger_7707.guard_headroom_mb >= 2400
-    assert ledger_7707.slot_cap_mb(SLOT_YOLO_PYTORCH) == 2800
+    assert ledger_7707.slot_cap_mb(SLOT_YOLO_PYTORCH) == 2048
 
     # PyTorch per-process memory fraction hook
     seen_frac: dict[str, float | int] = {}
@@ -83,15 +83,15 @@ def test_vram_ledger_deterministic_8gb_and_7707mb_partition_and_overallocation_r
         lambda frac, dev=0: seen_frac.update(frac=frac, dev=dev),
     )
     applied = ledger_8192.apply_pytorch_memory_cap()
-    assert applied == pytest.approx(2800.0 / 8192.0, rel=1e-5)
-    assert seen_frac["frac"] == pytest.approx(2800.0 / 8192.0, rel=1e-5)
+    assert applied == pytest.approx(2048.0 / 8192.0, rel=1e-5)
+    assert seen_frac["frac"] == pytest.approx(2048.0 / 8192.0, rel=1e-5)
     assert seen_frac["dev"] == 0
 
     # ORT CUDAExecutionProvider options wired into PoseEngine and FaceDetector/FaceEmbedder
     pose_opts = ledger_8192.ort_provider_options(SLOT_RTMPOSE_ORT)
     assert pose_opts == {
         "device_id": "0",
-        "gpu_mem_limit": str(512 * 1024 * 1024),
+        "gpu_mem_limit": str(448 * 1024 * 1024),
         "arena_extend_strategy": "kSameAsRequested",
     }
     dummy_pose = tmp_path / "pose.onnx"
@@ -626,7 +626,7 @@ async def test_gpu_runtime_api_endpoints_and_owner_gate(authed_client, viewer_cl
     monkeypatch.setattr(gpu_api, "_read_redis_json", _no_redis)
 
     ledger = VRAMLedger(total_memory_mb=8192)
-    ledger.reserve(SLOT_YOLO_PYTORCH, "yolo", 2800)
+    ledger.reserve(SLOT_YOLO_PYTORCH, "yolo", 2048)
     reset_default_vram_ledger(ledger)
 
     sched = VoIScheduler(prefer_cuda=False)

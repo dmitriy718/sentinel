@@ -182,7 +182,7 @@ class PatternsConfig(BaseModel):
     cooldown_s: float = Field(default=30.0, ge=1.0, le=3600.0)
     shadow_events_per_camera_hour: int = Field(default=60, ge=1, le=10000)
     # ORT CUDA arena cap for the pose model.
-    pose_gpu_mem_limit_mb: int = Field(default=512, ge=128, le=8192)
+    pose_gpu_mem_limit_mb: int = Field(default=448, ge=128, le=8192)
     # US states whose employee-monitoring notice rules gate employee-only cameras
     # (verify with counsel; see docs/EARLY_WARNING.md for cites and scope).
     employee_notice_states: list[str] = Field(default_factory=lambda: ["CT", "NY", "DE", "CA"])
