@@ -90,12 +90,14 @@ class LiveFaceStage:
         transient=None,
         vram_ledger=None,
         gpu_bus=None,
+        pad_gate=None,
     ) -> None:
         self.detector = detector
         # redis-transient client for crops; None means crops are not sent.
         self._transient = transient
         self.vram_ledger = vram_ledger
         self.gpu_bus = gpu_bus
+        self.pad_gate = pad_gate
         self._last_box: dict[tuple[int, int], PersonBox] = {}
         self._last_crop: dict[tuple[int, int], float] = {}
         self._camera_crops: dict[int, list[float]] = {}
@@ -295,8 +297,20 @@ class LiveFaceStage:
             except ValueError:
                 continue
             q = assess_quality(best, aligned)
+            pad_ok = True
+            if q.passed_live and self.pad_gate is not None:
+                pad_res = self.pad_gate.check_liveness(camera_id, aligned)
+                if not pad_res.is_live:
+                    pad_ok = False
+                    trace.emit_throttled(
+                        f"face-pad:{camera_id}:{person.track_id}",
+                        10.0,
+                        "face",
+                        f"face: {who}: {pad_res.reason}",
+                        track=person.track_id,
+                    )
             sent = False
-            if q.passed_live and person.track_id is not None and self._crop_allowed(camera_id, person.track_id, now):
+            if pad_ok and q.passed_live and person.track_id is not None and self._crop_allowed(camera_id, person.track_id, now):
                 sent = self._send_crop(
                     camera_id, person, region, best, aligned, crop, q,
                     overlapping=overlapping, jumped=jumped, seq=seq, capture_ts=capture_ts,
