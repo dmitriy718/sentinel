@@ -64,7 +64,7 @@ from sentinel.api.search import router as search_router
 from sentinel.api.settings import router as settings_router
 from sentinel.api.simulator import router as simulator_router
 from sentinel.api.sso import router as sso_router
-from sentinel.api.stream import router as stream_router
+from sentinel.api.stream import internal_router as mediamtx_internal_router, router as stream_router
 from sentinel.api.system import router as system_router
 from sentinel.api.timelapse import router as timelapse_router
 from sentinel.api.trust import router as trust_router
@@ -501,6 +501,7 @@ app.include_router(settings_router)
 app.include_router(simulator_router)
 app.include_router(sso_router)
 app.include_router(stream_router)
+app.include_router(mediamtx_internal_router)
 app.include_router(system_router)
 app.include_router(timelapse_router)
 app.include_router(trust_router)

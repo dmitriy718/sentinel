@@ -374,6 +374,26 @@ services:
       retries: 5
     mem_limit: 96m
 
+  mediamtx:
+    image: bluenviron/mediamtx:1.9.3
+    profiles: ["whep"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - frontend
+      - transient
+    volumes:
+      - ./nginx/mediamtx.yml:/mediamtx.yml:ro
+    mem_limit: 192m
+
 networks:
   # nginx joins only "frontend"; Redis only "backend"; the API bridges both.
   # "backend" is not internal: inference must reach networked cameras and the

@@ -323,3 +323,29 @@ export function addRibbonSample(
   }
   return next;
 }
+
+/**
+ * Match an H.264 SEI monotonic capture timestamp (ns) to the nearest perception packet
+ * timestamp (epoch seconds) within `maxSkewMs` so WHEP video and WS overlays stay locked.
+ */
+export function resolveSeiPtsSync(
+  seiPtsNs: number,
+  packetTimestampsS: readonly number[],
+  maxSkewMs = 150,
+): { matchedTs: number | null; skewMs: number } {
+  if (!Number.isFinite(seiPtsNs) || packetTimestampsS.length === 0) {
+    return { matchedTs: null, skewMs: Infinity };
+  }
+  const seiMs = seiPtsNs / 1e6;
+  let bestTs: number | null = null;
+  let bestSkew = Infinity;
+  for (const ts of packetTimestampsS) {
+    if (!Number.isFinite(ts)) continue;
+    const skew = Math.abs(ts * 1000 - seiMs);
+    if (skew < bestSkew) {
+      bestSkew = skew;
+      bestTs = ts;
+    }
+  }
+  return bestSkew <= maxSkewMs ? { matchedTs: bestTs, skewMs: bestSkew } : { matchedTs: null, skewMs: bestSkew };
+}

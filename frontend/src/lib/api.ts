@@ -542,7 +542,7 @@ export interface ModelRecommendationResponse {
 }
 
 export const stream = {
-  getTicket: (cameraId: number, purpose: 'stream' | 'preview' | 'live' = 'stream') =>
+  getTicket: (cameraId: number, purpose: 'stream' | 'preview' | 'live' | 'whep' = 'stream') =>
     api.post<{ ticket: string; expires_in: number }>(
       '/stream/ticket',
       { camera_id: cameraId, purpose },

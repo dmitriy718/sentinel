@@ -37,9 +37,9 @@ interface HoverCard {
 }
 const UI_REFRESH_MS = 500;
 
-async function defaultTicket(cameraId: number): Promise<string> {
+async function defaultTicket(cameraId: number, purpose: 'live' | 'whep' = 'live'): Promise<string> {
   try {
-    const { data } = await stream.getTicket(cameraId, 'live');
+    const { data } = await stream.getTicket(cameraId, purpose);
     return data.ticket;
   } catch (error) {
     const status = (error as { response?: { status?: number } })?.response?.status ?? 0;
@@ -82,9 +82,10 @@ export interface AIVisionPlayerProps {
   provenance?: ProvenanceSealInfo | null;
   gpuTelemetry?: HudGpuTelemetry;
   /** Test seams. */
-  getTicket?: (cameraId: number) => Promise<string>;
+  getTicket?: (cameraId: number, purpose?: 'live' | 'whep') => Promise<string>;
   createSocket?: (url: string) => WebSocket;
   decode?: (blob: Blob) => Promise<Decoded>;
+  whepEnabled?: boolean;
 }
 
 /**
@@ -109,6 +110,7 @@ export default function AIVisionPlayer({
   getTicket = defaultTicket,
   createSocket,
   decode = decodeJpeg,
+  whepEnabled = false,
 }: AIVisionPlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -171,16 +173,40 @@ export default function AIVisionPlayer({
         },
         receiveRate: () => engine.receiveRate(performance.now()),
       },
-      { getTicket, createSocket },
+      { getTicket: (id) => getTicket(id, 'live'), createSocket },
     );
     connectionRef.current = connection;
     connection.start();
+
+    let whepPc: RTCPeerConnection | null = null;
+    if (whepEnabled && typeof RTCPeerConnection !== 'undefined') {
+      void getTicket(cameraId, 'whep')
+        .then(async (whepTicket) => {
+          whepPc = new RTCPeerConnection();
+          whepPc.addTransceiver('video', { direction: 'recvonly' });
+          const offer = await whepPc.createOffer();
+          await whepPc.setLocalDescription(offer);
+          const res = await fetch(`/whep/cam_${cameraId}/whep?ticket=${encodeURIComponent(whepTicket)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/sdp' },
+            body: offer.sdp ?? '',
+          });
+          if (!res.ok) throw new Error(`WHEP HTTP ${res.status}`);
+          await whepPc.setRemoteDescription({ type: 'answer', sdp: await res.text() });
+        })
+        .catch(() => {
+          whepPc?.close();
+          whepPc = null;
+        });
+    }
+
     return () => {
+      whepPc?.close();
       connection.stop();
       connectionRef.current = null;
       engine.reset();
     };
-  }, [cameraId, getTicket, createSocket, decode]);
+  }, [cameraId, getTicket, createSocket, decode, whepEnabled]);
 
   useEffect(() => {
     connectionRef.current?.setMode(shownMode);

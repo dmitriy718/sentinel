@@ -1,0 +1,28 @@
+###############################################################################
+# Sentinel 4.0 hardened MediaMTX WHEP gateway config (profile: whep)
+# Internal RTSP ingest + TLS-terminated Nginx /whep/ egress with API ticket auth
+###############################################################################
+logLevel: warn
+logDestinations: [stdout]
+
+rtsp: yes
+rtspAddress: 127.0.0.1:8554
+rtspTransports: [tcp]
+
+rtmp: no
+hls: no
+srt: no
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcAllowOrigin: ''
+webrtcLocalUDPAddress: :8189
+webrtcIPsFromInterfaces: yes
+
+authMethod: http
+authHTTPAddress: http://api:8000/api/internal/mediamtx/auth
+authHTTPExclude: []
+
+paths:
+  "~^cam_[0-9]+$":
+    source: publisher

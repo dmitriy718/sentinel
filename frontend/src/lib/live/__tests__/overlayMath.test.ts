@@ -12,6 +12,7 @@ import {
   lockOnScale,
   mapBox,
   packetIntervalMs,
+  resolveSeiPtsSync,
   resolveTracks,
   staleTimeoutMs,
   trackColor,
@@ -123,5 +124,14 @@ describe('overlay math', () => {
     expect(buckets).toEqual([{ start: 1000, people: 3 }, { start: 1005, people: 1 }])
     buckets = addRibbonSample(buckets, 1400, 0)
     expect(buckets).toEqual([{ start: 1400, people: 0 }])
+  })
+
+  it('aligns SEI monotonic PTS to perception timestamps within maxSkewMs', () => {
+    const sync = resolveSeiPtsSync(1_000_120_000_000, [999.8, 1000.1, 1000.4], 150)
+    expect(sync.matchedTs).toBe(1000.1)
+    expect(sync.skewMs).toBeCloseTo(20, 4)
+
+    const outOfWindow = resolveSeiPtsSync(1_000_900_000_000, [1000.1], 150)
+    expect(outOfWindow.matchedTs).toBeNull()
   })
 })

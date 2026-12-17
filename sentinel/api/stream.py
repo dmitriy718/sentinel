@@ -47,6 +47,7 @@ from sentinel.utils.transient_redis import (
 )
 
 router = APIRouter(prefix="/api/stream", tags=["stream"])
+internal_router = APIRouter(prefix="/api/internal/mediamtx", include_in_schema=False)
 logger = logging.getLogger(__name__)
 
 TICKET_TTL = 60  # seconds
@@ -58,7 +59,7 @@ _MJPEG_MAX_DURATION_S = 300.0
 _MJPEG_RECHECK_INTERVAL_S = 15.0
 _PREVIEW_DEMAND_TTL = 5
 
-TicketPurpose = Literal["stream", "preview", "live"]
+TicketPurpose = Literal["stream", "preview", "live", "whep"]
 
 
 class TicketError(Exception):
@@ -161,13 +162,13 @@ def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[s
     """
     key = f"{TICKET_PREFIX}{ticket}"
     raw: bytes | str | None = None
-    single_use = purpose in ("live", "stream")
+    single_use = purpose in ("live", "stream", "whep")
     client = None
     try:
         client = ticket_redis()
         raw = client.getdel(key) if single_use else client.get(key)
     except redis_lib.RedisError as exc:
-        if purpose == "live":
+        if purpose in ("live", "whep"):
             raise TicketError(503, "Live view is unavailable while the runtime broker is down") from exc
         raw = None
     finally:
@@ -176,7 +177,7 @@ def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[s
                 client.close()
             except Exception:
                 pass
-    if not raw and purpose != "live":
+    if not raw and purpose not in ("live", "whep"):
         raw = local_tickets.get(key, consume=single_use)
     if not raw:
         raise TicketError(401, "Invalid or expired stream ticket")
@@ -266,13 +267,74 @@ async def get_stream_config(
     """Describe the live-view transport and limits for the dashboard."""
     streaming = load_config().streaming
     return {
-        "live_transport": "websocket",
+        "live_transport": "whep_with_ws_fallback" if streaming.whep_enabled else "websocket",
         "live_path": "/ws/live/{camera_id}",
+        "whep_enabled": bool(streaming.whep_enabled),
+        "whep_path": "/whep/cam_{camera_id}" if streaming.whep_enabled else None,
+        "whep_ice_servers": list(streaming.whep_ice_servers) if streaming.whep_enabled else [],
         "max_viewers_per_camera": streaming.live_max_viewers_per_camera,
         "max_sockets_per_user": streaming.live_max_sockets_per_user,
         "max_fps": streaming.live_max_fps,
         "session_max_hours": streaming.live_session_max_hours,
     }
+
+
+class MediaMTXAuthRequest(BaseModel):
+    path: str = ""
+    action: str = ""
+    protocol: str = ""
+    query: str = ""
+    ip: str = ""
+    user: str = ""
+    password: str = ""
+
+
+_CAM_PATH_RE = re.compile(r"^cam_([0-9]+)$")
+
+
+_ALLOWED_INTERNAL_PUBLISH_NETS: tuple[Any, ...] | None = None
+
+
+@internal_router.post("/auth")
+async def mediamtx_http_auth(body: MediaMTXAuthRequest):
+    """Authorize internal RTSP publish and ticket-gated WHEP reader connections."""
+    import ipaddress
+    from urllib.parse import parse_qs
+
+    global _ALLOWED_INTERNAL_PUBLISH_NETS
+    if _ALLOWED_INTERNAL_PUBLISH_NETS is None:
+        _ALLOWED_INTERNAL_PUBLISH_NETS = (
+            ipaddress.ip_network("127.0.0.0/8"),
+            ipaddress.ip_network("::1/128"),
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+        )
+
+    action = body.action.strip().lower()
+    if action == "publish":
+        try:
+            addr = ipaddress.ip_address(body.ip.strip())
+            if any(addr in net for net in _ALLOWED_INTERNAL_PUBLISH_NETS):
+                return {"authorized": True}
+        except ValueError:
+            pass
+        raise HTTPException(status_code=403, detail="Unauthorized publish source")
+
+    if action != "read" or body.protocol.strip().lower() != "whep":
+        raise HTTPException(status_code=403, detail="Unsupported MediaMTX action")
+
+    m = _CAM_PATH_RE.match(body.path.strip())
+    if m is None:
+        raise HTTPException(status_code=403, detail="Invalid stream path")
+    camera_id = int(m.group(1))
+    params = parse_qs(body.query.lstrip("?"))
+    ticket = (params.get("ticket") or [""])[0].strip()
+    if not ticket:
+        raise HTTPException(status_code=401, detail="Missing WHEP ticket")
+
+    _consume_ticket_payload(ticket, camera_id, "whep")
+    return {"authorized": True}
 
 
 async def _get_owned_camera(

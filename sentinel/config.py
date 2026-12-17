@@ -155,6 +155,10 @@ class StreamingConfig(BaseModel):
     live_max_side: int = Field(default=1280, ge=320, le=1920)
     live_jpeg_quality: int = Field(default=72, ge=30, le=95)
     live_encode_budget_fps: int = Field(default=60, ge=1, le=480)
+    # Sentinel 4.0 opt-in low-latency NVENC + MediaMTX WHEP transport
+    whep_enabled: bool = False
+    live_nvenc_enabled: bool = False
+    whep_ice_servers: list[str] = Field(default_factory=list)
 
 
 class FacesConfig(BaseModel):
