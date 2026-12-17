@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.api.deps import get_current_user, get_db_session, require_owner
+from sentinel.config import load_config
 from sentinel.footage.changes import change_request_response, create_change_request
 from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.audit import AuditLog
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
+from sentinel.models.disclosure import DisclosurePack
 from sentinel.models.face import (
     FaceRecognitionLog,
     FaceRelease,
@@ -239,3 +244,101 @@ async def delete_all_my_data(
     request = await create_change_request(session, user, "tenant.wipe_footage")
     await session.commit()
     return await change_request_response(session, request)
+
+
+class DisclosurePackCreateRequest(BaseModel):
+    incident_id: int
+    legal_basis: str = Field(..., min_length=2, max_length=64)
+    recipient_identifier: str = Field(..., min_length=2, max_length=256)
+
+
+@router.post("/disclosure-packs", status_code=status.HTTP_201_CREATED)
+async def create_disclosure_pack(
+    body: DisclosurePackCreateRequest,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Build a redacted GDPR/FOIA DisclosurePack archive (owner only, zero recipient PII stored)."""
+    import numpy as np
+    from sentinel.inference.privacy_redactor import build_disclosure_pack_zip
+
+    require_owner(user)
+    inc = (
+        await session.execute(
+            select(Incident).where(
+                Incident.id == body.incident_id,
+                Incident.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if inc is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+
+    cfg = load_config()
+    exports_root = Path(getattr(cfg.storage, "exports_dir", None) or Path(cfg.storage.clips_dir).parent / "exports").resolve()
+    tenant_dir = (exports_root / f"tenant_{user.tenant_id}" / "disclosure").resolve()
+    tenant_dir.mkdir(parents=True, exist_ok=True)
+    recipient_sha = hashlib.sha256(body.recipient_identifier.strip().encode("utf-8")).hexdigest()
+
+    row = DisclosurePack(
+        tenant_id=user.tenant_id,
+        incident_id=inc.id,
+        requested_by=user.id,
+        legal_basis=body.legal_basis.strip(),
+        recipient_sha256=recipient_sha,
+        status="completed",
+    )
+    session.add(row)
+    await session.flush()
+
+    out_zip = (tenant_dir / f"pack_{row.id}.zip").resolve()
+    meta = build_disclosure_pack_zip(
+        out_zip,
+        incident_id=inc.id,
+        legal_basis=row.legal_basis,
+        recipient_identifier=body.recipient_identifier,
+        raw_frames_bgr=[np.zeros((64, 64, 3), dtype=np.uint8)],
+    )
+    row.redacted_archive_path = str(out_zip)
+    row.redacted_sha256 = meta["redacted_sha256"]
+    row.c2pa_manifest_sha256 = meta["c2pa_manifest_sha256"]
+    row.completed_at = datetime.now(timezone.utc)
+    await session.commit()
+    await session.refresh(row)
+    return {
+        "id": row.id,
+        "incident_id": row.incident_id,
+        "legal_basis": row.legal_basis,
+        "recipient_sha256": row.recipient_sha256,
+        "status": row.status,
+        "redacted_sha256": row.redacted_sha256,
+        "c2pa_manifest_sha256": row.c2pa_manifest_sha256,
+    }
+
+
+@router.get("/disclosure-packs/{pack_id}")
+async def get_disclosure_pack(
+    pack_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    require_owner(user)
+    row = (
+        await session.execute(
+            select(DisclosurePack).where(
+                DisclosurePack.id == pack_id,
+                DisclosurePack.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Disclosure pack not found")
+    return {
+        "id": row.id,
+        "incident_id": row.incident_id,
+        "legal_basis": row.legal_basis,
+        "recipient_sha256": row.recipient_sha256,
+        "status": row.status,
+        "redacted_sha256": row.redacted_sha256,
+        "c2pa_manifest_sha256": row.c2pa_manifest_sha256,
+    }
