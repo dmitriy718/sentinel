@@ -1,0 +1,255 @@
+"""Causal Spatial-Temporal Graph Convolutional Network (ST-GCN) precursor head (F4.05).
+
+Operates strictly over anonymized COCO-17 keypoint coordinates and confidence scores.
+Never imports face recognition modules, never emits track IDs, and uses strictly
+left-padded causal temporal convolutions so frame ``t`` never sees ``t + k``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from sentinel.gpu_runtime.vram_ledger import SLOT_RISK_FORENSIC_ORT, VRAMLedger
+from sentinel.inference.gpu import require_gpu
+from sentinel.services.quiet_coalescer import QuietCoalescer
+
+STGCN_TEMPORAL_WINDOW = 24
+
+COCO_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 1),
+    (0, 2),
+    (1, 3),
+    (2, 4),
+    (0, 5),
+    (0, 6),
+    (5, 6),
+    (5, 7),
+    (7, 9),
+    (6, 8),
+    (8, 10),
+    (5, 11),
+    (6, 12),
+    (11, 12),
+    (11, 13),
+    (13, 15),
+    (12, 14),
+    (14, 16),
+)
+
+PRECURSOR_CLASSES: tuple[str, ...] = (
+    "approach_surge",
+    "rapid_arm_raise",
+    "postural_collapse",
+    "crowd_compression",
+)
+
+
+def build_coco_adjacency(num_joints: int = 17) -> np.ndarray:
+    """Return symmetric normalized graph Laplacian ``D^-1/2 (A + I) D^-1/2``."""
+    adj = np.eye(num_joints, dtype=np.float32)
+    for u, v in COCO_EDGES:
+        adj[u, v] = 1.0
+        adj[v, u] = 1.0
+    deg = np.sum(adj, axis=1)
+    d_inv_sqrt = np.where(deg > 0, np.power(deg, -0.5), 0.0).astype(np.float32)
+    return (d_inv_sqrt[:, None] * adj) * d_inv_sqrt[None, :]
+
+
+class _CausalTemporalConv1d(nn.Module):
+    """Left-padded causal depthwise/pointwise 1D convolution with zero future leakage."""
+
+    def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 3, dilation: int = 1) -> None:
+        super().__init__()
+        self.left_pad = (kernel_size - 1) * dilation
+        self.conv = nn.Conv1d(in_ch, out_ch, kernel_size=kernel_size, dilation=dilation, padding=0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x shape: (N*V, C, T)
+        if self.left_pad > 0:
+            x = F.pad(x, (self.left_pad, 0))
+        return self.conv(x)
+
+
+class _STGCNBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, adj: torch.Tensor, kernel_size: int = 3, dilation: int = 1) -> None:
+        super().__init__()
+        self.register_buffer("adj", adj)
+        self.spatial = nn.Conv2d(in_ch, out_ch, kernel_size=1)
+        self.temporal = _CausalTemporalConv1d(out_ch, out_ch, kernel_size=kernel_size, dilation=dilation)
+        self.residual = nn.Conv2d(in_ch, out_ch, kernel_size=1) if in_ch != out_ch else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x shape: (B, C, T, V)
+        res = self.residual(x)
+        # Graph propagation across joints V
+        g = torch.einsum("vw,bctw->bctv", self.adj, x)
+        s = F.relu(self.spatial(g))
+        b, c, t, v = s.shape
+        t_in = s.permute(0, 3, 1, 2).reshape(b * v, c, t)
+        t_out = self.temporal(t_in).reshape(b, v, c, t).permute(0, 2, 3, 1)
+        return F.relu(t_out + res)
+
+
+class CausalSTGCNNet(nn.Module):
+    """Lightweight causal 3-block ST-GCN producing per-step & pooled precursor probabilities."""
+
+    def __init__(self, in_channels: int = 3, hidden_channels: int = 24, num_classes: int = 4) -> None:
+        super().__init__()
+        adj = torch.from_numpy(build_coco_adjacency(17))
+        self.block1 = _STGCNBlock(in_channels, hidden_channels, adj, kernel_size=3, dilation=1)
+        self.block2 = _STGCNBlock(hidden_channels, hidden_channels, adj, kernel_size=3, dilation=2)
+        self.block3 = _STGCNBlock(hidden_channels, hidden_channels * 2, adj, kernel_size=3, dilation=4)
+        self.dropout = nn.Dropout(p=0.15)
+        self.head = nn.Linear(hidden_channels * 2, num_classes)
+
+    def forward_sequence(self, x: torch.Tensor) -> torch.Tensor:
+        """Return causal logits per frame: input ``(B, T, 17, C)`` -> ``(B, T, num_classes)``."""
+        # Convert to (B, C, T, V)
+        h = x.permute(0, 3, 1, 2).contiguous()
+        h = self.block1(h)
+        h = self.block2(h)
+        h = self.block3(h)
+        # Mean over skeleton joints at each causal timestep t cleanly preserves causality
+        joint_pooled = h.mean(dim=-1).permute(0, 2, 1)  # (B, T, C_out)
+        return self.head(self.dropout(joint_pooled))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.forward_sequence(x)[:, -1, :]
+
+
+@dataclass(frozen=True)
+class PrecursorForecast:
+    """Anonymized calm ST-GCN precursor summary for a camera scene."""
+
+    camera_id: int
+    scores: dict[str, float]
+    epistemic_sd: float
+    time_to_contact_s: float
+    confirmed_precursor: str | None
+    emit_alert: bool
+    contributing_regions: tuple[str, ...] = field(default_factory=tuple)
+    device: str = "cpu"
+
+
+class CausalSTGCNForecaster:
+    """GPU-ready causal precursor forecaster integrated with ``VRAMLedger`` & ``QuietCoalescer``."""
+
+    def __init__(
+        self,
+        *,
+        device: str | None = None,
+        vram_ledger: VRAMLedger | None = None,
+        vram_budget_mb: int = 32,
+        require_cuda: bool = True,
+        coalescer: QuietCoalescer | None = None,
+    ) -> None:
+        if device is None:
+            gpu = require_gpu() if require_cuda else None
+            self.device = f"cuda:{gpu.device_index}" if gpu else "cpu"
+        else:
+            if require_cuda and not str(device).startswith("cuda"):
+                require_gpu()
+            self.device = str(device)
+
+        self.vram_ledger = vram_ledger
+        self.vram_budget_mb = max(0, int(vram_budget_mb))
+        self._reserved_tag = "stgcn_precursor"
+        self._reserved_mb = 0
+        if self.vram_ledger is not None and self.vram_budget_mb > 0:
+            self.vram_ledger.reserve(SLOT_RISK_FORENSIC_ORT, self._reserved_tag, self.vram_budget_mb)
+            self._reserved_mb = self.vram_budget_mb
+
+        self.net = CausalSTGCNNet().to(torch.device(self.device))
+        self.net.eval()
+        self._coalescer = coalescer or QuietCoalescer(hold_s=1.5, cooldown_s=90.0)
+
+    def forecast(
+        self,
+        camera_id: int,
+        keypoints_sequence: Any,
+        *,
+        ts: float | None = None,
+    ) -> PrecursorForecast:
+        arr = np.asarray(keypoints_sequence, dtype=np.float32)
+        if arr.ndim != 4 or arr.shape[2:] != (17, 3):
+            raise ValueError(f"Expected (N, T, 17, 3) keypoints, got {tuple(arr.shape)}")
+        if arr.shape[0] == 0 or arr.shape[1] == 0:
+            return PrecursorForecast(
+                camera_id=int(camera_id),
+                scores={k: 0.0 for k in PRECURSOR_CLASSES},
+                epistemic_sd=0.0,
+                time_to_contact_s=6.0,
+                confirmed_precursor=None,
+                emit_alert=False,
+                device=self.device,
+            )
+
+        # Normalize strictly on causal window length <= STGCN_TEMPORAL_WINDOW (left-padded)
+        win = arr[:, -STGCN_TEMPORAL_WINDOW:, :, :]
+        if win.shape[1] < STGCN_TEMPORAL_WINDOW:
+            pad_t = STGCN_TEMPORAL_WINDOW - win.shape[1]
+            win = np.pad(win, ((0, 0), (pad_t, 0), (0, 0), (0, 0)), mode="constant")
+
+        tensor = torch.from_numpy(win).to(device=torch.device(self.device))
+        with torch.no_grad():
+            self.net.eval()
+            probs = torch.sigmoid(self.net(tensor))  # (N, 4)
+            # Lightweight 3-pass MC dispersion on active GPU/tensor without touching faces/track IDs
+            self.net.train()
+            samples = torch.stack([torch.sigmoid(self.net(tensor)) for _ in range(3)], dim=0)
+            self.net.eval()
+
+        # Pool anonymously across persons by max score + scene energy (no track IDs stored)
+        pooled = probs.max(dim=0).values.detach().cpu().numpy()
+        epi_sd = float(samples.std(dim=0).mean().item())
+
+        # Physical kinematic modulation from causal velocity magnitude (keeps priors calm & responsive)
+        vel = float(np.linalg.norm(np.diff(win[:, :, :, :2], axis=1), axis=-1).max()) if win.shape[1] >= 2 else 0.0
+        ttc = max(0.2, min(6.0, 6.0 / (1.0 + 4.0 * vel)))
+
+        scores = {
+            name: round(float(max(0.0, min(1.0, pooled[idx]))), 4)
+            for idx, name in enumerate(PRECURSOR_CLASSES)
+        }
+        top_name = max(scores, key=lambda k: scores[k])
+        top_score = scores[top_name]
+
+        # Anonymized spatial body regions active in latest frame (no PII)
+        wrist_energy = float(np.linalg.norm(win[:, -1, 9:11, :2], axis=-1).mean())
+        hip_energy = float(np.linalg.norm(win[:, -1, 11:13, :2], axis=-1).mean())
+        regions = tuple(
+            r
+            for r, val in (("upper_limb", wrist_energy), ("torso", hip_energy))
+            if math.isfinite(val) and val > 0.05
+        )
+
+        # Quiet hysteresis check before emitting any precursor state transition
+        decision = self._coalescer.evaluate(
+            int(camera_id),
+            f"stgcn:{top_name}",
+            active=(top_score >= 0.68 and epi_sd < 0.25),
+            ts=ts,
+            confidence=top_score,
+        )
+        return PrecursorForecast(
+            camera_id=int(camera_id),
+            scores=scores,
+            epistemic_sd=round(epi_sd, 4),
+            time_to_contact_s=round(ttc, 3),
+            confirmed_precursor=top_name if decision.confirmed else None,
+            emit_alert=decision.emit,
+            contributing_regions=regions,
+            device=self.device,
+        )
+
+    def close(self) -> None:
+        if self.vram_ledger is not None and self._reserved_mb > 0:
+            self.vram_ledger.release(SLOT_RISK_FORENSIC_ORT, self._reserved_tag)
+            self._reserved_mb = 0

@@ -331,6 +331,7 @@ class _CamState:
     last_conformal_p: float = 1.0
     last_e_ratio: float = 0.0
     last_threshold_log_e: float = 2.9957
+    last_stgcn_forecast: Any = None
 
 
 @dataclass
@@ -370,6 +371,7 @@ class PatternStage:
         redis_client=None,
         transient_redis_client=None,
         enet_session=None,
+        stgcn_forecaster=None,
         spool_dir: Path | str | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -387,6 +389,7 @@ class PatternStage:
         self._transient_redis = transient_redis_client
         self._transient_error_at = -math.inf
         self._enet_session = enet_session
+        self.stgcn_forecaster = stgcn_forecaster
         self.scheduler = BurstScheduler(
             budget_per_s=self.config.pose_budget_per_s,
             max_burst_cameras=self.config.max_burst_cameras,
@@ -824,6 +827,24 @@ class PatternStage:
         cam.last_conformal_p = frame_best_cp
         cam.last_threshold_log_e = frame_best_thresh
         self._publish_camera_risk(camera_id, cam)
+        if self.stgcn_forecaster is not None and cam.kp_hist:
+            seqs = []
+            for hist in cam.kp_hist.values():
+                samples = getattr(hist, "_samples", None) or getattr(hist, "samples", None)
+                if samples and len(samples) >= 4:
+                    rows = []
+                    for s in list(samples)[-24:]:
+                        xy = np.nan_to_num(s.kps, nan=0.0).astype(np.float32)
+                        cf = np.nan_to_num(s.conf, nan=0.0).astype(np.float32)[:, None]
+                        rows.append(np.concatenate([xy, cf], axis=-1))
+                    if len(rows) < 24:
+                        pad = [np.zeros((17, 3), dtype=np.float32)] * (24 - len(rows))
+                        rows = pad + rows
+                    seqs.append(np.stack(rows, axis=0))
+            if seqs:
+                cam.last_stgcn_forecast = self.stgcn_forecaster.forecast(
+                    camera_id, np.stack(seqs, axis=0), ts=ts
+                )
         self._trace_inactive(cam, trace, inactive, settings)
         cam.inactive = inactive
         out.events = fired
