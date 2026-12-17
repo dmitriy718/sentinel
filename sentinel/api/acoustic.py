@@ -278,3 +278,38 @@ async def list_acoustic_events(
         "total_events": len(events),
         "events": events,
     }
+
+
+class AcousticDOARequest(BaseModel):
+    camera_id: int
+    stereo_pcm_base64: str = Field(..., min_length=8, max_length=24_000_000)
+    sample_rate: int = Field(16000, ge=8000, le=48000)
+    mic_spacing_m: float = Field(0.12, gt=0.01, le=2.0)
+
+
+@router.post("/doa", summary="Estimate acoustic source azimuth via GCC-PHAT (F4.12)")
+async def estimate_acoustic_doa(
+    payload: AcousticDOARequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    import numpy as np
+    from sentinel.sensors.acoustic_doa import AcousticArrayStage
+
+    require_write_access(current_user)
+    await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
+    raw = base64.b64decode(payload.stereo_pcm_base64)
+    pcm = np.frombuffer(raw, dtype=np.int16)
+    if pcm.size < 16 or pcm.size % 2 != 0:
+        raise HTTPException(status_code=422, detail="Stereo 16-bit PCM requires even sample count")
+    stereo = pcm.reshape(2, -1)
+    stage = AcousticArrayStage(mic_spacing_m=payload.mic_spacing_m)
+    res = stage.analyze_multichannel(payload.camera_id, stereo, sample_rate=payload.sample_rate)
+    return {
+        "camera_id": res.camera_id,
+        "azimuth_deg": res.azimuth_deg,
+        "tau_s": res.tau_s,
+        "coherence": res.coherence,
+        "rms_db": res.rms_db,
+        "emit_alert": res.emit_alert,
+    }
