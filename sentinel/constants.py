@@ -13,4 +13,5 @@ VALID_ZONE_TYPES = frozenset({
     "smoke_fire_zone",
     "alpr_zone",
     "face_zone",
+    "radar_only_privacy",
 })

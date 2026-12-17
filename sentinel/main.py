@@ -61,6 +61,7 @@ from sentinel.api.s3_archive import router as s3_archive_router
 from sentinel.api.schedules import router as schedules_router
 from sentinel.api.sdk import router as sdk_router
 from sentinel.api.search import router as search_router
+from sentinel.api.sensors import router as sensors_router
 from sentinel.api.settings import router as settings_router
 from sentinel.api.simulator import router as simulator_router
 from sentinel.api.sso import router as sso_router
@@ -497,6 +498,7 @@ app.include_router(s3_archive_router)
 app.include_router(schedules_router)
 app.include_router(sdk_router)
 app.include_router(search_router)
+app.include_router(sensors_router)
 app.include_router(settings_router)
 app.include_router(simulator_router)
 app.include_router(sso_router)
