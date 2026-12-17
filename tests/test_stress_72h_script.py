@@ -36,3 +36,12 @@ def test_evaluate_stress_verdict_detects_vram_leak_or_probe_failure():
 
     # Failed feature probe triggers FAILED verdict
     assert st.evaluate_stress_verdict(good_metrics, [{"passed": False}])["verdict"] == "FAILED"
+
+    # Co-located host GPU workload (e.g. Ollama) does not false-trigger Sentinel leak when sentinel_vram_mb is stable
+    shared_host = [
+        {"health_ok": True, "unhealthy_containers": [], "gpu": {"vram_used_mb": 1060.0, "sentinel_vram_mb": 806.0, "temp_c": 45.0}},
+        {"health_ok": True, "unhealthy_containers": [], "gpu": {"vram_used_mb": 6605.0, "sentinel_vram_mb": 810.0, "temp_c": 49.0}},
+    ]
+    verdict = st.evaluate_stress_verdict(shared_host, good_probes)
+    assert verdict["verdict"] == "PASSED"
+    assert verdict["vram_drift_mb"] == 4.0

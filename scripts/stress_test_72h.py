@@ -45,6 +45,36 @@ def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
         handle.write(json.dumps(row, sort_keys=True) + "\n")
 
 
+def _sentinel_container_pids(prefix: str = "sentinel") -> set[str]:
+    docker = shutil.which("docker")
+    if not docker:
+        return set()
+    try:
+        names = subprocess.check_output(
+            [docker, "ps", "-q", "--filter", f"name={prefix}"],
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            text=True,
+        ).split()
+        if not names:
+            return set()
+        pids: set[str] = set()
+        for cid in names:
+            raw = subprocess.check_output(
+                [docker, "top", cid, "-eo", "pid"],
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+                text=True,
+            )
+            for ln in raw.splitlines()[1:]:
+                p = ln.strip()
+                if p.isdigit():
+                    pids.add(p)
+        return pids
+    except Exception:
+        return set()
+
+
 def sample_nvidia_smi() -> dict[str, Any] | None:
     smi = shutil.which("nvidia-smi")
     if not smi:
@@ -63,10 +93,32 @@ def sample_nvidia_smi() -> dict[str, Any] | None:
         if not raw:
             return None
         parts = [p.strip() for p in raw.splitlines()[0].split(",")]
+        sentinel_pids = _sentinel_container_pids("sentinel")
+        sentinel_vram_mb: float | None = None
+        if sentinel_pids:
+            apps_raw = subprocess.check_output(
+                [smi, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                text=True,
+            )
+            total_s = 0.0
+            matched = 0
+            for ln in apps_raw.splitlines():
+                ap = [x.strip() for x in ln.split(",")]
+                if len(ap) >= 2 and ap[0] in sentinel_pids:
+                    try:
+                        total_s += float(ap[1])
+                        matched += 1
+                    except ValueError:
+                        pass
+            if matched > 0:
+                sentinel_vram_mb = round(total_s, 1)
         return {
             "gpu_util_pct": float(parts[0]),
             "vram_used_mb": float(parts[1]),
             "vram_total_mb": float(parts[2]),
+            "sentinel_vram_mb": sentinel_vram_mb,
             "temp_c": float(parts[3]),
             "power_w": float(parts[4]) if parts[4] not in {"[N/A]", ""} else None,
         }
@@ -282,7 +334,16 @@ def evaluate_stress_verdict(
     unhealthy_events = sum(1 for r in metrics_rows if r.get("unhealthy_containers"))
     probe_failures = [r for r in probe_rows if not r.get("passed")]
 
-    vram_samples = [float(r["gpu"]["vram_used_mb"]) for r in metrics_rows if r.get("gpu") and r["gpu"].get("vram_used_mb") is not None]
+    sentinel_vram_samples = [
+        float(r["gpu"]["sentinel_vram_mb"])
+        for r in metrics_rows
+        if r.get("gpu") and r["gpu"].get("sentinel_vram_mb") is not None
+    ]
+    vram_samples = (
+        sentinel_vram_samples
+        if sentinel_vram_samples
+        else [float(r["gpu"]["vram_used_mb"]) for r in metrics_rows if r.get("gpu") and r["gpu"].get("vram_used_mb") is not None]
+    )
     vram_drift = (max(vram_samples) - min(vram_samples)) if len(vram_samples) >= 2 else 0.0
     max_temp = max((float(r["gpu"]["temp_c"]) for r in metrics_rows if r.get("gpu") and r["gpu"].get("temp_c") is not None), default=0.0)
 
