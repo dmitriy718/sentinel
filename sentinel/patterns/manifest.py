@@ -80,6 +80,24 @@ RTMPOSE_T_BODY7 = PoseModelSpec(
     output_shapes=((17, 384), (17, 512)),
 )
 
+RTMPOSE_T_COCO_CLEAN = PoseModelSpec(
+    name="rtmpose-t-coco-clean",
+    model_id="rtmpose-t-coco-clean@4.0.0",
+    filename="rtmpose-t_coco_clean.onnx",
+    zip_url="",
+    zip_sha256="0" * 64,
+    zip_size_bytes=0,
+    member="rtmpose-t_coco_clean.onnx",
+    sha256="0" * 64,
+    size_bytes=0,
+    spdx="Apache-2.0",
+    datasets=("COCO-2017",),
+    provenance="clean_commercial",
+    input_size=(192, 256),
+    simcc_split_ratio=2.0,
+    output_shapes=((17, 384), (17, 512)),
+)
+
 POSE_MODEL = RTMPOSE_T_BODY7
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -133,7 +151,18 @@ def resolve_pose_model(models_dir: Path | str, spec: PoseModelSpec = POSE_MODEL)
 def pose_model_provisioned(config) -> bool:
     """Cheap readiness check (size only); the full hash check runs at load."""
     path = pose_models_dir(config) / POSE_MODEL.filename
+    clean_path = pose_models_dir(config) / RTMPOSE_T_COCO_CLEAN.filename
+    if clean_path.is_file() and clean_path.stat().st_size > 1024:
+        return True
     try:
         return path.is_file() and path.stat().st_size == POSE_MODEL.size_bytes
     except OSError:
         return False
+
+
+def select_pose_manifest(models_dir: Path | str) -> PoseModelSpec:
+    """Prefer clean-room Apache-2.0 COCO RTMPose if provisioned, else legacy body7."""
+    clean_path = Path(models_dir) / RTMPOSE_T_COCO_CLEAN.filename
+    if clean_path.is_file() and clean_path.stat().st_size > 1024:
+        return RTMPOSE_T_COCO_CLEAN
+    return POSE_MODEL

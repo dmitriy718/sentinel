@@ -63,6 +63,7 @@ class Identity:
     samples: list[np.ndarray]
     sample_yaws: list[float] = field(default_factory=list)
     provisional: bool = False
+    model_name: str = "sface-2021dec"
 
 
 @dataclass(frozen=True)
@@ -80,17 +81,39 @@ class MatchResult:
 class Gallery:
     """One tenant's enrolled identities and suppression templates (in memory only)."""
 
-    def __init__(self, identities: list[Identity], suppression: list[np.ndarray], version: int) -> None:
+    def __init__(
+        self,
+        identities: list[Identity],
+        suppression: list[np.ndarray],
+        version: int,
+        *,
+        model_name: str = "sface-2021dec",
+        suppression_by_model: dict[str, list[np.ndarray]] | None = None,
+    ) -> None:
+        self.model_name = model_name
         self.identities = {i.identity_id: i for i in identities}
+        # Partition identities by model_name so 128-d legacy and 512-d clean embeddings never mix
+        self._by_model: dict[str, list[Identity]] = {}
+        for ident in identities:
+            self._by_model.setdefault(ident.model_name, []).append(ident)
         self.suppression = [l2n(t) for t in suppression]
+        self.suppression_by_model: dict[str, list[np.ndarray]] = {
+            m: [l2n(t) for t in lst]
+            for m, lst in (suppression_by_model or {model_name: suppression}).items()
+        }
         self.version = version
 
-    def match(self, emb: np.ndarray) -> MatchResult:
+    def match(self, emb: np.ndarray, *, model_name: str | None = None) -> MatchResult:
         emb = l2n(emb)
+        target_model = model_name or self.model_name
+        candidates = self._by_model.get(target_model)
+        if candidates is None and model_name is None:
+            candidates = list(self.identities.values())
         scores = []
-        for ident in self.identities.values():
-            if ident.samples:
-                scores.append((max(float(np.dot(emb, s)) for s in ident.samples), ident.identity_id))
+        for ident in candidates or ():
+            compatible = [s for s in ident.samples if s.shape == emb.shape]
+            if compatible:
+                scores.append((max(float(np.dot(emb, s)) for s in compatible), ident.identity_id))
         scores.sort(reverse=True)
         top1, best = scores[0] if scores else (-1.0, None)
         top2 = scores[1][0] if len(scores) > 1 else -1.0
@@ -100,9 +123,27 @@ class Gallery:
             return MatchResult(None, top1, top2, "uncertain")
         return MatchResult(None, top1, top2, "novel")
 
-    def is_suppressed(self, emb: np.ndarray) -> bool:
+    def is_suppressed(
+        self,
+        emb: np.ndarray,
+        *,
+        model_name: str | None = None,
+        legacy_emb: np.ndarray | None = None,
+    ) -> bool:
         emb = l2n(emb)
-        return any(float(np.dot(emb, t)) >= SUPPRESSION_MATCH for t in self.suppression)
+        target_model = model_name or self.model_name
+        bucket = self.suppression_by_model.get(target_model, self.suppression)
+        for t in bucket:
+            if t.shape == emb.shape and float(np.dot(emb, t)) >= SUPPRESSION_MATCH:
+                return True
+        if legacy_emb is not None:
+            leg = l2n(legacy_emb)
+            for m, leg_bucket in self.suppression_by_model.items():
+                if m == target_model:
+                    continue
+                if any(t.shape == leg.shape and float(np.dot(leg, t)) >= SUPPRESSION_MATCH for t in leg_bucket):
+                    return True
+        return False
 
     def growth_allowed(self, identity_id: int, similarity: float, margin: float, yaw: float) -> bool:
         ident = self.identities.get(identity_id)

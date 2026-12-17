@@ -97,20 +97,22 @@ async def load_gallery(session: AsyncSession, tenant_id: int, *, now: datetime |
             )
         )
     ).all()
-    identities: dict[int, Identity] = {}
+    identities: dict[tuple[int, str], Identity] = {}
     for face, sample in rows:
+        mname = sample.embedding_model or EMBEDDING_MODEL
         try:
-            vec = decrypt_embedding(
-                tenant_id, face.id, sample.id, sample.encrypted_embedding, sample.embedding_model or EMBEDDING_MODEL
-            )
+            vec = decrypt_embedding(tenant_id, face.id, sample.id, sample.encrypted_embedding, mname)
         except crypto.FaceCryptoError:
             continue  # a tampered or foreign blob never enters the gallery
-        ident = identities.setdefault(face.id, Identity(face.id, [], [], bool(face.provisional)))
+        ident = identities.setdefault(
+            (face.id, mname), Identity(face.id, [], [], bool(face.provisional), model_name=mname)
+        )
         ident.samples.append(l2n(vec))
         yaw = (sample.quality or {}).get("yaw")
         if yaw is not None:
             ident.sample_yaws.append(float(yaw))
-    templates = []
+    templates: list[np.ndarray] = []
+    templates_by_model: dict[str, list[np.ndarray]] = {}
     for row in (
         await session.execute(
             select(FaceSuppressionTemplate).where(
@@ -120,10 +122,18 @@ async def load_gallery(session: AsyncSession, tenant_id: int, *, now: datetime |
         )
     ).scalars():
         try:
-            templates.append(decrypt_suppression(tenant_id, row.id, row.encrypted_embedding, row.embedding_model))
+            tmpl = decrypt_suppression(tenant_id, row.id, row.encrypted_embedding, row.embedding_model)
+            templates.append(tmpl)
+            templates_by_model.setdefault(row.embedding_model, []).append(tmpl)
         except crypto.FaceCryptoError:
             continue
-    return Gallery(list(identities.values()), templates, await gallery_version(session, tenant_id))
+    return Gallery(
+        list(identities.values()),
+        templates,
+        await gallery_version(session, tenant_id),
+        model_name=EMBEDDING_MODEL,
+        suppression_by_model=templates_by_model,
+    )
 
 
 async def bump_gallery_version(session: AsyncSession, tenant_id: int, redis_client=None) -> int:
