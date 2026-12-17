@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -66,6 +67,7 @@ class IncidentResponse(BaseModel):
     created_at: str
     updated_at: str
     closed_at: str | None
+    vlm_summary: dict | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -397,6 +399,33 @@ async def delete_incident(
     return await change_request_response(session, request)
 
 
+@router.post("/{incident_id}/vlm-triage")
+async def triage_incident_vlm(
+    incident_id: int,
+    force: bool = False,
+    suspend_mode: bool = False,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Run or fetch post-incident Edge VLM forensic triage (co-residency gated)."""
+    import json
+    from sentinel.services.edge_vlm import EdgeVLMTriageService
+
+    require_write_access(user)
+    incident = await _get_incident(incident_id, user.tenant_id, session)
+    if incident.vlm_summary_json and not force:
+        try:
+            return {"incident_id": incident.id, "triage": json.loads(incident.vlm_summary_json), "cached": True}
+        except json.JSONDecodeError:
+            pass
+
+    svc = EdgeVLMTriageService()
+    result = svc.triage_incident(incident.id, frames=[], suspend_mode=suspend_mode)
+    incident.vlm_summary_json = json.dumps(result)
+    await session.commit()
+    return {"incident_id": incident.id, "triage": result, "cached": False}
+
+
 async def _get_incident(
     incident_id: int, tenant_id: int, session: AsyncSession
 ) -> Incident:
@@ -447,4 +476,9 @@ def _to_response(
         "created_at": incident.created_at.isoformat() if incident.created_at else "",
         "updated_at": incident.updated_at.isoformat() if incident.updated_at else "",
         "closed_at": incident.closed_at.isoformat() if incident.closed_at else None,
+        "vlm_summary": (
+            json.loads(incident.vlm_summary_json)
+            if getattr(incident, "vlm_summary_json", None)
+            else None
+        ),
     }
