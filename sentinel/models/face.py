@@ -90,6 +90,8 @@ class KnownFace(Base):
     sighting_count: Mapped[int] = mapped_column(Integer, default=0)
     enroll_key: Mapped[str | None] = mapped_column(String(96), nullable=True)
     source_camera_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    pad_verified: Mapped[bool] = mapped_column(Boolean, default=False)
 
     @property
     def is_watchlist(self) -> bool:

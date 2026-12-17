@@ -14,6 +14,7 @@ from typing import Any
 import weakref
 
 from sqlalchemy import (
+    BigInteger,
     JSON,
     Boolean,
     DateTime,
@@ -65,6 +66,13 @@ class ProvenanceReceipt(Base):
     epoch_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     public_key_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     signature_b64: Mapped[str] = mapped_column(Text, nullable=False)
+    pq_signature_b64: Mapped[str | None] = mapped_column(Text, nullable=True)
+    c2pa_manifest_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tsa_status: Mapped[str] = mapped_column(String(24), nullable=False, default="disabled")
+    tsa_token_b64: Mapped[str | None] = mapped_column(Text, nullable=True)
+    boot_uuid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    monotonic_pts_ns: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    wall_utc_ns: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     canonical_payload: Mapped[dict[str, Any]] = mapped_column(
         JSON, nullable=False, default=dict
     )
@@ -85,7 +93,7 @@ class RatchetEpochPublicKey(Base):
     vault_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     epoch_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     backend_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    public_key_b64: Mapped[str] = mapped_column(String(128), nullable=False)
+    public_key_b64: Mapped[str] = mapped_column(Text, nullable=False)
     public_key_pem: Mapped[str] = mapped_column(Text, nullable=False)
     public_key_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     prev_epoch_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)

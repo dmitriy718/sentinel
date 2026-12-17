@@ -24,6 +24,7 @@ class FloorPlan(Base):
     image_url: Mapped[str] = mapped_column(String(512), nullable=False)
     width_meters: Mapped[float] = mapped_column(Float, default=50.0, nullable=False)
     height_meters: Mapped[float] = mapped_column(Float, default=30.0, nullable=False)
+    asset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -64,6 +65,10 @@ class CameraCalibration(Base):
     # Source & destination correspondence points JSON
     points_mapping_json: Mapped[str] = mapped_column(Text, nullable=False)
     is_calibrated: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    intrinsics_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    depth_scale_a: Mapped[float | None] = mapped_column(Float, nullable=True)
+    depth_scale_b: Mapped[float | None] = mapped_column(Float, nullable=True)
+    residual_rmse_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

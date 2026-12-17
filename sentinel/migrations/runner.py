@@ -8,9 +8,16 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from sentinel.models.audit_chain import APPEND_ONLY_TRIGGERS, MerkleAuditBlock
+from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
+from sentinel.models.audit_chain import (
+    APPEND_ONLY_TRIGGERS,
+    APPEND_ONLY_TRIGGERS_PG,
+    MerkleAuditBlock,
+    MerkleEpochSeal,
+)
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
+from sentinel.models.disclosure import DisclosurePack
 from sentinel.models.face import (
     FaceComplianceRecord,
     FaceRecognitionLog,
@@ -22,16 +29,20 @@ from sentinel.models.face import (
     KnownFaceSample,
     Site,
 )
+from sentinel.models.fleet import DPFederatedRound, E2EEKeyEnvelope, FleetOTABundle
+from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
-from sentinel.models.incident import IncidentAlert
+from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.models.pattern import (
     PATTERN_MODELS,
     PatternCalibration,
     PatternEvent,
     PatternFeatureSample,
 )
+from sentinel.models.sensor import DigitalTwinAsset, RadarSensor, TamperEvent, ThermalConfig
 from sentinel.models.webhook_delivery import WebhookDelivery
-from sentinel.provenance.models import PROVENANCE_MODELS
+from sentinel.models.zone import Zone
+from sentinel.provenance.models import PROVENANCE_MODELS, ProvenanceReceipt, RatchetEpochPublicKey
 from sentinel.utils.camera_source import (
     camera_source_fingerprint,
     protect_camera_uri,
@@ -69,11 +80,13 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
     """Apply outstanding additive migrations and return applied versions."""
     applied_now: list[str] = []
     async with engine.begin() as connection:
+        if connection.dialect.name == "postgresql":
+            await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
         await connection.exec_driver_sql(
             """
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 version VARCHAR(20) PRIMARY KEY,
-                applied_at DATETIME NOT NULL
+                applied_at VARCHAR(40) NOT NULL
             )
             """
         )
@@ -424,6 +437,25 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             )
             applied_now.append("016")
 
+        for version, fn in (
+            ("017", _migrate_017_pq_text_columns_and_pg_triggers),
+            ("018", _migrate_018_zero_copy_and_tamper),
+            ("019", _migrate_019_clean_models_depth_3d),
+            ("020", _migrate_020_multimodal_sensors_and_doa),
+            ("021", _migrate_021_c2pa_pq_e2ee_dp_federated),
+            ("022", _migrate_022_fleet_redactor_and_sync),
+        ):
+            if version not in applied:
+                await fn(connection)
+                await connection.execute(
+                    text(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (:version, :applied_at)"
+                    ),
+                    {"version": version, "applied_at": _migration_timestamp()},
+                )
+                applied_now.append(version)
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
@@ -494,17 +526,24 @@ async def _migrate_011_footage_integrity(connection, tables: set[str]) -> None:
             f"SELECT {columns} FROM merkle_audit_blocks_legacy_011"
         )
         await connection.exec_driver_sql("DROP TABLE merkle_audit_blocks_legacy_011")
-    for trigger_sql in APPEND_ONLY_TRIGGERS:
+    triggers = (
+        APPEND_ONLY_TRIGGERS_PG
+        if connection.dialect.name == "postgresql"
+        else APPEND_ONLY_TRIGGERS
+    )
+    for trigger_sql in triggers:
         await connection.exec_driver_sql(trigger_sql)
 
 
-def _sql_default(column) -> str | None:
-    """SQLite literal for a column's scalar Python default (ADD COLUMN needs one)."""
+def _sql_default(column, dialect_name: str = "sqlite") -> str | None:
+    """Dialect-safe literal for a column's scalar Python default (ADD COLUMN)."""
     default = column.default
     if default is None or not getattr(default, "is_scalar", False):
         return None
     value = default.arg
     if isinstance(value, bool):
+        if dialect_name == "postgresql":
+            return "TRUE" if value else "FALSE"
         return "1" if value else "0"
     if isinstance(value, (int, float)):
         return repr(value)
@@ -516,6 +555,9 @@ def _sql_default(column) -> str | None:
 async def _add_missing_columns(connection, model) -> list[str]:
     """ADD COLUMN for every model column missing from the table (additive only)."""
     table = model.__table__
+    tables = await _table_names(connection)
+    if table.name not in tables:
+        return []
     existing = await _column_names(connection, table.name)
     dialect = connection.dialect
     added = []
@@ -523,7 +565,7 @@ async def _add_missing_columns(connection, model) -> list[str]:
         if column.name in existing:
             continue
         ddl = f"ALTER TABLE {table.name} ADD COLUMN {column.name} {column.type.compile(dialect)}"
-        literal = _sql_default(column)
+        literal = _sql_default(column, dialect.name)
         if literal is not None:
             ddl += f" DEFAULT {literal}"
         await connection.exec_driver_sql(ddl)
@@ -540,10 +582,11 @@ async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
     recorded basis; legacy watchlist rows expire in 30 days. ``VACUUM`` cannot run
     inside a transaction, so it is left to a maintenance job.
     """
-    await connection.exec_driver_sql("PRAGMA secure_delete=ON")
+    if connection.dialect.name == "sqlite":
+        await connection.exec_driver_sql("PRAGMA secure_delete=ON")
     await connection.exec_driver_sql(
         "CREATE TABLE IF NOT EXISTS maintenance_flags ("
-        "key VARCHAR(64) PRIMARY KEY, created_at DATETIME NOT NULL)"
+        "key VARCHAR(64) PRIMARY KEY, created_at VARCHAR(40) NOT NULL)"
     )
     # Schedule VACUUM after 012 only when legacy non-empty known_faces embeddings existed.
     if "known_faces" in tables:
@@ -668,3 +711,102 @@ async def _migrate_016_integrity_and_schema_sync(connection) -> None:
         "CREATE INDEX IF NOT EXISTS ix_alert_clips_recording_status "
         "ON alert_clips(recording_status, created_at)"
     )
+
+
+async def _widen_sqlite_column_by_rebuild(
+    connection,
+    model,
+    columns_csv: str,
+) -> None:
+    """Rebuild an existing SQLite table cleanly so VARCHAR(128) becomes TEXT."""
+    table_name = model.__table__.name
+    backup_name = f"{table_name}_legacy_017"
+    indexes = await connection.run_sync(
+        lambda sync: [
+            idx["name"] for idx in inspect(sync).get_indexes(table_name) if idx.get("name")
+        ]
+    )
+    for idx_name in indexes:
+        await connection.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx_name}"')
+    await connection.exec_driver_sql(f"ALTER TABLE {table_name} RENAME TO {backup_name}")
+    await connection.run_sync(lambda sync: model.__table__.create(sync, checkfirst=True))
+    await connection.exec_driver_sql(
+        f"INSERT INTO {table_name} ({columns_csv}) SELECT {columns_csv} FROM {backup_name}"
+    )
+    await connection.exec_driver_sql(f"DROP TABLE {backup_name}")
+
+
+async def _migrate_017_pq_text_columns_and_pg_triggers(connection) -> None:
+    """Widen PQ key/seal columns to TEXT and install dialect-appropriate Merkle triggers."""
+    tables = await _table_names(connection)
+    if connection.dialect.name == "postgresql":
+        if "ratchet_epoch_pubkeys" in tables:
+            await connection.exec_driver_sql(
+                "ALTER TABLE ratchet_epoch_pubkeys ALTER COLUMN public_key_b64 TYPE TEXT"
+            )
+        if "merkle_epoch_seals" in tables:
+            await connection.exec_driver_sql(
+                "ALTER TABLE merkle_epoch_seals ALTER COLUMN signature_base64 TYPE TEXT"
+            )
+        if "merkle_audit_blocks" in tables:
+            for trigger_sql in APPEND_ONLY_TRIGGERS_PG:
+                await connection.exec_driver_sql(trigger_sql)
+    else:
+        if "ratchet_epoch_pubkeys" in tables:
+            await _widen_sqlite_column_by_rebuild(
+                connection,
+                RatchetEpochPublicKey,
+                "id, vault_id, epoch_id, backend_type, public_key_b64, public_key_pem, "
+                "public_key_fingerprint, prev_epoch_fingerprint, sealed_at",
+            )
+        if "merkle_epoch_seals" in tables:
+            await _widen_sqlite_column_by_rebuild(
+                connection,
+                MerkleEpochSeal,
+                "id, tenant_id, epoch_index, start_sequence, end_sequence, merkle_root, "
+                "signature_base64, public_key_fingerprint, sealed_at",
+            )
+        if "merkle_audit_blocks" in tables:
+            for trigger_sql in APPEND_ONLY_TRIGGERS:
+                await connection.exec_driver_sql(trigger_sql)
+
+    for model in (RatchetEpochPublicKey, MerkleEpochSeal):
+        await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+
+
+async def _migrate_018_zero_copy_and_tamper(connection) -> None:
+    """Sentinel 4.0 decode backend metadata and GPU tamper_events table."""
+    await _add_missing_columns(connection, Camera)
+    await connection.run_sync(lambda sync: TamperEvent.__table__.create(sync, checkfirst=True))
+
+
+async def _migrate_019_clean_models_depth_3d(connection) -> None:
+    """Clean-room biometric model lineage, metric 3D calibration, 3D zones, and VLM triage JSON."""
+    for model in (KnownFace, CameraCalibration, Zone, Incident):
+        await _add_missing_columns(connection, model)
+
+
+async def _migrate_020_multimodal_sensors_and_doa(connection) -> None:
+    """Multi-modal mmWave radar, LWIR thermal, Digital Twin assets, and acoustic DOA columns."""
+    for model in (RadarSensor, ThermalConfig, DigitalTwinAsset):
+        await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+    for model in (FloorPlan, AcousticConfig, AcousticEventLog):
+        await _add_missing_columns(connection, model)
+
+
+async def _migrate_021_c2pa_pq_e2ee_dp_federated(connection) -> None:
+    """C2PA/TSA/PQ provenance fields, E2EE Shamir key envelopes, and DP-FedAvg rounds."""
+    await _add_missing_columns(connection, ProvenanceReceipt)
+    for model in (E2EEKeyEnvelope, DPFederatedRound):
+        await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+
+
+async def _migrate_022_fleet_redactor_and_sync(connection) -> None:
+    """Fleet OTA bundles, FOIA/GDPR disclosure escrow packs, and full v4 ORM metadata sync."""
+    from sentinel.models.base import Base  # noqa: PLC0415
+    import sentinel.models  # noqa: F401, PLC0415
+    import sentinel.provenance.models  # noqa: F401, PLC0415
+
+    await connection.run_sync(lambda sync: Base.metadata.create_all(sync, checkfirst=True))
+    for model in (FleetOTABundle, DisclosurePack):
+        await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))

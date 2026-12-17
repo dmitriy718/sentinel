@@ -7,6 +7,7 @@ from sentinel.models.audit_chain import MerkleAuditBlock, MerkleEpochSeal
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.base import Base, get_engine, get_session
 from sentinel.models.cellular import CellularModeConfig, DeferredClipRequest
+from sentinel.models.disclosure import DisclosurePack
 from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
@@ -21,6 +22,7 @@ from sentinel.models.face import (
     KnownFaceSample,
     Site,
 )
+from sentinel.models.fleet import DPFederatedRound, E2EEKeyEnvelope, FleetOTABundle
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.frame_embedding import FrameEmbedding
@@ -46,6 +48,7 @@ from sentinel.models.plugin import InstalledPlugin
 from sentinel.models.reid import CameraHandover, CameraTopologyEdge, GlobalTrack
 from sentinel.models.rule_graph import VisualRuleGraph
 from sentinel.models.schedule import ProfileSchedule
+from sentinel.models.sensor import DigitalTwinAsset, RadarSensor, TamperEvent, ThermalConfig
 from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.sso import SSOIdentityLink, SSOProvider
 from sentinel.models.tenant import Tenant
@@ -82,14 +85,19 @@ __all__ = [
     "CameraProfile",
     "CameraTopologyEdge",
     "CellularModeConfig",
+    "DPFederatedRound",
     "DeferredClipRequest",
     "DetachedApprovalSignature",
+    "DigitalTwinAsset",
+    "DisclosurePack",
+    "E2EEKeyEnvelope",
     "FaceComplianceRecord",
     "FaceRecognitionLog",
     "FaceRelease",
     "FaceSuppressionTemplate",
     "FaceSettings",
     "FaceSubjectRequest",
+    "FleetOTABundle",
     "KnownFaceSample",
     "Site",
     "FloorPlan",
@@ -123,12 +131,15 @@ __all__ = [
     "PlateRead",
     "ProfileSchedule",
     "ProvenanceReceipt",
+    "RadarSensor",
     "RatchetEpochPublicKey",
     "S3ArchiveConfig",
     "SSOIdentityLink",
     "SSOProvider",
+    "TamperEvent",
     "Tenant",
     "TenantKeyEpoch",
+    "ThermalConfig",
     "User",
     "VehicleOfInterest",
     "VirtualStreamConfig",

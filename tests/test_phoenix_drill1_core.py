@@ -1368,7 +1368,7 @@ async def test_migration_015_config_alias_heartbeat_loop_logging_and_ssrf(
                     {"v": ver},
                 )
         applied = await run_migrations(eng)
-        assert applied == ["015", "016"]
+        assert applied == ["015", "016", "017", "018", "019", "020", "021", "022"]
         async with eng.connect() as conn:
             tables = {
                 row[0]

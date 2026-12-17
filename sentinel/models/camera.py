@@ -37,3 +37,5 @@ class Camera(Base):
     # public_facing | employee_only | consented_population | residential_private
     audience: Mapped[str] = mapped_column(String(24), default="public_facing")
     face_recognition_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    decode_backend: Mapped[str] = mapped_column(String(32), default="auto")
+    boot_uuid: Mapped[str | None] = mapped_column(String(64), nullable=True)

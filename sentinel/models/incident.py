@@ -39,6 +39,7 @@ class Incident(Base):
     alert_ids: Mapped[list] = mapped_column(JSON, default=list)
     camera_ids: Mapped[list] = mapped_column(JSON, default=list)
     metadata_: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
+    vlm_summary_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), index=True
     )

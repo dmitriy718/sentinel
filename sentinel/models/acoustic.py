@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -30,6 +30,10 @@ class AcousticConfig(Base):
     detect_alarm: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     detect_screaming: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     min_confidence_threshold: Mapped[float] = mapped_column(Float, default=0.75, nullable=False)
+    doa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    array_geometry_json: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+    camera_hfov_deg: Mapped[float] = mapped_column(Float, default=90.0, nullable=False)
+    boresight_yaw_deg: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -70,6 +74,10 @@ class AcousticEventLog(Base):
     confidence: Mapped[float] = mapped_column(Float, nullable=False)
     decibel_level: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     correlated_alert_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    doa_azimuth_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    doa_uncertainty_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    corroboration_dt_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    corroborated_track_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

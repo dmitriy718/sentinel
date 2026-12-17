@@ -48,6 +48,7 @@ def get_engine(url: str, echo: bool = False) -> AsyncEngine:
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA busy_timeout=5000")
             if ":memory:" not in url and not url.endswith(":///"):
+                cursor.execute("PRAGMA secure_delete=ON")
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.close()

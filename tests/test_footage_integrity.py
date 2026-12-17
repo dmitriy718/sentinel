@@ -229,7 +229,10 @@ async def test_migration_011_rebuilds_legacy_chain_and_installs_triggers(tmp_pat
         async for session in get_session(engine):
             await global_merkle_engine.append_block(session, tenant_id=1, action="legacy", payload={})
 
-        assert await run_migrations(engine) == ["011", "012", "013", "014", "015", "016"]
+        assert await run_migrations(engine) == [
+            "011", "012", "013", "014", "015", "016",
+            "017", "018", "019", "020", "021", "022",
+        ]
 
         async for session in get_session(engine):
             # Second tenant can now start its own chain at sequence 1.

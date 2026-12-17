@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, ForeignKey, Integer, JSON, String
+from sqlalchemy import Boolean, Float, ForeignKey, Integer, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -24,3 +24,7 @@ class Zone(Base):
     polygon: Mapped[list] = mapped_column(JSON, nullable=False)
     config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    zone_mode: Mapped[str] = mapped_column(String(24), default="2d_ground")
+    z_min_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    z_max_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sensor_source: Mapped[str] = mapped_column(String(24), default="optical")

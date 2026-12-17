@@ -63,7 +63,10 @@ async def test_migration_012_is_additive_blanks_embeddings_and_marks_legacy(tmp_
         await _legacy_db(engine)
         assert MARKER in _disk_bytes(db_path)
 
-        assert await run_migrations(engine) == ["012", "013", "014", "015", "016"]
+        assert await run_migrations(engine) == [
+            "012", "013", "014", "015", "016",
+            "017", "018", "019", "020", "021", "022",
+        ]
 
         async with engine.connect() as c:
             tables = {r[0] for r in (await c.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table'"))}
@@ -115,7 +118,10 @@ async def test_migration_012_on_fresh_database_creates_face_tables(tmp_path):
                 text("INSERT INTO schema_migrations(version, applied_at) VALUES (:v, '2026-01-01')"),
                 [{"v": f"{v:03d}"} for v in range(2, 12)],
             )
-        assert await run_migrations(engine) == ["012", "013", "014", "015", "016"]
+        assert await run_migrations(engine) == [
+            "012", "013", "014", "015", "016",
+            "017", "018", "019", "020", "021", "022",
+        ]
         async with engine.connect() as c:
             cols = {r[1] for r in (await c.exec_driver_sql("PRAGMA table_info(known_faces)"))}
             assert {"legacy_unverified", "consent_basis", "suspended_at"} <= cols
