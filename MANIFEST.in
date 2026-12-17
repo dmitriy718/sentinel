@@ -2,6 +2,11 @@ include LICENSE
 include THIRD_PARTY_NOTICES.md
 include README.md
 include CHANGELOG.md
+include ROADMAP.md
+include CONTRIBUTING.md
+include CODE_OF_CONDUCT.md
+include SECURITY.md
+include CITATION.cff
 include .env.example
 include pyproject.toml
 include setup.py
@@ -11,10 +16,12 @@ include requirements-*.lock
 include docker-compose.yml
 include docker-compose.camera.yml
 include docker-compose.jetson.yml
+include docker-compose.postgres.yml
 include Dockerfile
 include Dockerfile.inference
 include Dockerfile.jetson
 include nginx/sentinel.conf
+include nginx/mediamtx.yml
 include config/*.example
 recursive-include config/templates *
 recursive-include systemd *.service *.target
