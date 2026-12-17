@@ -35,8 +35,8 @@ def run(cmd, timeout=6.0):
     except Exception as exc:
         return f"__ERR__: {exc}"
 
-# 1. Stress runner status, pid, metrics history, probes, verdict
-for name in ("status.json", "stress_verdict.json", "runner.pid"):
+# 1. Stress runner status, pid, metrics history, probes, verdict, faces watcher
+for name in ("status.json", "stress_verdict.json", "faces_watcher.json", "runner.pid"):
     p = stress_dir / name
     if p.exists():
         raw = p.read_text(encoding="utf-8", errors="replace").strip()
@@ -347,6 +347,11 @@ def build_ai_prompt(data: dict[str, Any], user_note: str = "", focus: str = "rou
     if containers:
         c_brief = "; ".join(f"{c['name'].replace('sentinel-e2e-', '')}:{c.get('cpu', '?')}/{c.get('mem_usage', '?')}({c.get('status', '?')})" for c in containers)
         lines.append(f"- **Containers ({len(containers)}):** {c_brief}")
+    fw = data.get("faces_watcher") or {}
+    if fw:
+        lines.append(
+            f"- **Faces Mem Watcher:** limit={fw.get('current_limit_mb')}MiB (threshold>={fw.get('threshold_pct')}%, window={fw.get('window_minutes')}m), alerts_in_window={fw.get('alerts_in_window')}/{int(fw.get('max_alerts_before_raise', 2)) + 1}, total_alerts={fw.get('total_alerts')}, escalations={len(fw.get('escalations') or [])}"
+        )
     lines.append(f"- **Warnings/Restarts:** unhealthy_or_restarted={unhealthy or 'none'} | log_error_hits={err_hits or 'none'}")
     if err_hits:
         for svc in err_hits:
@@ -1117,7 +1122,9 @@ DASHBOARD_HTML = r"""<!doctype html>
       const cBody = document.getElementById('containers-tbody');
       while (cBody.firstChild) cBody.removeChild(cBody.firstChild);
       const cList = data.containers || [];
-      document.getElementById('container-summary').textContent = `${cList.length} containers`;
+      const fw = data.faces_watcher;
+      const fwTxt = fw ? ` · faces-watcher: ${fw.current_limit_mb}MiB (${fw.alerts_in_window}/${Number(fw.max_alerts_before_raise || 2) + 1} in ${fw.window_minutes}m, escalations=${(fw.escalations || []).length})` : '';
+      document.getElementById('container-summary').textContent = `${cList.length} containers${fwTxt}`;
       for (const c of cList) {
         const tr = document.createElement('tr');
         setCell(tr, 'th', (c.name || '').replace('sentinel-e2e-', ''));
