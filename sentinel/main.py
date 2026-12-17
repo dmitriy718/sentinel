@@ -34,6 +34,7 @@ from sentinel.api.cameras import router as cameras_router
 from sentinel.api.cellular import router as cellular_router
 from sentinel.api.digest import router as digest_router
 from sentinel.api.digital_twin import router as digital_twin_router
+from sentinel.api.e2ee import router as e2ee_router
 from sentinel.api.faces import router as faces_router
 from sentinel.api.federated import router as federated_router
 from sentinel.api.ha_bridge import router as ha_bridge_router
@@ -474,6 +475,7 @@ app.include_router(cellular_router)
 app.include_router(alerts_router)
 app.include_router(digest_router)
 app.include_router(digital_twin_router)
+app.include_router(e2ee_router)
 app.include_router(faces_router)
 app.include_router(federated_router)
 app.include_router(ha_bridge_router)
