@@ -151,7 +151,7 @@ def run_all_feature_probes(
         "system_status_and_metrics",
         lambda: (
             client.get("/api/system/status").status_code == 200
-            and client.get("/api/metrics").status_code == 200,
+            and client.get("/api/metrics/summary").status_code == 200,
             "metrics+status ok",
         ),
     )

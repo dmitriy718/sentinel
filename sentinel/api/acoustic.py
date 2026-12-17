@@ -293,16 +293,27 @@ async def estimate_acoustic_doa(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    import numpy as np
+    import struct
     from sentinel.sensors.acoustic_doa import AcousticArrayStage
 
     require_write_access(current_user)
     await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
-    raw = base64.b64decode(payload.stereo_pcm_base64)
-    pcm = np.frombuffer(raw, dtype=np.int16)
-    if pcm.size < 16 or pcm.size % 2 != 0:
+    try:
+        raw = base64.b64decode(payload.stereo_pcm_base64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid base64 stereo PCM payload") from exc
+    if len(raw) % 2 != 0:
+        raise HTTPException(status_code=422, detail="Stereo 16-bit PCM byte length must be even")
+    n_samples = len(raw) // 2
+    if n_samples < 16 or n_samples % 2 != 0:
         raise HTTPException(status_code=422, detail="Stereo 16-bit PCM requires even sample count")
-    stereo = pcm.reshape(2, -1)
+    pcm_vals = struct.unpack(f"<{n_samples}h", raw)
+    half = n_samples // 2
+    inv_max = 1.0 / 32767.0
+    stereo = [
+        [v * inv_max for v in pcm_vals[:half]],
+        [v * inv_max for v in pcm_vals[half:]],
+    ]
     stage = AcousticArrayStage(mic_spacing_m=payload.mic_spacing_m)
     res = stage.analyze_multichannel(payload.camera_id, stereo, sample_rate=payload.sample_rate)
     return {

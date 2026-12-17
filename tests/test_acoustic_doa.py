@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from sentinel.sensors.acoustic_doa import AcousticArrayStage, gcc_phat_doa_deg
+from sentinel.sensors.acoustic_doa import AcousticArrayStage, _gcc_phat_stdlib, gcc_phat_doa_deg
 
 
 def test_gcc_phat_recovers_exact_synthetic_delay_azimuth():
@@ -66,3 +66,16 @@ async def test_acoustic_doa_endpoint_roundtrip(authed_client):
     body = res.json()
     assert -90.0 <= body["azimuth_deg"] <= 90.0
     assert body["coherence"] >= 0.3
+
+
+def test_gcc_phat_stdlib_fallback_matches_torch_path():
+    fs = 48000
+    d_m = 0.14
+    rng = np.random.default_rng(7)
+    base = np.zeros(1024, dtype=np.float32)
+    base[100:600] = rng.normal(0.0, 0.4, size=500).astype(np.float32)
+    ch1 = np.roll(base, 8)
+    az_torch, _, _ = gcc_phat_doa_deg(base, ch1, sample_rate=fs, mic_spacing_m=d_m, device="cpu")
+    az_std, _, coh_std = _gcc_phat_stdlib(base.tolist(), ch1.tolist(), sample_rate=fs, mic_spacing_m=d_m)
+    assert abs(az_std - az_torch) <= 0.5
+    assert coh_std >= 0.4
