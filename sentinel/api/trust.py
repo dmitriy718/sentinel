@@ -250,6 +250,39 @@ async def verify_evidence(
     }
 
 
+class TPMQuoteRequest(BaseModel):
+    nonce_hex: str = Field(..., min_length=32, max_length=128)
+
+
+@router.get("/pq-status", summary="Hybrid Post-Quantum signature readiness (F4.14)")
+async def get_pq_status(
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    from sentinel.security.pq_tpm_quote import HybridPQSigner
+
+    signer = HybridPQSigner()
+    return {
+        "scheme": signer.scheme_name,
+        "pq_scheme": "ML-DSA-65" if signer._pq_backend else "Ed25519-only (ML-DSA-65 unprovisioned)",
+        "pq_active": signer._pq_backend is not None,
+        "epoch_id": global_hardware_rot.current_epoch_id,
+    }
+
+
+@router.post("/tpm-quote", summary="Generate fresh-nonce TPM 2.0 PCR quote (F4.14)")
+async def create_tpm_quote(
+    body: TPMQuoteRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    from sentinel.security.pq_tpm_quote import TPM2QuoteAttestor
+
+    attestor = TPM2QuoteAttestor()
+    try:
+        return attestor.generate_quote(nonce_hex=body.nonce_hex)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 from sentinel.api.provenance import router as provenance_router  # noqa: E402
 
 router.include_router(provenance_router)
