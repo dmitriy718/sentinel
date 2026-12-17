@@ -73,12 +73,12 @@ export async function decryptE2eeFrame(
   cameraId: number,
   seq: number,
 ): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey('raw', dekBytes, 'AES-GCM', false, ['decrypt']);
+  const key = await crypto.subtle.importKey('raw', Uint8Array.from(dekBytes), 'AES-GCM', false, ['decrypt']);
   const aad = new TextEncoder().encode(`sentinel-e2ee:v4|${cameraId}|${seq}`);
   const plain = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: nonce, additionalData: aad },
+    { name: 'AES-GCM', iv: Uint8Array.from(nonce), additionalData: aad },
     key,
-    ciphertext,
+    Uint8Array.from(ciphertext),
   );
   return new Uint8Array(plain);
 }

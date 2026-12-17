@@ -426,6 +426,48 @@ async def triage_incident_vlm(
     return {"incident_id": incident.id, "triage": result, "cached": False}
 
 
+@router.get("/{incident_id}/replay-timeline")
+async def get_incident_replay_timeline(
+    incident_id: int,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Synchronized multi-camera timeline markers for the Historical Replay Wall (F4.19)."""
+    incident = await _get_incident(incident_id, user.tenant_id, session)
+    memberships = await _incident_memberships([incident.id], session)
+    alert_ids = memberships.get(incident.id, []) or (incident.alert_ids or [])
+    events = []
+    if alert_ids:
+        rows = (
+            await session.execute(
+                select(Alert)
+                .where(Alert.tenant_id == user.tenant_id, Alert.id.in_(alert_ids))
+                .order_by(Alert.created_at.asc())
+            )
+        ).scalars().all()
+        base_ts = rows[0].created_at.timestamp() if rows and rows[0].created_at else 0.0
+        for row in rows:
+            t_s = (row.created_at.timestamp() - base_ts) if row.created_at else 0.0
+            events.append(
+                {
+                    "alert_id": row.id,
+                    "camera_id": row.camera_id,
+                    "alert_type": row.alert_type,
+                    "severity": row.severity,
+                    "offset_s": round(max(0.0, t_s), 3),
+                    "created_at": row.created_at.isoformat() if row.created_at else "",
+                }
+            )
+    duration_s = round(max([e["offset_s"] for e in events], default=0.0) + 10.0, 2)
+    return {
+        "incident_id": incident.id,
+        "title": incident.title,
+        "camera_ids": incident.camera_ids or [],
+        "duration_s": duration_s,
+        "events": events,
+    }
+
+
 async def _get_incident(
     incident_id: int, tenant_id: int, session: AsyncSession
 ) -> Incident:

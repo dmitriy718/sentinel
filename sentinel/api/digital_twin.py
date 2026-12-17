@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,7 @@ from sentinel.api.deps import (
 )
 from sentinel.models.camera import Camera
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
+from sentinel.models.sensor import DigitalTwinAsset
 from sentinel.models.user import User
 from sentinel.services.digital_twin import HomographyCalibrator, global_digital_twin_service
 from sentinel.utils.audit import log_audit
@@ -349,3 +350,88 @@ async def calibrate_depth(
         "residual_rmse_m": round(rmse_m, 6),
         "calibration_valid": rmse_m <= 0.5,
     }
+
+
+def _detect_safe_twin_media_type(raw: bytes) -> str | None:
+    if raw.startswith(b"glTF\x02\x00\x00\x00"):
+        return "model/gltf-binary"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    return None
+
+
+class TwinAssetUploadRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=128)
+    payload_base64: str = Field(..., min_length=8, max_length=16_000_000)
+
+
+@router.post("/assets", status_code=status.HTTP_201_CREATED, summary="Upload verified 3D GLB or PNG floor plan asset")
+async def upload_twin_asset(
+    body: TwinAssetUploadRequest,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    import base64
+    import hashlib
+    from pathlib import PurePosixPath
+
+    require_write_access(current_user)
+    require_owner(current_user)
+    try:
+        raw = base64.b64decode(body.payload_base64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid base64 payload") from exc
+
+    media_type = _detect_safe_twin_media_type(raw)
+    if media_type is None:
+        raise HTTPException(
+            status_code=415,
+            detail="Only verified binary GLB (glTF v2), PNG, or JPEG assets are permitted",
+        )
+    safe_name = PurePosixPath(body.filename).name[:120] or "asset.bin"
+    row = DigitalTwinAsset(
+        tenant_id=current_user.tenant_id,
+        media_type=media_type,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        payload=raw,
+        filename=safe_name,
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return {
+        "id": row.id,
+        "filename": row.filename,
+        "media_type": row.media_type,
+        "sha256": row.sha256,
+        "size_bytes": len(raw),
+    }
+
+
+@router.get("/assets/{asset_id}", summary="Download Digital Twin asset with nosniff CSP headers")
+async def download_twin_asset(
+    asset_id: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    row = (
+        await db.execute(
+            select(DigitalTwinAsset).where(
+                DigitalTwinAsset.id == asset_id,
+                DigitalTwinAsset.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Digital twin asset not found")
+    return Response(
+        content=bytes(row.payload),
+        media_type=row.media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
