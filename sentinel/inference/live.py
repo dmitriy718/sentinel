@@ -354,6 +354,9 @@ class CaptureReader(threading.Thread):
         resize: Callable[[Any, int], Any] = _resize_for_live,
         initial_backoff_s: float = 1.0,
         max_backoff_s: float = 30.0,
+        zero_copy_source: Any | None = None,
+        on_annexb_packet: Callable[[bytes], Any] | None = None,
+        gpu_bus: Any | None = None,
     ) -> None:
         super().__init__(name=f"camera-reader-{camera_id}", daemon=True)
         self.camera_id = int(camera_id)
@@ -374,6 +377,9 @@ class CaptureReader(threading.Thread):
         self._resize = resize
         self._initial_backoff_s = initial_backoff_s
         self._max_backoff_s = max_backoff_s
+        self._zero_copy_source = zero_copy_source
+        self._on_annexb_packet = on_annexb_packet
+        self._gpu_bus = gpu_bus
         self._lock = threading.Lock()
         self._slot: CapturedFrame | None = None
         self._consumed_seq = 0
@@ -431,6 +437,11 @@ class CaptureReader(threading.Thread):
 
     # ── reader loop ───────────────────────────────────────────────────────
     def _release(self) -> None:
+        if self._zero_copy_source is not None:
+            try:
+                self._zero_copy_source.close()
+            except Exception:
+                logger.debug("Camera %s zero-copy source close failed", self.camera_id, exc_info=True)
         if self._capture is not None:
             try:
                 self._capture.release()
@@ -449,6 +460,22 @@ class CaptureReader(threading.Thread):
                 if self._paused.is_set():
                     self._release()
                     self._wait(0.25)
+                    continue
+                if self._zero_copy_source is not None:
+                    try:
+                        zc_frame = self._zero_copy_source.read_next(
+                            on_annexb_packet=self._on_annexb_packet
+                        )
+                    except Exception:
+                        zc_frame = None
+                        logger.debug("Camera %s zero-copy read raised", self.camera_id, exc_info=True)
+                    if zc_frame is not None:
+                        self.connected = True
+                        backoff = self._initial_backoff_s
+                        self._store(zc_frame)
+                    else:
+                        self.connected = False
+                        self._wait(0.05)
                     continue
                 if self._capture is None:
                     try:
@@ -496,8 +523,21 @@ class CaptureReader(threading.Thread):
             if self._slot is not None and self._slot.seq > self._consumed_seq:
                 self.reader_drops += 1
             self._seq += 1
-            captured = CapturedFrame(frame=frame, seq=self._seq, ts=ts)
+            if isinstance(frame, CapturedFrame):
+                captured = frame
+            else:
+                captured = CapturedFrame(frame=frame, seq=self._seq, ts=ts)
             self._slot = captured
+        if self._gpu_bus is not None and getattr(captured, "gpu_rgb_chw", None) is not None:
+            try:
+                self._gpu_bus.ingest_dlpack(
+                    self.camera_id,
+                    captured.gpu_rgb_chw,
+                    pix_fmt="rgb",
+                    seq=captured.seq,
+                )
+            except Exception:
+                logger.debug("Camera %s GPU bus zero-copy ingest skipped", self.camera_id, exc_info=True)
         self.last_frame_at = now
         self._fps_window_frames += 1
         elapsed = now - self._fps_window_start

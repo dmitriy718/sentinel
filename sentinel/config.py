@@ -113,6 +113,14 @@ class InferenceConfig(BaseModel):
     # Detector floor fed to the tracker (ByteTrack's low-score stage). Rules, alerts,
     # counting, faces and live boxes still use ``confidence_threshold``.
     tracker_low_threshold: float = Field(default=0.1, ge=0.01, le=1.0)
+    decode_backend: Literal[
+        "auto",
+        "pynvvideocodec",
+        "gstreamer_nvmm_dlpack",
+        "nvjpeg",
+        "ffmpeg_pinned",
+    ] = "auto"
+    nvdec_max_surfaces: int = Field(default=3, ge=1, le=8)
 
 
 class SecurityConfig(BaseModel):

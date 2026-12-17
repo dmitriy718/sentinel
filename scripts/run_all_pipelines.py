@@ -713,11 +713,30 @@ class SharedInferenceRuntime:
                         runtime.last_seq = captured.seq
                         if self.gpu_bus is not None:
                             try:
-                                self.gpu_bus.upload_frame_bgr(
-                                    camera_id, captured.frame, seq=captured.seq
-                                )
+                                if getattr(captured, "gpu_rgb_chw", None) is not None:
+                                    self.gpu_bus.ingest_dlpack(
+                                        camera_id,
+                                        captured.gpu_rgb_chw,
+                                        pix_fmt="rgb",
+                                        seq=captured.seq,
+                                    )
+                                else:
+                                    self.gpu_bus.upload_frame_bgr(
+                                        camera_id, captured.frame, seq=captured.seq
+                                    )
                             except Exception:
                                 logger.debug("GPU tensor bus upload skipped", exc_info=True)
+                        if (
+                            getattr(captured, "annexb_packets", None)
+                            and getattr(runtime.pipeline, "recorder", None) is not None
+                        ):
+                            for pkt in captured.annexb_packets:
+                                runtime.pipeline.recorder.feed_annexb_packet(
+                                    pkt,
+                                    pts_s=captured.ts,
+                                    monotonic_pts_ns=getattr(captured, "monotonic_pts_ns", None),
+                                    qp_hint=getattr(captured, "qp_hint", 26.0),
+                                )
                         runtime.pipeline.process_result(
                             captured.frame,
                             result,

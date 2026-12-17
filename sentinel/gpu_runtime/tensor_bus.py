@@ -435,6 +435,8 @@ class GPURoiTensorBus:
         self._pinned_staging: OrderedDict[tuple[int, int, int], tuple[Any, Any]] = OrderedDict()
         self._gpu_frame_ring: dict[int, deque[tuple[int, Any]]] = {}
         self._mono_seq: dict[int, int] = {}
+        # Pre-inference GPU privacy masks: camera_id -> ((H, W), uint8 tensor (1, H, W) in {0, 1})
+        self._privacy_masks: dict[int, tuple[tuple[int, int], Any]] = {}
 
         # Static pre-allocated FP32 CUDA buckets for RTMPose-t (1, 2, 4, 8, 16)
         expected_x, expected_y = (17, 384), (17, 512)
@@ -529,6 +531,7 @@ class GPURoiTensorBus:
                     dma_event.record(self.p0_stream)
                 # BGR -> RGB permutation completely on GPU.
                 rgb_chw = gpu_bgr.permute(2, 0, 1)[[2, 1, 0]].contiguous()
+                rgb_chw = self._apply_privacy_mask_unlocked(cam, rgb_chw)
             next_seq = (
                 int(seq)
                 if seq is not None
@@ -539,6 +542,126 @@ class GPURoiTensorBus:
             slots.append((next_seq, rgb_chw))
             self.frames_uploaded += 1
             return rgb_chw
+
+    def set_camera_privacy_mask(
+        self,
+        camera_id: int,
+        polygons: Sequence[Sequence[tuple[float, float]]],
+        frame_hw: tuple[int, int],
+    ) -> None:
+        """Upload a rasterized GPU polygon mask zeroing masked pixels before inference/live."""
+        import cv2
+
+        torch = self._torch
+        cam = int(camera_id)
+        h, w = max(1, int(frame_hw[0])), max(1, int(frame_hw[1]))
+        with self._lock:
+            if not polygons:
+                self._privacy_masks.pop(cam, None)
+                return
+            keep = np.ones((h, w), dtype=np.uint8)
+            for poly in polygons:
+                if len(poly) < 3:
+                    continue
+                pts = np.asarray(
+                    [
+                        [
+                            int(round(px * w)) if 0.0 <= px <= 1.0 and 0.0 <= py <= 1.0 else int(round(px)),
+                            int(round(py * h)) if 0.0 <= px <= 1.0 and 0.0 <= py <= 1.0 else int(round(py)),
+                        ]
+                        for px, py in poly
+                    ],
+                    dtype=np.int32,
+                )
+                cv2.fillPoly(keep, [pts], 0)
+            mask_gpu = torch.from_numpy(keep).unsqueeze(0).to(device=self.device)
+            self._privacy_masks[cam] = ((h, w), mask_gpu)
+
+    def _apply_privacy_mask_unlocked(self, cam: int, rgb_chw: Any) -> Any:
+        entry = self._privacy_masks.get(cam)
+        if entry is None:
+            return rgb_chw
+        mask_hw, mask_gpu = entry
+        _, fh, fw = rgb_chw.shape
+        if mask_hw != (int(fh), int(fw)):
+            torch = self._torch
+            mask_resized = torch.nn.functional.interpolate(
+                mask_gpu.unsqueeze(0).float(),
+                size=(int(fh), int(fw)),
+                mode="nearest",
+            ).squeeze(0).to(dtype=rgb_chw.dtype)
+            mask_gpu = mask_resized
+        return (rgb_chw * mask_gpu).contiguous()
+
+    def ingest_dlpack(
+        self,
+        camera_id: int,
+        dlpack_surface: Any,
+        *,
+        pix_fmt: str = "nv12",
+        height: int | None = None,
+        width: int | None = None,
+        seq: int | None = None,
+    ) -> Any:
+        """Convert a decoded CUDA DLPack surface to RGB uint8 and apply privacy masks on P0."""
+        from sentinel.inference.zero_copy_decode import dlpack_surface_to_rgb_chw
+
+        torch = self._torch
+        cam = int(camera_id)
+        with self._lock:
+            with torch.cuda.stream(self.p0_stream):
+                rgb_chw = dlpack_surface_to_rgb_chw(
+                    dlpack_surface, pix_fmt=pix_fmt, height=height, width=width
+                )
+                if rgb_chw.device != self.device:
+                    rgb_chw = rgb_chw.to(device=self.device, non_blocking=True)
+                rgb_chw = self._apply_privacy_mask_unlocked(cam, rgb_chw)
+            next_seq = (
+                int(seq)
+                if seq is not None
+                else int(self._mono_seq.get(cam, 0)) + 1
+            )
+            self._mono_seq[cam] = max(next_seq, int(self._mono_seq.get(cam, 0)))
+            slots = self._gpu_frame_ring.setdefault(cam, deque(maxlen=2))
+            slots.append((next_seq, rgb_chw))
+            self.frames_uploaded += 1
+            return rgb_chw
+
+    def prepare_yolo_batch(
+        self,
+        camera_ids: Sequence[int],
+        imgsz: int = 640,
+        *,
+        fp16: bool = False,
+    ) -> Any:
+        """Letterbox-resize the latest GPU frames for ``camera_ids`` into an NCHW batch."""
+        torch = self._torch
+        f_nn = torch.nn.functional
+        size = int(imgsz)
+        dtype = torch.float16 if fp16 else torch.float32
+        with self._lock:
+            out: list[Any] = []
+            with torch.cuda.stream(self.p0_stream):
+                for cam in camera_ids:
+                    rgb_chw = self.get_frame_rgb_gpu(int(cam))
+                    if rgb_chw is None:
+                        raise RuntimeError(f"No GPU frame available for camera {cam}")
+                    _, h, w = rgb_chw.shape
+                    scale = min(size / max(1, int(h)), size / max(1, int(w)))
+                    nh = max(1, int(round(h * scale)))
+                    nw = max(1, int(round(w * scale)))
+                    resized = f_nn.interpolate(
+                        rgb_chw.unsqueeze(0).to(dtype=torch.float32),
+                        size=(nh, nw),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
+                    canvas = torch.full((3, size, size), 114.0, dtype=torch.float32, device=self.device)
+                    pad_y = (size - nh) // 2
+                    pad_x = (size - nw) // 2
+                    canvas[:, pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
+                    out.append((canvas / 255.0).to(dtype=dtype))
+                return torch.stack(out, dim=0).contiguous()
 
     def get_frame_rgb_gpu(
         self, camera_id: int, *, expected_seq: int | None = None
