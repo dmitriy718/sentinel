@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.stress_dashboard import build_ai_prompt
+from scripts.stress_dashboard import build_ai_prompt, compute_checkin_deltas
 
 
 def test_build_ai_prompt_includes_key_vitals_and_anomalies():
@@ -53,7 +53,22 @@ def test_build_ai_prompt_includes_key_vitals_and_anomalies():
             "alerts_last_1h": 12,
             "alerts_total": 1140,
             "faces_enrolled": 1,
+            "face_scans_total": 220,
+            "face_scans_recognized": 140,
+            "face_distinct_since_checkin": 3,
+            "patterns_total": 820,
+            "merkle_seals_total": 1145,
             "incidents_total": 3,
+        },
+        "pipeline": {
+            "live_stats": {"cameras": {"1": {"connected": True, "reader_fps": 15.0}}},
+            "pattern_metrics": {"crops_posed_total": "24000", "crops_posed_per_s": "11.5", "pose_ms_p50": "5.5", "loop_p95_ms": "38.0", "suppressed_cooldown": "810"},
+            "face_metrics": {"crops_consumed": "100", "recognized": "45", "uncertain": "20", "novel": "6"},
+            "gpu_ledger": {"p2_face_kernels_total": 6000},
+        },
+        "checkin_baseline": {
+            "saved_at": "2026-12-17T17:10:00+00:00",
+            "counters": {"inference_poses": 18000, "face_scans_db": 190, "alerts_total": 1120},
         },
         "containers": [
             {"name": "sentinel-e2e-api-1", "cpu": "0.5%", "mem_usage": "120MiB / 512MiB", "status": "Up 10m (healthy)", "restarts": 0, "oom_killed": False},
@@ -63,9 +78,17 @@ def test_build_ai_prompt_includes_key_vitals_and_anomalies():
         ],
         "log_error_hits": {"api": 0},
     }
+    deltas = compute_checkin_deltas(sample)
+    assert deltas["deltas"]["inference_poses"] == 6000
+    assert deltas["deltas"]["face_scans_db"] == 30
+    assert deltas["deltas"]["alerts_total"] == 20
+    sample["checkin"] = deltas
+
     prompt = build_ai_prompt(sample, user_note="Checking 1h soak progress", focus="routine")
     assert "homeserv" in prompt
     assert "1.25h / 72.0h" in prompt
     assert "NVIDIA GeForce RTX 5060 Laptop GPU" in prompt
     assert "Checking 1h soak progress" in prompt
     assert "failed=none" in prompt
+    assert "inference_poses=24000 (+6000)" in prompt
+    assert "distinct_since_checkin=3" in prompt

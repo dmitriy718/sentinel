@@ -35,8 +35,8 @@ def run(cmd, timeout=6.0):
     except Exception as exc:
         return f"__ERR__: {exc}"
 
-# 1. Stress runner status, pid, metrics history, probes, verdict, faces watcher
-for name in ("status.json", "stress_verdict.json", "faces_watcher.json", "runner.pid"):
+# 1. Stress runner status, pid, metrics history, probes, verdict, faces watcher, checkin baseline
+for name in ("status.json", "stress_verdict.json", "faces_watcher.json", "checkin_baseline.json", "runner.pid"):
     p = stress_dir / name
     if p.exists():
         raw = p.read_text(encoding="utf-8", errors="replace").strip()
@@ -223,18 +223,34 @@ if docker:
     out["logs"] = logs
     out["log_error_hits"] = err_counts
 
-    # 7. Read-only Sentinel SQLite telemetry snapshot via api container
+    # 7. Read-only Sentinel SQLite + Redis SOC & inference telemetry snapshot via api container
+    baseline_iso = ""
+    if isinstance(out.get("checkin_baseline"), dict):
+        baseline_iso = str(out["checkin_baseline"].get("saved_at_sqlite") or "")
     db_py = '''
-import json, sqlite3
+import json, os, sqlite3, redis
 con = sqlite3.connect("file:/mnt/sentinel-data/analytics/sentinel.db?mode=ro", uri=True)
 con.row_factory = sqlite3.Row
-res = {}
+res = {"baseline_sqlite_now": con.execute("SELECT datetime('now')").fetchone()[0]}
 for qname, sql in (
     ("alerts_total", "SELECT COUNT(*) FROM alerts"),
     ("alerts_last_1h", "SELECT COUNT(*) FROM alerts WHERE created_at >= datetime('now', '-1 hour')"),
+    ("alerts_open", "SELECT COUNT(*) FROM alerts WHERE COALESCE(status, 'new') != 'resolved'"),
     ("faces_enrolled", "SELECT COUNT(*) FROM known_faces"),
+    ("face_samples_total", "SELECT COUNT(*) FROM known_face_samples"),
+    ("face_scans_total", "SELECT COUNT(*) FROM face_recognition_log"),
+    ("face_scans_recognized", "SELECT COUNT(*) FROM face_recognition_log WHERE is_recognized = 1"),
+    ("face_scans_unknown", "SELECT COUNT(*) FROM face_recognition_log WHERE is_recognized = 0"),
+    ("face_distinct_matched_ids", "SELECT COUNT(DISTINCT known_face_id) FROM face_recognition_log WHERE known_face_id IS NOT NULL"),
     ("patterns_total", "SELECT COUNT(*) FROM pattern_events"),
+    ("patterns_high_sev", "SELECT COUNT(*) FROM pattern_events WHERE severity IN ('high', 'critical')"),
     ("incidents_total", "SELECT COUNT(*) FROM incidents"),
+    ("merkle_seals_total", "SELECT COUNT(*) FROM merkle_audit_blocks"),
+    ("audit_logs_total", "SELECT COUNT(*) FROM audit_logs"),
+    ("tamper_events_total", "SELECT COUNT(*) FROM tamper_events"),
+    ("plate_reads_total", "SELECT COUNT(*) FROM plate_reads"),
+    ("global_tracks_total", "SELECT COUNT(*) FROM global_tracks"),
+    ("acoustic_events_total", "SELECT COUNT(*) FROM acoustic_event_logs"),
     ("cameras_total", "SELECT COUNT(*) FROM cameras WHERE deleted_at IS NULL"),
     ("cameras_online", "SELECT COUNT(*) FROM cameras WHERE deleted_at IS NULL AND is_online = 1"),
 ):
@@ -242,6 +258,27 @@ for qname, sql in (
         res[qname] = con.execute(sql).fetchone()[0]
     except Exception:
         res[qname] = None
+
+since_ts = os.environ.get("BASELINE_SQLITE_TS", "").strip()
+if since_ts:
+    try:
+        row = con.execute(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_recognized=1 THEN 1 ELSE 0 END),0), COUNT(DISTINCT known_face_id) FROM face_recognition_log WHERE created_at >= ?",
+            (since_ts,),
+        ).fetchone()
+        res["face_scans_since_checkin"] = int(row[0] or 0)
+        res["face_recog_since_checkin"] = int(row[1] or 0)
+        res["face_distinct_since_checkin"] = int(row[2] or 0)
+    except Exception:
+        pass
+try:
+    res["alerts_by_type"] = {str(r[0]): int(r[1]) for r in con.execute("SELECT alert_type, COUNT(*) FROM alerts GROUP BY alert_type ORDER BY COUNT(*) DESC LIMIT 8").fetchall()}
+except Exception:
+    res["alerts_by_type"] = {}
+try:
+    res["face_roster"] = [dict(r) for r in con.execute("SELECT id, name, label, sighting_count, last_seen_at FROM known_faces ORDER BY sighting_count DESC, id ASC LIMIT 12").fetchall()]
+except Exception:
+    res["face_roster"] = []
 try:
     res["cameras"] = [dict(r) for r in con.execute("SELECT id, name, source_type, is_enabled, is_online, face_recognition_enabled, decode_backend, last_seen_at FROM cameras WHERE deleted_at IS NULL ORDER BY id").fetchall()]
 except Exception:
@@ -250,16 +287,167 @@ try:
     res["recent_alerts"] = [dict(r) for r in con.execute("SELECT id, camera_id, alert_type, severity, confidence, created_at FROM alerts ORDER BY id DESC LIMIT 8").fetchall()]
 except Exception:
     res["recent_alerts"] = []
+
+# Live Redis inference, face, pattern, risk, and stream stats
+live_pipe = {}
+try:
+    pw = open("/mnt/sentinel-data/redis-secrets/redis.password").read().strip()
+    r = redis.Redis.from_url("redis://redis:6379/0", password=pw, decode_responses=True, socket_timeout=2.0)
+    def rget(k):
+        t = r.type(k)
+        if t == "string":
+            raw = r.get(k)
+            try:
+                return json.loads(raw)
+            except Exception:
+                return raw
+        if t == "hash":
+            return r.hgetall(k)
+        return None
+    live_pipe["inference_status"] = rget("sentinel:inference:status")
+    live_pipe["face_metrics"] = rget("sentinel:faces:metrics")
+    live_pipe["face_live_status"] = rget("sentinel:faces:live:status")
+    live_pipe["pattern_metrics"] = rget("sentinel:patterns:metrics")
+    live_pipe["gpu_ledger"] = rget("sentinel:gpu_runtime:ledger")
+    live_pipe["streams"] = {s: r.xlen(s) for s in ("sentinel:alerts", "sentinel:faces:events", "sentinel:patterns")}
+except Exception as exc:
+    live_pipe["redis_err"] = str(exc)
+
+try:
+    pw2 = open("/mnt/sentinel-data/redis-secrets/redis-transient.password").read().strip()
+    rt = redis.Redis.from_url("redis://redis-transient:6379/0", password=pw2, decode_responses=True, socket_timeout=2.0)
+    ls = rt.get("sentinel:live:stats")
+    live_pipe["live_stats"] = json.loads(ls) if ls else {}
+    risks = {}
+    for rk in sorted(rt.keys("sentinel:risk:camera:*")):
+        try:
+            risks[rk.rsplit(":", 1)[-1]] = json.loads(rt.get(rk) or "{}")
+        except Exception:
+            pass
+    live_pipe["camera_risk"] = risks
+except Exception as exc:
+    live_pipe["transient_err"] = str(exc)
+
+res["pipeline"] = live_pipe
 print(json.dumps(res))
 '''
-    db_raw = run([docker, "exec", f"{project}-api-1", "python", "-c", db_py], timeout=6.0)
+    db_raw = run([docker, "exec", "-e", f"BASELINE_SQLITE_TS={baseline_iso}", f"{project}-api-1", "python", "-c", db_py], timeout=7.0)
     try:
-        out["sentinel_db"] = json.loads(db_raw)
+        db_obj = json.loads(db_raw)
+        out["sentinel_db"] = db_obj
+        out["pipeline"] = db_obj.pop("pipeline", {})
     except Exception:
         out["sentinel_db"] = {"error": db_raw[:300]}
+        out["pipeline"] = {}
 
 print(json.dumps(out))
 """
+
+
+def _as_int(val: Any) -> int:
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def extract_counter_snapshot(data: dict[str, Any]) -> dict[str, int]:
+    """Extract cumulative SOC & inference counters for delta tracking between check-ins."""
+    db = data.get("sentinel_db") or {}
+    pipe = data.get("pipeline") or {}
+    pm = pipe.get("pattern_metrics") or {}
+    fm = pipe.get("face_metrics") or {}
+    fl = pipe.get("face_live_status") or {}
+    gl = pipe.get("gpu_ledger") or {}
+    return {
+        "inference_poses": _as_int(pm.get("crops_posed_total")),
+        "face_kernels": _as_int(gl.get("p2_face_kernels_total")),
+        "face_crops_sent": _as_int(fl.get("crops_sent")),
+        "face_crops_consumed": _as_int(fm.get("crops_consumed")),
+        "face_recognized": _as_int(fm.get("recognized")),
+        "face_uncertain": _as_int(fm.get("uncertain")),
+        "face_novel": _as_int(fm.get("novel")),
+        "face_scans_db": _as_int(db.get("face_scans_total")),
+        "face_scans_db_recognized": _as_int(db.get("face_scans_recognized")),
+        "alerts_total": _as_int(db.get("alerts_total")),
+        "patterns_total": _as_int(db.get("patterns_total")),
+        "suppressed_noise": _as_int(pm.get("suppressed_cooldown")),
+        "merkle_seals_total": _as_int(db.get("merkle_seals_total")),
+        "audit_logs_total": _as_int(db.get("audit_logs_total")),
+        "incidents_total": _as_int(db.get("incidents_total")),
+        "tamper_events_total": _as_int(db.get("tamper_events_total")),
+        "plate_reads_total": _as_int(db.get("plate_reads_total")),
+        "acoustic_events_total": _as_int(db.get("acoustic_events_total")),
+    }
+
+
+def compute_checkin_deltas(data: dict[str, Any]) -> dict[str, Any]:
+    """Compute deltas since ``checkin_baseline`` (or zeros when no baseline exists yet)."""
+    current = extract_counter_snapshot(data)
+    base_wrap = data.get("checkin_baseline") or {}
+    base_counters = base_wrap.get("counters") or {}
+    deltas: dict[str, int] = {}
+    for k, v in current.items():
+        if k in base_counters:
+            deltas[k] = max(0, v - _as_int(base_counters[k]))
+        else:
+            deltas[k] = 0
+    saved_at = str(base_wrap.get("saved_at") or "")
+    elapsed_min: float | None = None
+    if saved_at:
+        try:
+            dt = datetime.fromisoformat(saved_at.replace("Z", "+00:00"))
+            elapsed_min = round((datetime.now(timezone.utc) - dt).total_seconds() / 60.0, 1)
+        except Exception:
+            elapsed_min = None
+    return {
+        "has_baseline": bool(base_wrap),
+        "saved_at": saved_at,
+        "elapsed_minutes": elapsed_min,
+        "current": current,
+        "deltas": deltas,
+    }
+
+
+def save_remote_checkin_baseline(
+    *,
+    host: str,
+    stress_dir: str,
+    data: dict[str, Any],
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Persist current cumulative SOC counters as the check-in baseline on ``host``."""
+    db = data.get("sentinel_db") or {}
+    payload = {
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "saved_at_sqlite": str(db.get("baseline_sqlite_now") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")),
+        "counters": extract_counter_snapshot(data),
+    }
+    raw_json = json.dumps(payload, indent=2, sort_keys=True)
+    writer = (
+        "import os, pathlib, sys; "
+        "p=pathlib.Path(os.path.expanduser(os.environ['STRESS_DIR']))/'checkin_baseline.json'; "
+        "p.parent.mkdir(parents=True, exist_ok=True); "
+        "t=p.with_suffix('.tmp'); t.write_text(sys.stdin.read(), encoding='utf-8'); t.replace(p)"
+    )
+    if host in {"local", "localhost", "127.0.0.1"}:
+        subprocess.run(
+            ["python3", "-c", writer],
+            input=raw_json,
+            env=dict(os.environ, STRESS_DIR=stress_dir),
+            check=True,
+            timeout=timeout_s,
+            text=True,
+        )
+    else:
+        subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", host, f"STRESS_DIR={shlex.quote(stress_dir)} python3 -c {shlex.quote(writer)}"],
+            input=raw_json,
+            check=True,
+            timeout=timeout_s,
+            text=True,
+        )
+    return payload
 
 
 def collect_telemetry(
@@ -289,6 +477,12 @@ def collect_telemetry(
     data["ssh_host"] = host
     data["collector_rtt_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
     data["collector_ok"] = True
+    if not data.get("checkin_baseline"):
+        try:
+            data["checkin_baseline"] = save_remote_checkin_baseline(host=host, stress_dir=stress_dir, data=data)
+        except Exception:
+            pass
+    data["checkin"] = compute_checkin_deltas(data)
     return data
 
 
@@ -341,8 +535,23 @@ def build_ai_prompt(data: dict[str, Any], user_note: str = "", focus: str = "rou
         lines.append(
             f"- **Host ({host.get('cores')} cores):** load={host.get('load_1m')}/{host.get('load_5m')}/{host.get('load_15m')}, RAM={host.get('ram_used_mb')}/{host.get('ram_total_mb')} MiB ({host.get('ram_pct')}%), uptime={host.get('uptime_hours')}h | disks: {disk_str}"
         )
+    pipe = data.get("pipeline") or {}
+    ls_cams = (pipe.get("live_stats") or {}).get("cameras") or {}
+    cams_connected = sum(1 for c in ls_cams.values() if isinstance(c, dict) and c.get("connected"))
+    cam_fps_str = ", ".join(
+        f"cam{cid}:{c.get('reader_fps', '?')}fps({'live' if c.get('connected') else 'down'})"
+        for cid, c in sorted(ls_cams.items())
+    )
+    chk = data.get("checkin") or compute_checkin_deltas(data)
+    cur = chk.get("current") or {}
+    dlt = chk.get("deltas") or {}
+    pm = pipe.get("pattern_metrics") or {}
     lines.append(
-        f"- **Cameras & Pipeline DB:** online={db.get('cameras_online')}/{db.get('cameras_total')}, alerts_1h={db.get('alerts_last_1h')}, alerts_total={db.get('alerts_total')}, enrolled_faces={db.get('faces_enrolled')}, incidents={db.get('incidents_total')}"
+        f"- **Cameras & Live Streams:** connected={cams_connected}/{db.get('cameras_total')} ({cam_fps_str or 'n/a'}) | pose_throughput={pm.get('crops_posed_per_s', '?')}/s (pose_p50={pm.get('pose_ms_p50', '?')}ms, loop_p95={pm.get('loop_p95_ms', '?')}ms)"
+    )
+    win_lbl = f"{chk['elapsed_minutes']}m ago" if chk.get("elapsed_minutes") is not None else "baseline"
+    lines.append(
+        f"- **SOC Events & Check-In Deltas (since {win_lbl}):** inference_poses={cur.get('inference_poses')} (+{dlt.get('inference_poses', 0)}), face_kernels_gpu={cur.get('face_kernels')} (+{dlt.get('face_kernels', 0)}), face_scans_db={cur.get('face_scans_db')} (+{dlt.get('face_scans_db', 0)}; recognized={cur.get('face_recognized')}/uncertain={cur.get('face_uncertain')}/novel={cur.get('face_novel')}, distinct_since_checkin={db.get('face_distinct_since_checkin', db.get('face_distinct_matched_ids'))}), alerts={cur.get('alerts_total')} (+{dlt.get('alerts_total', 0)}; 1h={db.get('alerts_last_1h')}), pattern_events={cur.get('patterns_total')} (+{dlt.get('patterns_total', 0)}), suppressed_noise={cur.get('suppressed_noise')} (+{dlt.get('suppressed_noise', 0)}), merkle_seals={cur.get('merkle_seals_total')} (+{dlt.get('merkle_seals_total', 0)}), tamper={cur.get('tamper_events_total')}, incidents={cur.get('incidents_total')}, enrolled_faces={db.get('faces_enrolled')}"
     )
     if containers:
         c_brief = "; ".join(f"{c['name'].replace('sentinel-e2e-', '')}:{c.get('cpu', '?')}/{c.get('mem_usage', '?')}({c.get('status', '?')})" for c in containers)
@@ -777,6 +986,62 @@ DASHBOARD_HTML = r"""<!doctype html>
       justify-content: space-between;
       align-items: center;
       gap: .75rem;
+      flex-wrap: wrap;
+    }
+    .soc-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: .75rem;
+      margin-top: .75rem;
+    }
+    .soc-tile {
+      padding: .75rem .85rem;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: .3rem;
+    }
+    .soc-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: .5rem;
+      font-size: .78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .delta-badge {
+      font-family: var(--mono);
+      font-size: .76rem;
+      font-weight: 700;
+      padding: .1rem .45rem;
+      border-radius: 999px;
+      color: var(--ok);
+      border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent);
+      background: color-mix(in srgb, var(--ok) 12%, transparent);
+    }
+    .soc-main {
+      font-family: var(--mono);
+      font-size: 1.28rem;
+      font-weight: 700;
+    }
+    .soc-sub {
+      font-family: var(--mono);
+      font-size: .76rem;
+      color: var(--muted);
+    }
+    .stream-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .6rem;
+      margin-top: .75rem;
+      padding-top: .65rem;
+      border-top: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: .78rem;
     }
   </style>
 </head>
@@ -834,6 +1099,20 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div id="kpi-cam" class="kpi-value">--/-- cams</div>
         <div id="kpi-cam-sub" class="kpi-sub">Alerts (1h): -- · Faces: --</div>
       </article>
+    </section>
+
+    <section class="card" aria-label="Security Operations &amp; Check-In Event Counters">
+      <div class="section-head">
+        <div>
+          <h2>Security Operations &amp; Check-In Event Counters</h2>
+          <div id="checkin-meta" class="kpi-sub">Loading check-in baseline...</div>
+        </div>
+        <div class="controls">
+          <button id="checkin-btn" type="button">Mark Check-In Checkpoint</button>
+        </div>
+      </div>
+      <div id="soc-grid" class="soc-grid"></div>
+      <div id="stream-strip" class="stream-strip"></div>
     </section>
 
     <section class="charts-grid" aria-label="Time-series charts">
@@ -1079,8 +1358,97 @@ DASHBOARD_HTML = r"""<!doctype html>
       document.getElementById('kpi-api').textContent = `${apiH.latency_ms ?? '--'} ms`;
       document.getElementById('kpi-api-sub').textContent = `v${apiH.version || '?'} · fails=${vobj.api_failures ?? 0} · probes_fail=${vobj.failed_probe_runs ?? 0}`;
 
-      document.getElementById('kpi-cam').textContent = `${db.cameras_total ?? '--'} cams`;
-      document.getElementById('kpi-cam-sub').textContent = `Alerts(1h): ${db.alerts_last_1h ?? '--'} · Total: ${db.alerts_total ?? '--'} · Faces: ${db.faces_enrolled ?? '--'} · Patterns: ${db.patterns_total ?? '--'}`;
+      const pipe = data.pipeline || {};
+      const lsCams = pipe.live_stats?.cameras || {};
+      const camsConn = Object.values(lsCams).filter((c) => c && c.connected).length;
+      const totalFps = Object.values(lsCams).reduce((acc, c) => acc + Number(c?.reader_fps || 0), 0);
+      document.getElementById('kpi-cam').textContent = `${camsConn}/${db.cameras_total ?? '--'} live`;
+      document.getElementById('kpi-cam-sub').textContent = `${totalFps.toFixed(1)} FPS · Alerts(1h): ${db.alerts_last_1h ?? '--'} · Faces: ${db.faces_enrolled ?? '--'}`;
+
+      const chk = data.checkin || {};
+      const cur = chk.current || {};
+      const dlt = chk.deltas || {};
+      const fm = pipe.face_metrics || {};
+      const fl = pipe.face_live_status || {};
+      const pm = pipe.pattern_metrics || {};
+      const gl = pipe.gpu_ledger || {};
+      const elMin = chk.elapsed_minutes;
+      const elStr = elMin == null ? 'just initialized' : (elMin >= 60 ? `${(elMin / 60).toFixed(2)}h ago` : `${elMin.toFixed(1)}m ago`);
+      document.getElementById('checkin-meta').textContent =
+        chk.saved_at ? `Last check-in: ${chk.saved_at} (${elStr})` : 'Baseline initializing...';
+
+      const socGrid = document.getElementById('soc-grid');
+      while (socGrid.firstChild) socGrid.removeChild(socGrid.firstChild);
+      const socCards = [
+        {
+          title: 'Inference Points (Pose Eval)',
+          main: (cur.inference_poses ?? 0).toLocaleString(),
+          delta: `+${(dlt.inference_poses ?? 0).toLocaleString()}`,
+          sub: `${pm.crops_posed_per_s ?? '--'}/s · p50 ${pm.pose_ms_p50 ?? '--'}ms · p95 ${pm.pose_ms_p95 ?? '--'}ms`,
+        },
+        {
+          title: 'Face Kernels & Privacy Gate',
+          main: (cur.face_kernels ?? 0).toLocaleString(),
+          delta: `+${(dlt.face_kernels ?? 0).toLocaleString()}`,
+          sub: `P2 Open Cams: ${(fl.open_cameras || []).join(',') || 'none'} · Zeroizations: ${gl.p2_zeroizations_total ?? 0}`,
+        },
+        {
+          title: 'Faces Detected & Matched (DB)',
+          main: `${(cur.face_scans_db ?? 0).toLocaleString()} scans`,
+          delta: `+${(dlt.face_scans_db ?? 0).toLocaleString()}`,
+          sub: `Recog: ${cur.face_scans_db_recognized ?? 0} (+${dlt.face_scans_db_recognized ?? 0}) · Distinct since check-in: ${db.face_distinct_since_checkin ?? db.face_distinct_matched_ids ?? 0}`,
+        },
+        {
+          title: 'Face Matcher (Redis SFace)',
+          main: `${(cur.face_crops_consumed ?? 0).toLocaleString()} ran`,
+          delta: `+${(dlt.face_crops_consumed ?? 0).toLocaleString()}`,
+          sub: `Recog ${fm.recognized ?? 0} (+${dlt.face_recognized ?? 0}) · Unc ${fm.uncertain ?? 0} · Novel ${fm.novel ?? 0}`,
+        },
+        {
+          title: 'Early Warning & Suppression',
+          main: `${(cur.patterns_total ?? 0).toLocaleString()} events`,
+          delta: `+${(dlt.patterns_total ?? 0).toLocaleString()}`,
+          sub: `Suppressed noise: ${cur.suppressed_noise ?? 0} (+${dlt.suppressed_noise ?? 0}) · High sev: ${db.patterns_high_sev ?? 0}`,
+        },
+        {
+          title: 'Alerts & Merkle Evidence Chain',
+          main: `${(cur.alerts_total ?? 0).toLocaleString()} alerts`,
+          delta: `+${(dlt.alerts_total ?? 0).toLocaleString()}`,
+          sub: `Merkle seals: ${cur.merkle_seals_total ?? 0} (+${dlt.merkle_seals_total ?? 0}) · Audit: ${cur.audit_logs_total ?? 0} · Tamper: ${cur.tamper_events_total ?? 0}`,
+        },
+      ];
+      for (const sc of socCards) {
+        const tile = document.createElement('div');
+        tile.className = 'soc-tile';
+        const top = document.createElement('div');
+        top.className = 'soc-top';
+        const ttl = document.createElement('span');
+        ttl.textContent = sc.title;
+        const dbadge = document.createElement('span');
+        dbadge.className = 'delta-badge';
+        dbadge.textContent = `${sc.delta} Δ`;
+        top.append(ttl, dbadge);
+        const main = document.createElement('div');
+        main.className = 'soc-main';
+        main.textContent = sc.main;
+        const sub = document.createElement('div');
+        sub.className = 'soc-sub';
+        sub.textContent = sc.sub;
+        tile.append(top, main, sub);
+        socGrid.appendChild(tile);
+      }
+
+      const strip = document.getElementById('stream-strip');
+      while (strip.firstChild) strip.removeChild(strip.firstChild);
+      const camSummary = (db.cameras || []).map((c) => {
+        const ls = lsCams[String(c.id)] || {};
+        const rk = (pipe.camera_risk || {})[String(c.id)] || {};
+        return `Cam ${c.id} (${c.name}): ${ls.connected ? 'LIVE' : 'OFF'} @ ${ls.reader_fps ?? '--'} fps · face=${c.face_recognition_enabled ? 'ON' : 'OFF'} · logE=${rk.max_log_e ?? '--'}`;
+      }).join('   |   ');
+      const roster = (db.face_roster || []).map((f) => `${f.name || f.label || 'face#' + f.id} (${f.sighting_count ?? 0})`).join(', ');
+      const camEl = document.createElement('div');
+      camEl.textContent = (camSummary || 'No cameras configured') + (roster ? `   ||   Known Roster (${db.faces_enrolled ?? 0}): ${roster}` : '');
+      strip.appendChild(camEl);
 
       const hist = data.metrics_history || [];
       const vVals = hist.map((r) => r.gpu?.sentinel_vram_mb ?? r.gpu?.vram_used_mb);
@@ -1191,6 +1559,20 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
 
     document.getElementById('refresh-btn').addEventListener('click', () => refreshNow(true));
+    document.getElementById('checkin-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('checkin-btn');
+      const prev = btn.textContent;
+      btn.textContent = 'Saving checkpoint...';
+      try {
+        const res = await fetch('/api/checkin', { method: 'POST' });
+        if (res.ok) {
+          const j = await res.json();
+          if (j.telemetry) renderDashboard(j.telemetry);
+        }
+      } finally {
+        btn.textContent = prev;
+      }
+    });
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         activeLogSvc = btn.dataset.svc;
@@ -1287,6 +1669,21 @@ def make_handler(state: DashboardState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if parsed.path == "/api/checkin":
+                data = state.get_telemetry(force=True)
+                try:
+                    baseline = save_remote_checkin_baseline(
+                        host=state.host,
+                        stress_dir=state.stress_dir,
+                        data=data,
+                    )
+                    data["checkin_baseline"] = baseline
+                    data["checkin"] = compute_checkin_deltas(data)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "baseline": baseline, "telemetry": data})
+                return
             if parsed.path == "/api/prompt":
                 n = int(self.headers.get("Content-Length", "0") or 0)
                 raw = self.rfile.read(min(n, 65536)) if n > 0 else b"{}"
