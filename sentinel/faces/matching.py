@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from sentinel.utils.vector_search import VectorMatrixIndex, l2_normalize_vec
+
 RECOGNIZED = 0.42
 MARGIN = 0.05
 UNCERTAIN_FLOOR = 0.30
@@ -44,9 +46,7 @@ STRONG_ABOVE = 0.55
 
 
 def l2n(vec: np.ndarray) -> np.ndarray:
-    v = np.asarray(vec, dtype=np.float32).reshape(-1)
-    n = float(np.linalg.norm(v))
-    return v / n if n > 0 else v
+    return l2_normalize_vec(vec)
 
 
 def band_for(similarity: float) -> str:
@@ -102,18 +102,76 @@ class Gallery:
             for m, lst in (suppression_by_model or {model_name: suppression}).items()
         }
         self.version = version
+        self._match_indices: dict[tuple[str | None, int], tuple[list[int], VectorMatrixIndex]] = {}
+        self._supp_indices: dict[tuple[str | None, int], VectorMatrixIndex] = {}
+        self._build_vector_indices()
+
+    def _build_bucket_index(
+        self, candidates: list[Identity]
+    ) -> dict[int, tuple[list[int], VectorMatrixIndex]]:
+        by_dim_vecs: dict[int, list[np.ndarray]] = {}
+        by_dim_gids: dict[int, list[int]] = {}
+        by_dim_id_map: dict[int, dict[int, int]] = {}
+        by_dim_id_list: dict[int, list[int]] = {}
+        for ident in candidates:
+            for s in ident.samples:
+                vec = l2n(s)
+                if vec.ndim != 1 or vec.shape[0] == 0:
+                    continue
+                dim = int(vec.shape[0])
+                id_map = by_dim_id_map.setdefault(dim, {})
+                gid = id_map.get(ident.identity_id)
+                if gid is None:
+                    gid = len(id_map)
+                    id_map[ident.identity_id] = gid
+                    by_dim_id_list.setdefault(dim, []).append(ident.identity_id)
+                by_dim_vecs.setdefault(dim, []).append(vec)
+                by_dim_gids.setdefault(dim, []).append(gid)
+        built: dict[int, tuple[list[int], VectorMatrixIndex]] = {}
+        for dim, vecs in by_dim_vecs.items():
+            built[dim] = (by_dim_id_list[dim], VectorMatrixIndex(vecs, by_dim_gids[dim]))
+        return built
+
+    def _build_vector_indices(self) -> None:
+        self._match_indices.clear()
+        self._supp_indices.clear()
+        for dim, entry in self._build_bucket_index(list(self.identities.values())).items():
+            self._match_indices[(None, dim)] = entry
+        for m, idents in self._by_model.items():
+            for dim, entry in self._build_bucket_index(idents).items():
+                self._match_indices[(m, dim)] = entry
+
+        def _index_supp(key_model: str | None, items: list[np.ndarray]) -> None:
+            by_dim: dict[int, list[np.ndarray]] = {}
+            for t in items:
+                if t.ndim == 1 and t.shape[0] > 0:
+                    by_dim.setdefault(int(t.shape[0]), []).append(t)
+            for dim, vecs in by_dim.items():
+                self._supp_indices[(key_model, dim)] = VectorMatrixIndex(vecs)
+
+        _index_supp(None, self.suppression)
+        for m, lst in self.suppression_by_model.items():
+            _index_supp(m, lst)
 
     def match(self, emb: np.ndarray, *, model_name: str | None = None) -> MatchResult:
         emb = l2n(emb)
+        dim = int(emb.shape[0]) if emb.ndim == 1 else 0
         target_model = model_name or self.model_name
-        candidates = self._by_model.get(target_model)
-        if candidates is None and model_name is None:
-            candidates = list(self.identities.values())
-        scores = []
-        for ident in candidates or ():
-            compatible = [s for s in ident.samples if s.shape == emb.shape]
-            if compatible:
-                scores.append((max(float(np.dot(emb, s)) for s in compatible), ident.identity_id))
+        bucket_key: str | None = target_model if target_model in self._by_model else (None if model_name is None else target_model)
+        indexed = self._match_indices.get((bucket_key, dim))
+        if indexed is not None:
+            id_list, vec_idx = indexed
+            g_scores = vec_idx.group_max_scores(emb, len(id_list))
+            scores = [(float(g_scores[i]), id_list[i]) for i in range(len(id_list)) if g_scores[i] > -1.5]
+        else:
+            candidates = self._by_model.get(target_model)
+            if candidates is None and model_name is None:
+                candidates = list(self.identities.values())
+            scores = []
+            for ident in candidates or ():
+                compatible = [s for s in ident.samples if s.shape == emb.shape]
+                if compatible:
+                    scores.append((max(float(np.dot(emb, s)) for s in compatible), ident.identity_id))
         scores.sort(reverse=True)
         top1, best = scores[0] if scores else (-1.0, None)
         top2 = scores[1][0] if len(scores) > 1 else -1.0
@@ -131,18 +189,25 @@ class Gallery:
         legacy_emb: np.ndarray | None = None,
     ) -> bool:
         emb = l2n(emb)
+        dim = int(emb.shape[0]) if emb.ndim == 1 else 0
         target_model = model_name or self.model_name
-        bucket = self.suppression_by_model.get(target_model, self.suppression)
-        for t in bucket:
-            if t.shape == emb.shape and float(np.dot(emb, t)) >= SUPPRESSION_MATCH:
+        key_model: str | None = target_model if target_model in self.suppression_by_model else None
+        idx = self._supp_indices.get((key_model, dim))
+        if idx is not None:
+            sc = idx.scores(emb)
+            if sc is not None and len(sc) > 0 and float(np.max(sc)) >= SUPPRESSION_MATCH:
                 return True
         if legacy_emb is not None:
             leg = l2n(legacy_emb)
-            for m, leg_bucket in self.suppression_by_model.items():
+            leg_dim = int(leg.shape[0]) if leg.ndim == 1 else 0
+            for m in self.suppression_by_model:
                 if m == target_model:
                     continue
-                if any(t.shape == leg.shape and float(np.dot(leg, t)) >= SUPPRESSION_MATCH for t in leg_bucket):
-                    return True
+                l_idx = self._supp_indices.get((m, leg_dim))
+                if l_idx is not None:
+                    l_sc = l_idx.scores(leg)
+                    if l_sc is not None and len(l_sc) > 0 and float(np.max(l_sc)) >= SUPPRESSION_MATCH:
+                        return True
         return False
 
     def growth_allowed(self, identity_id: int, similarity: float, margin: float, yaw: float) -> bool:

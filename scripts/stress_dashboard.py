@@ -546,8 +546,10 @@ def build_ai_prompt(data: dict[str, Any], user_note: str = "", focus: str = "rou
     cur = chk.get("current") or {}
     dlt = chk.get("deltas") or {}
     pm = pipe.get("pattern_metrics") or {}
+    cp = (pipe.get("live_stats") or {}).get("cpu_pool") or {}
+    cp_str = f" | cpu_pool={cp.get('workers', '?')}w completed={cp.get('completed', '?')} dropped={cp.get('dropped_stale', '?')}" if cp else ""
     lines.append(
-        f"- **Cameras & Live Streams:** connected={cams_connected}/{db.get('cameras_total')} ({cam_fps_str or 'n/a'}) | pose_throughput={pm.get('crops_posed_per_s', '?')}/s (pose_p50={pm.get('pose_ms_p50', '?')}ms, loop_p95={pm.get('loop_p95_ms', '?')}ms)"
+        f"- **Cameras & Live Streams:** connected={cams_connected}/{db.get('cameras_total')} ({cam_fps_str or 'n/a'}) | pose_throughput={pm.get('crops_posed_per_s', '?')}/s (pose_p50={pm.get('pose_ms_p50', '?')}ms, loop_p95={pm.get('loop_p95_ms', '?')}ms){cp_str}"
     )
     win_lbl = f"{chk['elapsed_minutes']}m ago" if chk.get("elapsed_minutes") is not None else "baseline"
     lines.append(
@@ -1446,8 +1448,10 @@ DASHBOARD_HTML = r"""<!doctype html>
         return `Cam ${c.id} (${c.name}): ${ls.connected ? 'LIVE' : 'OFF'} @ ${ls.reader_fps ?? '--'} fps · face=${c.face_recognition_enabled ? 'ON' : 'OFF'} · logE=${rk.max_log_e ?? '--'}`;
       }).join('   |   ');
       const roster = (db.face_roster || []).map((f) => `${f.name || f.label || 'face#' + f.id} (${f.sighting_count ?? 0})`).join(', ');
+      const cp = pipe.live_stats?.cpu_pool;
+      const cpTxt = cp ? `   ||   CPU Pool: ${cp.workers}w · ${cp.completed} done · ${cp.dropped_stale} stale` : '';
       const camEl = document.createElement('div');
-      camEl.textContent = (camSummary || 'No cameras configured') + (roster ? `   ||   Known Roster (${db.faces_enrolled ?? 0}): ${roster}` : '');
+      camEl.textContent = (camSummary || 'No cameras configured') + (roster ? `   ||   Known Roster (${db.faces_enrolled ?? 0}): ${roster}` : '') + cpTxt;
       strip.appendChild(camEl);
 
       const hist = data.metrics_history || [];

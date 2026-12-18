@@ -11,6 +11,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from sqlalchemy import select
@@ -29,6 +32,7 @@ from sentinel.gpu_runtime import (
     get_default_vram_ledger,
     read_camera_epistemic_sd,
 )
+from sentinel.inference.cpu_pool import OrderedCameraWorkerPool
 from sentinel.inference.engine import ModelManager
 from sentinel.inference.gpu import (
     GPUUnavailableError,
@@ -203,6 +207,7 @@ class SharedInferenceRuntime:
         self.live_output = LiveOutput(self.live_publisher, self.live_demand)
         self.encode_budget = EncodeBudget(self.live_settings.encode_budget_fps)
         self._live_stats_at = 0.0
+        self.cpu_pool = OrderedCameraWorkerPool()
 
     @property
     def _device_label(self) -> str:
@@ -484,6 +489,7 @@ class SharedInferenceRuntime:
 
     def _close_camera(self, runtime: CameraRuntime) -> None:
         self._stop_reader(runtime.reader)
+        self.cpu_pool.flush_camera(runtime.definition.camera_id, timeout=5.0)
         self.live_demand.unregister(runtime.definition.camera_id)
         runtime.pipeline.shutdown()
 
@@ -498,6 +504,7 @@ class SharedInferenceRuntime:
             "encode_active_variants": self.encode_budget.active_variants(),
             "demand_errors": self.live_demand.errors,
             "publish_errors": self.live_publisher.errors,
+            "cpu_pool": self.cpu_pool.stats(),
             "cameras": {
                 str(camera_id): runtime.reader.stats()
                 for camera_id, runtime in self.cameras.items()
@@ -702,6 +709,7 @@ class SharedInferenceRuntime:
                         device=self.gpu.device_index,
                     )
                     infer_ms = (time.perf_counter() - started) * 1000 / max(len(chunk), 1)
+                    batch_bucket = len(chunk)
                     for (camera_id, captured), result in zip(
                         chunk,
                         results,
@@ -726,25 +734,6 @@ class SharedInferenceRuntime:
                                     )
                             except Exception:
                                 logger.debug("GPU tensor bus upload skipped", exc_info=True)
-                        if (
-                            getattr(captured, "annexb_packets", None)
-                            and getattr(runtime.pipeline, "recorder", None) is not None
-                        ):
-                            for pkt in captured.annexb_packets:
-                                runtime.pipeline.recorder.feed_annexb_packet(
-                                    pkt,
-                                    pts_s=captured.ts,
-                                    monotonic_pts_ns=getattr(captured, "monotonic_pts_ns", None),
-                                    qp_hint=getattr(captured, "qp_hint", 26.0),
-                                )
-                        runtime.pipeline.process_result(
-                            captured.frame,
-                            result,
-                            infer_ms=infer_ms,
-                            device=self._device_label,
-                            seq=captured.seq,
-                            capture_ts=captured.ts,
-                        )
                         cam_action = voi_plan.actions.get(camera_id, 1)
                         self.voi_scheduler.record_trajectory(
                             kinematic_entropy=0.85 if cam_action == ACTION_DETECT_POSE_BURST else 0.15,
@@ -756,19 +745,65 @@ class SharedInferenceRuntime:
                             alert_info_gain=1.0 if camera_id in voi_plan.pinned_cameras else 0.0,
                             tenant_id=runtime.definition.tenant_id,
                         )
-                        runtime.pipeline.trace.gpu_bus(
-                            voi_lambda=voi_plan.lambda_shadow_price,
-                            bucket=self.gpu_bus.last_bucket if self.gpu_bus is not None else len(chunk),
-                            vram_allocated_mb=self.vram_ledger.allocated_mb,
-                            vram_total_mb=self.vram_ledger.total_memory_mb,
-                            p2_face_kernels=self.vram_ledger.p2_face_kernels_for(camera_id),
-                            p2_gate_open=self.vram_ledger.is_p2_gate_open(camera_id),
-                            pose_iobind_ms=(
-                                self.gpu_bus.last_pose_iobind_ms
-                                if self.gpu_bus is not None and self.gpu_bus.last_pose_iobind_ms > 0
-                                else None
-                            ),
+                        bus_bucket = self.gpu_bus.last_bucket if self.gpu_bus is not None else batch_bucket
+                        vram_alloc = self.vram_ledger.allocated_mb
+                        vram_total = self.vram_ledger.total_memory_mb
+                        p2_kernels = self.vram_ledger.p2_face_kernels_for(camera_id)
+                        p2_open = self.vram_ledger.is_p2_gate_open(camera_id)
+                        iobind_ms = (
+                            self.gpu_bus.last_pose_iobind_ms
+                            if self.gpu_bus is not None and self.gpu_bus.last_pose_iobind_ms > 0
+                            else None
                         )
+                        dev_label = self._device_label
+                        voi_lam = voi_plan.lambda_shadow_price
+
+                        def _finish_camera_frame(
+                            _rt=runtime,
+                            _cap=captured,
+                            _res=result,
+                            _ims=infer_ms,
+                            _dev=dev_label,
+                            _lam=voi_lam,
+                            _bkt=bus_bucket,
+                            _va=vram_alloc,
+                            _vt=vram_total,
+                            _p2k=p2_kernels,
+                            _p2o=p2_open,
+                            _iob=iobind_ms,
+                        ) -> None:
+                            if not _rt.pipeline.running:
+                                return
+                            if (
+                                getattr(_cap, "annexb_packets", None)
+                                and getattr(_rt.pipeline, "recorder", None) is not None
+                            ):
+                                for pkt in _cap.annexb_packets:
+                                    _rt.pipeline.recorder.feed_annexb_packet(
+                                        pkt,
+                                        pts_s=_cap.ts,
+                                        monotonic_pts_ns=getattr(_cap, "monotonic_pts_ns", None),
+                                        qp_hint=getattr(_cap, "qp_hint", 26.0),
+                                    )
+                            _rt.pipeline.process_result(
+                                _cap.frame,
+                                _res,
+                                infer_ms=_ims,
+                                device=_dev,
+                                seq=_cap.seq,
+                                capture_ts=_cap.ts,
+                            )
+                            _rt.pipeline.trace.gpu_bus(
+                                voi_lambda=_lam,
+                                bucket=_bkt,
+                                vram_allocated_mb=_va,
+                                vram_total_mb=_vt,
+                                p2_face_kernels=_p2k,
+                                p2_gate_open=_p2o,
+                                pose_iobind_ms=_iob,
+                            )
+
+                        self.cpu_pool.submit(camera_id, _finish_camera_frame)
 
                 # Enforce smooth frame-rate pacing to prevent 100% CPU spinning
                 target_interval = {
@@ -788,6 +823,7 @@ class SharedInferenceRuntime:
                 if sleep_needed > 0.003:
                     time.sleep(sleep_needed)
         finally:
+            self.cpu_pool.shutdown(wait=True, timeout=10.0)
             if self.pattern_stage is not None:
                 self.pattern_stage.stop()
             if self.gpu_bus is not None:

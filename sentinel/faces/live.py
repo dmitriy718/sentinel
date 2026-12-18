@@ -15,6 +15,7 @@ running. It never falls back to the CPU.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Sequence
@@ -111,6 +112,7 @@ class LiveFaceStage:
         self._gate_announced: dict[int, tuple[float, str]] = {}
         self._last_run: dict[int, float] = {}
         self._no_face: dict[tuple[int, int | None], float] = {}
+        self._lock = threading.RLock()
 
     @classmethod
     def from_models_dir(
@@ -165,14 +167,15 @@ class LiveFaceStage:
         """Best-effort liveness for the trace API and readiness (expires if inference dies)."""
         import json  # noqa: PLC0415
 
-        payload = {
-            "available": self.available,
-            "reason": self.unavailable_reason,
-            "model": "YuNet 2026may (face detection)" if self.available else None,
-            "open_cameras": sorted(c for c, d in self._gates.items() if d.open),
-            "crops_sent": self.sent_crops,
-            "crops_dropped": self.dropped_crops,
-        }
+        with self._lock:
+            payload = {
+                "available": self.available,
+                "reason": self.unavailable_reason,
+                "model": "YuNet 2026may (face detection)" if self.available else None,
+                "open_cameras": sorted(c for c, d in self._gates.items() if d.open),
+                "crops_sent": self.sent_crops,
+                "crops_dropped": self.dropped_crops,
+            }
         try:
             redis_client.set(FACE_STATUS_KEY, json.dumps(payload), ex=FACE_STATUS_TTL_SECONDS)
         except Exception:
@@ -181,13 +184,15 @@ class LiveFaceStage:
     # ── gate ────────────────────────────────────────────────────────────
 
     def set_gate(self, camera_id: int, decision: GateDecision, trace) -> None:
-        self._gates[camera_id] = decision
-        self._announce(camera_id, trace, force=False)
+        with self._lock:
+            self._gates[camera_id] = decision
+            self._announce(camera_id, trace, force=False)
 
     def forget(self, camera_id: int) -> None:
-        self._gates.pop(camera_id, None)
-        self._gate_announced.pop(camera_id, None)
-        self._last_run.pop(camera_id, None)
+        with self._lock:
+            self._gates.pop(camera_id, None)
+            self._gate_announced.pop(camera_id, None)
+            self._last_run.pop(camera_id, None)
 
     def _announce(self, camera_id: int, trace, *, force: bool) -> None:
         decision = self._gates.get(camera_id)
@@ -211,6 +216,21 @@ class LiveFaceStage:
     # ── per frame ───────────────────────────────────────────────────────
 
     def process(
+        self,
+        camera_id: int,
+        trace,
+        frame: np.ndarray,
+        people: Sequence[PersonBox],
+        *,
+        seq: int | None = None,
+        capture_ts: float | None = None,
+    ) -> None:
+        with self._lock:
+            return self._process_unlocked(
+                camera_id, trace, frame, people, seq=seq, capture_ts=capture_ts
+            )
+
+    def _process_unlocked(
         self,
         camera_id: int,
         trace,

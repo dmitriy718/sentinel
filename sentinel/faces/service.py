@@ -23,7 +23,10 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
-import numpy as np
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import numpy as np  # noqa: E402
 
 from sentinel.faces import messages
 from sentinel.faces.live import CROPS_STREAM, resolved_key

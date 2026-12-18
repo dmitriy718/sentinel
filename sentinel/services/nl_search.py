@@ -7,7 +7,6 @@ allowing operators to search using natural English queries (e.g. "person in yell
 from __future__ import annotations
 
 import logging
-import math
 import struct
 import threading
 from datetime import datetime, timedelta, timezone
@@ -22,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.frame_embedding import FrameEmbedding
+from sentinel.utils.vector_search import VectorMatrixIndex, cosine_similarity_pair, l2_normalize_vec
 
 logger = logging.getLogger("sentinel.services.nl_search")
 
@@ -164,42 +164,37 @@ def bytes_to_embedding(data: bytes) -> Any:
 
 def cosine_similarity(a: Any, b: Any) -> float:
     """Compute normalized cosine similarity between vectors."""
-    if a is None or b is None:
-        return 0.0
-    if np is not None and isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
-        min_len = min(len(a), len(b))
-        if min_len == 0:
-            return 0.0
-        a_sub = a[:min_len]
-        b_sub = b[:min_len]
-        dot = float(np.dot(a_sub, b_sub))
-        norm_a = float(np.linalg.norm(a_sub))
-        norm_b = float(np.linalg.norm(b_sub))
-        if norm_a == 0 or norm_b == 0:
-            return 0.0
-        return float(np.clip(dot / (norm_a * norm_b), -1.0, 1.0))
+    return cosine_similarity_pair(a, b)
 
-    # Pure Python fallback for list/tuple representations
-    try:
-        min_len = min(len(a), len(b))
-        if min_len == 0:
-            return 0.0
-        dot = 0.0
-        sum_sq_a = 0.0
-        sum_sq_b = 0.0
-        for i in range(min_len):
-            ai = float(a[i])
-            bi = float(b[i])
-            dot += ai * bi
-            sum_sq_a += ai * ai
-            sum_sq_b += bi * bi
-        if sum_sq_a <= 0.0 or sum_sq_b <= 0.0:
-            return 0.0
-        norm = math.sqrt(sum_sq_a) * math.sqrt(sum_sq_b)
-        sim = dot / norm
-        return max(-1.0, min(1.0, sim))
-    except Exception:
-        return 0.0
+
+def _vector_rank_items(
+    query_vec: Any,
+    items: list[tuple[Any, bytes]],
+    *,
+    top_k: int,
+    min_similarity: float,
+) -> list[tuple[Any, float]]:
+    """Score `(item, embedding_bytes)` via AVX BLAS / HNSW when numpy & uniform dims apply."""
+    if not items or query_vec is None or top_k <= 0:
+        return []
+    decoded = [(item, bytes_to_embedding(raw)) for item, raw in items]
+    decoded = [(item, vec) for item, vec in decoded if vec is not None and len(vec) > 0]
+    if not decoded:
+        return []
+    q_dim = len(query_vec)
+    if np is not None and all(len(v) == q_dim for _, v in decoded):
+        idx = VectorMatrixIndex([v for _, v in decoded])
+        q_norm = l2_normalize_vec(query_vec)
+        hits = idx.top_k(q_norm, k=len(decoded) if idx._hnsw is None else min(len(decoded), max(top_k * 4, top_k)))
+        results = [(decoded[row_i][0], score) for row_i, score in hits if score >= min_similarity]
+        return results[:top_k]
+    ranked = [
+        (item, score)
+        for item, vec in decoded
+        if (score := cosine_similarity(query_vec, vec)) >= min_similarity
+    ]
+    ranked.sort(key=lambda x: x[1], reverse=True)
+    return ranked[:top_k]
 
 
 def search_embeddings(
@@ -209,15 +204,12 @@ def search_embeddings(
     min_similarity: float = 0.2,
 ) -> list[tuple[int, float]]:
     """Search stored embeddings for the best matches to a query."""
-    results = []
-    for emb_id, emb_bytes in stored_embeddings:
-        emb = bytes_to_embedding(emb_bytes)
-        score = cosine_similarity(query_embedding, emb)
-        if score >= min_similarity:
-            results.append((emb_id, score))
-
-    results.sort(key=lambda x: x[1], reverse=True)
-    return results[:top_k]
+    return _vector_rank_items(
+        query_embedding,
+        stored_embeddings,
+        top_k=top_k,
+        min_similarity=min_similarity,
+    )
 
 
 async def search_frames_db(
@@ -246,15 +238,12 @@ async def search_frames_db(
     result = await session.execute(stmt)
     records = result.scalars().all()
 
-    ranked: list[tuple[FrameEmbedding, float]] = []
-    for record in records:
-        emb = bytes_to_embedding(record.embedding)
-        score = cosine_similarity(query_vec, emb)
-        if score >= min_similarity:
-            ranked.append((record, score))
-
-    ranked.sort(key=lambda x: x[1], reverse=True)
-    top_matches = ranked[:top_k]
+    top_matches = _vector_rank_items(
+        query_vec,
+        [(r, r.embedding) for r in records],
+        top_k=top_k,
+        min_similarity=min_similarity,
+    )
 
     results = [
         {

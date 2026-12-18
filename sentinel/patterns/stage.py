@@ -89,6 +89,7 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -407,6 +408,7 @@ class PatternStage:
         self.events_total = 0
         self._event_times: deque[float] = deque()
         self._stream_len: int | None = None
+        self._lock = threading.RLock()
 
     # ── construction ────────────────────────────────────────────────────
 
@@ -540,42 +542,47 @@ class PatternStage:
         return self._settings.get(camera_id)
 
     def forget(self, camera_id: int) -> None:
-        self._settings.pop(camera_id, None)
-        self._cams.pop(camera_id, None)
-        self.scheduler.forget(camera_id)
+        with self._lock:
+            self._settings.pop(camera_id, None)
+            self._cams.pop(camera_id, None)
+            self.scheduler.forget(camera_id)
 
     def poll_throttle(self, redis_client, *, force: bool = False) -> str:
         """Poll ``sentinel:control:throttle`` every 5 s (F2).
 
         Missing key or Redis error → keep the last state for 30 s, then assume normal.
         """
-        now = self._clock()
-        if not force and now - self._throttle_polled < THROTTLE_POLL_S:
+        with self._lock:
+            now = self._clock()
+            if not force and now - self._throttle_polled < THROTTLE_POLL_S:
+                return self._throttle
+            self._throttle_polled = now
+            try:
+                raw = redis_client.get(THROTTLE_KEY)
+            except Exception:
+                raw = None
+            if raw:
+                self._throttle = raw.decode() if isinstance(raw, bytes) else str(raw)
+                self._throttle_ok_at = now
+            elif now - self._throttle_ok_at > THROTTLE_KEEP_S:
+                self._throttle = "normal"
+            self.scheduler.set_thermal(self._throttle)
             return self._throttle
-        self._throttle_polled = now
-        try:
-            raw = redis_client.get(THROTTLE_KEY)
-        except Exception:
-            raw = None
-        if raw:
-            self._throttle = raw.decode() if isinstance(raw, bytes) else str(raw)
-            self._throttle_ok_at = now
-        elif now - self._throttle_ok_at > THROTTLE_KEEP_S:
-            self._throttle = "normal"
-        self.scheduler.set_thermal(self._throttle)
-        return self._throttle
 
     def record_loop_ms(self, ms: float) -> None:
-        self.scheduler.record_loop_ms(ms)
+        with self._lock:
+            self.scheduler.record_loop_ms(ms)
 
     def wants_frames(self, camera_id: int) -> bool:
         """True while the camera is in a pose burst (runtime may bypass its frame divisor)."""
-        return self.available and self.scheduler.in_burst(camera_id)
+        with self._lock:
+            return self.available and self.scheduler.in_burst(camera_id)
 
     def camera_epistemic_sd(self, camera_id: int) -> float:
         """Latest per-camera Laplace epistemic standard deviation (E2 -> E8 VoI signal)."""
-        cam = self._cams.get(camera_id)
-        return float(cam.last_epistemic_sd) if cam is not None else 0.0
+        with self._lock:
+            cam = self._cams.get(camera_id)
+            return float(cam.last_epistemic_sd) if cam is not None else 0.0
 
     def camera_risk_snapshot(self, camera_id: int) -> dict[str, float]:
         cam = self._cams.get(camera_id)
@@ -628,6 +635,22 @@ class PatternStage:
     # ── per frame ───────────────────────────────────────────────────────
 
     def process(
+        self,
+        camera_id: int,
+        trace,
+        frame: np.ndarray,
+        tracks: Sequence[Any],
+        weapons: Sequence[tuple[str, tuple[float, float, float, float], float]] = (),
+        *,
+        seq: int = 0,
+        capture_ts: float | None = None,
+    ) -> PatternFrame:
+        with self._lock:
+            return self._process_unlocked(
+                camera_id, trace, frame, tracks, weapons, seq=seq, capture_ts=capture_ts
+            )
+
+    def _process_unlocked(
         self,
         camera_id: int,
         trace,
@@ -1483,22 +1506,23 @@ class PatternStage:
 
     def publish_status(self, redis_client) -> None:
         """Best-effort status + metrics + spool drain (expires if inference dies)."""
-        try:
-            self._stream_len = int(redis_client.xlen(messages.STREAM))
-        except Exception:
-            self._stream_len = None
-        try:
-            self.publisher.drain()
-        except Exception:
-            logger.debug("Pattern spool drain failed", exc_info=True)
-        status = self.status()
-        try:
-            redis_client.set(STATUS_KEY, json.dumps(status, separators=(",", ":")), ex=STATUS_TTL_S)
-            redis_client.hset(METRICS_KEY, mapping={k: str(v) for k, v in status["metrics"].items()})
-            redis_client.expire(METRICS_KEY, METRICS_TTL_S)
-        except Exception:
-            logger.debug("Could not publish pattern stage status", exc_info=True)
-        self.baseline.maybe_flush()
+        with self._lock:
+            try:
+                self._stream_len = int(redis_client.xlen(messages.STREAM))
+            except Exception:
+                self._stream_len = None
+            try:
+                self.publisher.drain()
+            except Exception:
+                logger.debug("Pattern spool drain failed", exc_info=True)
+            status = self.status()
+            try:
+                redis_client.set(STATUS_KEY, json.dumps(status, separators=(",", ":")), ex=STATUS_TTL_S)
+                redis_client.hset(METRICS_KEY, mapping={k: str(v) for k, v in status["metrics"].items()})
+                redis_client.expire(METRICS_KEY, METRICS_TTL_S)
+            except Exception:
+                logger.debug("Could not publish pattern stage status", exc_info=True)
+            self.baseline.maybe_flush()
 
 
 def skeleton_entry(box, keypoints: np.ndarray, conf: np.ndarray) -> dict:

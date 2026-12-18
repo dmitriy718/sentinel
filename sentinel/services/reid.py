@@ -13,6 +13,8 @@ try:
 except ImportError:
     np = None
 
+from sentinel.utils.vector_search import cosine_similarity_batch, cosine_similarity_pair
+
 logger = logging.getLogger("sentinel.reid")
 
 EMBEDDING_DIM = 512
@@ -123,26 +125,7 @@ class ReIDFeatureExtractor:
     @staticmethod
     def cosine_similarity(vec_a: Any, vec_b: Any) -> float:
         """Compute cosine similarity between two feature vectors in [-1.0, 1.0]."""
-        if vec_a is None or vec_b is None:
-            return 0.0
-        if np is not None and isinstance(vec_a, np.ndarray) and isinstance(vec_b, np.ndarray):
-            norm_a = float(np.linalg.norm(vec_a))
-            norm_b = float(np.linalg.norm(vec_b))
-            if norm_a < 1e-9 or norm_b < 1e-9:
-                return 0.0
-            return float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
-        try:
-            min_len = min(len(vec_a), len(vec_b))
-            if min_len == 0:
-                return 0.0
-            dot = sum(float(a) * float(b) for a, b in zip(vec_a[:min_len], vec_b[:min_len]))
-            sum_a = sum(float(a) * float(a) for a in vec_a[:min_len])
-            sum_b = sum(float(b) * float(b) for b in vec_b[:min_len])
-            if sum_a < 1e-9 or sum_b < 1e-9:
-                return 0.0
-            return float(dot / (math.sqrt(sum_a) * math.sqrt(sum_b)))
-        except Exception:
-            return 0.0
+        return cosine_similarity_pair(vec_a, vec_b)
 
 
 class CrossCameraHandoverManager:
@@ -297,34 +280,39 @@ class CrossCameraTracker:
         best_handover = False
         transit_sec = 0.0
 
-        # Scan active candidate tracks for this tenant and class label
+        # Scan active candidate tracks for this tenant and class label (batched BLAS AVX)
+        candidates: list[tuple[ActiveTrackRecord, float, float]] = []
         for track in tenant_tracks.values():
             if track.label != label:
                 continue
-
             delta_sec = (timestamp - track.last_seen_at).total_seconds()
             if delta_sec < 0 or delta_sec > self.max_transit_window_seconds:
                 continue
-
-            # Evaluate spatial-temporal topology
             is_plausible, topo_factor = self.handover_manager.evaluate_transit(
                 track.last_seen_camera_id, camera_id, delta_sec
             )
-            if not is_plausible:
-                continue
+            if is_plausible:
+                candidates.append((track, topo_factor, delta_sec))
 
-            # Visual cosine similarity
-            app_sim = ReIDFeatureExtractor.cosine_similarity(
-                feature_vector, track.feature_vector
-            )
-            # Weighted multi-modal score
-            combined_score = app_sim * topo_factor
-
-            if combined_score > best_score and app_sim >= self.appearance_threshold:
-                best_score = combined_score
-                best_track = track
-                best_handover = track.last_seen_camera_id != camera_id
-                transit_sec = delta_sec
+        if candidates:
+            if np is not None and len(candidates) >= 2:
+                sims = cosine_similarity_batch(
+                    feature_vector,
+                    np.stack([np.asarray(c[0].feature_vector, dtype=np.float32) for c in candidates], axis=0),
+                )
+            else:
+                sims = [
+                    ReIDFeatureExtractor.cosine_similarity(feature_vector, c[0].feature_vector)
+                    for c in candidates
+                ]
+            for (track, topo_factor, delta_sec), raw_sim in zip(candidates, sims):
+                app_sim = float(raw_sim)
+                combined_score = app_sim * topo_factor
+                if combined_score > best_score and app_sim >= self.appearance_threshold:
+                    best_score = combined_score
+                    best_track = track
+                    best_handover = track.last_seen_camera_id != camera_id
+                    transit_sec = delta_sec
 
         if best_track is not None:
             # Matched existing global track
@@ -387,25 +375,31 @@ class CrossCameraTracker:
         query_vector = _normalize(query_vector)
         tenant_tracks = self._active_tracks.get(tenant_id, {})
 
-        matches = []
-        for track in tenant_tracks.values():
-            if label and track.label != label:
-                continue
-
-            sim = ReIDFeatureExtractor.cosine_similarity(query_vector, track.feature_vector)
-            matches.append(
-                {
-                    "global_id": track.global_id,
-                    "label": track.label,
-                    "similarity": float(sim),
-                    "first_seen_camera_id": track.first_seen_camera_id,
-                    "first_seen_at": track.first_seen_at.isoformat(),
-                    "last_seen_camera_id": track.last_seen_camera_id,
-                    "last_seen_at": track.last_seen_at.isoformat(),
-                    "total_sightings": track.total_sightings,
-                    "trajectory_length": len(track.trajectory),
-                }
+        filtered = [t for t in tenant_tracks.values() if not label or t.label == label]
+        if not filtered:
+            return []
+        if np is not None and len(filtered) >= 2:
+            sims = cosine_similarity_batch(
+                query_vector,
+                np.stack([np.asarray(t.feature_vector, dtype=np.float32) for t in filtered], axis=0),
+                normalized=True,
             )
+        else:
+            sims = [ReIDFeatureExtractor.cosine_similarity(query_vector, t.feature_vector) for t in filtered]
+        matches = [
+            {
+                "global_id": track.global_id,
+                "label": track.label,
+                "similarity": float(sim),
+                "first_seen_camera_id": track.first_seen_camera_id,
+                "first_seen_at": track.first_seen_at.isoformat(),
+                "last_seen_camera_id": track.last_seen_camera_id,
+                "last_seen_at": track.last_seen_at.isoformat(),
+                "total_sightings": track.total_sightings,
+                "trajectory_length": len(track.trajectory),
+            }
+            for track, sim in zip(filtered, sims)
+        ]
 
         matches.sort(key=lambda x: x["similarity"], reverse=True)
         return matches[:top_k]

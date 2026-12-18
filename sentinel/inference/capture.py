@@ -117,6 +117,8 @@ def open_video_capture(
             if cap.isOpened():
                 return cap
             cap.release()
+        ffmpeg_threads = os.getenv("SENTINEL_FFMPEG_THREADS", "4")
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", f"rtsp_transport;tcp|threads;{ffmpeg_threads}")
         return _open_with_timeouts(source_uri, cv2.CAP_FFMPEG)
 
     if source_type == "csi":

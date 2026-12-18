@@ -118,13 +118,19 @@ def torso_angle_deg(sample: PoseSample) -> float | None:
 
 def wrist_speeds(samples: Sequence[PoseSample]) -> list[tuple[float, float]]:
     """(ts, max wrist speed relative to the hip midpoint, torso/s) per interval."""
-    out = []
-    for prev, cur in zip(samples, samples[1:]):
+    n = len(samples)
+    if n < 2:
+        return []
+    torsos = [torso_length(s) for s in samples]
+    hips = [hip_mid(s) for s in samples]
+    out: list[tuple[float, float]] = []
+    for i in range(1, n):
+        prev, cur = samples[i - 1], samples[i]
         dt = cur.ts - prev.ts
         if dt <= 0:
             continue
-        torso = (torso_length(prev) + torso_length(cur)) / 2.0
-        h0, h1 = hip_mid(prev), hip_mid(cur)
+        torso = (torsos[i - 1] + torsos[i]) * 0.5
+        h0, h1 = hips[i - 1], hips[i]
         best = 0.0
         for w in WRISTS:
             if _valid(prev.kps[w]) and _valid(cur.kps[w]):
@@ -143,12 +149,18 @@ def _accel_peak(speeds: list[tuple[float, float]]) -> float:
 
 
 def _torso_speed(samples: Sequence[PoseSample]) -> list[tuple[float, float]]:
-    out = []
-    for prev, cur in zip(samples, samples[1:]):
+    n = len(samples)
+    if n < 2:
+        return []
+    torsos = [torso_length(s) for s in samples]
+    centres = [torso_centre(s) for s in samples]
+    out: list[tuple[float, float]] = []
+    for i in range(1, n):
+        prev, cur = samples[i - 1], samples[i]
         dt = cur.ts - prev.ts
         if dt > 0:
-            torso = (torso_length(prev) + torso_length(cur)) / 2.0
-            out.append((cur.ts, float(np.hypot(*(torso_centre(cur) - torso_centre(prev)))) / torso / dt))
+            torso = (torsos[i - 1] + torsos[i]) * 0.5
+            out.append((cur.ts, float(np.hypot(*(centres[i] - centres[i - 1]))) / torso / dt))
     return out
 
 
