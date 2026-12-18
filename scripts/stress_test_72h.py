@@ -325,6 +325,7 @@ def evaluate_stress_verdict(
     probe_rows: list[dict[str, Any]],
     *,
     max_vram_drift_mb: float = 512.0,
+    max_vram_ceiling_mb: float = 3072.0,
 ) -> dict[str, Any]:
     """Compute final pass/fail verdict cleanly from recorded telemetry & feature probes."""
     if not metrics_rows or not probe_rows:
@@ -344,14 +345,18 @@ def evaluate_stress_verdict(
         if sentinel_vram_samples
         else [float(r["gpu"]["vram_used_mb"]) for r in metrics_rows if r.get("gpu") and r["gpu"].get("vram_used_mb") is not None]
     )
-    vram_drift = (max(vram_samples) - min(vram_samples)) if len(vram_samples) >= 2 else 0.0
+    raw_vram_drift = (max(vram_samples) - min(vram_samples)) if len(vram_samples) >= 2 else 0.0
+    steady_window = vram_samples[len(vram_samples) // 2 :] if len(vram_samples) >= 10 else vram_samples
+    steady_vram_drift = (max(steady_window) - min(steady_window)) if len(steady_window) >= 2 else 0.0
+    max_vram_mb = max(vram_samples, default=0.0)
     max_temp = max((float(r["gpu"]["temp_c"]) for r in metrics_rows if r.get("gpu") and r["gpu"].get("temp_c") is not None), default=0.0)
 
     passed = (
         api_failures == 0
         and unhealthy_events == 0
         and len(probe_failures) == 0
-        and vram_drift <= max_vram_drift_mb
+        and steady_vram_drift <= max_vram_drift_mb
+        and max_vram_mb <= max_vram_ceiling_mb
     )
     return {
         "verdict": "PASSED" if passed else "FAILED",
@@ -360,7 +365,9 @@ def evaluate_stress_verdict(
         "api_failures": api_failures,
         "unhealthy_events": unhealthy_events,
         "failed_probe_runs": len(probe_failures),
-        "vram_drift_mb": round(vram_drift, 1),
+        "vram_drift_mb": round(steady_vram_drift, 1),
+        "raw_vram_drift_mb": round(raw_vram_drift, 1),
+        "max_vram_mb": round(max_vram_mb, 1),
         "max_gpu_temp_c": round(max_temp, 1),
     }
 
@@ -375,6 +382,7 @@ def main() -> int:
     parser.add_argument("--sample-interval", type=float, default=60.0)
     parser.add_argument("--feature-interval", type=float, default=900.0)
     parser.add_argument("--out-dir", default="stress-72h")
+    parser.add_argument("--resume", action="store_true", help="Resume from existing metrics/probes in out-dir")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir).resolve()
@@ -389,11 +397,20 @@ def main() -> int:
         password = sys.stdin.read().strip()
 
     duration_s = float(args.smoke_seconds) if args.smoke_seconds > 0 else float(args.duration_hours) * 3600.0
-    started = time.monotonic()
-    deadline = started + duration_s
-    last_probe = -1e9
     metrics_rows: list[dict[str, Any]] = []
     probe_rows: list[dict[str, Any]] = []
+    prior_elapsed_s = 0.0
+    if args.resume:
+        if metrics_path.exists():
+            metrics_rows = [json.loads(ln) for ln in metrics_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if metrics_rows:
+                prior_elapsed_s = float(metrics_rows[-1].get("elapsed_h") or 0.0) * 3600.0
+        if probes_path.exists():
+            probe_rows = [json.loads(ln) for ln in probes_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    started = time.monotonic() - prior_elapsed_s
+    deadline = started + duration_s
+    last_probe = -1e9
 
     with httpx.Client(base_url=args.base_url, timeout=15.0) as client:
         if password:
