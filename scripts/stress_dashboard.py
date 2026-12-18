@@ -219,7 +219,12 @@ if docker:
         raw = run([docker, "logs", "--tail", "30", cname], timeout=5.0)
         lines = [ln for ln in raw.splitlines() if ln.strip()] if not raw.startswith("__ERR__") else [raw]
         logs[svc] = lines[-20:]
-        err_counts[svc] = sum(1 for ln in lines if any(k in ln.lower() for k in ("traceback", "error", "exception", "unhealthy")))
+        err_counts[svc] = sum(
+            1
+            for ln in lines
+            if "error while decoding mb" not in ln.lower()
+            and any(k in ln.lower() for k in ("traceback", "error", "exception", "unhealthy", "missinggreenlet"))
+        )
     out["logs"] = logs
     out["log_error_hits"] = err_counts
 

@@ -432,17 +432,20 @@ class PatternEventPersister:
             if self.clock() - env.ts < CLIP_EVENT_WAIT_S:
                 return PersistResult("retry", "event not stored yet")
             return PersistResult("dropped", "clip for an unknown or dropped event")
+        event_id = int(event.id)
+        tenant_id = int(camera.tenant_id)
         if event.alert_id is not None:
+            alert_id = int(event.alert_id)
             exists = (
                 await session.execute(
-                    select(AlertClip.id).where(AlertClip.alert_id == event.alert_id, AlertClip.file_path == path)
+                    select(AlertClip.id).where(AlertClip.alert_id == alert_id, AlertClip.file_path == path)
                 )
             ).first()
             if exists:
-                return PersistResult("duplicate", "clip already linked", event_id=event.id)
+                return PersistResult("duplicate", "clip already linked", event_id=event_id, alert_id=alert_id)
             file = Path(path)
             clip = AlertClip(
-                alert_id=event.alert_id,
+                alert_id=alert_id,
                 file_path=path,
                 duration_s=float(payload.duration_s or 0.0),
                 size_bytes=file.stat().st_size if file.is_file() else 0,
@@ -456,19 +459,19 @@ class PatternEventPersister:
             if file.is_file():
                 from sentinel.alert_worker import _seal_clip  # noqa: PLC0415
 
-                await _seal_clip(session, camera.tenant_id, clip, (path, None))
-            return PersistResult("persisted", "clip linked to alert", event_id=event.id, alert_id=event.alert_id)
+                await _seal_clip(session, tenant_id, clip, (path, None))
+            return PersistResult("persisted", "clip linked to alert", event_id=event_id, alert_id=alert_id)
         exists = (
             await session.execute(
-                select(PatternEventClip.id).where(PatternEventClip.event_id == event.id, PatternEventClip.path == path)
+                select(PatternEventClip.id).where(PatternEventClip.event_id == event_id, PatternEventClip.path == path)
             )
         ).first()
         if exists:
-            return PersistResult("duplicate", "clip already linked", event_id=event.id)
-        session.add(PatternEventClip(tenant_id=camera.tenant_id, event_id=event.id, path=path, sha256=payload.sha256))
+            return PersistResult("duplicate", "clip already linked", event_id=event_id)
+        session.add(PatternEventClip(tenant_id=tenant_id, event_id=event_id, path=path, sha256=payload.sha256))
         await session.commit()
         if Path(path).is_file():
             from sentinel.alert_worker import _lock_media_files  # noqa: PLC0415
 
             await asyncio.to_thread(_lock_media_files, (path,))
-        return PersistResult("persisted", "clip linked to event", event_id=event.id)
+        return PersistResult("persisted", "clip linked to event", event_id=event_id)

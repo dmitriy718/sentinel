@@ -398,6 +398,9 @@ async def finalize_clip(
         )
         clip.finalized_at = datetime.now(timezone.utc)
         await session.commit()
+        clip_id = int(clip.id)
+        clip_alert_id = int(clip.alert_id)
+        clip_sha256 = clip.sha256
         if ready:
             await _seal_clip(session, event.tenant_id, clip, (clip_path, thumbnail_path))
             if event.provenance is not None:
@@ -428,7 +431,7 @@ async def finalize_clip(
                             tenant_id=event.tenant_id,
                             camera_id=event.camera_id,
                             clip_path=clip_path,
-                            clip_sha256=clip.sha256 or await asyncio.to_thread(_sha256_file, output),
+                            clip_sha256=clip_sha256 or await asyncio.to_thread(_sha256_file, output),
                             gop_count=prov.gop_count,
                             gop_merkle_root=prov.gop_merkle_root,
                             sei_chain_head=prov.sei_chain_head,
@@ -438,7 +441,7 @@ async def finalize_clip(
                             model_sha256=prov.model_sha256,
                             trt_hmac=prov.trt_hmac,
                             calibration_version=prov.calibration_version or SCORER_VERSION,
-                            alert_id=clip.alert_id,
+                            alert_id=clip_alert_id,
                             source_event_id=event.source_event_id,
                         )
                         await session.commit()
@@ -450,7 +453,7 @@ async def finalize_clip(
                         raise
                     logger.exception(
                         "Could not seal provenance receipt for clip %s (event %s)",
-                        clip.id,
+                        clip_id,
                         event.source_event_id,
                     )
         return ready
@@ -834,11 +837,25 @@ async def _seal_clip(
     after the clip is committed; a chain failure is logged, never lost silently,
     and does not undo finalization.
     """
+    clip_id = int(clip.id)
+    seal_payload = {
+        "alert_id": int(clip.alert_id),
+        "clip_id": clip_id,
+        "sha256": clip.sha256,
+        "size_bytes": int(clip.size_bytes or 0),
+        "file": Path(clip.file_path).name,
+    }
     await asyncio.to_thread(_lock_media_files, paths)
     try:
-        await _append_seal(session, tenant_id, clip)
+        await global_merkle_engine.append_block(
+            session,
+            tenant_id=tenant_id,
+            action="footage.sealed",
+            payload=seal_payload,
+            commit=True,
+        )
     except Exception:
-        logger.exception("Could not seal clip %s in the audit chain", clip.id)
+        logger.exception("Could not seal clip %s in the audit chain", clip_id)
         await session.rollback()
 
 
@@ -848,10 +865,10 @@ async def _append_seal(session, tenant_id: int, clip: AlertClip) -> None:
         tenant_id=tenant_id,
         action="footage.sealed",
         payload={
-            "alert_id": clip.alert_id,
-            "clip_id": clip.id,
+            "alert_id": int(clip.alert_id),
+            "clip_id": int(clip.id),
             "sha256": clip.sha256,
-            "size_bytes": clip.size_bytes,
+            "size_bytes": int(clip.size_bytes or 0),
             "file": Path(clip.file_path).name,
         },
         commit=True,
