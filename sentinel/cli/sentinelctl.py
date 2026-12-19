@@ -273,6 +273,56 @@ def cmd_db_repair(args: argparse.Namespace) -> int:
     return 1 if result["migration_007"]["failed_camera_ids"] else 0
 
 
+def cmd_evidence_verify(args: argparse.Namespace) -> int:
+    """Independently verify a packaged Sentinel evidence bundle (.zip or directory)."""
+    from sentinel.provenance.verifier import (  # noqa: PLC0415
+        EvidenceVerificationReport,
+        verify_evidence_bundle,
+    )
+
+    pubkey_pem: bytes | None = None
+    pubkey_arg = getattr(args, "pubkey", None)
+    if pubkey_arg:
+        pubkey_path = Path(pubkey_arg)
+        try:
+            pubkey_pem = pubkey_path.read_bytes()
+        except OSError as exc:
+            report = EvidenceVerificationReport(
+                valid=False,
+                clip_sha256_valid=False,
+                receipt_signature_valid=False,
+                block_hash_valid=None,
+                merkle_inclusion_valid=None,
+                seal_signature_valid=None,
+                errors=[f"Unable to read public key PEM {pubkey_path}: {exc}"],
+                details={"bundle_path": str(args.bundle_path), "pubkey_path": str(pubkey_path)},
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(report.to_dict(), indent=2))
+            else:
+                print(f"Evidence bundle verification: FAIL\n  - {report.errors[0]}")
+            return 1
+
+    report = verify_evidence_bundle(args.bundle_path, public_key_pem=pubkey_pem)
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(f"Evidence bundle verification: {'PASS' if report.valid else 'FAIL'}")
+        checks = [
+            ("clip_sha256_valid", report.clip_sha256_valid),
+            ("receipt_signature_valid", report.receipt_signature_valid),
+            ("block_hash_valid", report.block_hash_valid),
+            ("merkle_inclusion_valid", report.merkle_inclusion_valid),
+            ("seal_signature_valid", report.seal_signature_valid),
+        ]
+        for label, status_val in checks:
+            tag = "N/A" if status_val is None else ("PASS" if status_val else "FAIL")
+            print(f"  [{tag}] {label}")
+        for err in report.errors:
+            print(f"  - {err}")
+    return 0 if report.valid else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build sentinelctl command-line arguments parser."""
     parser = argparse.ArgumentParser(
@@ -336,6 +386,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON output",
     )
 
+    # evidence
+    ev_parser = subparsers.add_parser("evidence", help="Offline evidence bundle verification")
+    ev_sub = ev_parser.add_subparsers(dest="evidence_action", help="Evidence action")
+    ev_verify_parser = ev_sub.add_parser(
+        "verify", help="Verify a packaged evidence bundle (.zip or directory) offline"
+    )
+    ev_verify_parser.add_argument(
+        "bundle_path",
+        type=str,
+        help="Path to packaged evidence bundle (.zip archive or directory)",
+    )
+    ev_verify_parser.add_argument(
+        "--pubkey",
+        type=str,
+        default=None,
+        help="Path to pinned Ed25519 public key PEM file",
+    )
+    ev_verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON verification report",
+    )
+
     return parser
 
 
@@ -369,6 +442,12 @@ def main(argv: list[str] | None = None) -> int:
         if db_action == "repair":
             return cmd_db_repair(args)
         print("Usage: sentinelctl db {verify|repair} [--dry-run] [--json] [--database-url URL]")
+        return 1
+    elif args.subcommand == "evidence":
+        ev_action = getattr(args, "evidence_action", None)
+        if ev_action == "verify":
+            return cmd_evidence_verify(args)
+        print("Usage: sentinelctl evidence verify <bundle_path> [--pubkey <pem>] [--json]")
         return 1
     else:
         parser.print_help()

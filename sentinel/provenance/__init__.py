@@ -39,6 +39,9 @@ _SUBMODULE_EXPORTS: dict[str, str] = {
     "verify_owner_detached_signature": "sentinel.provenance.quorum_sig",
     "verify_provenance_receipt": "sentinel.provenance.quorum_sig",
     "verify_request_approval_signatures": "sentinel.provenance.quorum_sig",
+    "EvidenceVerificationReport": "sentinel.provenance.verifier",
+    "package_evidence_bundle": "sentinel.provenance.verifier",
+    "verify_evidence_bundle": "sentinel.provenance.verifier",
 }
 
 __all__ = sorted(_SUBMODULE_EXPORTS.keys())

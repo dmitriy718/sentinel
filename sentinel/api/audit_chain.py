@@ -27,7 +27,6 @@ from sentinel.models.audit_chain import MerkleAuditBlock, MerkleEpochSeal
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.security.merkle_audit import (
-    MerkleTree,
     global_merkle_engine,
 )
 from sentinel.security.sei_watermark import global_sei_watermarker
@@ -204,28 +203,34 @@ async def get_inclusion_proof(
         .order_by(MerkleAuditBlock.sequence_number.asc())
     )
     blocks = list(range_blocks_res.scalars().all())
-    leaf_hashes = [b.block_hash for b in blocks]
-    leaf_idx = next(
-        (i for i, b in enumerate(blocks) if b.sequence_number == sequence_number),
-        0,
+
+    prev_anchor: MerkleAuditBlock | None = None
+    if range_start > 1:
+        prev_anchor = await db.scalar(
+            tenant_select(
+                MerkleAuditBlock,
+                current_user.tenant_id,
+                MerkleAuditBlock.sequence_number == range_start - 1,
+            )
+        )
+
+    expected_end = (
+        seal.end_sequence
+        if seal is not None
+        else max([sequence_number, *(b.sequence_number for b in blocks)])
     )
 
-    tree = MerkleTree(leaf_hashes)
-    proof = tree.get_proof(leaf_idx)
-    seal_verified = global_merkle_engine.verify_epoch_seal(seal) if seal is not None else None
-    inclusion_ok = MerkleTree.verify_proof(target_block.block_hash, proof, tree.root)
-
-    return {
-        "sequence_number": sequence_number,
-        "epoch_index": seal.epoch_index if seal is not None else None,
-        "range_start": range_start,
-        "range_end": blocks[-1].sequence_number if blocks else range_end,
-        "block_hash": target_block.block_hash,
-        "merkle_root": tree.root,
-        "proof_path": proof,
-        "seal_verified": seal_verified,
-        "valid": inclusion_ok and (seal_verified if seal_verified is not None else True),
-    }
+    result = await asyncio.to_thread(
+        global_merkle_engine.verify_inclusion_proof,
+        target_block=target_block,
+        blocks=blocks,
+        range_start=range_start,
+        expected_end=expected_end,
+        seal=seal,
+        prev_block_before_range=prev_anchor,
+        require_prev_anchor=(range_start > 1),
+    )
+    return result.to_api_dict()
 
 
 def _decode_and_verify_watermarks_sync(video_b64: str) -> list[dict[str, Any]]:
