@@ -7,20 +7,22 @@ left-padded causal temporal convolutions so frame ``t`` never sees ``t + k``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from sentinel.gpu_runtime.vram_ledger import SLOT_RISK_FORENSIC_ORT, VRAMLedger
 from sentinel.inference.gpu import require_gpu
 from sentinel.services.quiet_coalescer import QuietCoalescer
 
 STGCN_TEMPORAL_WINDOW = 24
+KEYPOINT_CONF_MIN = 0.3
+_L_SHO, _R_SHO, _L_HIP, _R_HIP = 5, 6, 11, 12
 
 COCO_EDGES: tuple[tuple[int, int], ...] = (
     (0, 1),
@@ -60,6 +62,112 @@ def build_coco_adjacency(num_joints: int = 17) -> np.ndarray:
     deg = np.sum(adj, axis=1)
     d_inv_sqrt = np.where(deg > 0, np.power(deg, -0.5), 0.0).astype(np.float32)
     return (d_inv_sqrt[:, None] * adj) * d_inv_sqrt[None, :]
+
+
+def _causal_normalize_single(seq: np.ndarray, *, conf_min: float = KEYPOINT_CONF_MIN) -> np.ndarray:
+    """Strictly causal hip-anchor + torso-length normalizer for one ``(T, 17, 3)`` sequence.
+
+    Frame ``t`` reads exclusively from frames ``0..t`` so future frames can never leak.
+    Joints with ``conf < conf_min`` or non-finite coordinates forward-fill their last
+    valid normalized position instead of teleporting to ``(0, 0)``.
+    """
+    t_len = seq.shape[0]
+    out = np.zeros((t_len, 17, 3), dtype=np.float32)
+    if t_len == 0:
+        return out
+
+    held_raw = np.zeros((17, 2), dtype=np.float64)
+    has_raw = np.zeros(17, dtype=bool)
+    held_norm = np.zeros((17, 2), dtype=np.float64)
+    has_norm = np.zeros(17, dtype=bool)
+    prev_anchor = np.zeros(2, dtype=np.float64)
+    prev_torso = 1.0
+
+    for t in range(t_len):
+        raw_xy = seq[t, :, :2].astype(np.float64, copy=False)
+        raw_c = seq[t, :, 2].astype(np.float64, copy=False)
+        c_out = np.where(np.isfinite(raw_c), np.clip(raw_c, 0.0, 1.0), 0.0)
+        valid = np.all(np.isfinite(raw_xy), axis=1) & (c_out >= conf_min)
+
+        if np.any(valid):
+            held_raw[valid] = raw_xy[valid]
+            has_raw[valid] = True
+
+        if valid[_L_HIP] and valid[_R_HIP]:
+            anchor = (raw_xy[_L_HIP] + raw_xy[_R_HIP]) * 0.5
+        elif has_raw[_L_HIP] and has_raw[_R_HIP]:
+            anchor = (held_raw[_L_HIP] + held_raw[_R_HIP]) * 0.5
+        elif valid[_L_SHO] and valid[_R_SHO]:
+            anchor = (raw_xy[_L_SHO] + raw_xy[_R_SHO]) * 0.5
+        elif has_raw[_L_SHO] and has_raw[_R_SHO]:
+            anchor = (held_raw[_L_SHO] + held_raw[_R_SHO]) * 0.5
+        elif has_raw[_L_HIP]:
+            anchor = held_raw[_L_HIP]
+        elif has_raw[_R_HIP]:
+            anchor = held_raw[_R_HIP]
+        elif has_raw[_L_SHO]:
+            anchor = held_raw[_L_SHO]
+        elif has_raw[_R_SHO]:
+            anchor = held_raw[_R_SHO]
+        elif np.any(has_raw):
+            anchor = held_raw[has_raw].mean(axis=0)
+        else:
+            anchor = prev_anchor
+        prev_anchor = anchor
+
+        sho_mid = (held_raw[_L_SHO] + held_raw[_R_SHO]) * 0.5 if (has_raw[_L_SHO] and has_raw[_R_SHO]) else None
+        hip_mid = (held_raw[_L_HIP] + held_raw[_R_HIP]) * 0.5 if (has_raw[_L_HIP] and has_raw[_R_HIP]) else None
+        if sho_mid is not None and hip_mid is not None:
+            torso = float(np.hypot(*(sho_mid - hip_mid)))
+        elif has_raw[_L_SHO] and has_raw[_R_SHO]:
+            torso = float(np.hypot(*(held_raw[_L_SHO] - held_raw[_R_SHO]))) * 1.6
+        elif has_raw[_L_HIP] and has_raw[_R_HIP]:
+            torso = float(np.hypot(*(held_raw[_L_HIP] - held_raw[_R_HIP]))) * 2.0
+        elif int(np.sum(has_raw)) >= 2:
+            pts = held_raw[has_raw]
+            torso = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))) * 0.5
+        else:
+            torso = prev_torso
+
+        if not math.isfinite(torso) or torso <= 1e-3:
+            torso = prev_torso
+        prev_torso = torso
+
+        frame_xy = np.where(has_norm[:, None], held_norm, 0.0)
+        if np.any(valid):
+            norm_xy = (raw_xy[valid] - anchor[None, :]) / torso
+            norm_xy = np.clip(np.where(np.isfinite(norm_xy), norm_xy, 0.0), -20.0, 20.0)
+            frame_xy[valid] = norm_xy
+            held_norm[valid] = norm_xy
+            has_norm[valid] = True
+
+        out[t, :, :2] = frame_xy.astype(np.float32)
+        out[t, :, 2] = c_out.astype(np.float32)
+
+    return out
+
+
+def causal_normalize_skeleton_sequence(
+    kps_xyc: np.ndarray,
+    *,
+    conf_min: float = KEYPOINT_CONF_MIN,
+) -> np.ndarray:
+    """Causally normalize ``(T, 17, 3)`` or ``(N, T, 17, 3)`` COCO-17 skeletons.
+
+    Centers each frame on the causal hip midpoint (falling back to shoulders under
+    lower-body/desk truncation), scales by causal torso length, and forward-fills
+    low-confidence (``conf < conf_min``) or non-finite joints from the last valid
+    normalized frame so occluded joints never spike to ``(0, 0)``.
+    """
+    arr = np.asarray(kps_xyc, dtype=np.float64)
+    if arr.ndim == 3 and arr.shape[1:] == (17, 3):
+        return _causal_normalize_single(arr, conf_min=conf_min)
+    if arr.ndim == 4 and arr.shape[2:] == (17, 3):
+        out = np.empty(arr.shape, dtype=np.float32)
+        for idx in range(arr.shape[0]):
+            out[idx] = _causal_normalize_single(arr[idx], conf_min=conf_min)
+        return out
+    raise ValueError(f"Expected (T, 17, 3) or (N, T, 17, 3) keypoints, got {tuple(arr.shape)}")
 
 
 class _CausalTemporalConv1d(nn.Module):
