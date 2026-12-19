@@ -11,6 +11,7 @@ from sentinel.footage.changes import (
     ACTIONS,
     APPROVED,
     EXECUTED,
+    EXECUTED_PENDING_FINALIZATION,
     change_request_response,
 )
 from sentinel.footage.policy import as_utc, utcnow
@@ -42,6 +43,8 @@ async def respond_after_approval(
     """Send the original endpoint's result if the change was applied now,
     otherwise a 202 describing the pending or scheduled change request."""
     if await run_inline_if_ready(session, request):
+        if request.status == EXECUTED_PENDING_FINALIZATION:
+            return await change_request_response(session, request)
         if request.status != EXECUTED:
             error_status = (request.result or {}).get("error_status") or status.HTTP_409_CONFLICT
             raise HTTPException(

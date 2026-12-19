@@ -167,10 +167,15 @@ async def test_camera_purge_f03_actually_deletes_face_thumbs_and_clips(tmp_path)
             assert stored.result["media_removed"] is True
 
             summary = await cleanup_summary_for_action(session, request_id)
-            assert summary["total"] == 2
-            assert summary["completed"] == 2
+            assert summary["total"] == 3
+            assert summary["completed"] == 3
             assert summary["all_completed"] is True
-            assert {item["media_kind"] for item in summary["items"]} == {"face_log", "clip"}
+            assert summary["merkle_block_seq"] is not None
+            assert {item["media_kind"] for item in summary["items"]} == {
+                "face_log",
+                "clip",
+                "merkle_append",
+            }
             assert all(item["attempts"] == 1 and item["completed_at"] is not None for item in summary["items"])
     finally:
         await engine.dispose()
@@ -227,6 +232,8 @@ async def test_camera_purge_permission_error_persists_failed_outbox_and_retries_
 
         async for session in get_session(engine):
             stored = await session.get(FootageChangeRequest, request_id)
+            assert stored.status == "executed_pending_finalization"
+            assert stored.result["finalization_verified"] is False
             assert stored.result["purged"] == 1
             assert stored.result["media_removed"] is False
             assert stored.result["media_cleanup_total"] == 1
@@ -236,10 +243,12 @@ async def test_camera_purge_permission_error_persists_failed_outbox_and_retries_
             summary = await cleanup_summary_for_action(session, request_id)
             assert summary["all_completed"] is False
             assert summary["failed"] == 1
-            assert summary["items"][0]["status"] == STATUS_FAILED
-            assert summary["items"][0]["attempts"] == 1
-            assert "PermissionError" in (summary["items"][0]["last_error"] or "")
-            assert summary["items"][0]["next_attempt_at"] is not None
+            assert summary["completed"] == 1
+            face_item = next(i for i in summary["items"] if i["media_kind"] == "face_log")
+            assert face_item["status"] == STATUS_FAILED
+            assert face_item["attempts"] == 1
+            assert "PermissionError" in (face_item["last_error"] or "")
+            assert face_item["next_attempt_at"] is not None
 
             health = await outbox_health_counts(session)
             assert health == {STATUS_PENDING: 0, STATUS_FAILED: 1, STATUS_DEAD_LETTER: 0}
@@ -267,11 +276,12 @@ async def test_camera_purge_permission_error_persists_failed_outbox_and_retries_
 
             summary_after = await cleanup_summary_for_action(session, request_id)
             assert summary_after["all_completed"] is True
-            assert summary_after["completed"] == 1
-            assert summary_after["items"][0]["status"] == STATUS_COMPLETED
-            assert summary_after["items"][0]["attempts"] == 2
-            assert summary_after["items"][0]["last_error"] is None
-            assert summary_after["items"][0]["completed_at"] is not None
+            assert summary_after["completed"] == 2
+            face_item_after = next(i for i in summary_after["items"] if i["media_kind"] == "face_log")
+            assert face_item_after["status"] == STATUS_COMPLETED
+            assert face_item_after["attempts"] == 2
+            assert face_item_after["last_error"] is None
+            assert face_item_after["completed_at"] is not None
             assert await outbox_health_counts(session) == {
                 STATUS_PENDING: 0,
                 STATUS_FAILED: 0,

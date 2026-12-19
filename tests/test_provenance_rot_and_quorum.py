@@ -776,7 +776,11 @@ def test_tensorrt_engine_hmac_attestation_and_tamper_rejection(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_o1_tenant_kek_crypto_shredding_and_merkle_chain_preservation(tmp_path):
+async def test_o1_tenant_kek_crypto_shredding_and_merkle_chain_preservation(tmp_path, monkeypatch):
+    from sentinel.footage import wipe as wipe_mod
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(wipe_mod.redis_async, "from_url", lambda *a, **kw: fake_redis)
     vault = KeyVault(key_dir=tmp_path / "kek_vault")
     engine = await _setup_db()
     try:
@@ -848,6 +852,7 @@ async def test_o1_tenant_kek_crypto_shredding_and_merkle_chain_preservation(tmp_
             chain_ok, bad_seq, msg = MerkleAuditEngine.verify_chain_integrity(list(blocks))
             assert chain_ok is True, f"seq={bad_seq}: {msg}"
     finally:
+        await fake_redis.aclose()
         await engine.dispose()
 
 

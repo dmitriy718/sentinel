@@ -120,7 +120,13 @@ async def test_new_owner_added_after_single_owner_approval_requires_second(env):
 
 
 @pytest.mark.asyncio
-async def test_wipe_executes_after_dual_approval_and_preserves_audit(env):
+async def test_wipe_executes_after_dual_approval_and_preserves_audit(env, monkeypatch):
+    import fakeredis.aioredis
+    from sentinel.footage import wipe as wipe_mod
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(wipe_mod.redis_async, "from_url", lambda *a, **kw: fake_redis)
+
     engine, config = env["engine"], env["config"]
     tenant_dir = Path(config.storage.clips_dir) / str(env["a"]) / str(env["cam_a"])
     tenant_dir.mkdir(parents=True)
@@ -147,6 +153,9 @@ async def test_wipe_executes_after_dual_approval_and_preserves_audit(env):
     stored = await _get(engine, FootageChangeRequest, request_id)
     assert stored.status == "executed"
     assert stored.result["audit_log_preserved"] is True
+    assert stored.result["finalization_verified"] is True
+    assert stored.result["merkle_block_seq"] is not None
+    await fake_redis.aclose()
 
 
 @pytest.mark.asyncio

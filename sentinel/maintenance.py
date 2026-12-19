@@ -14,7 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from sentinel.config import SentinelConfig
-from sentinel.footage.executor import run_due_footage_changes
+from sentinel.footage.executor import (
+    reconcile_pending_finalizations,
+    run_due_footage_changes,
+)
 from sentinel.footage.policy import RETENTION_MIN_DAYS
 from sentinel.footage.protection import protected_evidence_paths
 from sentinel.models.base import get_session
@@ -267,6 +270,16 @@ async def enforce_tenant_retention(
     return deleted
 
 
+async def _reconcile_cleanup_and_finalizations(
+    engine: AsyncEngine,
+    config: SentinelConfig,
+) -> dict[str, int]:
+    """Process due cleanup outbox items and advance any pending footage finalizations."""
+    summary = await reconcile_cleanup_outbox(engine, config)
+    reconciled = await reconcile_pending_finalizations(engine, config)
+    return {**summary, "finalized_requests": reconciled["finalized"]}
+
+
 async def run_due_maintenance(
     state: MaintenanceState,
     engine: AsyncEngine,
@@ -279,7 +292,7 @@ async def run_due_maintenance(
         ("schedules_at", 60, check_schedules),
         ("heatmaps_at", 15 * 60, flush_heatmaps),
         ("footage_changes_at", 60, run_due_footage_changes),
-        ("cleanup_outbox_at", 60, reconcile_cleanup_outbox),
+        ("cleanup_outbox_at", 60, _reconcile_cleanup_and_finalizations),
         ("retention_at", 24 * 60 * 60, enforce_tenant_retention),
     )
     for attr, interval_s, fn in tasks:

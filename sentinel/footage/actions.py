@@ -93,6 +93,18 @@ async def _disable_clip_saving(
 async def _wipe(
     session: AsyncSession, request: FootageChangeRequest, config: SentinelConfig
 ) -> dict[str, Any]:
+    from sentinel.footage.executor import current_executor_tx_context  # noqa: PLC0415
+
+    tx_ctx = current_executor_tx_context()
+    if tx_ctx is not None and tx_ctx.request_id == request.id:
+        return await wipe_tenant_footage(
+            session,
+            request.tenant_id,
+            config,
+            action_request_id=request.id,
+            on_before_commit=tx_ctx.before_commit,
+            process_outbox=False,
+        )
     return await wipe_tenant_footage(
         session, request.tenant_id, config, action_request_id=request.id
     )
@@ -357,6 +369,26 @@ async def _purge_cameras(
         if cleanup_items
         else []
     )
+    from sentinel.footage.executor import current_executor_tx_context  # noqa: PLC0415
+
+    tx_ctx = current_executor_tx_context()
+    if tx_ctx is not None and tx_ctx.request_id == request.id:
+        # Leave commit and outbox execution to executor.py so DB removals,
+        # cleanup outbox items, merkle_append, and EXECUTED_PENDING_FINALIZATION
+        # commit in one atomic DB transaction.
+        result: dict[str, Any] = {
+            "purged": len(rows),
+            "media_cleanup_total": len(enqueued),
+            "media_cleanup_completed": 0,
+            "media_cleanup_pending": len(enqueued),
+            "media_cleanup_failed": 0,
+            "media_cleanup_dead_letter": 0,
+            "media_removed": len(enqueued) == 0,
+        }
+        if held_cam_ids:
+            result["skipped_legal_hold"] = len(held_cam_ids)
+        return result
+
     # Commit DB row removals and durable cleanup outbox intents atomically
     # before touching files on disk so a crash leaves retryable outbox state.
     await session.commit()

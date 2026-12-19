@@ -23,6 +23,31 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+PENDING = "pending"
+APPROVED = "approved"
+EXECUTING = "executing"
+EXECUTED_PENDING_FINALIZATION = "executed_pending_finalization"
+EXECUTED = "executed"
+REJECTED = "rejected"
+EXPIRED = "expired"
+FAILED = "failed"
+CANCELLED = "cancelled"
+
+FOOTAGE_CHANGE_STATUSES = frozenset(
+    {
+        PENDING,
+        APPROVED,
+        EXECUTING,
+        EXECUTED_PENDING_FINALIZATION,
+        EXECUTED,
+        REJECTED,
+        EXPIRED,
+        FAILED,
+        CANCELLED,
+    }
+)
+
+
 class FootageChangeRequest(Base):
     """A requested footage-affecting change awaiting or holding owner approval."""
 

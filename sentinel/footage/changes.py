@@ -30,7 +30,19 @@ from sentinel.footage.policy import (
     require_footage_owner,
     utcnow,
 )
-from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
+from sentinel.models.footage_change import (
+    APPROVED as APPROVED,
+    CANCELLED as CANCELLED,
+    EXECUTED as EXECUTED,
+    EXECUTED_PENDING_FINALIZATION as EXECUTED_PENDING_FINALIZATION,
+    EXECUTING as EXECUTING,
+    EXPIRED as EXPIRED,
+    FAILED as FAILED,
+    PENDING as PENDING,
+    REJECTED as REJECTED,
+    FootageChangeApproval,
+    FootageChangeRequest,
+)
 from sentinel.models.user import User
 from sentinel.provenance.quorum_sig import (
     compute_approval_canonical_digest,
@@ -38,13 +50,6 @@ from sentinel.provenance.quorum_sig import (
 )
 from sentinel.security.merkle_audit import global_merkle_engine
 
-PENDING = "pending"
-APPROVED = "approved"
-REJECTED = "rejected"
-EXPIRED = "expired"
-EXECUTING = "executing"
-EXECUTED = "executed"
-FAILED = "failed"
 OPEN_STATUSES = (PENDING, APPROVED)
 
 
@@ -665,18 +670,20 @@ async def change_request_response(
     session: AsyncSession, request: FootageChangeRequest
 ) -> JSONResponse:
     """202 response returned by endpoints that used to change footage directly."""
+    if request.status == PENDING:
+        detail = (
+            "Awaiting approval: a second owner, or for a single owner an admin "
+            "(or your own re-confirmation after 24 hours)"
+            if ACTIONS.get(request.action) is not None and ACTIONS[request.action].privacy_sensitive
+            else "Awaiting approval from another owner"
+        )
+    elif request.status == EXECUTED_PENDING_FINALIZATION:
+        detail = "Change applied; awaiting cleanup and audit finalization"
+    else:
+        detail = "Approved; Sentinel will apply this change"
     body = {
         "status": "pending_approval" if request.status == PENDING else request.status,
-        "detail": (
-            (
-                "Awaiting approval: a second owner, or for a single owner an admin "
-                "(or your own re-confirmation after 24 hours)"
-                if ACTIONS.get(request.action) is not None and ACTIONS[request.action].privacy_sensitive
-                else "Awaiting approval from another owner"
-            )
-            if request.status == PENDING
-            else "Approved; Sentinel will apply this change"
-        ),
+        "detail": detail,
         "change_request": await serialize_change_request(session, request),
     }
     return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=body)

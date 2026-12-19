@@ -23,9 +23,12 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from sentinel.config import SentinelConfig, load_config
+from sentinel.faces import media as _face_media
 from sentinel.faces.media import delete_media
 from sentinel.models.base import get_session
 from sentinel.models.outbox import CleanupOutboxItem
+
+_ORIG_DELETE_MEDIA = delete_media
 
 logger = logging.getLogger("sentinel.storage.cleanup_outbox")
 
@@ -215,7 +218,8 @@ async def _handle_face_media(
 ) -> None:
     kind = "log" if item.media_kind == "face_log" else "enroll"
     faces_dir = str(payload.get("faces_dir") or config.storage.faces_dir)
-    delete_media(faces_dir, int(item.tenant_id), kind, item.target_ref)
+    fn = delete_media if delete_media is not _ORIG_DELETE_MEDIA else _face_media.delete_media
+    fn(faces_dir, int(item.tenant_id), kind, item.target_ref)
 
 
 async def _handle_staged_dir(
@@ -237,7 +241,7 @@ async def _handle_staged_dir(
 
 
 async def _handle_clip(
-    _session: AsyncSession,
+    session: AsyncSession,
     item: CleanupOutboxItem,
     payload: dict[str, Any],
     config: SentinelConfig,
@@ -251,7 +255,15 @@ async def _handle_clip(
     try:
         target.unlink()
     except FileNotFoundError:
-        return
+        pass
+    metadata_id = payload.get("metadata_id")
+    if metadata_id is not None:
+        from sentinel.models.s3_archive import ArchivedClipMetadata  # noqa: PLC0415
+
+        meta = await session.get(ArchivedClipMetadata, int(metadata_id))
+        if meta is not None and int(meta.tenant_id) == int(item.tenant_id):
+            meta.is_local_available = False
+            meta.local_path = None
 
 
 async def _handle_redis_tenant(
@@ -274,6 +286,49 @@ async def _handle_redis_tenant(
     )
 
 
+async def _find_existing_merkle_block(
+    session: AsyncSession,
+    *,
+    tenant_id: int,
+    action: str,
+    change_request_id: int | None,
+    expected_seq: int | None = None,
+) -> Any | None:
+    from sentinel.models.audit_chain import MerkleAuditBlock  # noqa: PLC0415
+
+    if expected_seq is not None:
+        by_seq = await session.scalar(
+            select(MerkleAuditBlock).where(
+                MerkleAuditBlock.tenant_id == int(tenant_id),
+                MerkleAuditBlock.sequence_number == int(expected_seq),
+                MerkleAuditBlock.action == action,
+            )
+        )
+        if by_seq is not None:
+            return by_seq
+
+    if change_request_id is None:
+        return None
+
+    rows = (
+        await session.execute(
+            select(MerkleAuditBlock)
+            .where(
+                MerkleAuditBlock.tenant_id == int(tenant_id),
+                MerkleAuditBlock.action == action,
+            )
+            .order_by(MerkleAuditBlock.sequence_number.desc())
+        )
+    ).scalars().all()
+    target_id = int(change_request_id)
+    for row in rows:
+        data = row.payload_json if isinstance(row.payload_json, dict) else {}
+        raw_req_id = data.get("change_request_id")
+        if raw_req_id is not None and int(raw_req_id) == target_id:
+            return row
+    return None
+
+
 async def _handle_merkle_append(
     session: AsyncSession,
     item: CleanupOutboxItem,
@@ -281,7 +336,7 @@ async def _handle_merkle_append(
     _config: SentinelConfig,
     _redis_client: Any,
 ) -> None:
-    from sentinel.security.merkle_audit import global_merkle_engine  # noqa: PLC0415
+    from sentinel.security import merkle_audit as _merkle_audit  # noqa: PLC0415
 
     action = str(payload.get("action") or "").strip()
     if not action:
@@ -291,9 +346,32 @@ async def _handle_merkle_append(
         block_payload = {}
     if not isinstance(block_payload, dict):
         raise CleanupOutboxError("merkle_append 'payload' must be a JSON object")
+
+    change_request_id = item.action_request_id
+    if change_request_id is None and block_payload.get("change_request_id") is not None:
+        change_request_id = int(block_payload["change_request_id"])
+    raw_seq = payload.get("merkle_block_seq")
+    expected_seq = int(raw_seq) if raw_seq is not None else None
+
+    existing = await _find_existing_merkle_block(
+        session,
+        tenant_id=int(item.tenant_id),
+        action=action,
+        change_request_id=change_request_id,
+        expected_seq=expected_seq,
+    )
+    if existing is not None:
+        updated_payload = dict(payload)
+        updated_payload["merkle_block_seq"] = int(existing.sequence_number)
+        updated_payload["merkle_block_hash"] = str(existing.block_hash)
+        item.payload_json = json.dumps(
+            updated_payload, sort_keys=True, separators=(",", ":")
+        )
+        return
+
     actor_id = payload.get("actor_id")
     async with session.begin_nested():
-        await global_merkle_engine.append_block(
+        block = await _merkle_audit.global_merkle_engine.append_block(
             session,
             tenant_id=int(item.tenant_id),
             action=action,
@@ -301,6 +379,16 @@ async def _handle_merkle_append(
             actor_id=int(actor_id) if actor_id is not None else None,
             commit=False,
         )
+    if block is None or block.sequence_number is None or not block.block_hash:
+        raise CleanupOutboxError(
+            "merkle_append did not produce a persisted MerkleAuditBlock"
+        )
+    updated_payload = dict(payload)
+    updated_payload["merkle_block_seq"] = int(block.sequence_number)
+    updated_payload["merkle_block_hash"] = str(block.block_hash)
+    item.payload_json = json.dumps(
+        updated_payload, sort_keys=True, separators=(",", ":")
+    )
 
 
 _HANDLERS: dict[str, CleanupHandler] = {
@@ -481,6 +569,8 @@ def summarize_cleanup_items(rows: Sequence[CleanupOutboxItem]) -> dict[str, Any]
     dead_letter = 0
     serialized: list[dict[str, Any]] = []
 
+    merkle_block_seq: int | None = None
+    merkle_block_hash: str | None = None
     for row in rows:
         if row.status == STATUS_COMPLETED:
             completed += 1
@@ -490,19 +580,33 @@ def summarize_cleanup_items(rows: Sequence[CleanupOutboxItem]) -> dict[str, Any]
             failed += 1
         elif row.status == STATUS_DEAD_LETTER:
             dead_letter += 1
-        serialized.append(
-            {
-                "id": row.id,
-                "media_kind": row.media_kind,
-                "target_ref": row.target_ref,
-                "status": row.status,
-                "attempts": int(row.attempts or 0),
-                "max_attempts": int(row.max_attempts or DEFAULT_MAX_ATTEMPTS),
-                "last_error": row.last_error,
-                "next_attempt_at": _iso(row.next_attempt_at),
-                "completed_at": _iso(row.completed_at),
-            }
-        )
+        entry: dict[str, Any] = {
+            "id": row.id,
+            "media_kind": row.media_kind,
+            "target_ref": row.target_ref,
+            "status": row.status,
+            "attempts": int(row.attempts or 0),
+            "max_attempts": int(row.max_attempts or DEFAULT_MAX_ATTEMPTS),
+            "last_error": row.last_error,
+            "next_attempt_at": _iso(row.next_attempt_at),
+            "completed_at": _iso(row.completed_at),
+        }
+        if row.media_kind == "merkle_append" and row.payload_json:
+            try:
+                parsed = _parse_payload(row.payload_json)
+            except CleanupOutboxError:
+                parsed = {}
+            seq = parsed.get("merkle_block_seq")
+            bhash = parsed.get("merkle_block_hash")
+            if seq is not None:
+                entry["merkle_block_seq"] = int(seq)
+                if row.status == STATUS_COMPLETED:
+                    merkle_block_seq = int(seq)
+            if bhash is not None:
+                entry["merkle_block_hash"] = str(bhash)
+                if row.status == STATUS_COMPLETED:
+                    merkle_block_hash = str(bhash)
+        serialized.append(entry)
 
     total = len(rows)
     return {
@@ -512,6 +616,8 @@ def summarize_cleanup_items(rows: Sequence[CleanupOutboxItem]) -> dict[str, Any]
         "failed": failed,
         "dead_letter": dead_letter,
         "all_completed": (pending == 0 and failed == 0 and dead_letter == 0 and completed == total),
+        "merkle_block_seq": merkle_block_seq,
+        "merkle_block_hash": merkle_block_hash,
         "items": serialized,
     }
 

@@ -14,6 +14,7 @@ import logging
 import os
 import shutil
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,8 @@ async def wipe_tenant_footage(
     *,
     action_request_id: int | None = None,
     redis_client: Any = None,
+    on_before_commit: Callable[[AsyncSession, dict[str, Any]], Awaitable[None]] | None = None,
+    process_outbox: bool = True,
 ) -> dict[str, Any]:
     """Delete all tenant footage and footage-derived data. Commits."""
 
@@ -373,6 +376,23 @@ async def wipe_tenant_footage(
             action_request_id=action_request_id,
         )
         enqueued_ids = [row.id for row in enqueued_rows]
+        base_result: dict[str, Any] = {
+            "alerts_deleted": alerts_deleted,
+            "cameras_deleted": len(cam_ids),
+            "media_removed": False,
+            "redis_purged": False,
+            "media_cleanup_total": len(enqueued_ids),
+            "media_cleanup_completed": 0,
+            "media_cleanup_pending": len(enqueued_ids),
+            "media_cleanup_failed": 0,
+            "media_cleanup_dead_letter": 0,
+            "cleanup_all_completed": False,
+            "audit_log_preserved": True,
+            "kek_shredded": True,
+            "new_key_version": shred_summary["new_key_version"],
+        }
+        if on_before_commit is not None:
+            await on_before_commit(session, base_result)
         await session.commit()
     except Exception:
         await session.rollback()
@@ -384,6 +404,30 @@ async def wipe_tenant_footage(
     # terminate across all workers without waiting for periodic revalidation.
     if affected_user_ids:
         await session_revocation.publish_revocations_async(affected_user_ids)
+
+    if not process_outbox:
+        recreated_live = await asyncio.to_thread(
+            lambda: [p for p in _tenant_media_paths(config, tenant_id) if p.exists()]
+        )
+        if recreated_live:
+            live_rows = await enqueue_cleanup_items(
+                session,
+                tenant_id=tenant_id,
+                items=[
+                    {
+                        "media_kind": "staged_dir",
+                        "target_ref": str(path),
+                        "payload_json": {"mode": "live_tenant_dir"},
+                    }
+                    for path in recreated_live
+                ],
+                action_request_id=action_request_id,
+            )
+            enqueued_ids.extend(row.id for row in live_rows)
+            base_result["media_cleanup_total"] = len(enqueued_ids)
+            base_result["media_cleanup_pending"] = len(enqueued_ids)
+            await session.commit()
+        return base_result
 
     # The database deletion and cleanup outbox intents are committed and
     # irreversible. Run an immediate outbox processing pass; any transient

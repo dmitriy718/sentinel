@@ -6,16 +6,21 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.footage.changes import (
+    EXECUTED_PENDING_FINALIZATION,
     approval_user_ids_for_requests,
     approve_change_request,
     create_change_request,
     reject_change_request,
     serialize_change_request,
+)
+from sentinel.footage.executor import (
+    STUCK_EXECUTING_THRESHOLD_S,
+    detect_stuck_executing_requests,
 )
 from sentinel.footage.inline import respond_after_approval, run_inline_if_ready
 from sentinel.footage.policy import (
@@ -30,9 +35,30 @@ from sentinel.models.user import User
 router = APIRouter(prefix="/api/footage/changes", tags=["footage"])
 
 
+async def _tenant_finalization_health(
+    session: AsyncSession, tenant_id: int
+) -> tuple[int, list[dict[str, Any]]]:
+    pending_finalization_count = int(
+        await session.scalar(
+            select(func.count(FootageChangeRequest.id)).where(
+                FootageChangeRequest.tenant_id == tenant_id,
+                FootageChangeRequest.status == EXECUTED_PENDING_FINALIZATION,
+            )
+        )
+        or 0
+    )
+    stuck_executing = await detect_stuck_executing_requests(
+        session,
+        tenant_id=tenant_id,
+        threshold_s=STUCK_EXECUTING_THRESHOLD_S,
+        log_warnings=False,
+    )
+    return pending_finalization_count, stuck_executing
+
+
 @router.get("", summary="List footage change requests for this tenant")
 async def list_footage_changes(
-    status_filter: str | None = Query(None, alias="status", max_length=20),
+    status_filter: str | None = Query(None, alias="status", max_length=40),
     limit: int = Query(50, ge=1, le=200),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
@@ -51,11 +77,17 @@ async def list_footage_changes(
         session, [req.id for req in requests]
     )
     owners = await active_owner_ids(session, user.tenant_id)
+    pending_finalization_count, stuck_executing = await _tenant_finalization_health(
+        session, user.tenant_id
+    )
     return {
         "can_approve": is_footage_owner(user),
         "current_user_id": user.id,
         "owner_count": len(owners),
         "approvals_required": approvals_required(len(owners)),
+        "pending_finalization_count": pending_finalization_count,
+        "stuck_executing_count": len(stuck_executing),
+        "stuck_executing_ids": [entry["id"] for entry in stuck_executing],
         "requests": [
             await serialize_change_request(
                 session,
@@ -65,6 +97,25 @@ async def list_footage_changes(
             )
             for request in requests
         ],
+    }
+
+
+@router.get("/health", summary="Footage change finalization & stuck-execution health for this tenant")
+async def footage_changes_health(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Return tenant-scoped counts of pending finalizations and stuck EXECUTING requests."""
+    pending_finalization_count, stuck_executing = await _tenant_finalization_health(
+        session, user.tenant_id
+    )
+    return {
+        "tenant_id": user.tenant_id,
+        "pending_finalization_count": pending_finalization_count,
+        "stuck_executing_count": len(stuck_executing),
+        "stuck_executing_ids": [entry["id"] for entry in stuck_executing],
+        "stuck_executing": stuck_executing,
+        "stuck_threshold_seconds": STUCK_EXECUTING_THRESHOLD_S,
     }
 
 
