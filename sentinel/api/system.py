@@ -1595,33 +1595,37 @@ async def collect_dependency_readiness(
     )
 
     worker_degraded: list[str] = []
+    worker_warnings: list[str] = []
     if alert_dead_letter is not None and alert_dead_letter > 0:
         worker_degraded.append("alert_stream_dead_letter")
     if watchdog_safe_mode:
         worker_degraded.append("watchdog_safe_mode")
-    if is_prod:
-        if not inference_fresh:
-            worker_degraded.append("inference_worker_stale")
-        if faces_enabled and not faces_fresh:
-            worker_degraded.append("faces_worker_stale")
+    # Inference and faces containers depend on `api` becoming healthy first in
+    # docker-compose.yml (`depends_on: api: condition: service_healthy`). Surface
+    # stale downstream worker heartbeats visibly without failing `api`'s own
+    # `/api/ready` healthcheck in a circular startup deadlock.
+    if not inference_fresh:
+        worker_warnings.append("inference_worker_stale")
+    if faces_enabled and not faces_fresh:
+        worker_warnings.append("faces_worker_stale")
     for reason in worker_degraded:
         _add_reason(reason)
 
     if worker_degraded:
         wq_status = "degraded"
         wq_ready = False
-        wq_detail = f"Worker/queue degradation: {', '.join(worker_degraded)}"
+        wq_detail = f"Worker/queue degradation: {', '.join(worker_degraded + worker_warnings)}"
         wq_action = "Inspect inference/faces worker heartbeats, watchdog safe_mode, and sentinel:alerts:dead-letter"
-    elif not inference_fresh or (faces_enabled and not faces_fresh):
+    elif worker_warnings:
         wq_status = "warning"
         wq_ready = True
         wq_detail = (
-            f"Optional worker heartbeats not active in non-production "
-            f"(inference={'ok' if inference_fresh else 'absent'}, "
+            f"Downstream worker heartbeats pending/stale ({', '.join(worker_warnings)}; "
+            f"inference={'ok' if inference_fresh else 'absent'}, "
             f"faces={'ok' if faces_fresh else 'absent'}, "
             f"alert_dead_letter={alert_dead_letter if alert_dead_letter is not None else 0})"
         )
-        wq_action = None
+        wq_action = "Verify inference and faces worker containers are running and publishing heartbeats"
     else:
         wq_status = "ok"
         wq_ready = True

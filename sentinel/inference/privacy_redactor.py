@@ -17,12 +17,18 @@ import tempfile
 from typing import Any
 import zipfile
 
-import cv2
+try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:  # sentinel-core (API/worker) container omits OpenCV
+    cv2 = None  # type: ignore[assignment]
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 import numpy as np
-import torch
+try:
+    import torch  # type: ignore[import-not-found]
+except ImportError:  # sentinel-core (API/worker) container omits PyTorch
+    torch = None  # type: ignore[assignment]
 
 from sentinel.security.hardware_rot import HardwareRootOfTrust, global_hardware_rot
 

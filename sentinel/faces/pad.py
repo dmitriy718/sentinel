@@ -26,7 +26,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
-import cv2
+try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:  # sentinel-core (API/worker) container omits OpenCV
+    cv2 = None  # type: ignore[assignment]
 import numpy as np
 
 from sentinel.faces.model_manifest import (

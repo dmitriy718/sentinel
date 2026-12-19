@@ -11,7 +11,10 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
-import cv2
+try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:  # sentinel-core (API/worker) container omits OpenCV
+    cv2 = None  # type: ignore[assignment]
 import httpx
 import numpy as np
 

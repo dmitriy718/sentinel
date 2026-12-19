@@ -17,7 +17,10 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-import cv2
+try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:  # sentinel-core (API/worker) container omits OpenCV
+    cv2 = None  # type: ignore[assignment]
 import numpy as np
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
