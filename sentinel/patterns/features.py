@@ -606,6 +606,8 @@ def concealment_egress_features(
                 )
                 if is_tucked or approaching:
                     last_near_ts[w] = s.ts
+                elif dist > POCKET_APPROACH_RADIUS or not below_chest:
+                    last_near_ts[w] = -math.inf
                 last_dist[w] = dist
                 if is_tucked:
                     any_tucked = True
@@ -616,8 +618,12 @@ def concealment_egress_features(
     tucked_s = 0.0
     for i in range(1, len(samples)):
         dt = samples[i].ts - samples[i - 1].ts
-        if dt > 0 and (tucked_flags[i] or tucked_flags[i - 1]):
+        if dt <= 0:
+            continue
+        if tucked_flags[i] and tucked_flags[i - 1]:
             tucked_s += dt
+        elif tucked_flags[i] or tucked_flags[i - 1]:
+            tucked_s += 0.5 * dt
     tucked_s = min(tucked_s, span)
     pocket_tuck_ratio = tucked_s / max(span, 1e-6)
 
@@ -675,7 +681,7 @@ def _pair_zone_triggered(
                     for tb, db in cross_b
                 ):
                     return True
-        elif zone.kind in {"exit_zone", "restricted"} and len(zone.polygon) >= 3:
+        elif zone.kind == "exit_zone" and len(zone.polygon) >= 3:
             poly = [list(pt) for pt in zone.polygon]
             a_times = [ts for ts, pt in norm_a if point_in_polygon(pt[0], pt[1], poly)]
             b_times = [ts for ts, pt in norm_b if point_in_polygon(pt[0], pt[1], poly)]
@@ -738,9 +744,14 @@ def evasive_shielding_features(
     if len(samples) < 2 or _span(samples) < MIN_WINDOW_S:
         return None
 
+    end_ts = samples[-1].ts
     box_heights = [max(s.box[3] - s.box[1], 1.0) for s in samples]
     if box_history is not None:
-        box_heights.extend(max(s.box[3] - s.box[1], 1.0) for s in box_history.samples)
+        box_heights.extend(
+            max(s.box[3] - s.box[1], 1.0)
+            for s in box_history.samples
+            if s.ts <= end_ts
+        )
     obs_max_h = max(box_heights) if box_heights else 1.0
 
     upper_legs: list[float] = []
@@ -796,7 +807,7 @@ def evasive_shielding_features(
         ratios.append(min(1.0, 0.45 * crouch_drop + 0.30 * hunch + 0.55 * shield))
 
     points = _box_points(box_history, samples[0].ts - 1.0, samples[-1].ts) or _samples_to_points(samples)
-    vels = _velocity_series_from_points(points, ref_scale)
+    vels = _velocity_series_from_points(points, standing_h)
     reversals = count_heading_reversals(vels)
     return {
         "pacing_reversals": float(reversals),

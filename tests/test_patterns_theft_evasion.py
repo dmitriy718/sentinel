@@ -6,6 +6,7 @@ import math
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from sentinel.config import SentinelConfig
 from sentinel.models.camera import Camera
@@ -521,3 +522,225 @@ def test_interaction_gate_solo_kinematic_and_pattern_stage_trace(tmp_path, monke
         for word in catalog.BANNED_WORDS:
             assert word not in lower, f"banned word {word!r} in trace: {line!r}"
     stage.stop()
+
+
+def test_wrist_departure_clears_occlusion_carryover_midpoint_dwell_and_pos_accel():
+    torso = 90.0
+    dt = 0.1
+
+    # 1. Visible tuck -> visible departure outside POCKET_APPROACH_RADIUS -> dropout must NOT carry over
+    seq_depart: list[PoseSample] = []
+    for i in range(10):
+        t = i * dt
+        if i in (0, 1):
+            # tucked at hip
+            s = _make_pose_sample(t, 200.0, torso=torso, r_wri_offset=(0.16, 0.08))
+        elif i in (2, 3):
+            # visibly departed well outside pocket-approach radius and above chest band
+            s = _make_pose_sample(t, 200.0, torso=torso, r_wri_offset=(0.85, -0.55))
+        else:
+            # occluded wrist (conf < 0.3)
+            s = _make_pose_sample(t, 200.0, torso=torso, conf_overrides={10: 0.10})
+        seq_depart.append(s)
+    f_depart = features.concealment_egress_features(seq_depart, None)
+    assert f_depart is not None
+    # Frames 0 and 1 tucked (interval 0->1 = 0.1) + half of interval 1->2 (0.05) = 0.15 s; dropout adds 0!
+    assert f_depart["wrist_torso_dwell_s"] == pytest.approx(0.15, abs=1e-6)
+    assert f_depart["pocket_tuck_ratio"] == pytest.approx(0.15 / 0.9, abs=1e-6)
+
+    # 2. Isolated single tucked frame uses midpoint weighting: 0.5*dt + 0.5*dt = dt (not 2*dt)
+    seq_iso: list[PoseSample] = []
+    for i in range(7):
+        t = i * dt
+        rw = (0.16, 0.08) if i == 3 else (0.75, -0.35)
+        seq_iso.append(_make_pose_sample(t, 200.0, torso=torso, r_wri_offset=rw))
+    f_iso = features.concealment_egress_features(seq_iso, None)
+    assert f_iso is not None
+    assert f_iso["wrist_torso_dwell_s"] == pytest.approx(dt, abs=1e-6)
+    assert f_iso["pocket_tuck_ratio"] == pytest.approx(dt / (6 * dt), abs=1e-6)
+
+    # 3. Integrated-position egress_accel with zero velocity field and box_history=None fallback
+    seq_acc: list[PoseSample] = []
+    boxes_zero_vel = BoxHistory()
+    for i in range(15):
+        t = i * 0.1
+        u = max(0.0, (t - 0.3) / 1.1)
+        cx = 200.0 + torso * 3.0 * (u**2.0)
+        s = _make_pose_sample(t, cx, torso=torso, r_wri_offset=(0.16, 0.08))
+        seq_acc.append(s)
+        boxes_zero_vel.add(t, s.box, velocity=(0.0, 0.0))
+    f_box = features.concealment_egress_features(seq_acc, boxes_zero_vel)
+    f_nobox = features.concealment_egress_features(seq_acc, None)
+    assert f_box is not None and f_box["egress_accel"] > 1.5
+    assert f_nobox is not None and f_nobox["egress_accel"] > 1.5
+
+
+def test_jitter_zero_reversals_elbow_shielding_and_causal_obs_max_h():
+    torso = 60.0  # smaller distant subject (~192 px tall)
+    standing_box_h = 3.2 * torso
+
+    # 1. Alternating +/-3 px horizontal jitter yields 0 pacing reversals (unit-consistent standing_h scale)
+    jit_samples: list[PoseSample] = []
+    jit_boxes = BoxHistory()
+    for i in range(16):
+        t = i * 0.125  # 8 fps
+        cx = 300.0 + (3.0 if i % 2 == 0 else -3.0)
+        s = _make_pose_sample(t, cx, torso=torso)
+        jit_samples.append(s)
+        jit_boxes.add(t, s.box)
+    ev_jit = features.evasive_shielding_features(jit_samples, jit_boxes, baseline=standing_box_h)
+    assert ev_jit is not None
+    assert ev_jit["pacing_reversals"] == 0.0
+
+    # 2. Elbow-only shielding (wrists occluded < 0.3, elbows raised near nose)
+    elb_samples: list[PoseSample] = []
+    for i in range(10):
+        t = i * 0.2
+        s = _make_pose_sample(
+            t,
+            300.0,
+            torso=torso,
+            nose_offset=(0.0, -1.20),
+            l_sho_offset=(-0.36, -0.95),
+            r_sho_offset=(0.36, -0.95),
+            l_elb_offset=(-0.22, -1.08),
+            r_elb_offset=(0.22, -1.08),
+            conf_overrides={9: 0.05, 10: 0.05},
+        )
+        elb_samples.append(s)
+    ev_elb = features.evasive_shielding_features(elb_samples, None, baseline=standing_box_h)
+    assert ev_elb is not None
+    assert ev_elb["crouch_shield_ratio"] > 0.30
+
+    # 3. Causal obs_max_h: future tall box (ts > samples[-1].ts) must not affect current features
+    bh_clean = BoxHistory()
+    bh_future = BoxHistory()
+    for s in elb_samples:
+        bh_clean.add(s.ts, s.box)
+        bh_future.add(s.ts, s.box)
+    bh_future.add(elb_samples[-1].ts + 0.5, (100.0, 10.0, 300.0, 510.0))
+    res_clean = features.evasive_shielding_features(elb_samples, bh_clean, baseline=0.0)
+    res_future = features.evasive_shielding_features(elb_samples, bh_future, baseline=0.0)
+    assert res_clean is not None and res_clean == res_future
+
+
+def test_tailgating_collinear_crossing_and_restricted_zone_alignment():
+    w, h = 640.0, 480.0
+    torso = 80.0
+    entry_line = ZoneSpec(zone_id=10, polygon=((0.50, 0.20), (0.50, 0.95)), kind="entry_line")
+
+    # Exact collinear points: leader hits x=320.0 at i=5, follower hits x=320.0 at i=10
+    col_pairs: list[tuple[PoseSample, PoseSample]] = []
+    for i in range(14):
+        t = i * 0.1
+        xa = 265.0 + i * 11.0  # i=5 -> 320.0 exactly
+        xb = xa - 55.0         # i=10 -> 320.0 exactly
+        col_pairs.append((_make_pose_sample(t, xa, torso=torso), _make_pose_sample(t, xb, torso=torso)))
+    tg_col = features.tailgating_features(col_pairs, [entry_line], frame_w=w, frame_h=h)
+    assert tg_col is not None
+    assert tg_col["follow_distance"] < 1.0
+    assert tg_col["tandem_speed_corr"] > 0.85
+    assert score_pattern("tailgating_bypass", tg_col).over
+
+    # restricted zone alone must NOT trigger tailgating_features (aligned with policy.py & stage.py)
+    restricted_poly = ZoneSpec(
+        zone_id=12,
+        polygon=((0.20, 0.20), (0.80, 0.20), (0.80, 0.98), (0.20, 0.98)),
+        kind="restricted",
+    )
+    assert features.tailgating_features(col_pairs, [restricted_poly], frame_w=w, frame_h=h) is None
+
+
+def test_pattern_stage_evaluate_scores_all_three_new_patterns(tmp_path):
+    from sentinel.patterns.gate import GateResult, Group
+    from sentinel.patterns.history import KeypointHistory
+
+    stage = PatternStage(config=SentinelConfig().patterns, spool_dir=tmp_path / "sp")
+    cam = stage._cams.setdefault(1, stage._new_cam())
+    trace = SimpleNamespace(emit=lambda *_a, **_kw: None, emit_throttled=lambda *_a, **_kw: None)
+    w, h = 640, 480
+    torso = 90.0
+
+    # 1. concealment_egress via PatternStage._evaluate
+    kp1 = KeypointHistory()
+    bh1 = BoxHistory()
+    for i in range(24):
+        t = 10.0 + i * (1.0 / 12.0)
+        u = i / 23.0
+        rw = (0.72, -0.35) if u < 0.25 else (0.16, 0.08)
+        conf_ov = {10: 0.12} if 0.40 <= u <= 0.54 else None
+        egress_u = max(0.0, (u - 0.50) / 0.50)
+        cx = 200.0 + torso * (0.10 * u + 3.2 * (egress_u**2.0))
+        s = _make_pose_sample(t, cx, torso=torso, r_wri_offset=rw, conf_overrides=conf_ov)
+        kp1.add(t, s.kps, s.conf, s.box)
+        bh1.add(t, s.box)
+    cam.kp[1] = kp1
+    cam.gate.boxes[1] = bh1
+    ts1 = kp1.last_ts
+    assert ts1 is not None
+    p1 = PersonState(key=1, box=bh1.samples[-1].box)
+    gate1 = GateResult(groups=[Group(members=(1,), reasons={"solo_kinematic"})])
+    settings1 = EffectivePatternSettings(camera_id=1, enabled=True, patterns={"concealment_egress": True})
+    res1 = stage._evaluate(cam, "concealment_egress", gate1, {1: p1}, settings1, ts1, 0.0, w, h, trace)
+    assert len(res1) == 1 and res1[0][2].pattern == "concealment_egress" and res1[0][2].over
+
+    # 2. evasive_shielding via PatternStage._evaluate
+    kp2 = KeypointHistory()
+    bh2 = BoxHistory()
+    for i in range(16):
+        t = 20.0 + i * 0.25
+        u = i / 15.0
+        cx = 320.0 + 130.0 * math.sin(u * math.pi * 3.0)
+        s = _make_pose_sample(
+            t,
+            cx,
+            torso=torso,
+            nose_offset=(0.0, -0.82),
+            l_sho_offset=(-0.36, -0.68),
+            r_sho_offset=(0.36, -0.68),
+            l_elb_offset=(-0.32, -0.78),
+            r_elb_offset=(0.32, -0.78),
+            l_wri_offset=(-0.18, -0.88),
+            r_wri_offset=(0.18, -0.88),
+            hip_y_shift=0.35,
+            box_override=(cx - 55.0, 210.0, cx + 55.0, 420.0),
+        )
+        kp2.add(t, s.kps, s.conf, s.box)
+        bh2.add(t, s.box)
+    cam.kp[2] = kp2
+    cam.gate.boxes[2] = bh2
+    ts2 = kp2.last_ts
+    assert ts2 is not None
+    p2 = PersonState(key=2, box=bh2.samples[-1].box)
+    gate2 = GateResult(groups=[Group(members=(2,), reasons={"solo_kinematic"})])
+    settings2 = EffectivePatternSettings(camera_id=1, enabled=True, patterns={"evasive_shielding": True})
+    res2 = stage._evaluate(cam, "evasive_shielding", gate2, {2: p2}, settings2, ts2, 0.0, w, h, trace)
+    assert len(res2) == 1 and res2[0][2].pattern == "evasive_shielding" and res2[0][2].over
+
+    # 3. tailgating_bypass via PatternStage._evaluate
+    kp3, kp4 = KeypointHistory(), KeypointHistory()
+    for i in range(14):
+        t = 30.0 + i * 0.1
+        xa = 265.0 + i * 11.0
+        xb = xa - 52.0
+        sa = _make_pose_sample(t, xa, torso=80.0)
+        sb = _make_pose_sample(t, xb, torso=80.0)
+        kp3.add(t, sa.kps, sa.conf, sa.box)
+        kp4.add(t, sb.kps, sb.conf, sb.box)
+    cam.kp[3], cam.kp[4] = kp3, kp4
+    ts3 = kp3.last_ts
+    assert ts3 is not None
+    p3 = PersonState(key=3, box=kp3.samples[-1].box)
+    p4 = PersonState(key=4, box=kp4.samples[-1].box)
+    entry_line = ZoneSpec(zone_id=10, polygon=((0.50, 0.20), (0.50, 0.95)), kind="entry_line")
+    gate3 = GateResult(groups=[Group(members=(3, 4), reasons={"proximity"})])
+    settings3 = EffectivePatternSettings(
+        camera_id=1,
+        enabled=True,
+        patterns={"tailgating_bypass": True},
+        zones=(entry_line,),
+    )
+    res3 = stage._evaluate(
+        cam, "tailgating_bypass", gate3, {3: p3, 4: p4}, settings3, ts3, 0.0, w, h, trace
+    )
+    assert len(res3) == 1 and res3[0][2].pattern == "tailgating_bypass" and res3[0][2].over
