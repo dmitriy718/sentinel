@@ -34,6 +34,7 @@ x-core-service: &core-service
     SENTINEL_REDIS__TRANSIENT_PASSWORD_FILE: /mnt/sentinel-data/redis-secrets/redis-transient.password
     SENTINEL_SECURITY__SECRET_DIR: /mnt/sentinel-data/secrets
     SENTINEL_KEY_VAULT_DIR: /mnt/sentinel-data/secrets/key_vault
+    SENTINEL_VAULT_WRAP_KEY_FILE: ${SENTINEL_VAULT_WRAP_KEY_FILE:-}
     SENTINEL_STREAMING__MEDIAMTX_PUBLISH_SECRET_FILE: ${SENTINEL_MEDIAMTX_PUBLISH_SECRET_FILE:-/mnt/sentinel-data/secrets/mediamtx-publish.secret}
     SENTINEL_STREAMING__MEDIAMTX_PUBLISH_SECRET: ${SENTINEL_MEDIAMTX_PUBLISH_SECRET:-}
     SENTINEL_ENVIRONMENT: ${SENTINEL_ENVIRONMENT:-production}

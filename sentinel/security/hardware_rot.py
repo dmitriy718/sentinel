@@ -16,6 +16,7 @@ from typing import Any
 from sentinel.provenance.key_vault import (
     EpochPublicRecord,
     KeyVault,
+    VaultWrapProvider,
     default_key_vault_dir,
 )
 
@@ -28,11 +29,15 @@ class HardwareRootOfTrust:
     forward-secure ratcheted AEAD KeyVault (zero plaintext PEM private keys on disk).
     """
 
-    def __init__(self, key_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        key_dir: str | Path | None = None,
+        wrap_provider: VaultWrapProvider | None = None,
+    ) -> None:
         self.key_dir = Path(key_dir) if key_dir is not None else default_key_vault_dir()
         self._tpm_present = self._check_tpm()
         self._fuse_secure_boot = self._check_tegra_fuses()
-        self.vault = KeyVault(key_dir=self.key_dir)
+        self.vault = KeyVault(key_dir=self.key_dir, wrap_provider=wrap_provider)
 
     def _check_tpm(self) -> bool:
         """Check for TPM 2.0 character device nodes."""
@@ -72,27 +77,38 @@ class HardwareRootOfTrust:
 
     def get_status(self) -> dict[str, Any]:
         """Hardware root of trust telemetry."""
+        vault_status = self.vault.status()
+        if self.vault.tpm_sealed_active:
+            hardware_type = "TPM 2.0"
+        elif self.vault.custody_assurance == "external_secret_kms":
+            hardware_type = "External Secret / KMS Wrapped Ratchet"
+        else:
+            hardware_type = "Software Forward-Secure Ratchet"
         return {
             "tpm_2_0_present": self._tpm_present,
             "tpm_sealed_active": bool(self.vault.tpm_sealed_active),
             "tegra_secure_boot_fused": self._fuse_secure_boot,
-            "hardware_type": (
-                "TPM 2.0"
-                if self.vault.tpm_sealed_active
-                else "Software Forward-Secure Ratchet"
-            ),
+            "hardware_type": hardware_type,
             "key_algorithm": "Ed25519",
             "key_type": (
                 "Hardware-Bound HSM"
                 if self.vault.tpm_sealed_active
                 else "Forward-Secure Ratcheted RoT"
             ),
+            "backend_type": self.vault.backend_type,
             "vault_backend": self.vault.backend_type,
+            "custody_assurance": self.vault.custody_assurance,
+            "wrap_key_separated": bool(self.vault.wrap_key_separated),
+            "wrap_provider": vault_status["provider"],
             "forward_secure": True,
             "epoch_id": self.current_epoch_id,
             "fingerprint_sha256": self.public_key_fingerprint,
             "signature_scheme": "Ed25519-SHA512",
         }
+
+    def status(self) -> dict[str, Any]:
+        """Alias for :meth:`get_status` exposing full custody and RoT telemetry."""
+        return self.get_status()
 
     def sign_bytes(self, data: bytes) -> bytes:
         """Cryptographically sign raw data bytes with the active epoch key."""

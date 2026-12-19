@@ -381,6 +381,48 @@ def validate_startup_config(
                 )
             )
 
+    if is_prod:
+        from sentinel.provenance.key_vault import (  # noqa: PLC0415
+            ExternalSecretWrapProvider,
+            default_key_vault_dir,
+            probe_tpm2_capability,
+        )
+
+        _, tpm_esapi_active = probe_tpm2_capability()
+        wrap_key_file = (os.environ.get("SENTINEL_VAULT_WRAP_KEY_FILE") or "").strip()
+        wrap_key_env = (os.environ.get("SENTINEL_VAULT_WRAP_KEY") or "").strip()
+        if not tpm_esapi_active and not wrap_key_file and not wrap_key_env:
+            findings.append(
+                ValidationFinding(
+                    code="VAULT_HOST_BOUND_ONLY",
+                    severity="warning",
+                    message=(
+                        "KeyVault is operating in host_bound_only custody mode without TPM 2.0 "
+                        "ESAPI sealing or an external wrap key (SENTINEL_VAULT_WRAP_KEY_FILE / "
+                        "SENTINEL_VAULT_WRAP_KEY); backups plus /etc/machine-id can unseal the vault"
+                    ),
+                    component="security",
+                )
+            )
+        elif wrap_key_file:
+            vault_dir = default_key_vault_dir()
+            matched_root = ExternalSecretWrapProvider.is_path_colocated(
+                wrap_key_file,
+                vault_dir=vault_dir,
+            )
+            if matched_root is not None:
+                findings.append(
+                    ValidationFinding(
+                        code="VAULT_WRAP_KEY_COLOCATED",
+                        severity="error",
+                        message=(
+                            f"SENTINEL_VAULT_WRAP_KEY_FILE {wrap_key_file!r} is co-located "
+                            f"inside {str(matched_root)!r}; move it outside sentinel-data"
+                        ),
+                        component="security",
+                    )
+                )
+
     # ── c. Model availability & runtime capability checks ───────────────────
     capabilities_snapshot: dict[str, Any] = {}
     if check_models:

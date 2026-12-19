@@ -13,6 +13,8 @@ Eliminates plaintext ``NoEncryption()`` Ed25519 PEM files on disk:
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import base64
 import ctypes
@@ -21,14 +23,17 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import hmac
+import importlib.util
 import json
 import logging
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
+import tempfile
 import threading
-from typing import Any
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -200,14 +205,886 @@ def _atomic_write_private(path: Path, content: bytes) -> None:
 
 
 def probe_tpm2_capability() -> tuple[bool, bool]:
-    """Return ``(device_node_present, tpm_esapi_sealing_active)``.
+    """Return ``(device_node_present, tpm_esapi_available)``.
 
-    Until hardware TPM 2.0 ESAPI NV/PCR seal+unseal is wired end-to-end, KeyVault
-    seals seeds via software HKDF+AES-256-GCM and reports ``tpm_sealed_active=False``
-    honestly even when ``/dev/tpm0`` or ``/dev/tpmrm0`` is present on the host.
+    Reports ``tpm_esapi_available=True`` ONLY when a TPM 2.0 device node
+    (``/dev/tpmrm0`` or ``/dev/tpm0``) is accessible AND ``tpm2_pytss`` ESAPI
+    is importable and opens a live TCTI context.
     """
-    dev_present = any(os.path.exists(p) for p in ("/dev/tpmrm0", "/dev/tpm0"))
-    return dev_present, False
+    dev_path = next((p for p in ("/dev/tpmrm0", "/dev/tpm0") if os.path.exists(p)), None)
+    if dev_path is None:
+        return False, False
+    if importlib.util.find_spec("tpm2_pytss") is None:
+        return True, False
+    if not os.access(dev_path, os.R_OK | os.W_OK):
+        return True, False
+    try:
+        from tpm2_pytss import ESAPI  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        with ESAPI(tcti=f"device:{dev_path}"):
+            return True, True
+    except Exception:
+        return True, False
+
+
+CustodyAssurance = Literal["hardware_tpm2", "external_secret_kms", "host_bound_only"]
+
+DEFAULT_TPM_PCRS: tuple[int, ...] = (0, 7)
+MIN_EXTERNAL_WRAP_KEY_BYTES = 32
+
+
+@runtime_checkable
+class TPM2Backend(Protocol):
+    """Minimal TPM 2.0 ESAPI seal/unseal protocol for hardware and deterministic tests."""
+
+    def seal(
+        self,
+        secret: bytes,
+        *,
+        pcr_indices: tuple[int, ...] = DEFAULT_TPM_PCRS,
+        aad: bytes = b"",
+    ) -> dict[str, Any]: ...
+
+    def unseal(
+        self,
+        blob: dict[str, Any],
+        *,
+        pcr_indices: tuple[int, ...] = DEFAULT_TPM_PCRS,
+        aad: bytes = b"",
+    ) -> bytes: ...
+
+
+class _PyTSSTPM2Backend:
+    """Real TPM 2.0 ESAPI primary SRK + PCR (0, 7) policy seal/unseal via ``tpm2_pytss``."""
+
+    def __init__(self, device_path: str) -> None:
+        self.device_path = device_path
+
+    def _pcr_selection_expr(self, pcr_indices: tuple[int, ...]) -> str:
+        joined = ",".join(str(int(idx)) for idx in pcr_indices)
+        return f"sha256:{joined}"
+
+    def _create_srk(self, esapi: Any) -> Any:
+        from tpm2_pytss import (  # type: ignore[import-not-found]  # noqa: PLC0415
+            ESYS_TR,
+            TPM2_ALG,
+            TPM2B_PUBLIC,
+            TPM2B_SENSITIVE_CREATE,
+            TPMA_OBJECT,
+            TPMT_PUBLIC,
+            TPMT_SYM_DEF_OBJECT,
+            TPMS_ECC_PARMS,
+            TPM2_ECC,
+            TPMT_ECC_SCHEME,
+            TPMT_KDF_SCHEME,
+        )
+
+        srk_public = TPM2B_PUBLIC(
+            publicArea=TPMT_PUBLIC(
+                type=TPM2_ALG.ECC,
+                nameAlg=TPM2_ALG.SHA256,
+                objectAttributes=(
+                    TPMA_OBJECT.RESTRICTED
+                    | TPMA_OBJECT.DECRYPT
+                    | TPMA_OBJECT.FIXEDTPM
+                    | TPMA_OBJECT.FIXEDPARENT
+                    | TPMA_OBJECT.SENSITIVEDATAORIGIN
+                    | TPMA_OBJECT.USERWITHAUTH
+                ),
+                parameters=TPMS_ECC_PARMS(
+                    symmetric=TPMT_SYM_DEF_OBJECT(
+                        algorithm=TPM2_ALG.AES,
+                        keyBits=128,
+                        mode=TPM2_ALG.CFB,
+                    ),
+                    scheme=TPMT_ECC_SCHEME(scheme=TPM2_ALG.NULL),
+                    curveID=TPM2_ECC.NIST_P256,
+                    kdf=TPMT_KDF_SCHEME(scheme=TPM2_ALG.NULL),
+                ),
+            )
+        )
+        handle, _, _, _, _ = esapi.create_primary(
+            TPM2B_SENSITIVE_CREATE(),
+            srk_public,
+            primary_handle=ESYS_TR.OWNER,
+        )
+        return handle
+
+    def seal(
+        self,
+        secret: bytes,
+        *,
+        pcr_indices: tuple[int, ...] = DEFAULT_TPM_PCRS,
+        aad: bytes = b"",
+    ) -> dict[str, Any]:
+        del aad  # Bound at the AEAD layer by TPM2WrapProvider.
+        from tpm2_pytss import (  # type: ignore[import-not-found]  # noqa: PLC0415
+            ESAPI,
+            TPM2_ALG,
+            TPM2_SE,
+            TPM2B_PUBLIC,
+            TPM2B_SENSITIVE_CREATE,
+            TPMA_OBJECT,
+            TPML_PCR_SELECTION,
+            TPMS_SENSITIVE_CREATE,
+            TPMT_PUBLIC,
+        )
+
+        pcr_sel = TPML_PCR_SELECTION.parse(self._pcr_selection_expr(pcr_indices))
+        with ESAPI(tcti=f"device:{self.device_path}") as esapi:
+            srk = self._create_srk(esapi)
+            trial_session = None
+            try:
+                trial_session = esapi.start_auth_session(
+                    tpm_key=None,
+                    bind=None,
+                    session_type=TPM2_SE.TRIAL,
+                    auth_hash=TPM2_ALG.SHA256,
+                )
+                esapi.policy_pcr(trial_session, b"", pcr_sel)
+                policy_digest = esapi.policy_get_digest(trial_session)
+
+                in_sensitive = TPM2B_SENSITIVE_CREATE(
+                    sensitive=TPMS_SENSITIVE_CREATE(data=secret)
+                )
+                in_public = TPM2B_PUBLIC(
+                    publicArea=TPMT_PUBLIC(
+                        type=TPM2_ALG.KEYEDHASH,
+                        nameAlg=TPM2_ALG.SHA256,
+                        objectAttributes=(
+                            TPMA_OBJECT.FIXEDTPM | TPMA_OBJECT.FIXEDPARENT
+                        ),
+                        authPolicy=policy_digest,
+                    )
+                )
+                out_private, out_public, _, _, _ = esapi.create(
+                    srk, in_sensitive, in_public
+                )
+                return {
+                    "pcr_bank": "sha256",
+                    "pcr_indices": list(pcr_indices),
+                    "policy_digest_hex": bytes(policy_digest).hex(),
+                    "public_b64": base64.b64encode(bytes(out_public.marshal())).decode("ascii"),
+                    "private_b64": base64.b64encode(bytes(out_private.marshal())).decode("ascii"),
+                }
+            finally:
+                if trial_session is not None:
+                    try:
+                        esapi.flush_context(trial_session)
+                    except Exception:
+                        pass
+                try:
+                    esapi.flush_context(srk)
+                except Exception:
+                    pass
+
+    def unseal(
+        self,
+        blob: dict[str, Any],
+        *,
+        pcr_indices: tuple[int, ...] = DEFAULT_TPM_PCRS,
+        aad: bytes = b"",
+    ) -> bytes:
+        del aad  # Bound at the AEAD layer by TPM2WrapProvider.
+        from tpm2_pytss import (  # type: ignore[import-not-found]  # noqa: PLC0415
+            ESAPI,
+            TPM2_ALG,
+            TPM2_SE,
+            TPM2B_PRIVATE,
+            TPM2B_PUBLIC,
+            TPML_PCR_SELECTION,
+        )
+
+        pub_bytes = base64.b64decode(blob["public_b64"])
+        priv_bytes = base64.b64decode(blob["private_b64"])
+        in_public, _ = TPM2B_PUBLIC.unmarshal(pub_bytes)
+        in_private, _ = TPM2B_PRIVATE.unmarshal(priv_bytes)
+        pcr_sel = TPML_PCR_SELECTION.parse(self._pcr_selection_expr(pcr_indices))
+
+        with ESAPI(tcti=f"device:{self.device_path}") as esapi:
+            srk = self._create_srk(esapi)
+            obj_handle = None
+            policy_session = None
+            try:
+                obj_handle = esapi.load(srk, in_private, in_public)
+                policy_session = esapi.start_auth_session(
+                    tpm_key=None,
+                    bind=None,
+                    session_type=TPM2_SE.POLICY,
+                    auth_hash=TPM2_ALG.SHA256,
+                )
+                esapi.policy_pcr(policy_session, b"", pcr_sel)
+                unsealed = esapi.unseal(obj_handle, session1=policy_session)
+                return bytes(unsealed)
+            finally:
+                if policy_session is not None:
+                    try:
+                        esapi.flush_context(policy_session)
+                    except Exception:
+                        pass
+                if obj_handle is not None:
+                    try:
+                        esapi.flush_context(obj_handle)
+                    except Exception:
+                        pass
+                try:
+                    esapi.flush_context(srk)
+                except Exception:
+                    pass
+
+
+def _detect_pytss_backend(device_path: str | None = None) -> _PyTSSTPM2Backend | None:
+    candidates = [device_path] if device_path else ["/dev/tpmrm0", "/dev/tpm0"]
+    dev = next((p for p in candidates if p and os.path.exists(p)), None)
+    if dev is None:
+        return None
+    if importlib.util.find_spec("tpm2_pytss") is None:
+        return None
+    if not os.access(dev, os.R_OK | os.W_OK):
+        return None
+    try:
+        from tpm2_pytss import ESAPI  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        with ESAPI(tcti=f"device:{dev}"):
+            return _PyTSSTPM2Backend(dev)
+    except Exception:
+        return None
+
+
+def _normalize_external_secret_bytes(raw: bytes, *, source_label: str) -> bytes:
+    """Validate an external wrapping secret has >= 32 bytes (256-bit minimum entropy)."""
+    if not raw:
+        raise KeyVaultError(f"External wrap key from {source_label} is empty")
+    if len(raw) == MIN_EXTERNAL_WRAP_KEY_BYTES:
+        if not raw.strip():
+            raise KeyVaultError(f"External wrap key from {source_label} is blank/whitespace")
+        return raw
+    candidate = raw.rstrip(b"\r\n") if len(raw) > MIN_EXTERNAL_WRAP_KEY_BYTES else raw.strip()
+    if not candidate or not candidate.strip():
+        raise KeyVaultError(f"External wrap key from {source_label} is empty")
+    if len(candidate) < MIN_EXTERNAL_WRAP_KEY_BYTES:
+        raise KeyVaultError(
+            f"External wrap key from {source_label} must be at least "
+            f"{MIN_EXTERNAL_WRAP_KEY_BYTES} bytes (256 bits), got {len(candidate)} bytes"
+        )
+    return candidate
+
+
+def _forbidden_colocation_roots(
+    vault_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+) -> list[Path]:
+    """Identify vault and sentinel-data roots where an external wrap key must not reside."""
+    roots: list[Path] = []
+    if vault_dir is not None:
+        v_resolved = Path(vault_dir).expanduser().resolve()
+        roots.append(v_resolved)
+        if v_resolved.name == "key_vault" and v_resolved.parent.name == "secrets":
+            roots.append(v_resolved.parent)
+        for parent in v_resolved.parents:
+            if parent.name == "sentinel-data":
+                roots.append(parent)
+                break
+    if data_dir is not None:
+        roots.append(Path(data_dir).expanduser().resolve())
+    deduped: list[Path] = []
+    for root in roots:
+        if root not in deduped:
+            deduped.append(root)
+    return deduped
+
+
+class VaultWrapProvider(ABC):
+    """Abstract custody provider that wraps and unwraps KeyVault sealed state."""
+
+    backend_type: str
+    custody_assurance: CustodyAssurance
+
+    @property
+    @abstractmethod
+    def tpm_sealed_active(self) -> bool:
+        """True ONLY when real or injected TPM 2.0 ESAPI seal/unseal actually succeeded."""
+
+    @property
+    @abstractmethod
+    def wrap_key_separated(self) -> bool:
+        """True when wrapping secret custody is separated from host-id + sentinel-data."""
+
+    @abstractmethod
+    def derive_wrap_key(self, salt: bytes) -> bytes:
+        """Derive a 32-byte AES-256-GCM wrapping key for ``salt``."""
+
+    @abstractmethod
+    def seal_blob(
+        self,
+        plaintext: bytes,
+        aad: bytes,
+        *,
+        salt: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Seal ``plaintext`` under this provider's custody boundary bound to ``aad``."""
+
+    @abstractmethod
+    def unseal_blob(
+        self,
+        sealed: dict[str, Any],
+        aad: bytes,
+        *,
+        salt: bytes | None = None,
+    ) -> bytes:
+        """Unseal a sealed envelope dict bound to ``aad`` or raise :class:`KeyVaultError`."""
+
+    @abstractmethod
+    def status(self) -> dict[str, Any]:
+        """Return honest, serializable custody telemetry for this provider."""
+
+    def clear_cached_keys(self) -> None:
+        """Zeroize any ephemeral or cached key material held by this provider."""
+
+
+class TPM2WrapProvider(VaultWrapProvider):
+    """TPM 2.0 ESAPI primary + PCR (0, 7) sealing provider with injectable backend hook."""
+
+    backend_type: str = "tpm2_pcr_sealed"
+    custody_assurance: CustodyAssurance = "hardware_tpm2"
+
+    def __init__(
+        self,
+        *,
+        pcr_indices: Sequence[int] = DEFAULT_TPM_PCRS,
+        tpm_backend: TPM2Backend | None = None,
+        device_path: str | None = None,
+    ) -> None:
+        self.pcr_indices: tuple[int, ...] = tuple(int(i) for i in pcr_indices)
+        if not self.pcr_indices:
+            raise ValueError("TPM2WrapProvider requires at least one PCR index")
+        self._tpm_backend: TPM2Backend | None = (
+            tpm_backend if tpm_backend is not None else _detect_pytss_backend(device_path)
+        )
+        self._tpm_sealed_active: bool = False
+        self._cached_root_blob: dict[str, Any] | None = None
+
+    @property
+    def is_available(self) -> bool:
+        return self._tpm_backend is not None
+
+    @property
+    def tpm_sealed_active(self) -> bool:
+        return bool(self._tpm_sealed_active)
+
+    @property
+    def wrap_key_separated(self) -> bool:
+        return bool(self._tpm_sealed_active)
+
+    def _require_backend(self) -> TPM2Backend:
+        if self._tpm_backend is None:
+            self._tpm_sealed_active = False
+            raise KeyVaultError(
+                "TPM 2.0 ESAPI backend is unavailable (requires /dev/tpmrm0 + tpm2_pytss)"
+            )
+        return self._tpm_backend
+
+    def derive_wrap_key(self, salt: bytes) -> bytes:
+        backend = self._require_backend()
+        if self._cached_root_blob is None:
+            root_seed = bytearray(secrets.token_bytes(32))
+            try:
+                self._cached_root_blob = backend.seal(
+                    bytes(root_seed), pcr_indices=self.pcr_indices
+                )
+            except Exception as exc:
+                self._tpm_sealed_active = False
+                raise KeyVaultError(f"TPM 2.0 PCR seal failed: {exc}") from exc
+            finally:
+                zeroize_bytearray(root_seed)
+        try:
+            unsealed = bytearray(
+                backend.unseal(self._cached_root_blob, pcr_indices=self.pcr_indices)
+            )
+        except Exception as exc:
+            self._tpm_sealed_active = False
+            raise KeyVaultError(f"TPM 2.0 PCR {self.pcr_indices} unseal refused: {exc}") from exc
+        try:
+            self._tpm_sealed_active = True
+            return _hkdf_sha256(bytes(unsealed), salt, VAULT_WRAP_INFO, 32)
+        finally:
+            zeroize_bytearray(unsealed)
+
+    def seal_blob(
+        self,
+        plaintext: bytes,
+        aad: bytes,
+        *,
+        salt: bytes | None = None,
+    ) -> dict[str, Any]:
+        backend = self._require_backend()
+        effective_salt = salt if salt is not None else secrets.token_bytes(32)
+        ephemeral_key = bytearray(secrets.token_bytes(32))
+        aead_key: bytearray | None = None
+        verify_key: bytearray | None = None
+        try:
+            try:
+                tpm_blob = backend.seal(
+                    bytes(ephemeral_key),
+                    pcr_indices=self.pcr_indices,
+                    aad=aad,
+                )
+                verify_key = bytearray(
+                    backend.unseal(
+                        tpm_blob,
+                        pcr_indices=self.pcr_indices,
+                        aad=aad,
+                    )
+                )
+            except Exception as exc:
+                self._tpm_sealed_active = False
+                raise KeyVaultError(
+                    f"TPM 2.0 ESAPI PCR {self.pcr_indices} seal/unseal verification failed: {exc}"
+                ) from exc
+
+            if not hmac.compare_digest(bytes(verify_key), bytes(ephemeral_key)):
+                self._tpm_sealed_active = False
+                raise KeyVaultError("TPM 2.0 ESAPI seal/unseal round-trip mismatch")
+
+            aead_key = bytearray(
+                _hkdf_sha256(bytes(ephemeral_key), effective_salt, VAULT_WRAP_INFO, 32)
+            )
+            nonce = secrets.token_bytes(12)
+            ciphertext = AESGCM(bytes(aead_key)).encrypt(nonce, plaintext, aad)
+            self._tpm_sealed_active = True
+
+            result: dict[str, Any] = {
+                "wrap_scheme": "tpm2_pcr_sealed_v1",
+                "pcr_indices": list(self.pcr_indices),
+                "tpm_blob": tpm_blob,
+                "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+                "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+            }
+            if salt is None:
+                result["salt_b64"] = base64.b64encode(effective_salt).decode("ascii")
+            return result
+        finally:
+            zeroize_bytearray(ephemeral_key)
+            zeroize_bytearray(verify_key)
+            zeroize_bytearray(aead_key)
+
+    def unseal_blob(
+        self,
+        sealed: dict[str, Any],
+        aad: bytes,
+        *,
+        salt: bytes | None = None,
+    ) -> bytes:
+        backend = self._require_backend()
+        tpm_blob = sealed.get("tpm_blob")
+        if not isinstance(tpm_blob, dict):
+            self._tpm_sealed_active = False
+            raise KeyVaultError("Sealed vault state does not contain a TPM 2.0 sealed blob")
+
+        raw_pcrs = sealed.get("pcr_indices")
+        pcr_indices = (
+            tuple(int(i) for i in raw_pcrs)
+            if isinstance(raw_pcrs, (list, tuple)) and raw_pcrs
+            else self.pcr_indices
+        )
+        effective_salt = (
+            base64.b64decode(sealed["salt_b64"]) if "salt_b64" in sealed else salt
+        )
+        if effective_salt is None:
+            raise KeyVaultError("Missing salt for TPM2WrapProvider unseal")
+
+        ephemeral_key: bytearray | None = None
+        aead_key: bytearray | None = None
+        try:
+            try:
+                ephemeral_key = bytearray(
+                    backend.unseal(tpm_blob, pcr_indices=pcr_indices, aad=aad)
+                )
+            except Exception as exc:
+                self._tpm_sealed_active = False
+                raise KeyVaultError(
+                    f"TPM 2.0 PCR {pcr_indices} unseal refused: {exc}"
+                ) from exc
+
+            aead_key = bytearray(
+                _hkdf_sha256(bytes(ephemeral_key), effective_salt, VAULT_WRAP_INFO, 32)
+            )
+            nonce = base64.b64decode(sealed["nonce_b64"])
+            ciphertext = base64.b64decode(sealed["ciphertext_b64"])
+            plaintext = AESGCM(bytes(aead_key)).decrypt(nonce, ciphertext, aad)
+            self._tpm_sealed_active = True
+            return plaintext
+        except KeyVaultError:
+            raise
+        except Exception as exc:
+            self._tpm_sealed_active = False
+            raise KeyVaultError(f"Failed to unseal TPM 2.0 AEAD payload: {exc}") from exc
+        finally:
+            zeroize_bytearray(ephemeral_key)
+            zeroize_bytearray(aead_key)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "backend_type": self.backend_type,
+            "custody_assurance": self.custody_assurance,
+            "tpm_sealed_active": self.tpm_sealed_active,
+            "wrap_key_separated": self.wrap_key_separated,
+            "tpm_available": self.is_available,
+            "pcr_indices": list(self.pcr_indices),
+        }
+
+    def clear_cached_keys(self) -> None:
+        self._cached_root_blob = None
+
+
+class ExternalSecretWrapProvider(VaultWrapProvider):
+    """External secret / KMS wrapping provider kept strictly outside ``sentinel-data``."""
+
+    backend_type: str = "external_secret_kek"
+    custody_assurance: CustodyAssurance = "external_secret_kms"
+
+    def __init__(
+        self,
+        *,
+        key_file: str | Path | None = None,
+        secret_bytes: bytes | str | None = None,
+        kms_unwrap_fn: Callable[[bytes], bytes] | None = None,
+        kms_context: bytes = b"sentinel-vault-kek-v1",
+        bind_machine_id: bool | None = None,
+        vault_dir: str | Path | None = None,
+        data_dir: str | Path | None = None,
+        environment: str | None = None,
+    ) -> None:
+        self._key_file: Path | None = None
+        self._secret_buf: bytearray | None = None
+        self._kms_unwrap_fn: Callable[[bytes], bytes] | None = None
+        self._kms_context: bytes = kms_context
+        self._colocated: bool = False
+
+        if bind_machine_id is None:
+            env_bind = os.environ.get("SENTINEL_VAULT_BIND_MACHINE_ID", "true").strip().lower()
+            self.bind_machine_id = env_bind not in {"0", "false", "no", "off"}
+        else:
+            self.bind_machine_id = bool(bind_machine_id)
+
+        if kms_unwrap_fn is not None:
+            if not callable(kms_unwrap_fn):
+                raise KeyVaultError("kms_unwrap_fn must be callable")
+            self._kms_unwrap_fn = kms_unwrap_fn
+            self.key_source = "kms_callback"
+        elif key_file is not None:
+            self._key_file = Path(key_file).expanduser()
+            self.key_source = "key_file"
+            self._read_key_file_validated()
+        elif secret_bytes is not None:
+            raw_secret = (
+                secret_bytes.encode("utf-8") if isinstance(secret_bytes, str) else bytes(secret_bytes)
+            )
+            normalized = _normalize_external_secret_bytes(raw_secret, source_label="secret_bytes")
+            self._secret_buf = bytearray(normalized)
+            self.key_source = "direct_secret"
+        else:
+            env_file = (os.environ.get("SENTINEL_VAULT_WRAP_KEY_FILE") or "").strip()
+            env_secret = os.environ.get("SENTINEL_VAULT_WRAP_KEY") or ""
+            if env_file:
+                self._key_file = Path(env_file).expanduser()
+                self.key_source = "key_file"
+                self._read_key_file_validated()
+            elif env_secret:
+                normalized = _normalize_external_secret_bytes(
+                    env_secret.encode("utf-8"),
+                    source_label="SENTINEL_VAULT_WRAP_KEY",
+                )
+                self._secret_buf = bytearray(normalized)
+                self.key_source = "env_secret"
+            else:
+                raise KeyVaultError(
+                    "ExternalSecretWrapProvider requires key_file, secret_bytes, kms_unwrap_fn, "
+                    "SENTINEL_VAULT_WRAP_KEY_FILE, or SENTINEL_VAULT_WRAP_KEY"
+                )
+
+        if vault_dir is not None or data_dir is not None:
+            self.validate_separation(
+                vault_dir=vault_dir,
+                data_dir=data_dir,
+                environment=environment,
+            )
+
+    @property
+    def tpm_sealed_active(self) -> bool:
+        return False
+
+    @property
+    def wrap_key_separated(self) -> bool:
+        return not self._colocated
+
+    @property
+    def colocated_warning(self) -> bool:
+        return self._colocated
+
+    def _read_key_file_validated(self) -> bytes:
+        assert self._key_file is not None
+        if not self._key_file.is_file():
+            raise KeyVaultError(
+                f"External vault wrap key file does not exist or is not a regular file: {self._key_file}"
+            )
+        try:
+            raw = self._key_file.read_bytes()
+        except OSError as exc:
+            raise KeyVaultError(
+                f"Unable to read external vault wrap key file {self._key_file}: {exc}"
+            ) from exc
+        return _normalize_external_secret_bytes(
+            raw, source_label=f"SENTINEL_VAULT_WRAP_KEY_FILE ({self._key_file})"
+        )
+
+    @staticmethod
+    def is_path_colocated(
+        key_file: str | Path,
+        *,
+        vault_dir: str | Path | None = None,
+        data_dir: str | Path | None = None,
+    ) -> Path | None:
+        """Return the matched vault/data root if ``key_file`` is co-located inside it, else None."""
+        key_resolved = Path(key_file).expanduser().resolve()
+        for root in _forbidden_colocation_roots(vault_dir=vault_dir, data_dir=data_dir):
+            if key_resolved == root or key_resolved.is_relative_to(root):
+                return root
+        return None
+
+    def validate_separation(
+        self,
+        *,
+        vault_dir: str | Path | None = None,
+        data_dir: str | Path | None = None,
+        environment: str | None = None,
+    ) -> bool:
+        """Verify key_file is NOT inside vault_dir or sentinel-data; refuse in production."""
+        if self._key_file is None:
+            return True
+        matched_root = self.is_path_colocated(
+            self._key_file, vault_dir=vault_dir, data_dir=data_dir
+        )
+        if matched_root is None:
+            self._colocated = False
+            return True
+
+        self._colocated = True
+        env_mode = (
+            environment
+            or os.environ.get("SENTINEL_ENVIRONMENT")
+            or os.environ.get("SENTINEL_ENV")
+            or ""
+        ).strip().lower()
+        msg = (
+            f"External vault wrap key file {self._key_file} is co-located inside "
+            f"{matched_root}; store it strictly outside sentinel-data (e.g., /run/secrets/vault_wrap_key)"
+        )
+        logger.warning(msg)
+        if env_mode == "production":
+            raise KeyVaultError(msg)
+        return False
+
+    def _load_external_secret_into_bytearray(self) -> bytearray:
+        if self._kms_unwrap_fn is not None:
+            try:
+                raw = self._kms_unwrap_fn(self._kms_context)
+            except Exception as exc:
+                raise KeyVaultError(f"KMS wrap key unwrap callback failed: {exc}") from exc
+            if not isinstance(raw, (bytes, bytearray)):
+                raise KeyVaultError("kms_unwrap_fn must return bytes")
+            normalized = _normalize_external_secret_bytes(
+                bytes(raw), source_label="kms_unwrap_fn"
+            )
+            return bytearray(normalized)
+        if self._key_file is not None:
+            return bytearray(self._read_key_file_validated())
+        if self._secret_buf is not None and any(b != 0 for b in self._secret_buf):
+            return bytearray(self._secret_buf)
+        raise KeyVaultError("External wrap key material has been zeroized or is unavailable")
+
+    def derive_wrap_key(self, salt: bytes) -> bytes:
+        ext_secret = self._load_external_secret_into_bytearray()
+        ikm = bytearray(b"sentinel-ext-kek-v1:")
+        try:
+            ikm.extend(ext_secret)
+            if self.bind_machine_id:
+                ikm.extend(b"|machine:")
+                ikm.extend(_read_machine_binding())
+            return _hkdf_sha256(bytes(ikm), salt, VAULT_WRAP_INFO, 32)
+        finally:
+            zeroize_bytearray(ext_secret)
+            zeroize_bytearray(ikm)
+
+    def seal_blob(
+        self,
+        plaintext: bytes,
+        aad: bytes,
+        *,
+        salt: bytes | None = None,
+    ) -> dict[str, Any]:
+        effective_salt = salt if salt is not None else secrets.token_bytes(32)
+        wrap_key = bytearray(self.derive_wrap_key(effective_salt))
+        try:
+            nonce = secrets.token_bytes(12)
+            ciphertext = AESGCM(bytes(wrap_key)).encrypt(nonce, plaintext, aad)
+            result: dict[str, Any] = {
+                "wrap_scheme": "aes256gcm_external_kek_v1",
+                "machine_bound": self.bind_machine_id,
+                "key_source": self.key_source,
+                "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+                "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+            }
+            if salt is None:
+                result["salt_b64"] = base64.b64encode(effective_salt).decode("ascii")
+            return result
+        finally:
+            zeroize_bytearray(wrap_key)
+
+    def unseal_blob(
+        self,
+        sealed: dict[str, Any],
+        aad: bytes,
+        *,
+        salt: bytes | None = None,
+    ) -> bytes:
+        effective_salt = (
+            base64.b64decode(sealed["salt_b64"]) if "salt_b64" in sealed else salt
+        )
+        if effective_salt is None:
+            raise KeyVaultError("Missing salt for ExternalSecretWrapProvider unseal")
+        wrap_key = bytearray(self.derive_wrap_key(effective_salt))
+        try:
+            nonce = base64.b64decode(sealed["nonce_b64"])
+            ciphertext = base64.b64decode(sealed["ciphertext_b64"])
+            return AESGCM(bytes(wrap_key)).decrypt(nonce, ciphertext, aad)
+        except Exception as exc:
+            raise KeyVaultError(f"Failed to unseal KeyVault AEAD state: {exc}") from exc
+        finally:
+            zeroize_bytearray(wrap_key)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "backend_type": self.backend_type,
+            "custody_assurance": self.custody_assurance,
+            "tpm_sealed_active": False,
+            "wrap_key_separated": self.wrap_key_separated,
+            "key_source": self.key_source,
+            "bind_machine_id": self.bind_machine_id,
+            "colocated_warning": self._colocated,
+        }
+
+    def clear_cached_keys(self) -> None:
+        if self._secret_buf is not None:
+            zeroize_bytearray(self._secret_buf)
+
+
+class HostBoundSoftwareWrapProvider(VaultWrapProvider):
+    """Explicit fallback provider bound solely to host machine-id + vault salt.
+
+    Preserves 100% backward compatibility with legacy v1 sealed vaults while
+    honestly declaring ``custody_assurance="host_bound_only"`` and
+    ``wrap_key_separated=False``.
+    """
+
+    backend_type: str = "host_bound_software_ratchet"
+    custody_assurance: CustodyAssurance = "host_bound_only"
+
+    @property
+    def tpm_sealed_active(self) -> bool:
+        return False
+
+    @property
+    def wrap_key_separated(self) -> bool:
+        return False
+
+    def derive_wrap_key(self, salt: bytes) -> bytes:
+        return _hkdf_sha256(
+            _read_machine_binding(),
+            salt,
+            VAULT_WRAP_INFO,
+            32,
+        )
+
+    def seal_blob(
+        self,
+        plaintext: bytes,
+        aad: bytes,
+        *,
+        salt: bytes | None = None,
+    ) -> dict[str, Any]:
+        effective_salt = salt if salt is not None else secrets.token_bytes(32)
+        wrap_key = bytearray(self.derive_wrap_key(effective_salt))
+        try:
+            nonce = secrets.token_bytes(12)
+            ciphertext = AESGCM(bytes(wrap_key)).encrypt(nonce, plaintext, aad)
+            result: dict[str, Any] = {
+                "wrap_scheme": "aes256gcm_host_bound_v1",
+                "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+                "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+            }
+            if salt is None:
+                result["salt_b64"] = base64.b64encode(effective_salt).decode("ascii")
+            return result
+        finally:
+            zeroize_bytearray(wrap_key)
+
+    def unseal_blob(
+        self,
+        sealed: dict[str, Any],
+        aad: bytes,
+        *,
+        salt: bytes | None = None,
+    ) -> bytes:
+        effective_salt = (
+            base64.b64decode(sealed["salt_b64"]) if "salt_b64" in sealed else salt
+        )
+        if effective_salt is None:
+            raise KeyVaultError("Missing salt for HostBoundSoftwareWrapProvider unseal")
+        wrap_key = bytearray(self.derive_wrap_key(effective_salt))
+        try:
+            nonce = base64.b64decode(sealed["nonce_b64"])
+            ciphertext = base64.b64decode(sealed["ciphertext_b64"])
+            return AESGCM(bytes(wrap_key)).decrypt(nonce, ciphertext, aad)
+        except Exception as exc:
+            raise KeyVaultError(f"Failed to unseal KeyVault AEAD state: {exc}") from exc
+        finally:
+            zeroize_bytearray(wrap_key)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "backend_type": self.backend_type,
+            "custody_assurance": self.custody_assurance,
+            "tpm_sealed_active": False,
+            "wrap_key_separated": False,
+        }
+
+
+def select_default_wrap_provider(
+    *,
+    vault_dir: Path | None = None,
+    environment: str | None = None,
+) -> VaultWrapProvider:
+    """Auto-select strongest available wrap custody provider.
+
+    Priority: ``TPM2WrapProvider`` -> ``ExternalSecretWrapProvider`` ->
+    ``HostBoundSoftwareWrapProvider``.
+    """
+    _, tpm_esapi_available = probe_tpm2_capability()
+    if tpm_esapi_available:
+        tpm_provider = TPM2WrapProvider()
+        if tpm_provider.is_available:
+            return tpm_provider
+
+    env_file = (os.environ.get("SENTINEL_VAULT_WRAP_KEY_FILE") or "").strip()
+    env_key = os.environ.get("SENTINEL_VAULT_WRAP_KEY") or ""
+    if env_file or env_key:
+        return ExternalSecretWrapProvider(
+            vault_dir=vault_dir,
+            environment=environment,
+        )
+
+    return HostBoundSoftwareWrapProvider()
 
 
 def _public_record_from_pub(
@@ -241,18 +1118,19 @@ def _public_record_from_pub(
 
 
 class KeyVault:
-    """Forward-secure ratcheted Ed25519 key vault with capability-probed TPM/AEAD sealing."""
+    """Forward-secure ratcheted Ed25519 key vault with explicit custody wrap providers."""
 
-    def __init__(self, key_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        key_dir: str | Path | None = None,
+        wrap_provider: VaultWrapProvider | None = None,
+    ) -> None:
         resolved_dir = Path(key_dir) if key_dir is not None else default_key_vault_dir()
         self.key_dir = resolved_dir
         self._lock = threading.RLock()
 
-        tpm_dev, _tpm_esapi_active = probe_tpm2_capability()
+        tpm_dev, _tpm_esapi_available = probe_tpm2_capability()
         self.tpm_device_present = tpm_dev
-        # Honest attestation: KeyVault currently executes software HKDF + AES-256-GCM sealing.
-        self.tpm_sealed_active = False
-        self.backend_type = "software_forward_ratchet"
 
         self._persistent = self._ensure_dir()
         env_mode = (
@@ -264,14 +1142,24 @@ class KeyVault:
             raise KeyVaultError(
                 f"KeyVault persistence is required in production, but {self.key_dir} is not writable"
             )
+
+        if wrap_provider is not None:
+            if not isinstance(wrap_provider, VaultWrapProvider):
+                raise KeyVaultError("wrap_provider must be a VaultWrapProvider instance")
+            if isinstance(wrap_provider, ExternalSecretWrapProvider):
+                wrap_provider.validate_separation(
+                    vault_dir=self.key_dir,
+                    environment=env_mode,
+                )
+            self._wrap_provider: VaultWrapProvider = wrap_provider
+        else:
+            self._wrap_provider = select_default_wrap_provider(
+                vault_dir=self.key_dir,
+                environment=env_mode,
+            )
+
         self._vault_salt = self._load_or_create_salt()
         self.vault_id = hashlib.sha256(self._vault_salt).hexdigest()[:16]
-        self._wrap_key = _hkdf_sha256(
-            _read_machine_binding(),
-            self._vault_salt,
-            VAULT_WRAP_INFO,
-            32,
-        )
 
         self._epoch_seed = bytearray(32)
         self._appliance_mac_root = bytearray(32)
@@ -283,6 +1171,42 @@ class KeyVault:
 
         with self._file_lock():
             self._initialize_or_unseal()
+
+    @property
+    def wrap_provider(self) -> VaultWrapProvider:
+        return self._wrap_provider
+
+    @property
+    def backend_type(self) -> str:
+        return self._wrap_provider.backend_type
+
+    @property
+    def custody_assurance(self) -> CustodyAssurance:
+        return self._wrap_provider.custody_assurance
+
+    @property
+    def tpm_sealed_active(self) -> bool:
+        return bool(self._wrap_provider.tpm_sealed_active)
+
+    @property
+    def wrap_key_separated(self) -> bool:
+        return bool(self._wrap_provider.wrap_key_separated)
+
+    def status(self) -> dict[str, Any]:
+        """Return honest KeyVault custody and sealing telemetry."""
+        with self._lock:
+            return {
+                "vault_id": self.vault_id,
+                "epoch_id": self._epoch_id,
+                "backend_type": self.backend_type,
+                "custody_assurance": self.custody_assurance,
+                "tpm_device_present": self.tpm_device_present,
+                "tpm_sealed_active": self.tpm_sealed_active,
+                "wrap_key_separated": self.wrap_key_separated,
+                "mlocked": self._mlocked,
+                "persistent": self._persistent,
+                "provider": self._wrap_provider.status(),
+            }
 
     @contextmanager
     def _file_lock(self):
@@ -379,6 +1303,31 @@ class KeyVault:
     def _aad_for_epoch(self, epoch_id: int) -> bytes:
         return f"sentinel-key-vault-v1|{self.vault_id}|epoch:{epoch_id}".encode("ascii")
 
+    def _build_sealed_envelope(
+        self,
+        provider: VaultWrapProvider,
+        plaintext: bytes,
+        *,
+        epoch_id: int,
+        rewrapped_from: str | None = None,
+    ) -> dict[str, Any]:
+        aad = self._aad_for_epoch(epoch_id)
+        sealed_blob = provider.seal_blob(plaintext, aad, salt=self._vault_salt)
+        envelope: dict[str, Any] = {
+            "schema_version": 2,
+            "vault_id": self.vault_id,
+            "backend_type": provider.backend_type,
+            "wrap_backend": provider.backend_type,
+            "custody_assurance": provider.custody_assurance,
+            "wrap_key_separated": bool(provider.wrap_key_separated),
+            "epoch_id": epoch_id,
+            "sealed_at": datetime.now(timezone.utc).isoformat(),
+            **sealed_blob,
+        }
+        if rewrapped_from is not None:
+            envelope["rewrapped_from"] = rewrapped_from
+        return envelope
+
     def _seal_current_state(self) -> None:
         if not self._persistent:
             return
@@ -387,18 +1336,11 @@ class KeyVault:
         plaintext[:32] = self._epoch_seed
         plaintext[32:] = self._appliance_mac_root
         try:
-            nonce = secrets.token_bytes(12)
-            aes = AESGCM(self._wrap_key)
-            ciphertext = aes.encrypt(nonce, bytes(plaintext), self._aad_for_epoch(self._epoch_id))
-            envelope = {
-                "schema_version": 1,
-                "vault_id": self.vault_id,
-                "backend_type": self.backend_type,
-                "epoch_id": self._epoch_id,
-                "nonce_b64": base64.b64encode(nonce).decode("ascii"),
-                "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
-                "sealed_at": datetime.now(timezone.utc).isoformat(),
-            }
+            envelope = self._build_sealed_envelope(
+                self._wrap_provider,
+                bytes(plaintext),
+                epoch_id=self._epoch_id,
+            )
             _atomic_write_private(
                 sealed_path,
                 json.dumps(envelope, indent=2, sort_keys=True).encode("utf-8"),
@@ -429,10 +1371,15 @@ class KeyVault:
             try:
                 envelope = json.loads(sealed_path.read_text(encoding="utf-8"))
                 epoch_id = int(envelope["epoch_id"])
-                nonce = base64.b64decode(envelope["nonce_b64"])
-                ciphertext = base64.b64decode(envelope["ciphertext_b64"])
-                aes = AESGCM(self._wrap_key)
-                raw = bytearray(aes.decrypt(nonce, ciphertext, self._aad_for_epoch(epoch_id)))
+                raw = bytearray(
+                    self._wrap_provider.unseal_blob(
+                        envelope,
+                        self._aad_for_epoch(epoch_id),
+                        salt=self._vault_salt,
+                    )
+                )
+            except KeyVaultError:
+                raise
             except Exception as exc:
                 raise KeyVaultError(f"Failed to unseal KeyVault AEAD state: {exc}") from exc
             try:
@@ -792,6 +1739,203 @@ class KeyVault:
     def verify_quorum_mac(self, message: bytes, mac_hex: str) -> bool:
         expected = self.compute_quorum_mac(message)
         return hmac.compare_digest(expected, mac_hex.lower())
+
+    def rewrap_sealed_state(self, new_provider: VaultWrapProvider) -> dict[str, Any]:
+        """Atomically re-seal active vault state under ``new_provider`` with zero epoch loss.
+
+        Decrypts the current sealed state using the active provider, seals it under
+        ``new_provider``, verifies an unseal round-trip before and after atomic disk
+        replacement (``.tmp`` + ``fsync`` + ``os.replace`` under ``flock``), switches
+        the active provider, and zeroizes old key material.
+        """
+        if not isinstance(new_provider, VaultWrapProvider):
+            raise KeyVaultError("new_provider must be a VaultWrapProvider instance")
+        env_mode = (
+            os.environ.get("SENTINEL_ENVIRONMENT")
+            or os.environ.get("SENTINEL_ENV")
+            or ""
+        ).strip().lower()
+        if isinstance(new_provider, ExternalSecretWrapProvider):
+            new_provider.validate_separation(
+                vault_dir=self.key_dir,
+                environment=env_mode,
+            )
+
+        with self._lock, self._file_lock():
+            self._sync_from_disk_if_rotated_locked()
+            old_provider = self._wrap_provider
+            old_backend = old_provider.backend_type
+            old_assurance = old_provider.custody_assurance
+
+            sealed_path = self.key_dir / SEALED_STATE_FILENAME
+            aad = self._aad_for_epoch(self._epoch_id)
+            plaintext: bytearray | None = None
+            roundtrip: bytearray | None = None
+            disk_roundtrip: bytearray | None = None
+            try:
+                if self._persistent and sealed_path.is_file():
+                    old_envelope = json.loads(sealed_path.read_text(encoding="utf-8"))
+                    old_epoch_id = int(old_envelope["epoch_id"])
+                    if old_epoch_id != self._epoch_id:
+                        raise KeyVaultError(
+                            f"Sealed state epoch mismatch during rewrap ({old_epoch_id} != {self._epoch_id})"
+                        )
+                    plaintext = bytearray(
+                        old_provider.unseal_blob(old_envelope, aad, salt=self._vault_salt)
+                    )
+                    if len(plaintext) != 64:
+                        raise KeyVaultError("Invalid unsealed KeyVault payload size during rewrap")
+                else:
+                    plaintext = bytearray(64)
+                    plaintext[:32] = self._epoch_seed
+                    plaintext[32:] = self._appliance_mac_root
+
+                new_envelope = self._build_sealed_envelope(
+                    new_provider,
+                    bytes(plaintext),
+                    epoch_id=self._epoch_id,
+                    rewrapped_from=old_backend,
+                )
+                roundtrip = bytearray(
+                    new_provider.unseal_blob(new_envelope, aad, salt=self._vault_salt)
+                )
+                if not hmac.compare_digest(bytes(roundtrip), bytes(plaintext)):
+                    raise KeyVaultError("Rewrap unseal round-trip verification failed")
+
+                if self._persistent:
+                    _atomic_write_private(
+                        sealed_path,
+                        json.dumps(new_envelope, indent=2, sort_keys=True).encode("utf-8"),
+                    )
+                    persisted_envelope = json.loads(sealed_path.read_text(encoding="utf-8"))
+                    disk_roundtrip = bytearray(
+                        new_provider.unseal_blob(persisted_envelope, aad, salt=self._vault_salt)
+                    )
+                    if not hmac.compare_digest(bytes(disk_roundtrip), bytes(plaintext)):
+                        raise KeyVaultError("Post-write rewrap verification failed")
+                    try:
+                        self._sealed_mtime_ns = sealed_path.stat().st_mtime_ns
+                    except OSError:
+                        self._sealed_mtime_ns = None
+
+                self._wrap_provider = new_provider
+                if old_provider is not new_provider:
+                    old_provider.clear_cached_keys()
+
+                return {
+                    "ok": True,
+                    "vault_id": self.vault_id,
+                    "epoch_id": self._epoch_id,
+                    "previous_backend": old_backend,
+                    "previous_custody_assurance": old_assurance,
+                    "new_backend": new_provider.backend_type,
+                    "new_custody_assurance": new_provider.custody_assurance,
+                    "tpm_sealed_active": self.tpm_sealed_active,
+                    "wrap_key_separated": self.wrap_key_separated,
+                    "roundtrip_verified": True,
+                    "epochs_preserved": len(self._epoch_ledger),
+                    "rewrapped_at": new_envelope["sealed_at"],
+                }
+            finally:
+                zeroize_bytearray(plaintext)
+                zeroize_bytearray(roundtrip)
+                zeroize_bytearray(disk_roundtrip)
+
+    @classmethod
+    def verify_recovery(
+        cls,
+        backup_dir: str | Path,
+        wrap_provider: VaultWrapProvider,
+        *,
+        sample_signatures: Sequence[tuple[int, bytes, bytes]] | None = None,
+    ) -> dict[str, Any]:
+        """Verify a backed-up KeyVault directory unseals cleanly under ``wrap_provider``.
+
+        Performs non-destructive recovery verification in an isolated temporary copy:
+        unseals the vault, validates the epoch public key chain, runs a live sign/verify
+        self-test, and verifies all provided ``sample_signatures`` ``(epoch_id, data, sig)``.
+        Raises :class:`KeyVaultError` when the wrap key is wrong/missing or state is corrupt.
+        """
+        if not isinstance(wrap_provider, VaultWrapProvider):
+            raise KeyVaultError("wrap_provider must be a VaultWrapProvider instance")
+        src_dir = Path(backup_dir).expanduser()
+        if not src_dir.is_dir():
+            raise KeyVaultError(f"Backup vault directory does not exist: {src_dir}")
+
+        sealed_src = src_dir / SEALED_STATE_FILENAME
+        salt_src = src_dir / MASTER_SALT_FILENAME
+        ledger_src = src_dir / EPOCH_LEDGER_FILENAME
+        if not sealed_src.is_file() or not salt_src.is_file():
+            raise KeyVaultError(
+                f"Backup vault directory {src_dir} is missing required sealed vault files"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="sentinel_kv_recovery_") as tmp_name:
+            tmp_dir = Path(tmp_name)
+            shutil.copy2(sealed_src, tmp_dir / SEALED_STATE_FILENAME)
+            shutil.copy2(salt_src, tmp_dir / MASTER_SALT_FILENAME)
+            if ledger_src.is_file():
+                shutil.copy2(ledger_src, tmp_dir / EPOCH_LEDGER_FILENAME)
+
+            restored = cls(key_dir=tmp_dir, wrap_provider=wrap_provider)
+            try:
+                epochs = restored.list_epochs()
+                if not epochs:
+                    raise KeyVaultError("Recovered vault contains an empty epoch ledger")
+
+                by_id = {rec.epoch_id: rec for rec in epochs}
+                for rec in epochs:
+                    loaded_pub = serialization.load_pem_public_key(
+                        rec.public_key_pem.encode("utf-8")
+                    )
+                    if not isinstance(loaded_pub, ed25519.Ed25519PublicKey):
+                        raise KeyVaultError(f"Epoch {rec.epoch_id} does not hold an Ed25519 key")
+                    expected_fp = hashlib.sha256(rec.public_key_pem.encode("utf-8")).hexdigest()
+                    if not hmac.compare_digest(expected_fp, rec.public_key_fingerprint):
+                        raise KeyVaultError(
+                            f"Epoch {rec.epoch_id} public key fingerprint mismatch"
+                        )
+                    if (rec.epoch_id - 1) in by_id:
+                        prev_rec = by_id[rec.epoch_id - 1]
+                        if not hmac.compare_digest(
+                            rec.prev_epoch_fingerprint, prev_rec.public_key_fingerprint
+                        ):
+                            raise KeyVaultError(
+                                f"Broken epoch chain between epoch {prev_rec.epoch_id} and {rec.epoch_id}"
+                            )
+
+                challenge = b"sentinel-recovery-probe-" + secrets.token_bytes(16)
+                eid, sig, fp = restored.sign_with_epoch(challenge)
+                if not restored.verify_bytes(challenge, sig, epoch_id=eid, fingerprint=fp):
+                    raise KeyVaultError("Recovered vault failed live sign/verify self-test")
+
+                verified_samples = 0
+                if sample_signatures:
+                    for sample_epoch, sample_data, sample_sig in sample_signatures:
+                        if not restored.verify_bytes(
+                            sample_data, sample_sig, epoch_id=sample_epoch
+                        ):
+                            raise KeyVaultError(
+                                f"Historical signature verification failed for epoch {sample_epoch}"
+                            )
+                        verified_samples += 1
+
+                return {
+                    "ok": True,
+                    "backup_dir": str(src_dir),
+                    "vault_id": restored.vault_id,
+                    "current_epoch_id": restored.current_epoch_id,
+                    "epoch_count": len(epochs),
+                    "epochs_verified": [rec.epoch_id for rec in epochs],
+                    "sample_signatures_verified": verified_samples,
+                    "backend_type": restored.backend_type,
+                    "custody_assurance": restored.custody_assurance,
+                    "tpm_sealed_active": restored.tpm_sealed_active,
+                    "wrap_key_separated": restored.wrap_key_separated,
+                    "sign_verify_self_test_ok": True,
+                }
+            finally:
+                restored.close()
 
     def close(self) -> None:
         """Zeroize active seed buffers in RAM upon explicit vault shutdown."""

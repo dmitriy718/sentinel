@@ -375,7 +375,7 @@ def test_key_vault_host_binding_disk_reload_honest_tpm_and_byok_rejection(
 
     assert worker_vault.public_key_fingerprint == api_vault.public_key_fingerprint
     assert api_vault.tpm_sealed_active is False
-    assert api_vault.backend_type == "software_forward_ratchet"
+    assert api_vault.backend_type == "host_bound_software_ratchet"
 
     # Rotate in api container; worker container must reload ledger from disk automatically.
     new_rec = api_vault.rotate_epoch()
