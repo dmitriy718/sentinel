@@ -1,23 +1,16 @@
-"""Plugin Registry, GPU Sandbox Validator, and SLA Circuit-Breaker Manager."""
+"""Plugin Registry, Declarative Sandbox Protocol, and SLA Circuit-Breaker Manager."""
 
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass
 import importlib.util
 import inspect
 import logging
-import os
-import tempfile
+from pathlib import Path
 import textwrap
 import time
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Callable
-
-try:
-    import numpy as np
-except ImportError:
-    np = None
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +28,26 @@ from sentinel.plugins.base import (
     PluginType,
     VisionDetectorPlugin,
 )
+from sentinel.plugins.sandbox import (
+    ALLOWED_CAPABILITY_GRANTS,
+    BUILTIN_PLUGIN_IDS,
+    DEFAULT_ONNX_CAPABILITIES,
+    PluginCapabilityError,
+    PluginCapabilityGrant,
+    PluginExecutionMode,
+    PluginNotExecutableError,
+    PluginSandboxError,
+    PluginSandboxExecutionError,
+    PluginSignatureError,
+    PluginTimeoutError,
+    SandboxedONNXPluginRunner,
+    SignedONNXBundle,
+    allowed_plugin_roots,
+    is_under_allowed_plugin_root,
+    parse_signed_onnx_bundle,
+    validate_capabilities,
+    verify_signed_onnx_bundle,
+)
 
 logger = logging.getLogger("sentinel.plugins.registry")
 
@@ -45,14 +58,36 @@ DEFAULT_PLUGIN_SLA_MS = 15.0
 MAX_PLUGIN_SLA_MS = 250.0
 DEFAULT_MAX_SLA_BREACHES = 3
 
-
-class PluginSandboxError(VRAMAllocationError, ValueError):
-    """Raised when a plugin violates GPU provider pinning, VRAM cap, or biometric isolation."""
+__all__ = [
+    "ALLOWED_CAPABILITY_GRANTS",
+    "BUILTIN_PLUGIN_IDS",
+    "CUDA_EP",
+    "DEFAULT_MAX_SLA_BREACHES",
+    "DEFAULT_ONNX_CAPABILITIES",
+    "DEFAULT_PLUGIN_SLA_MS",
+    "DEFAULT_PLUGIN_VRAM_MB",
+    "MAX_PLUGIN_SLA_MS",
+    "MAX_TENANT_PLUGIN_VRAM_MB",
+    "PluginCapabilityError",
+    "PluginCapabilityGrant",
+    "PluginExecutionMode",
+    "PluginNotExecutableError",
+    "PluginRegistry",
+    "PluginSandboxError",
+    "PluginSandboxExecutionError",
+    "PluginSandboxState",
+    "PluginSignatureError",
+    "PluginTimeoutError",
+    "SandboxedONNXPluginRunner",
+    "SignedONNXBundle",
+    "global_plugin_registry",
+    "validate_plugin_ast_no_faces",
+]
 
 
 @dataclass
 class PluginSandboxState:
-    """Per-plugin GPU sandbox reservation and runtime SLA circuit-breaker state."""
+    """Per-plugin execution mode, VRAM reservation, and runtime SLA circuit-breaker state."""
 
     plugin_id: str
     vram_mb: int
@@ -60,6 +95,11 @@ class PluginSandboxState:
     execution_provider: str = CUDA_EP
     max_sla_breaches: int = DEFAULT_MAX_SLA_BREACHES
     tenant_id: int | None = None
+    execution_mode: PluginExecutionMode = "metadata_only"
+    is_active: bool = False
+    capabilities: tuple[str, ...] = ()
+    reserved_vram_mb: int = 0
+    declared_vram_mb: int = 0
     sla_breaches: int = 0
     errors: int = 0
     executions: int = 0
@@ -89,6 +129,10 @@ class PluginSandboxState:
         return {
             "plugin_id": self.plugin_id,
             "tenant_id": self.tenant_id,
+            "execution_mode": self.execution_mode,
+            "is_active": self.is_active,
+            "capabilities": list(self.capabilities),
+            "reserved_vram_mb": self.reserved_vram_mb,
             "vram_mb": self.vram_mb,
             "latency_sla_ms": self.latency_sla_ms,
             "execution_provider": self.execution_provider,
@@ -109,29 +153,11 @@ def _scope_key(plugin_id: str, tenant_id: int | None) -> str:
 
 
 def _allowed_plugin_roots() -> list[Path]:
-    roots: list[Path] = [
-        Path(__file__).resolve().parent,
-        (Path(__file__).resolve().parents[2] / "plugins").resolve(),
-    ]
-    custom_dir = (os.environ.get("SENTINEL_PLUGINS_DIR") or "").strip()
-    if custom_dir:
-        roots.append(Path(custom_dir).resolve())
-    env = (
-        os.environ.get("SENTINEL_ENVIRONMENT")
-        or os.environ.get("SENTINEL_ENV")
-        or "development"
-    ).strip().lower()
-    if env != "production":
-        roots.append(Path(tempfile.gettempdir()).resolve())
-    return roots
+    return allowed_plugin_roots()
 
 
 def _is_under_allowed_plugin_root(path: Path) -> bool:
-    resolved = path.resolve()
-    return any(
-        resolved == root or root in resolved.parents
-        for root in _allowed_plugin_roots()
-    )
+    return is_under_allowed_plugin_root(path)
 
 
 def _is_forbidden_faces_module(module_name: str | None) -> bool:
@@ -146,7 +172,9 @@ def validate_plugin_ast_no_faces(source_code: str, *, origin: str = "<plugin>") 
     try:
         tree = ast.parse(textwrap.dedent(source_code), filename=origin)
     except SyntaxError as exc:
-        raise PluginSandboxError(f"Plugin source in {origin} has invalid Python syntax: {exc}") from exc
+        raise PluginSandboxError(
+            f"Plugin source in {origin} has invalid Python syntax: {exc}"
+        ) from exc
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -254,7 +282,10 @@ def _extract_entrypoint_sources(
                 if origin_path.is_file():
                     sources.append((str(origin_path), origin_path.read_text(encoding="utf-8")))
 
-    if plugin_instance is not None and type(plugin_instance) is not ExamplePPEDetector:
+    if (
+        plugin_instance is not None
+        and type(plugin_instance) not in {ExamplePPEDetector, SandboxedONNXPluginRunner}
+    ):
         try:
             cls_src = inspect.getsource(type(plugin_instance))
             sources.append((type(plugin_instance).__qualname__, cls_src))
@@ -264,7 +295,7 @@ def _extract_entrypoint_sources(
 
 
 class PluginRegistry:
-    """Manages dynamic plugin registration, GPU sandbox validation, and SLA circuit breakers."""
+    """Manages declarative plugin registration, signed ONNX subprocess isolation, and SLA breakers."""
 
     def __init__(
         self,
@@ -292,7 +323,7 @@ class PluginRegistry:
             scoped = _scope_key(plugin_id, tenant_id)
             if scoped in self._manifests:
                 return scoped
-            if plugin_id == "sentinel-ppe-compliance" and plugin_id in self._manifests:
+            if plugin_id in BUILTIN_PLUGIN_IDS and plugin_id in self._manifests:
                 return plugin_id
             return scoped
         if plugin_id in self._manifests:
@@ -308,7 +339,7 @@ class PluginRegistry:
         return plugin_id
 
     def _register_builtins(self) -> None:
-        """Register built-in reference plugins inside the deterministic plugin VRAM slot."""
+        """Register vetted built-in plugins inside the deterministic plugin VRAM slot."""
         ppe_manifest = PluginManifest(
             plugin_id="sentinel-ppe-compliance",
             name="PPE Safety Compliance Detector",
@@ -323,6 +354,7 @@ class PluginRegistry:
                 "latency_sla_ms": 15.0,
                 "require_cuda_ep": True,
                 "execution_provider": CUDA_EP,
+                "capabilities": list(DEFAULT_ONNX_CAPABILITIES),
             },
         )
         self.register_manifest(ppe_manifest, strict_gpu_manifest=False)
@@ -404,23 +436,52 @@ class PluginRegistry:
         return vram_mb, sla_ms, provider, max_breaches
 
     def list_loaded_plugins(self, *, tenant_id: int | None = None) -> list[dict[str, Any]]:
-        """List currently loaded in-memory plugins and their GPU sandbox state."""
+        """List registered in-memory plugins with truthful execution mode and VRAM state."""
         items: list[dict[str, Any]] = []
         for key, m in self._manifests.items():
             sandbox_state = self._sandbox.get(key)
             entry_tid = sandbox_state.tenant_id if sandbox_state is not None else None
             if tenant_id is not None and entry_tid not in (None, int(tenant_id)):
                 continue
+            execution_mode = (
+                sandbox_state.execution_mode if sandbox_state is not None else "metadata_only"
+            )
+            is_active = sandbox_state.is_active if sandbox_state is not None else False
+            capabilities = list(sandbox_state.capabilities) if sandbox_state is not None else []
+            reserved_vram_mb = (
+                sandbox_state.reserved_vram_mb if sandbox_state is not None else 0
+            )
             items.append(
                 {
                     "plugin_id": m.plugin_id,
                     "tenant_id": entry_tid,
+                    "execution_mode": execution_mode,
+                    "is_active": is_active,
+                    "capabilities": capabilities,
+                    "reserved_vram_mb": reserved_vram_mb,
                     "manifest": m.to_dict(),
                     "is_initialized": self._instances.get(key, None) is not None,
                     "sandbox": sandbox_state.to_dict() if sandbox_state is not None else None,
                 }
             )
         return items
+
+    def get_plugin_state(
+        self, plugin_id: str, *, tenant_id: int | None = None
+    ) -> PluginSandboxState | None:
+        """Return the ``PluginSandboxState`` for ``plugin_id`` if registered."""
+        key = self._resolve_key(plugin_id, tenant_id)
+        return self._sandbox.get(key)
+
+    def get_last_execution_telemetry(
+        self, plugin_id: str, *, tenant_id: int | None = None
+    ) -> dict[str, Any] | None:
+        """Return the latest subprocess isolation telemetry for a signed ONNX plugin."""
+        key = self._resolve_key(plugin_id, tenant_id)
+        inst = self._instances.get(key)
+        if isinstance(inst, SandboxedONNXPluginRunner):
+            return inst.last_execution_telemetry
+        return None
 
     def get_plugin_health(
         self, plugin_id: str, *, tenant_id: int | None = None
@@ -464,11 +525,31 @@ class PluginRegistry:
                     inst.shutdown()
                 except Exception:
                     pass
-            self._manifests.pop(key, None)
+            had_manifest = self._manifests.pop(key, None) is not None
             self._sandbox.pop(key, None)
             freed = self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
-            removed_any = removed_any or inst is not None or freed > 0
+            removed_any = removed_any or had_manifest or inst is not None or freed > 0
         return removed_any
+
+    def _check_tenant_vram_quota(
+        self,
+        *,
+        tenant_id: int | None,
+        key: str,
+        requested_vram_mb: int,
+    ) -> None:
+        if tenant_id is None or requested_vram_mb <= 0:
+            return
+        tid_int = int(tenant_id)
+        used_vram = sum(
+            max(state.reserved_vram_mb, state.declared_vram_mb)
+            for s_key, state in self._sandbox.items()
+            if state.tenant_id == tid_int and s_key != key
+        )
+        if used_vram + requested_vram_mb > MAX_TENANT_PLUGIN_VRAM_MB:
+            raise PluginSandboxError(
+                f"Tenant plugin VRAM quota exceeded ({used_vram + requested_vram_mb}MB > {MAX_TENANT_PLUGIN_VRAM_MB}MB)"
+            )
 
     def register_manifest(
         self,
@@ -477,87 +558,199 @@ class PluginRegistry:
         plugin_instance: BasePlugin | None = None,
         strict_gpu_manifest: bool | None = None,
         tenant_id: int | None = None,
-    ) -> BasePlugin:
-        """Validate GPU sandbox contract, reserve VRAM, and instantiate plugin."""
-        strict = self._strict_gpu_manifest if strict_gpu_manifest is None else bool(strict_gpu_manifest)
-        vram_mb, sla_ms, provider, max_breaches = self._validate_gpu_manifest(
-            manifest, strict=strict
+    ) -> BasePlugin | None:
+        """Validate declarative plugin protocol, enforce capabilities/signatures, and register plugin.
+
+        Execution modes:
+        - ``builtin``: vetted built-in plugin (or explicitly injected test ``plugin_instance``).
+        - ``signed_onnx_sandbox``: Ed25519-signed ONNX bundle verified by signature + SHA-256 and
+          executed inside an isolated ``multiprocessing("spawn")`` subprocess.
+        - ``metadata_only``: custom registration without a verified signed ONNX bundle; persisted
+          as ``is_active=False``, reserves ``0 MB`` in ``VRAMLedger``, and raises
+          ``PluginNotExecutableError`` if executed.
+        """
+        cfg = manifest.runtime_config if isinstance(manifest.runtime_config, dict) else {}
+        strict = (
+            self._strict_gpu_manifest
+            if strict_gpu_manifest is None
+            else bool(strict_gpu_manifest)
         )
 
-        # AST biometric isolation check BEFORE initializing or reserving VRAM.
+        # 1. Validate explicit top-level capability grants BEFORE touching VRAM or files.
+        raw_top_caps = cfg.get("capabilities")
+        top_caps = validate_capabilities(raw_top_caps, default_if_none=())
+
+        # 2. AST biometric isolation & entrypoint path traversal check BEFORE VRAM reservation.
         for origin, src in _extract_entrypoint_sources(manifest, plugin_instance):
             validate_plugin_ast_no_faces(src, origin=origin)
+
+        # 3. Parse signed ONNX bundle (if any signed bundle fields are present).
+        signed_bundle = parse_signed_onnx_bundle(cfg)
 
         key = _scope_key(manifest.plugin_id, tenant_id)
         prev_inst = self._instances.get(key)
         prev_state = self._sandbox.get(key)
 
-        if tenant_id is not None:
-            tid_int = int(tenant_id)
-            used_vram = sum(
-                state.vram_mb
-                for s_key, state in self._sandbox.items()
-                if state.tenant_id == tid_int and s_key != key
+        # ── Case A: Built-in vetted plugin (or explicitly injected Python test instance) ──
+        if plugin_instance is not None or manifest.plugin_id in BUILTIN_PLUGIN_IDS:
+            vram_mb, sla_ms, provider, max_breaches = self._validate_gpu_manifest(
+                manifest, strict=strict
             )
-            if used_vram + vram_mb > MAX_TENANT_PLUGIN_VRAM_MB:
+            self._check_tenant_vram_quota(
+                tenant_id=tenant_id, key=key, requested_vram_mb=vram_mb
+            )
+            try:
+                self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, vram_mb)
+            except VRAMAllocationError as exc:
+                raise PluginSandboxError(str(exc)) from exc
+
+            if plugin_instance is None:
+                plugin_instance = ExamplePPEDetector(manifest)
+
+            try:
+                plugin_instance.initialize(manifest.runtime_config)
+            except Exception:
+                if prev_state is not None and prev_state.reserved_vram_mb > 0:
+                    self._vram_ledger.reserve(
+                        SLOT_PLUGIN_SANDBOX, key, prev_state.reserved_vram_mb
+                    )
+                else:
+                    self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
+                raise
+
+            if prev_inst is not None and prev_inst is not plugin_instance:
+                try:
+                    prev_inst.shutdown()
+                except Exception:
+                    pass
+
+            caps = top_caps or DEFAULT_ONNX_CAPABILITIES
+            self._manifests[key] = manifest
+            self._instances[key] = plugin_instance
+            self._sandbox[key] = PluginSandboxState(
+                plugin_id=manifest.plugin_id,
+                tenant_id=tenant_id,
+                execution_mode="builtin",
+                is_active=True,
+                capabilities=caps,
+                reserved_vram_mb=vram_mb,
+                declared_vram_mb=vram_mb,
+                vram_mb=vram_mb,
+                latency_sla_ms=sla_ms,
+                execution_provider=provider,
+                max_sla_breaches=max_breaches,
+            )
+            return plugin_instance
+
+        # ── Case B: Verified Ed25519-Signed ONNX Subprocess Sandbox ──────────────────
+        if signed_bundle is not None:
+            if (manifest.entrypoint or "").strip() or cfg.get("source_code"):
                 raise PluginSandboxError(
-                    f"Tenant plugin VRAM quota exceeded ({used_vram + vram_mb}MB > {MAX_TENANT_PLUGIN_VRAM_MB}MB)"
+                    "Signed ONNX plugins are strictly declarative and must not specify Python entrypoints or source_code"
                 )
 
-        # Deterministic 1,024 MB plugin sandbox reservation in VRAMLedger.
-        try:
-            self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, vram_mb)
-        except VRAMAllocationError as exc:
-            raise PluginSandboxError(str(exc)) from exc
+            # Verify Ed25519 manifest signature + streaming ONNX SHA-256 BEFORE reserving VRAM!
+            verified_model_path = verify_signed_onnx_bundle(
+                bundle=signed_bundle,
+                plugin_id=manifest.plugin_id,
+                version=manifest.version,
+                plugin_type=manifest.plugin_type.value,
+                output_classes=manifest.output_classes,
+            )
 
-        if plugin_instance is None:
-            if manifest.plugin_id == "sentinel-ppe-compliance":
-                plugin_instance = ExamplePPEDetector(manifest)
-            else:
-                class GenericVisionDetector(VisionDetectorPlugin):
-                    def detect(self, frame: Any, confidence_threshold: float = 0.4) -> list[dict[str, Any]]:
-                        h, w = (
-                            frame.shape[:2]
-                            if (frame is not None and hasattr(frame, "shape"))
-                            else (720, 1280)
-                        )
-                        classes = self.manifest.output_classes or ["custom_object"]
-                        return [
-                            {
-                                "bbox": [int(w * 0.1), int(h * 0.1), int(w * 0.5), int(h * 0.5)],
-                                "class_name": classes[0],
-                                "confidence": 0.88,
-                            }
-                        ]
+            vram_mb, sla_ms, provider, max_breaches = self._validate_gpu_manifest(
+                manifest, strict=strict
+            )
+            self._check_tenant_vram_quota(
+                tenant_id=tenant_id, key=key, requested_vram_mb=vram_mb
+            )
+            try:
+                self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, vram_mb)
+            except VRAMAllocationError as exc:
+                raise PluginSandboxError(str(exc)) from exc
 
-                plugin_instance = GenericVisionDetector(manifest)
+            runner = SandboxedONNXPluginRunner(
+                manifest,
+                bundle=signed_bundle,
+                verified_model_path=verified_model_path,
+            )
+            try:
+                runner.initialize(manifest.runtime_config)
+            except Exception:
+                if prev_state is not None and prev_state.reserved_vram_mb > 0:
+                    self._vram_ledger.reserve(
+                        SLOT_PLUGIN_SANDBOX, key, prev_state.reserved_vram_mb
+                    )
+                else:
+                    self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
+                raise
 
-        try:
-            plugin_instance.initialize(manifest.runtime_config)
-        except Exception:
-            if prev_state is not None:
-                self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, prev_state.vram_mb)
-            else:
-                self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
-            raise
+            if prev_inst is not None and prev_inst is not runner:
+                try:
+                    prev_inst.shutdown()
+                except Exception:
+                    pass
 
-        if prev_inst is not None and prev_inst is not plugin_instance:
+            self._manifests[key] = manifest
+            self._instances[key] = runner
+            self._sandbox[key] = PluginSandboxState(
+                plugin_id=manifest.plugin_id,
+                tenant_id=tenant_id,
+                execution_mode="signed_onnx_sandbox",
+                is_active=True,
+                capabilities=signed_bundle.capabilities,
+                reserved_vram_mb=vram_mb,
+                declared_vram_mb=vram_mb,
+                vram_mb=vram_mb,
+                latency_sla_ms=sla_ms,
+                execution_provider=provider,
+                max_sla_breaches=max_breaches,
+            )
+            return runner
+
+        # ── Case C: Metadata-Only Registration (0 MB VRAM, Not Executable) ───────────
+        vram_mb, sla_ms, provider, max_breaches = self._validate_gpu_manifest(
+            manifest, strict=strict
+        )
+        if strict:
+            slot = self._vram_ledger.slot(SLOT_PLUGIN_SANDBOX)
+            existing_alloc = slot.allocations.get(key, 0)
+            available_mb = slot.cap_mb - (slot.allocated_mb - existing_alloc)
+            if vram_mb > available_mb:
+                raise PluginSandboxError(
+                    f"Slot '{SLOT_PLUGIN_SANDBOX}' budget exceeded: requested "
+                    f"{vram_mb}MB > {available_mb}MB available"
+                )
+
+        explicit_declared_vram = vram_mb if "vram_mb" in cfg else 0
+        self._check_tenant_vram_quota(
+            tenant_id=tenant_id, key=key, requested_vram_mb=explicit_declared_vram
+        )
+
+        # Metadata-only plugins NEVER reserve VRAM in VRAMLedger and NEVER instantiate a fake detector.
+        if prev_inst is not None:
             try:
                 prev_inst.shutdown()
             except Exception:
                 pass
+        self._instances.pop(key, None)
+        self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
 
         self._manifests[key] = manifest
-        self._instances[key] = plugin_instance
         self._sandbox[key] = PluginSandboxState(
             plugin_id=manifest.plugin_id,
             tenant_id=tenant_id,
-            vram_mb=vram_mb,
+            execution_mode="metadata_only",
+            is_active=False,
+            capabilities=top_caps,
+            reserved_vram_mb=0,
+            declared_vram_mb=explicit_declared_vram,
+            vram_mb=0,
             latency_sla_ms=sla_ms,
             execution_provider=provider,
             max_sla_breaches=max_breaches,
         )
-        return plugin_instance
+        return None
 
     def execute_detector(
         self,
@@ -567,13 +760,16 @@ class PluginRegistry:
         *,
         tenant_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Safely invoke custom vision detector plugin behind an SLA/VRAM circuit breaker."""
+        """Invoke an active builtin or signed ONNX vision detector behind the SLA circuit breaker."""
         key = self._resolve_key(plugin_id, tenant_id)
+        state = self._sandbox.get(key)
+        if state is not None and state.execution_mode == "metadata_only":
+            raise PluginNotExecutableError("plugin_not_executable_metadata_only")
+
         plugin = self._instances.get(key)
         if not plugin or not isinstance(plugin, VisionDetectorPlugin):
             raise KeyError(f"Vision detector plugin '{plugin_id}' not found or not active")
 
-        state = self._sandbox.get(key)
         if state is not None and state.is_open:
             state.skipped_open += 1
             logger.warning(
@@ -586,6 +782,17 @@ class PluginRegistry:
         t0 = float(self._clock())
         try:
             detections = plugin.detect(frame, confidence_threshold)
+        except PluginTimeoutError as exc:
+            elapsed_ms = max(0.0, (float(self._clock()) - t0) * 1000.0)
+            if state is not None:
+                state.last_latency_ms = elapsed_ms
+                state.errors += 1
+                if state.errors >= state.max_sla_breaches:
+                    state.trip(f"timeout: {str(exc)[:160]}", float(self._clock()))
+            logger.error("Plugin '%s' timed out in sandbox: %s", plugin_id, exc)
+            raise
+        except (PluginNotExecutableError, PluginSignatureError, PluginCapabilityError):
+            raise
         except Exception as exc:
             elapsed_ms = max(0.0, (float(self._clock()) - t0) * 1000.0)
             if state is not None:
@@ -607,7 +814,11 @@ class PluginRegistry:
                     f"vram_cap_exceeded ({float(reported_vram):.1f}MB > {state.vram_mb}MB)",
                     float(self._clock()),
                 )
-                logger.error("Plugin '%s' tripped VRAM circuit breaker: %s", plugin_id, state.trip_reason)
+                logger.error(
+                    "Plugin '%s' tripped VRAM circuit breaker: %s",
+                    plugin_id,
+                    state.trip_reason,
+                )
                 return []
 
             if elapsed_ms > state.latency_sla_ms:
@@ -629,27 +840,48 @@ class PluginRegistry:
         return detections
 
     async def sync_installed_plugins_from_db(self, db: AsyncSession, tenant_id: int) -> None:
-        """Load and instantiate all active plugins configured in the database for ``tenant_id``."""
+        """Synchronize installed DB plugins for ``tenant_id`` with in-memory registry state."""
         res = await db.execute(
-            select(InstalledPlugin).where(
-                InstalledPlugin.tenant_id == tenant_id,
-                InstalledPlugin.is_active == True,  # noqa: E712
-            )
+            select(InstalledPlugin).where(InstalledPlugin.tenant_id == tenant_id)
         )
         db_plugins = res.scalars().all()
-        active_ids = {p.plugin_id for p in db_plugins}
+        db_by_id = {p.plugin_id: p for p in db_plugins}
 
-        # Release any previously loaded tenant-scoped plugins that were deactivated or removed.
+        # Release any previously loaded tenant-scoped plugins that were removed or deactivated.
         prefix = f"tenant:{int(tenant_id)}:"
         for existing_key in list(self._manifests.keys()):
             if existing_key.startswith(prefix):
                 pid = existing_key[len(prefix):]
-                if pid not in active_ids:
+                row = db_by_id.get(pid)
+                existing_state = self._sandbox.get(existing_key)
+                if row is None:
+                    self.unregister_plugin(pid, tenant_id=tenant_id)
+                elif (
+                    not row.is_active
+                    and existing_state is not None
+                    and existing_state.execution_mode != "metadata_only"
+                ):
                     self.unregister_plugin(pid, tenant_id=tenant_id)
 
         for p in db_plugins:
+            if p.plugin_id in BUILTIN_PLUGIN_IDS:
+                continue
             scoped_key = _scope_key(p.plugin_id, tenant_id)
-            if scoped_key not in self._manifests and p.plugin_id != "sentinel-ppe-compliance":
+            cfg = p.config_json if isinstance(p.config_json, dict) else {}
+            has_bundle = any(
+                cfg.get(k) is not None
+                for k in (
+                    "signed_onnx_bundle",
+                    "onnx_model_path",
+                    "onnx_sha256",
+                    "manifest_signature_b64",
+                    "signing_public_key_pem",
+                )
+            )
+            # Only load active signed bundles or metadata-only records (0 MB VRAM).
+            if not p.is_active and has_bundle:
+                continue
+            if scoped_key not in self._manifests:
                 manifest = PluginManifest(
                     plugin_id=p.plugin_id,
                     name=p.name,
@@ -659,7 +891,7 @@ class PluginRegistry:
                     author=p.author or "",
                     entrypoint=p.entrypoint or "",
                     output_classes=p.output_classes or [],
-                    runtime_config=p.config_json or {},
+                    runtime_config=cfg,
                 )
                 try:
                     self.register_manifest(manifest, tenant_id=tenant_id)

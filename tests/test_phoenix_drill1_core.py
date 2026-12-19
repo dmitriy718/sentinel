@@ -1275,6 +1275,13 @@ def test_voi_bandit_sha256_verification_vram_ledger_and_tenant_trajectories(
 
 
 def test_plugin_registry_tenant_scoping_path_traversal_and_vram_release() -> None:
+    from sentinel.plugins.base import VisionDetectorPlugin
+
+    class _TenantStubDetector(VisionDetectorPlugin):
+        def detect(self, frame, confidence_threshold: float = 0.4):
+            cls_name = (self.manifest.output_classes or ["obj"])[0]
+            return [{"bbox": [0, 0, 10, 10], "class_name": cls_name, "confidence": 0.9}]
+
     ledger = VRAMLedger()
     registry = PluginRegistry(vram_ledger=ledger)
     base_used = sum(ledger.slot(SLOT_PLUGIN_SANDBOX).allocations.values())
@@ -1295,8 +1302,8 @@ def test_plugin_registry_tenant_scoping_path_traversal_and_vram_release() -> Non
         output_classes=["t2_obj"],
         runtime_config={"vram_mb": 96},
     )
-    registry.register_manifest(m1, tenant_id=1)
-    registry.register_manifest(m2, tenant_id=2)
+    registry.register_manifest(m1, plugin_instance=_TenantStubDetector(m1), tenant_id=1)
+    registry.register_manifest(m2, plugin_instance=_TenantStubDetector(m2), tenant_id=2)
     assert (
         sum(ledger.slot(SLOT_PLUGIN_SANDBOX).allocations.values())
         == base_used + 64 + 96
