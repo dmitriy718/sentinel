@@ -52,7 +52,7 @@ def cmd_version(args: argparse.Namespace) -> int:
     print("  [✓] Circular RAM Ring Buffer Pre-Roll")
     print("  [✓] OIDC / SAML SSO Integration")
     print("  [✓] Cryptographic Merkle Audit Trail & SEI Watermarking")
-    print("  [✓] Decentralized Sentinel Mesh & Raft Clustering")
+    print("  [✓] Decentralized Sentinel Mesh (Quorum-Fenced Leader Lease & Two-Phase Handoff)")
     print("  [✓] Plugin Architecture & Custom Model Registry")
     print("  [✓] Auto-Generated Client SDKs (Python, TS, Go)")
     print("  [✓] Home Assistant & Frigate MQTT Bridge")

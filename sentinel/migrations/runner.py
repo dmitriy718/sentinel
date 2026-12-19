@@ -43,6 +43,7 @@ from sentinel.models.fleet import (
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.incident import Incident, IncidentAlert
+from sentinel.models.mesh import MeshNode, MeshStreamLease
 from sentinel.models.outbox import OUTBOX_MODELS, MigrationCheckpoint
 from sentinel.models.pattern import (
     PATTERN_MODELS,
@@ -65,7 +66,7 @@ from sentinel.utils.camera_source import (
 
 logger = logging.getLogger("sentinel.migrations")
 
-MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 29))
+MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 30))
 MIGRATION_006_TASK_NAME = "incident_alerts_backfill"
 MIGRATION_006_BATCH_SIZE = 200
 MIGRATION_006_MAX_TRACKED_MALFORMED = 500
@@ -1421,6 +1422,21 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
         applied_now.append("028")
         applied.add("028")
 
+    if "029" not in applied:
+        async with engine.begin() as connection:
+            if connection.dialect.name == "postgresql":
+                await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+            await _migrate_029_mesh_fencing_and_handoff(connection)
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "029", "applied_at": _migration_timestamp()},
+            )
+        applied_now.append("029")
+        applied.add("029")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
@@ -1954,3 +1970,26 @@ async def _migrate_028_federated_dp_accountant(connection) -> None:
                 ),
                 params,
             )
+
+
+async def _migrate_029_mesh_fencing_and_handoff(connection) -> None:
+    """Add durable quorum-fencing and two-phase stream handoff columns to mesh tables."""
+    for model in (MeshNode, MeshStreamLease):
+        await _add_missing_columns(connection, model)
+
+    tables = await _table_names(connection)
+    if "mesh_nodes" in tables:
+        await connection.exec_driver_sql(
+            "UPDATE mesh_nodes SET current_term = 0 WHERE current_term IS NULL"
+        )
+        await connection.exec_driver_sql(
+            "UPDATE mesh_nodes SET fencing_token = 0 WHERE fencing_token IS NULL"
+        )
+    if "mesh_stream_leases" in tables:
+        await connection.exec_driver_sql(
+            "UPDATE mesh_stream_leases SET fencing_token = 0 WHERE fencing_token IS NULL"
+        )
+        await connection.exec_driver_sql(
+            "UPDATE mesh_stream_leases SET handoff_status = 'active' "
+            "WHERE handoff_status IS NULL OR handoff_status = ''"
+        )

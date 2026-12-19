@@ -1,4 +1,4 @@
-"""Decentralized Sentinel Mesh API Router."""
+"""Decentralized Sentinel Mesh API Router (Quorum-Fenced Leader Lease & Two-Phase Stream Handoff)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,10 @@ from sentinel.api.deps import (
     require_platform_admin,
 )
 from sentinel.mesh.orchestrator import (
+    HANDOFF_STATUS_ACTIVE,
+    HANDOFF_STATUS_FAILED,
+    HANDOFF_STATUS_PENDING,
+    StaleFencingTokenError,
     get_tenant_mesh_orchestrator,
     global_mesh_orchestrator,
 )
@@ -76,16 +80,23 @@ class MeshHeartbeatRequest(BaseModel):
     port: int = Field(8000, ge=1, le=65535)
     capacity: int = Field(8, ge=1, le=64)
     role: str = Field("follower", max_length=32)
-    term: int = Field(1, ge=1)
+    term: int = Field(0, ge=0)
+    fencing_token: int | None = Field(None, ge=0)
+
+
+class MeshVoteRequest(BaseModel):
+    candidate_id: str = Field(..., max_length=128)
+    term: int = Field(..., ge=1)
+    fencing_token: int = Field(0, ge=0)
 
 
 class TriggerFailoverRequest(BaseModel):
     failed_node_id: str = Field(..., max_length=64, description="ID of offline/failed node")
 
 
-async def _verify_mesh_heartbeat_auth(
+async def _verify_mesh_peer_auth(
     request: Request,
-    payload: MeshHeartbeatRequest,
+    payload: BaseModel,
     credentials: HTTPAuthorizationCredentials | None,
     db: AsyncSession,
 ) -> None:
@@ -146,6 +157,48 @@ async def _verify_mesh_heartbeat_auth(
     require_platform_admin(user)
 
 
+@router.get("/status", summary="Get mesh cluster quorum, fencing, and handoff status")
+async def get_mesh_status(
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return quorum-fenced leader lease and two-phase stream handoff health for this tenant."""
+    orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
+    node_res = await db.execute(
+        select(MeshNode).where(MeshNode.tenant_id == current_user.tenant_id)
+    )
+    nodes = node_res.scalars().all()
+    lease_res = await db.execute(
+        select(MeshStreamLease).where(MeshStreamLease.tenant_id == current_user.tenant_id)
+    )
+    leases = lease_res.scalars().all()
+
+    return {
+        "protocol": orch.protocol,
+        "local_node_id": orch.node_id,
+        "role": orch.role.value,
+        "leader_id": orch.leader_id,
+        "current_term": orch.current_term,
+        "voted_for": orch.voted_for,
+        "fencing_token": orch.fencing_token,
+        "quorum_size": orch.quorum_size,
+        "total_cluster_nodes": orch.total_cluster_nodes,
+        "healthy_peers": len(orch.get_healthy_nodes()),
+        "registered_nodes": len(nodes),
+        "active_leases": sum(1 for lease in leases if lease.handoff_status == HANDOFF_STATUS_ACTIVE),
+        "pending_handoff_cameras": [
+            lease.camera_id
+            for lease in leases
+            if lease.handoff_status == HANDOFF_STATUS_PENDING
+        ],
+        "failed_handoff_cameras": [
+            lease.camera_id
+            for lease in leases
+            if lease.handoff_status == HANDOFF_STATUS_FAILED
+        ],
+    }
+
+
 @router.get("/nodes", summary="List cluster peer nodes")
 async def list_mesh_nodes(
     db: AsyncSession = Depends(get_db_session),
@@ -159,8 +212,13 @@ async def list_mesh_nodes(
 
     orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
     return {
+        "protocol": orch.protocol,
+        "role": orch.role.value,
         "leader_id": orch.leader_id,
         "current_term": orch.current_term,
+        "fencing_token": orch.fencing_token,
+        "quorum_size": orch.quorum_size,
+        "total_cluster_nodes": orch.total_cluster_nodes,
         "local_node_id": orch.node_id,
         "total_nodes": len(nodes),
         "nodes": [
@@ -171,6 +229,9 @@ async def list_mesh_nodes(
                 "ip_address": n.ip_address,
                 "port": n.port,
                 "role": n.role,
+                "current_term": n.current_term,
+                "voted_for": n.voted_for,
+                "fencing_token": n.fencing_token,
                 "capacity": n.capacity_streams,
                 "is_active": n.is_active,
                 "last_heartbeat": n.last_heartbeat_at.isoformat(),
@@ -180,7 +241,11 @@ async def list_mesh_nodes(
     }
 
 
-@router.post("/nodes/register", summary="Register or join cluster node", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/nodes/register",
+    summary="Register or join cluster node",
+    status_code=status.HTTP_201_CREATED,
+)
 async def register_mesh_node(
     payload: RegisterMeshNodeRequest,
     db: AsyncSession = Depends(get_db_session),
@@ -202,10 +267,15 @@ async def register_mesh_node(
     await orch.sync_nodes_to_db(db, current_user.tenant_id)
 
     return {
+        "protocol": orch.protocol,
         "node_id": payload.node_id,
         "status": "registered",
         "leader_id": orch.leader_id,
         "term": orch.current_term,
+        "current_term": orch.current_term,
+        "fencing_token": orch.fencing_token,
+        "quorum_size": orch.quorum_size,
+        "total_cluster_nodes": orch.total_cluster_nodes,
     }
 
 
@@ -217,26 +287,71 @@ async def node_heartbeat(
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Ingest periodic heartbeat from an authenticated peer cluster node."""
-    await _verify_mesh_heartbeat_auth(request, payload, credentials, db)
+    await _verify_mesh_peer_auth(request, payload, credentials, db)
     node_row = await db.scalar(select(MeshNode).where(MeshNode.node_id == payload.node_id).limit(1))
     orch = (
         get_tenant_mesh_orchestrator(node_row.tenant_id)
         if node_row is not None
         else global_mesh_orchestrator
     )
-    orch.record_heartbeat(
-        node_id=payload.node_id,
-        hostname=payload.hostname,
-        ip_address=payload.ip_address,
-        port=payload.port,
-        capacity=payload.capacity,
-        role=payload.role,
-        term=payload.term,
-    )
+    try:
+        orch.record_heartbeat(
+            node_id=payload.node_id,
+            hostname=payload.hostname,
+            ip_address=payload.ip_address,
+            port=payload.port,
+            capacity=payload.capacity,
+            role=payload.role,
+            term=payload.term,
+            fencing_token=payload.fencing_token,
+        )
+    except StaleFencingTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
     return {
+        "protocol": orch.protocol,
         "status": "acknowledged",
         "leader_id": orch.leader_id,
         "term": orch.current_term,
+        "current_term": orch.current_term,
+        "fencing_token": orch.fencing_token,
+    }
+
+
+@router.post("/request-vote", summary="Handle peer RequestVote RPC")
+async def peer_request_vote(
+    payload: MeshVoteRequest,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Handle an authenticated RequestVote RPC enforcing single-vote-per-term."""
+    await _verify_mesh_peer_auth(request, payload, credentials, db)
+    node_row = await db.scalar(
+        select(MeshNode).where(MeshNode.node_id == payload.candidate_id).limit(1)
+    )
+    orch = (
+        get_tenant_mesh_orchestrator(node_row.tenant_id)
+        if node_row is not None
+        else global_mesh_orchestrator
+    )
+    resp = orch.request_vote(
+        candidate_id=payload.candidate_id,
+        term=payload.term,
+        fencing_token=payload.fencing_token,
+    )
+    if node_row is not None:
+        await orch.sync_nodes_to_db(db, node_row.tenant_id)
+    return {
+        "protocol": orch.protocol,
+        "voter_id": resp.voter_id,
+        "term": resp.term,
+        "vote_granted": resp.vote_granted,
+        "fencing_token": resp.fencing_token,
+        "reason": resp.reason,
     }
 
 
@@ -260,6 +375,12 @@ async def list_stream_leases(
                 "assigned_node_id": lease.assigned_node_id,
                 "primary_node_id": lease.primary_node_id,
                 "is_failover_active": lease.is_failover_active,
+                "fencing_token": lease.fencing_token,
+                "handoff_status": lease.handoff_status,
+                "handoff_target_node_id": lease.handoff_target_node_id,
+                "handoff_acked_at": (
+                    lease.handoff_acked_at.isoformat() if lease.handoff_acked_at else None
+                ),
                 "updated_at": lease.lease_updated_at.isoformat(),
             }
             for lease in leases
@@ -275,21 +396,29 @@ async def rebalance_leases(
     """Evenly distribute camera streams across all active cluster nodes."""
     require_owner(current_user)
     orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
-    leases = await orch.rebalance_leases(db, current_user.tenant_id)
+    try:
+        leases = await orch.rebalance_leases(db, current_user.tenant_id)
+    except StaleFencingTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
 
     return {
+        "protocol": orch.protocol,
+        "fencing_token": orch.fencing_token,
         "rebalanced_count": len(leases),
         "message": f"Successfully distributed {len(leases)} camera streams across cluster",
     }
 
 
-@router.post("/failover", summary="Trigger node failover evacuation")
+@router.post("/failover", summary="Trigger two-phase node failover evacuation")
 async def trigger_failover(
     payload: TriggerFailoverRequest,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Evacuate all camera streams from an offline node to healthy peer nodes."""
+    """Evacuate camera streams from an offline node using two-phase handoff with target ACK."""
     require_owner(current_user)
     orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
     tenant_node = await db.scalar(
@@ -298,37 +427,70 @@ async def trigger_failover(
             MeshNode.node_id == payload.failed_node_id,
         )
     )
-    if tenant_node is None and payload.failed_node_id not in getattr(orch, "_nodes", {}):
+    if tenant_node is None and payload.failed_node_id not in orch.peers:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Mesh node not found in tenant",
         )
-    reassigned = await orch.failover_node(
-        db=db,
-        tenant_id=current_user.tenant_id,
-        failed_node_id=payload.failed_node_id,
-    )
+    try:
+        report = await orch.failover_node(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            failed_node_id=payload.failed_node_id,
+        )
+    except StaleFencingTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
     return {
+        "protocol": orch.protocol,
+        "status": report.status,
         "failed_node_id": payload.failed_node_id,
-        "evacuated_streams": len(reassigned),
+        "current_term": orch.current_term,
+        "fencing_token": report.fencing_token,
+        "quorum_size": orch.quorum_size,
+        "total_cluster_nodes": orch.total_cluster_nodes,
+        "evacuated_streams": len(report.evacuated_leases),
+        "evacuated_cameras": report.evacuated_cameras,
+        "failed_handoff_cameras": report.failed_handoff_cameras,
+        "handoff_errors": report.handoff_errors,
         "reassigned_leases": [
-            {"camera_id": lease.camera_id, "new_node_id": lease.assigned_node_id}
-            for lease in reassigned
+            {
+                "camera_id": lease.camera_id,
+                "new_node_id": lease.assigned_node_id,
+                "fencing_token": lease.fencing_token,
+                "handoff_status": lease.handoff_status,
+                "handoff_acked_at": (
+                    lease.handoff_acked_at.isoformat() if lease.handoff_acked_at else None
+                ),
+            }
+            for lease in report.evacuated_leases
         ],
     }
 
 
-@router.post("/election", summary="Trigger Raft leader election")
+@router.post("/election", summary="Trigger quorum-fenced leader lease election")
 async def trigger_election(
+    db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Trigger leader election across edge nodes."""
+    """Trigger a quorum-fenced leader lease election across cluster nodes."""
     require_owner(current_user)
     orch = get_tenant_mesh_orchestrator(current_user.tenant_id)
     won, msg = orch.start_election()
+    await orch.sync_nodes_to_db(db, current_user.tenant_id)
     return {
+        "protocol": orch.protocol,
         "election_successful": won,
+        "role": orch.role.value,
         "leader_id": orch.leader_id,
         "term": orch.current_term,
+        "current_term": orch.current_term,
+        "fencing_token": orch.fencing_token,
+        "quorum_size": orch.quorum_size,
+        "total_cluster_nodes": orch.total_cluster_nodes,
+        "granted_votes": orch.last_election_votes,
         "message": msg,
     }
