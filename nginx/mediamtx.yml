@@ -6,7 +6,9 @@ logLevel: warn
 logDestinations: [stdout]
 
 rtsp: yes
-rtspAddress: 127.0.0.1:8554
+# Bind on all container interfaces so `inference` can publish over the internal
+# `transient` Docker network (never exposed on host ports).
+rtspAddress: :8554
 rtspTransports: [tcp]
 
 rtmp: no
@@ -17,7 +19,11 @@ webrtc: yes
 webrtcAddress: :8889
 webrtcAllowOrigin: ''
 webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: :8189
 webrtcIPsFromInterfaces: yes
+# Override via MTX_WEBRTCADDITIONALHOSTS (comma-separated LAN/public IPs or DNS)
+# so ICE candidates advertise a reachable address behind NAT or Docker bridge.
+webrtcAdditionalHosts: []
 
 authMethod: http
 authHTTPAddress: http://api:8000/api/internal/mediamtx/auth

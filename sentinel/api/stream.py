@@ -25,6 +25,7 @@ capture reader in the inference service keeps the still fresh.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import math
@@ -60,6 +61,7 @@ from sentinel.utils.transient_redis import (
     get_transient_redis_async,
     legacy_frame_demand_key,
     legacy_frame_key,
+    whep_demand_key,
 )
 
 router = APIRouter(prefix="/api/stream", tags=["stream"])
@@ -386,6 +388,23 @@ _CAM_PATH_RE = re.compile(r"^cam_([0-9]+)$")
 
 
 _ALLOWED_INTERNAL_PUBLISH_NETS: tuple[Any, ...] | None = None
+_WHEP_DEMAND_TTL = 30
+
+
+async def _touch_whep_demand(camera_id: int) -> None:
+    """Best-effort signal on ``redis-transient`` that a WHEP viewer is active."""
+    client = None
+    try:
+        client = get_transient_redis_async()
+        await client.set(whep_demand_key(camera_id), b"1", ex=_WHEP_DEMAND_TTL)
+    except Exception:
+        logger.debug("WHEP demand key update skipped for cam %s", camera_id, exc_info=True)
+    finally:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
 
 @internal_router.post("/auth")
@@ -411,11 +430,39 @@ async def mediamtx_http_auth(
     if action == "publish":
         try:
             addr = ipaddress.ip_address(body.ip.strip())
-            if any(addr in net for net in _ALLOWED_INTERNAL_PUBLISH_NETS):
-                return {"authorized": True}
+            is_internal = any(addr in net for net in _ALLOWED_INTERNAL_PUBLISH_NETS)
         except ValueError:
-            pass
-        raise HTTPException(status_code=403, detail="Unauthorized publish source")
+            is_internal = False
+        if not is_internal:
+            raise HTTPException(status_code=403, detail="Unauthorized publish source")
+
+        protocol = body.protocol.strip().lower()
+        if protocol and protocol not in {"rtsp", "rtsps"}:
+            raise HTTPException(status_code=403, detail="Unsupported publish protocol")
+
+        if _CAM_PATH_RE.match(body.path.strip()) is None:
+            raise HTTPException(status_code=403, detail="Invalid stream path")
+
+        expected_secret = load_config().streaming.resolve_mediamtx_publish_secret()
+        if not expected_secret:
+            raise HTTPException(
+                status_code=403,
+                detail="MediaMTX publish secret is not configured",
+            )
+
+        params = parse_qs(body.query.lstrip("?"))
+        presented = (
+            body.password.strip()
+            or (params.get("token") or [""])[0].strip()
+            or (params.get("secret") or [""])[0].strip()
+        )
+        if not presented:
+            raise HTTPException(status_code=401, detail="Missing publish secret")
+        if not hmac.compare_digest(
+            presented.encode("utf-8"), expected_secret.encode("utf-8")
+        ):
+            raise HTTPException(status_code=403, detail="Invalid publish secret")
+        return {"authorized": True}
 
     if action != "read" or body.protocol.strip().lower() != "whep":
         raise HTTPException(status_code=403, detail="Unsupported MediaMTX action")
@@ -438,6 +485,7 @@ async def mediamtx_http_auth(
             status_code=_http_status_for_revalidation(reval.close_code),
             detail=reval.reason,
         )
+    await _touch_whep_demand(camera_id)
     return {"authorized": True}
 
 

@@ -41,6 +41,11 @@ def live_demand_key(camera_id: int, level: int = 0) -> str:
     return base if level == 0 else f"{base}:{int(level)}"
 
 
+def whep_demand_key(camera_id: int) -> str:
+    """Key that tells the live NVENC encoder a WHEP viewer is active."""
+    return f"sentinel:whep:{int(camera_id)}:demand"
+
+
 def legacy_frame_key(camera_id: int) -> str:
     """Latest still frame used by snapshots, setup previews and the zone editor."""
     return f"sentinel:frame:{int(camera_id)}"

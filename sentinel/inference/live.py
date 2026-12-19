@@ -40,6 +40,7 @@ from sentinel.utils.transient_redis import (
     live_demand_key,
     live_meta_channel,
     live_video_channel,
+    whep_demand_key,
 )
 
 logger = logging.getLogger("sentinel.inference.live")
@@ -161,6 +162,7 @@ class LiveDemand:
         self._cameras: set[int] = set()
         self._levels: dict[int, frozenset[int]] = {}
         self._legacy: set[int] = set()
+        self._whep: set[int] = set()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.errors = 0
@@ -174,6 +176,7 @@ class LiveDemand:
             self._cameras.discard(int(camera_id))
             self._levels.pop(int(camera_id), None)
             self._legacy.discard(int(camera_id))
+            self._whep.discard(int(camera_id))
 
     def levels(self, camera_id: int) -> frozenset[int]:
         with self._lock:
@@ -181,6 +184,11 @@ class LiveDemand:
 
     def watched(self, camera_id: int) -> bool:
         return bool(self.levels(camera_id))
+
+    def whep_watched(self, camera_id: int) -> bool:
+        with self._lock:
+            cid = int(camera_id)
+            return cid in self._whep or bool(self._levels.get(cid))
 
     def legacy_fast(self, camera_id: int) -> bool:
         with self._lock:
@@ -197,27 +205,33 @@ class LiveDemand:
         for camera_id in cameras:
             keys.extend(live_demand_key(camera_id, level) for level in self.LEVELS)
             keys.append(legacy_frame_demand_key(camera_id))
+            keys.append(whep_demand_key(camera_id))
         values = self._client.mget(keys)
-        per_camera = len(self.LEVELS) + 1
+        per_camera = len(self.LEVELS) + 2
         levels: dict[int, frozenset[int]] = {}
         legacy: set[int] = set()
+        whep: set[int] = set()
         for index, camera_id in enumerate(cameras):
             chunk = values[index * per_camera : (index + 1) * per_camera]
             active = frozenset(
-                level for level, value in zip(self.LEVELS, chunk[:-1], strict=True) if value
+                level for level, value in zip(self.LEVELS, chunk[:-2], strict=True) if value
             )
             if active:
                 levels[camera_id] = active
-            if chunk[-1]:
+            if chunk[-2]:
                 legacy.add(camera_id)
+            if chunk[-1]:
+                whep.add(camera_id)
         with self._lock:
             self._levels = levels
             self._legacy = legacy
+            self._whep = whep
 
     def _clear(self) -> None:
         with self._lock:
             self._levels = {}
             self._legacy = set()
+            self._whep = set()
 
     def _run(self) -> None:
         backoff = self._interval

@@ -49,6 +49,7 @@ from sentinel.inference.live import (
     LiveSettings,
     TransientPublisher,
 )
+from sentinel.inference.live_nvenc import LiveEncoderManager
 from sentinel.inference.pipeline import DetectionPipeline
 from sentinel.inference.zero_copy_decode import (
     DecodeCapabilities,
@@ -89,6 +90,33 @@ class CameraRuntime:
     pipeline: DetectionPipeline
     reader: CaptureReader
     last_seq: int = 0
+
+
+def build_live_encoder_manager(
+    config,
+    *,
+    vram_ledger=None,
+    idle_stop_s: float = 30.0,
+    streamer_factory=None,
+) -> LiveEncoderManager | None:
+    """Create a demand-gated :class:`LiveEncoderManager` only when WHEP+NVENC are enabled."""
+    streaming = getattr(config, "streaming", None)
+    if streaming is None:
+        return None
+    if not (bool(streaming.whep_enabled) and bool(streaming.live_nvenc_enabled)):
+        return None
+    publish_secret = (
+        streaming.resolve_mediamtx_publish_secret()
+        if callable(getattr(streaming, "resolve_mediamtx_publish_secret", None))
+        else getattr(streaming, "mediamtx_publish_secret", None)
+    )
+    return LiveEncoderManager(
+        vram_ledger=vram_ledger,
+        rtsp_base_url=getattr(streaming, "mediamtx_rtsp_url", "rtsp://mediamtx:8554"),
+        publish_secret=publish_secret,
+        idle_stop_s=idle_stop_s,
+        streamer_factory=streamer_factory,
+    )
 
 
 def build_zero_copy_source_for_camera(
@@ -375,6 +403,9 @@ class SharedInferenceRuntime:
         self.live_output = LiveOutput(self.live_publisher, self.live_demand)
         self.encode_budget = EncodeBudget(self.live_settings.encode_budget_fps)
         self._live_stats_at = 0.0
+        self.live_encoder_manager: LiveEncoderManager | None = build_live_encoder_manager(
+            self.config, vram_ledger=self.vram_ledger
+        )
         self.cpu_pool = OrderedCameraWorkerPool()
 
     @property
@@ -495,11 +526,14 @@ class SharedInferenceRuntime:
                 logger.warning("GPURoiTensorBus initialization deferred", exc_info=True)
             self.vram_ledger.reconcile_with_nvml()
             self.vram_ledger.publish(self._status_redis)
+            if self.live_encoder_manager is not None:
+                self.live_encoder_manager.set_vram_ledger(self.vram_ledger)
             publish_status(
                 self._status_redis,
                 "running",
                 gpu=self.gpu,
                 decode_telemetry=self.collect_decode_telemetry(),
+                whep_encoder=self.collect_whep_encoder_status(),
             )
             return True
         return False
@@ -672,6 +706,9 @@ class SharedInferenceRuntime:
                 runtime.pipeline.profile_config = definition.profile_config
                 if source_changed:
                     self._stop_reader(runtime.reader)
+                    self.cpu_pool.flush_camera(camera_id, timeout=5.0)
+                    if self.live_encoder_manager is not None:
+                        self.live_encoder_manager.stop_camera(camera_id)
                     runtime.reader = self._start_reader(definition)
                     runtime.last_seq = 0
         if definitions:
@@ -696,6 +733,48 @@ class SharedInferenceRuntime:
     def collect_decode_telemetry(self) -> dict:
         return aggregate_decode_telemetry(
             self.cameras, self.config, caps=self._decode_caps
+        )
+
+    def collect_whep_encoder_status(self) -> dict:
+        if self.live_encoder_manager is not None:
+            return self.live_encoder_manager.status()
+        return {
+            "enabled": False,
+            "active_cameras": [],
+            "nvenc_available": False,
+            "sei_embedded": False,
+            "sei_sync_mode": "disabled",
+            "total_frames_pushed": 0,
+        }
+
+    def _feed_live_encoder(self, camera_id: int, captured) -> None:
+        manager = self.live_encoder_manager
+        if manager is None:
+            return
+        has_demand = self.live_demand.whep_watched(camera_id)
+        if not has_demand:
+            manager.ensure_streaming(
+                camera_id, 0, 0, self.live_settings.max_fps, has_demand=False
+            )
+            return
+        frame = (
+            captured.ensure_cpu_bgr()
+            if callable(getattr(captured, "ensure_cpu_bgr", None))
+            else getattr(captured, "frame", None)
+        )
+        if frame is None or not hasattr(frame, "shape") or not hasattr(frame, "tobytes"):
+            return
+        height, width = int(frame.shape[0]), int(frame.shape[1])
+        pts_ns = int(getattr(captured, "monotonic_pts_ns", None) or time.monotonic_ns())
+        manager.push_frame(
+            camera_id,
+            frame.tobytes(),
+            width=width,
+            height=height,
+            fps=self.live_settings.max_fps,
+            seq=int(getattr(captured, "seq", 0)),
+            monotonic_pts_ns=pts_ns,
+            has_demand=True,
         )
 
     def _start_reader(self, definition: CameraDefinition) -> CaptureReader:
@@ -735,6 +814,8 @@ class SharedInferenceRuntime:
         self._stop_reader(runtime.reader)
         self.cpu_pool.flush_camera(runtime.definition.camera_id, timeout=5.0)
         self.live_demand.unregister(runtime.definition.camera_id)
+        if self.live_encoder_manager is not None:
+            self.live_encoder_manager.stop_camera(runtime.definition.camera_id)
         runtime.pipeline.shutdown()
 
     def _publish_live_stats(self, now: float) -> None:
@@ -749,6 +830,7 @@ class SharedInferenceRuntime:
             "demand_errors": self.live_demand.errors,
             "publish_errors": self.live_publisher.errors,
             "cpu_pool": self.cpu_pool.stats(),
+            "whep_encoder": self.collect_whep_encoder_status(),
             "cameras": {
                 str(camera_id): runtime.reader.stats()
                 for camera_id, runtime in self.cameras.items()
@@ -776,6 +858,8 @@ class SharedInferenceRuntime:
                     self.encode_budget.total_fps = float(scaled_fps)
                 if now - self._ledger_publish_at >= 5.0:
                     self._ledger_publish_at = now
+                    if self.live_encoder_manager is not None:
+                        self.live_encoder_manager.reap_idle()
                     self.vram_ledger.reconcile_with_nvml()
                     self.vram_ledger.publish(self._status_redis)
                     self.voi_scheduler.publish(self._status_redis)
@@ -801,6 +885,7 @@ class SharedInferenceRuntime:
                         "running",
                         gpu=self.gpu,
                         decode_telemetry=self.collect_decode_telemetry(),
+                        whep_encoder=self.collect_whep_encoder_status(),
                     )
                     if self.face_stage is not None:
                         self.face_stage.publish_status(self._status_redis)
@@ -1112,6 +1197,7 @@ class SharedInferenceRuntime:
                                 gpu_rgb_chw=getattr(_cap, "gpu_rgb_chw", None),
                                 captured=_cap,
                             )
+                            self._feed_live_encoder(_rt.definition.camera_id, _cap)
                             _rt.pipeline.trace.gpu_bus(
                                 voi_lambda=_lam,
                                 bucket=_bkt,
@@ -1143,6 +1229,8 @@ class SharedInferenceRuntime:
                     time.sleep(sleep_needed)
         finally:
             self.cpu_pool.shutdown(wait=True, timeout=10.0)
+            if self.live_encoder_manager is not None:
+                self.live_encoder_manager.stop_all()
             if self.pattern_stage is not None:
                 self.pattern_stage.stop()
             if self.gpu_bus is not None:

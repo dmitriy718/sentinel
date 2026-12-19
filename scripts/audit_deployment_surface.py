@@ -421,7 +421,13 @@ def _check_published_ports(
                     )
                 )
             continue
-        if svc_name == "mediamtx" and published == 8189 and target_port == 8189 and proto in {"udp", "tcp"}:
+        if (
+            svc_name == "mediamtx"
+            and "whep" in (svc.get("profiles") or [])
+            and published == 8189
+            and target_port == 8189
+            and proto in {"udp", "tcp"}
+        ):
             continue
 
         findings.append(

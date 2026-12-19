@@ -34,6 +34,8 @@ x-core-service: &core-service
     SENTINEL_REDIS__TRANSIENT_PASSWORD_FILE: /mnt/sentinel-data/redis-secrets/redis-transient.password
     SENTINEL_SECURITY__SECRET_DIR: /mnt/sentinel-data/secrets
     SENTINEL_KEY_VAULT_DIR: /mnt/sentinel-data/secrets/key_vault
+    SENTINEL_STREAMING__MEDIAMTX_PUBLISH_SECRET_FILE: ${SENTINEL_MEDIAMTX_PUBLISH_SECRET_FILE:-/mnt/sentinel-data/secrets/mediamtx-publish.secret}
+    SENTINEL_STREAMING__MEDIAMTX_PUBLISH_SECRET: ${SENTINEL_MEDIAMTX_PUBLISH_SECRET:-}
     SENTINEL_ENVIRONMENT: ${SENTINEL_ENVIRONMENT:-production}
     PYTHONPATH: /opt/sentinel
     # Device identity for licensing comes from the host machine-id (read-only).
@@ -90,6 +92,12 @@ services:
         fi;
         chown 10001:999 $$secret && chmod 0440 $$secret;
         done
+        && mtx_secret=/mnt/sentinel-data/secrets/mediamtx-publish.secret;
+        if [ ! -s $$mtx_secret ]; then
+        python -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(32))' > $$mtx_secret.tmp
+        && mv $$mtx_secret.tmp $$mtx_secret;
+        fi;
+        chown 10001:10001 $$mtx_secret && chmod 0400 $$mtx_secret
 
   redis:
     image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
@@ -392,6 +400,11 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    ports:
+      - "${SENTINEL_WEBRTC_UDP_PORT:-8189}:8189/udp"
+      - "${SENTINEL_WEBRTC_TCP_PORT:-8189}:8189/tcp"
+    environment:
+      MTX_WEBRTCADDITIONALHOSTS: ${SENTINEL_WEBRTC_ADDITIONAL_HOSTS:-}
     networks:
       - frontend
       - transient

@@ -80,6 +80,7 @@ def publish_status(
     gpu: GPUInfo | None = None,
     reason: str | None = None,
     decode_telemetry: dict[str, Any] | None = None,
+    whep_encoder: dict[str, Any] | None = None,
 ) -> None:
     """Best-effort status for the readiness center (expires if inference dies)."""
     payload: dict[str, Any] = {
@@ -90,6 +91,8 @@ def publish_status(
     }
     if decode_telemetry is not None:
         payload["decode_telemetry"] = decode_telemetry
+    if whep_encoder is not None:
+        payload["whep_encoder"] = whep_encoder
     try:
         redis_client.set(STATUS_KEY, json.dumps(payload), ex=STATUS_TTL_SECONDS)
     except Exception:

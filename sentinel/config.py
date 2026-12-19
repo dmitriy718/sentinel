@@ -260,6 +260,40 @@ class StreamingConfig(BaseModel):
     whep_enabled: bool = False
     live_nvenc_enabled: bool = False
     whep_ice_servers: list[str] = Field(default_factory=list)
+    mediamtx_rtsp_url: str = "rtsp://mediamtx:8554"
+    mediamtx_publish_secret: str | None = None
+    mediamtx_publish_secret_file: str | None = None
+
+    def resolve_mediamtx_publish_secret(self) -> str | None:
+        """Resolve the shared MediaMTX RTSP publish secret from config, env, or file."""
+        direct = (self.mediamtx_publish_secret or "").strip()
+        if direct:
+            return direct
+        env_alias = (os.getenv("SENTINEL_MEDIAMTX_PUBLISH_SECRET") or "").strip()
+        if env_alias:
+            return env_alias
+        secret_file = (
+            self.mediamtx_publish_secret_file
+            or os.getenv("SENTINEL_MEDIAMTX_PUBLISH_SECRET_FILE")
+            or ""
+        ).strip()
+        if secret_file:
+            try:
+                content = Path(secret_file).read_text(encoding="utf-8").strip()
+                if content:
+                    return content
+            except OSError:
+                return None
+        return None
+
+    def __repr__(self) -> str:
+        secret_state = "<redacted>" if self.mediamtx_publish_secret else None
+        return (
+            f"StreamingConfig(whep_enabled={self.whep_enabled!r}, "
+            f"live_nvenc_enabled={self.live_nvenc_enabled!r}, "
+            f"mediamtx_rtsp_url={self.mediamtx_rtsp_url!r}, "
+            f"mediamtx_publish_secret={secret_state!r})"
+        )
 
 
 class FacesConfig(BaseModel):
