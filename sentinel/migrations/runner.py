@@ -33,6 +33,7 @@ from sentinel.models.fleet import DPFederatedRound, E2EEKeyEnvelope, FleetOTABun
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.incident import Incident, IncidentAlert
+from sentinel.models.outbox import OUTBOX_MODELS
 from sentinel.models.pattern import (
     PATTERN_MODELS,
     PatternCalibration,
@@ -50,6 +51,8 @@ from sentinel.utils.camera_source import (
 )
 
 logger = logging.getLogger("sentinel.migrations")
+
+MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 25))
 
 
 def _migration_timestamp() -> str:
@@ -74,6 +77,16 @@ async def _column_names(connection, table: str) -> set[str]:
             }
         )
     )
+
+
+async def _column_length(connection, table: str, column_name: str) -> int | None:
+    def _inspect(sync) -> int | None:
+        for column in inspect(sync).get_columns(table):
+            if column["name"] == column_name:
+                return getattr(column["type"], "length", None)
+        return None
+
+    return await connection.run_sync(_inspect)
 
 
 async def run_migrations(engine: AsyncEngine) -> list[str]:
@@ -445,6 +458,7 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             ("021", _migrate_021_c2pa_pq_e2ee_dp_federated),
             ("022", _migrate_022_fleet_redactor_and_sync),
             ("023", _migrate_023_auto_enroll_thresholds),
+            ("024", _migrate_024_outbox_and_checkpoints),
         ):
             if version not in applied:
                 await fn(connection)
@@ -718,10 +732,31 @@ async def _widen_sqlite_column_by_rebuild(
     connection,
     model,
     columns_csv: str,
+    *,
+    backup_suffix: str = "legacy_017",
+    child_models: tuple = (),
 ) -> None:
-    """Rebuild an existing SQLite table cleanly so VARCHAR(128) becomes TEXT."""
+    """Rebuild an existing SQLite table cleanly while preserving any FK child tables."""
     table_name = model.__table__.name
-    backup_name = f"{table_name}_legacy_017"
+    backup_name = f"{table_name}_{backup_suffix}"
+    existing_tables = await _table_names(connection)
+
+    saved_children: list[tuple[object, list[str], list[dict]]] = []
+    for child_model in child_models:
+        child_table = child_model.__table__.name
+        if child_table not in existing_tables:
+            continue
+        existing_child_cols = await _column_names(connection, child_table)
+        child_cols = [
+            col.name for col in child_model.__table__.columns if col.name in existing_child_cols
+        ]
+        cols_sql = ", ".join(child_cols)
+        rows = (
+            await connection.execute(text(f"SELECT {cols_sql} FROM {child_table}"))
+        ).mappings().all()
+        saved_children.append((child_model, child_cols, [dict(r) for r in rows]))
+        await connection.exec_driver_sql(f"DROP TABLE {child_table}")
+
     indexes = await connection.run_sync(
         lambda sync: [
             idx["name"] for idx in inspect(sync).get_indexes(table_name) if idx.get("name")
@@ -735,6 +770,19 @@ async def _widen_sqlite_column_by_rebuild(
         f"INSERT INTO {table_name} ({columns_csv}) SELECT {columns_csv} FROM {backup_name}"
     )
     await connection.exec_driver_sql(f"DROP TABLE {backup_name}")
+
+    for child_model, child_cols, child_rows in saved_children:
+        await connection.run_sync(
+            lambda sync, m=child_model: m.__table__.create(sync, checkfirst=True)
+        )
+        if child_rows:
+            child_table = child_model.__table__.name
+            cols_sql = ", ".join(child_cols)
+            params_sql = ", ".join(f":{col}" for col in child_cols)
+            await connection.execute(
+                text(f"INSERT INTO {child_table} ({cols_sql}) VALUES ({params_sql})"),
+                child_rows,
+            )
 
 
 async def _migrate_017_pq_text_columns_and_pg_triggers(connection) -> None:
@@ -816,3 +864,38 @@ async def _migrate_022_fleet_redactor_and_sync(connection) -> None:
 async def _migrate_023_auto_enroll_thresholds(connection) -> None:
     """Add nullable FaceSettings auto-enrollment quality threshold override columns."""
     await _add_missing_columns(connection, FaceSettings)
+
+
+async def _migrate_024_outbox_and_checkpoints(connection) -> None:
+    """Create durable job/outbox/checkpoint tables and widen footage_change_requests.status."""
+    for model in OUTBOX_MODELS:
+        await connection.run_sync(
+            lambda sync, m=model: m.__table__.create(sync, checkfirst=True)
+        )
+
+    tables = await _table_names(connection)
+    if "footage_change_requests" not in tables:
+        return
+
+    status_len = await _column_length(connection, "footage_change_requests", "status")
+    if status_len is None or status_len >= 40:
+        return
+
+    if connection.dialect.name == "postgresql":
+        await connection.exec_driver_sql(
+            "ALTER TABLE footage_change_requests ALTER COLUMN status TYPE VARCHAR(40)"
+        )
+    else:
+        existing_cols = await _column_names(connection, "footage_change_requests")
+        cols_csv = ", ".join(
+            col.name
+            for col in FootageChangeRequest.__table__.columns
+            if col.name in existing_cols
+        )
+        await _widen_sqlite_column_by_rebuild(
+            connection,
+            FootageChangeRequest,
+            cols_csv,
+            backup_suffix="legacy_024",
+            child_models=(FootageChangeApproval, FleetOTABundle),
+        )

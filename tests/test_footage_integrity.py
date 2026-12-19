@@ -14,7 +14,7 @@ from sqlalchemy import select, text
 
 from sentinel.config import SentinelConfig
 from sentinel.maintenance import enforce_tenant_retention
-from sentinel.migrations.runner import run_migrations
+from sentinel.migrations.runner import MIGRATION_VERSIONS, run_migrations
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.audit_chain import MerkleAuditBlock
 from sentinel.models.base import get_engine, get_session
@@ -229,10 +229,9 @@ async def test_migration_011_rebuilds_legacy_chain_and_installs_triggers(tmp_pat
         async for session in get_session(engine):
             await global_merkle_engine.append_block(session, tenant_id=1, action="legacy", payload={})
 
-        assert await run_migrations(engine) == [
-            "011", "012", "013", "014", "015", "016",
-            "017", "018", "019", "020", "021", "022", "023",
-        ]
+        assert await run_migrations(engine) == list(
+            MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("011"):]
+        )
 
         async for session in get_session(engine):
             # Second tenant can now start its own chain at sequence 1.

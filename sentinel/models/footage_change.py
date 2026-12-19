@@ -38,7 +38,7 @@ class FootageChangeRequest(Base):
     )
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     params: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    status: Mapped[str] = mapped_column(String(40), nullable=False, default="pending")
     requested_by: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=False
     )

@@ -50,8 +50,10 @@ class S3SigV4Signer:
         key: str,
         expires_seconds: int = 3600,
         now: datetime.datetime | None = None,
+        method: str = "GET",
     ) -> str:
-        """Generate a signed presigned GET URL for secure direct browser streaming."""
+        """Generate a signed presigned URL for S3/MinIO access (GET or HEAD)."""
+        http_method = method.strip().upper() or "GET"
         if now is None:
             now = datetime.datetime.now(datetime.timezone.utc)
 
@@ -80,7 +82,7 @@ class S3SigV4Signer:
         payload_hash = "UNSIGNED-PAYLOAD"
 
         canonical_request = (
-            f"GET\n{canonical_uri}\n{canonical_querystring}\n"
+            f"{http_method}\n{canonical_uri}\n{canonical_querystring}\n"
             f"{canonical_headers}\n{signed_headers}\n{payload_hash}"
         )
 

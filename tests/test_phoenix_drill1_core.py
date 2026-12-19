@@ -44,7 +44,7 @@ from sentinel.gpu_runtime.vram_ledger import (
     SLOT_RISK_FORENSIC_ORT,
     VRAMLedger,
 )
-from sentinel.migrations.runner import run_migrations
+from sentinel.migrations.runner import MIGRATION_VERSIONS, run_migrations
 from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
 from sentinel.models.alert import Alert, AlertClip, AlertNotification
 from sentinel.models.base import get_engine
@@ -1368,7 +1368,7 @@ async def test_migration_015_config_alias_heartbeat_loop_logging_and_ssrf(
                     {"v": ver},
                 )
         applied = await run_migrations(eng)
-        assert applied == ["015", "016", "017", "018", "019", "020", "021", "022", "023"]
+        assert applied == list(MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("015"):])
         async with eng.connect() as conn:
             tables = {
                 row[0]

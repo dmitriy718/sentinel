@@ -33,6 +33,12 @@ from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.models.mesh import MeshNode, MeshStreamLease
 from sentinel.models.motion_proposal import MotionProposalConfig
 from sentinel.models.onboarding import OnboardingProgress
+from sentinel.models.outbox import (
+    OUTBOX_MODELS,
+    CleanupOutboxItem,
+    DurableJob,
+    MigrationCheckpoint,
+)
 from sentinel.models.pattern import (
     PatternCalibration,
     PatternCameraSettings,
@@ -85,11 +91,13 @@ __all__ = [
     "CameraProfile",
     "CameraTopologyEdge",
     "CellularModeConfig",
+    "CleanupOutboxItem",
     "DPFederatedRound",
     "DeferredClipRequest",
     "DetachedApprovalSignature",
     "DigitalTwinAsset",
     "DisclosurePack",
+    "DurableJob",
     "E2EEKeyEnvelope",
     "FaceComplianceRecord",
     "FaceRecognitionLog",
@@ -116,7 +124,9 @@ __all__ = [
     "MerkleEpochSeal",
     "MeshNode",
     "MeshStreamLease",
+    "MigrationCheckpoint",
     "MotionProposalConfig",
+    "OUTBOX_MODELS",
     "OnboardingProgress",
     "OwnerApprovalKey",
     "PROVENANCE_MODELS",

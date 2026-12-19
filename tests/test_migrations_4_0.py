@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import text
 
-from sentinel.migrations.runner import run_migrations
+from sentinel.migrations.runner import MIGRATION_VERSIONS, run_migrations
 from sentinel.models.base import get_engine
 from sentinel.models.audit_chain import MerkleEpochSeal
 from sentinel.provenance.models import RatchetEpochPublicKey
@@ -71,7 +71,7 @@ async def test_migrations_017_to_022_upgrade_from_016_and_widen_pq_columns(tmp_p
             )
 
         applied = await run_migrations(engine)
-        assert applied == ["017", "018", "019", "020", "021", "022", "023"]
+        assert applied == list(MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("017"):])
         # Idempotent second run
         assert await run_migrations(engine) == []
 

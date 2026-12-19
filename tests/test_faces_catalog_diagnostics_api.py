@@ -45,7 +45,7 @@ from sentinel.faces.service import (
     service_funnel_key,
 )
 from sentinel.inference.trace import InferenceTrace
-from sentinel.migrations.runner import run_migrations
+from sentinel.migrations.runner import MIGRATION_VERSIONS, run_migrations
 from sentinel.models.audit import AuditLog
 from sentinel.models.audit_chain import MerkleAuditBlock
 from sentinel.models.base import get_engine, get_session
@@ -681,7 +681,7 @@ async def test_migration_022_to_023_adds_nullable_auto_enroll_columns_idempotent
             )
 
         applied = await run_migrations(engine)
-        assert applied == ["023"]
+        assert applied == list(MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("023"):])
         # Second run is strictly idempotent
         assert await run_migrations(engine) == []
 

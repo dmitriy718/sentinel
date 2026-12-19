@@ -7,10 +7,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+import httpx
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.api.contracts import OperationResult
 from sentinel.api.deps import (
     get_current_user,
     get_db_session,
@@ -149,6 +151,10 @@ class ReclaimStorageRequest(BaseModel):
     older_than_days: int = Field(7, ge=7, le=365)
 
 
+class TestS3ConnectionRequest(BaseModel):
+    probe: bool = False
+
+
 @router.get("/config", summary="Get S3 archival configuration")
 async def get_s3_config(
     db: AsyncSession = Depends(get_db_session),
@@ -258,16 +264,22 @@ async def update_s3_config(
     return _sanitize_s3_config_dict(config)
 
 
-@router.post("/test-connection", summary="Test S3 configuration and presigned signing")
+@router.post("/test-connection", summary="Test S3 configuration and optional live connectivity probe")
 async def test_s3_connection(
+    probe: bool = Query(
+        False,
+        description="Execute a bounded live HTTP HEAD probe against the presigned S3 URL",
+    ),
+    payload: TestS3ConnectionRequest | None = Body(default=None),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Verify S3 credentials by generating a test presigned signature."""
+    """Verify S3 credentials via local SigV4 signing or an optional bounded live HEAD probe."""
     require_owner_or_admin(current_user)
     config = await global_s3_archiver.get_or_create_config(db, current_user.tenant_id)
     await _validate_s3_endpoint_url(config.endpoint_url)
     secret_access_key = _resolve_s3_secret(config)
+    should_probe = bool(probe or (payload.probe if payload is not None else False))
 
     signer = S3SigV4Signer(
         access_key_id=config.access_key_id,
@@ -279,10 +291,95 @@ async def test_s3_connection(
         bucket=config.bucket_name,
         key="test-ping.txt",
         expires_seconds=60,
+        method="HEAD" if should_probe else "GET",
     )
 
+    if not should_probe:
+        result = OperationResult(
+            status="signed_only_not_probed",
+            message=(
+                "Presigned S3 URL generated locally; no live connectivity probe was executed"
+            ),
+            resource_type="s3_archive_config",
+            resource_id=str(config.id),
+            verified=False,
+            details={
+                "endpoint": config.endpoint_url,
+                "bucket": config.bucket_name,
+                "probed": False,
+            },
+        )
+        return {
+            **result.model_dump(),
+            "endpoint": config.endpoint_url,
+            "bucket": config.bucket_name,
+            "presigned_sample_url": test_url,
+        }
+
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=5.0,
+        ) as client:
+            resp = await client.head(test_url)
+    except (httpx.HTTPError, OSError) as exc:
+        result = OperationResult(
+            status="failed",
+            message=f"S3 live connectivity probe failed: {type(exc).__name__}",
+            resource_type="s3_archive_config",
+            resource_id=str(config.id),
+            verified=False,
+            details={
+                "endpoint": config.endpoint_url,
+                "bucket": config.bucket_name,
+                "probed": True,
+                "error_type": type(exc).__name__,
+            },
+        )
+        return {
+            **result.model_dump(),
+            "endpoint": config.endpoint_url,
+            "bucket": config.bucket_name,
+            "presigned_sample_url": test_url,
+        }
+
+    reachable = (200 <= resp.status_code < 300) or resp.status_code == 404
+    if reachable:
+        result = OperationResult(
+            status="completed",
+            message=(
+                "S3 endpoint responded to signed HEAD probe (bucket reachable)"
+                if resp.status_code == 404
+                else "S3 endpoint responded successfully to signed HEAD probe"
+            ),
+            resource_type="s3_archive_config",
+            resource_id=str(config.id),
+            verified=True,
+            details={
+                "endpoint": config.endpoint_url,
+                "bucket": config.bucket_name,
+                "probed": True,
+                "http_status": resp.status_code,
+            },
+        )
+    else:
+        result = OperationResult(
+            status="failed",
+            message=f"S3 signed HEAD probe rejected with HTTP {resp.status_code}",
+            resource_type="s3_archive_config",
+            resource_id=str(config.id),
+            verified=False,
+            details={
+                "endpoint": config.endpoint_url,
+                "bucket": config.bucket_name,
+                "probed": True,
+                "http_status": resp.status_code,
+            },
+        )
+
     return {
-        "status": "valid",
+        **result.model_dump(),
         "endpoint": config.endpoint_url,
         "bucket": config.bucket_name,
         "presigned_sample_url": test_url,

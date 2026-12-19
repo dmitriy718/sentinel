@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import text
 
-from sentinel.migrations.runner import run_migrations
+from sentinel.migrations.runner import MIGRATION_VERSIONS, run_migrations
 from sentinel.models.base import get_engine
 
 
@@ -58,10 +58,9 @@ async def test_migration_010_requires_legacy_system_admin_rotation(tmp_path):
                 """
             )
 
-        assert await run_migrations(engine) == [
-            "010", "011", "012", "013", "014", "015", "016",
-            "017", "018", "019", "020", "021", "022", "023",
-        ]
+        assert await run_migrations(engine) == list(
+            MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("010"):]
+        )
 
         async with engine.connect() as connection:
             columns = await connection.exec_driver_sql("PRAGMA table_info(users)")
