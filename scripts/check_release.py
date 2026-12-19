@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from sentinel.capability_contract import verify_capability_contract
 from sentinel.version import API_VERSION, __version__
 
 
@@ -198,6 +199,16 @@ def run_release_checks(
         )
 
     _run_deployment_surface_audit(root)
+
+    gate_root = root if (root / "tests").is_dir() else ROOT
+    contract_violations = verify_capability_contract(root, gate_root=gate_root)
+    if contract_violations:
+        details = "\n  - ".join(contract_violations)
+        raise RuntimeError(
+            f"Capability contract verification failed ({len(contract_violations)} violation(s)):\n"
+            f"  - {details}"
+        )
+
     return ver
 
 

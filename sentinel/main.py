@@ -149,8 +149,10 @@ tags_metadata = [
     {
         "name": "faces",
         "description": (
-            "Reserved optional face workflow. Live matching and enrollment are "
-            "not enabled in this release."
+            "Front-line face recognition enabled by default with fail-closed "
+            "jurisdiction and consent gates per camera. Provides encrypted "
+            "identity enrollment, consent releases, auto-enrollment funnel "
+            "diagnostics, and privacy-preserving retention controls."
         ),
     },
     {
@@ -163,8 +165,9 @@ tags_metadata = [
     {
         "name": "nl-search",
         "description": (
-            "Reserved natural-language search API. The optional embedding "
-            "worker is not enabled in this release."
+            "Dependency-gated natural-language video search API. Requires "
+            "OpenCV, NumPy, PyTorch, open_clip, and offline SigLIP/CLIP "
+            "weights; excludes pattern:* clips."
         ),
     },
     {

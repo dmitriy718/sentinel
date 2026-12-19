@@ -1,41 +1,53 @@
 # Sentinel 4.0.0 Capability Matrix
 
-"Supported" means a tested code path and operational procedure exist; it does not guarantee a camera count, frame rate, or detection probability on unmeasured site footage. Commission every site against its exact hardware and workload.
+Every capability listed below is bound to `sentinel/capability_contract.py` and verified automatically by `python scripts/check_release.py`. "Supported" means a tested code path and operational procedure exist; it does not guarantee a camera count, frame rate, or detection probability on unmeasured site footage. Commission every site against its exact hardware and workload.
 
-| Capability | Sentinel 4.0.0 | Dependency, runtime, or compliance condition |
-|---|---|---|
-| Authenticated dashboard, SPA & REST API | Yes (`amd64` + `arm64`) | Control plane (`Dockerfile`) is torch-free; PostgreSQL 17 HA or SQLite WAL (`secure_delete=ON`) |
-| Zero-copy decode & GPU privacy masks (`F4.01`) | Yes (NVDEC / NVMM / nvJPEG) | Automatic fallback to pinned host staging on unaccelerated USB inputs; Jetson uses `gstreamer_nvmm_dlpack` |
-| Opt-in NVENC WHEP & SEI PTS sync (`F4.02`) | Yes (`--profile whep`) | Ticket-gated `/whep/` + `/api/internal/mediamtx/auth`; instant WebSocket Live Engine fallback |
-| Optical tamper forensics & `QuietCoalescer` (`F4.03`) | Yes (P3 stream) | Hysteresis-gated (`>= 2.0 s`) blackout, spray-blur, and redirect detection |
-| Clean-room COCO RTMPose-t & dual gallery (`F4.04`) | Yes (Apache-2.0) | Partitioned embeddings + legacy suppression shadow retention |
-| Causal ST-GCN precursor forecasting (`F4.05`) | Yes (GPU tensor) | Strictly left-padded temporal convolutions; zero future leakage & zero face identity linkage |
-| Metric monocular depth & 3D zones (`F4.06`) | Yes (`CUDAExecutionProvider`) | Affine least-squares scale + `solvePnP`; uncalibrated cameras fall back calmly to 2D polygons |
-| Edge VLM post-incident triage (`F4.07`) | Co-residency gated | Blocked on `<= 8 GB` GPUs while live YOLO/Pose run (suspend mode or `>= 14 GB` SKU only); local-only |
-| CrossCamPredictor exit handover (`F4.08`) | Yes | Topology-constrained exit-boundary ranking with empirical transit EMA |
-| 60 GHz mmWave radar & LWIR thermal + ONVIF SOAP PTZ (`F4.09`–`F4.10`) | Yes | SSRF-restricted local/RFC1918 sensors; `radar_only_privacy` strips all optical captures |
-| MiniFASNet P2 PAD & GPU GCC-PHAT acoustic DOA (`F4.11`–`F4.12`) | Yes (CUDA) | Fail-closed P2 gate + `p2_minifasnet_80` zeroization receipt; PyTorch FFT correlation |
-| C2PA 2.1 JUMBF, RFC 3161 TSA, PQ + TPM2_Quote (`F4.13`–`F4.14`) | Yes | Ed25519 + optional ML-DSA-65 (`pqcrypto`); honest unattested software disclosure without `/dev/tpmrm0` |
-| DP-FedAvg, E2EE GF(256) Shamir & TUF OTA (`F4.15`–`F4.17`) | Yes | Strict epsilon budget & allowlist enforcement; zero plaintext server custody |
-| GPU PrivacyRedactor, 3D Twin & PG 17 HA (`F4.18`–`F4.20`) | Yes | Owner-only DisclosurePacks, React Three Fiber v9 GLB/PNG viewer, Replay Wall & pooled `asyncpg` |
-|---|---|---|
-| Authenticated dashboard, SPA & REST API | Yes (`amd64` + `arm64`) | Control plane (`Dockerfile`) is torch-free; PostgreSQL or SQLite WAL |
-| Camera scan, First-Run Wizard & Bridge | Yes | ONVIF/RTSP, USB/V4L2, `scripts/camera_bridge.py`, or `virtual://` simulator |
-| Object detection (`YOLO11`, legacy `yolov8*`) | GPU only | Verified CUDA GPU (`torch.cuda`, driver `580+` / JetPack `6.1`); zero CPU fallback |
-| Two-stage multi-object tracker (`ByteTrack`) | Yes (default) | Instant no-DB rollback to `CentroidTracker` via `inference.tracker: centroid` |
-| TensorRT engine export (`FP16` / `INT8`) | GPU / Jetson host | Built on target host only; `INT8` requires calibrated dataset + `--workspace-mb` |
-| AI Vision Live View & Model Trace | Yes (`< 100 ms` target relay) | Single-use `GETDEL` WS ticket over `redis-transient`; legacy WebRTC stub removed |
-| Front-Line Face Recognition | On by default (`YuNet` + `SFace` GPU) | Fail-closed per camera via jurisdiction/consent gates; encrypted crops & templates |
-| Early Warning: Physical Events | On by default (`RTMPose-t` GPU bursts) | Fail-closed per jurisdiction/DPIA gate; 7-day shadow mode; zero identity linkage |
-| E-Process Conformal Risk & CUDA VoI Bus | Yes (GPU runtime) | Zero-copy `GpuTensorBus`, contextual bandit VoI routing, calibrated risk bounds |
-| Lossless GOP Provenance & Merkle Audit | Yes (`worker` / `api`) | Read-only clip mounts in `api`, `0440` finalized clips, owner key quorum |
-| Two-Owner Dual-Control Footage Governance | Yes (mandatory) | Retention reductions (`>= 7d` floor + 7d delay), purges & owner changes gated (`011`) |
-| Alerts, zones, profiles, active learning | Yes | Inference running; `pattern_exclusion` polygons enforce cumulative area `< 80%` |
-| Natural-language search | Optional | OpenCV + vision embedding model/memory headroom; blocks `pattern:*` clips |
-| Email / Telegram / SMS / WhatsApp / HA | Optional | Provider configuration & egress allowlist |
-| Host-bound Ed25519 license enforcement | Production | Valid license signed to host `/etc/machine-id` (16-char Device ID) |
-| Generic ARM64 CPU inference | Not supported | Sentinel 3.0 refuses CPU-only inference (`Dockerfile.inference` rejects `arm64`) |
-| NVIDIA Jetson Orin edge container | Yes (`arm64`) | JetPack `6.1` (`L4T 36.4`, `Dockerfile.jetson` + `docker-compose.jetson.yml`) |
+## Maturity tiers
+
+- **`production_ready`**: Live-wired, tenant-isolated, and backed by automated regression and security gates on supported NVIDIA hosts.
+- **`hardware_gated`**: Verified code path requiring specific host hardware, optional accelerator runtimes, or offline model/TPM provisioning (automatically fails closed when absent).
+- **`experimental`**: Tested modules and APIs with explicit co-residency, calibration, or live-pipeline hardening still in progress; do not treat as un-gated production defaults.
+- **`contract_only`**: API, schema, cryptographic, or parser contracts verified in automated tests; physical adapters or live runtime executors are not yet wired for production traffic.
+
+## Capability contract table
+
+| Capability | Sentinel 4.0.0 | Capability ID | Maturity Tier | Verification Gate | Dependency, runtime, or compliance condition |
+|---|---|---|---|---|---|
+| Authenticated dashboard, SPA & REST API | Yes (`amd64` + `arm64`) | `control_plane_api` | `production_ready` | `tests/test_auth_adversarial_integration.py` | Control plane (`Dockerfile`) is torch-free; strict tenant scoping, session revocation, and SQLite WAL (`secure_delete=ON`) or PostgreSQL |
+| Camera scan, First-Run Wizard & Bridge | Yes | `camera_onboarding_bridge` | `production_ready` | `tests/test_gpu_and_camera_bridge.py` | ONVIF/RTSP, USB/V4L2, `scripts/camera_bridge.py`, or `virtual://` simulator |
+| Object detection (`YOLO11`, legacy `yolov8*`) & `ByteTrack` | GPU only | `core_detection` | `production_ready` | `tests/test_bytetrack.py` | Verified CUDA GPU (`torch.cuda`, driver `580+` / JetPack `6.1`); zero CPU fallback; instant rollback to `CentroidTracker` via `inference.tracker: centroid` |
+| AI Vision Live View & Model Trace | Yes (`< 100 ms` target relay) | `ai_live_view` | `production_ready` | `tests/test_live_ws.py` | Single-use `GETDEL` WS ticket over `redis-transient`; legacy WebRTC stub removed |
+| Alerts, zones, profiles & analytics | Yes | `alerts_zones_analytics` | `production_ready` | `tests/test_alert_worker.py` | Inference running; `pattern_exclusion` polygons enforce cumulative area `< 80%` |
+| Activity heatmaps, digests & profile schedules | Yes | `heatmaps_digests_schedules` | `production_ready` | `tests/test_heatmap_service.py` | Scheduled maintenance jobs and structured event query endpoints |
+| Front-Line Face Recognition | On by default (`YuNet` + `SFace` GPU) | `face_recognition` | `production_ready` | `tests/test_faces_live.py` | Fail-closed per camera via jurisdiction/consent gates; encrypted crops & templates; main-Redis funnel diagnostics |
+| Early Warning: Physical Events | On by default (`RTMPose-t` GPU bursts) | `early_warning_patterns` | `production_ready` | `tests/test_patterns_engine.py` | Fail-closed per jurisdiction/DPIA gate; 7-day shadow mode; zero face identity linkage |
+| E-Process Conformal Risk, VRAM Ledger & CUDA VoI Bus | Yes (GPU runtime) | `eprocess_risk_voi_bus` | `production_ready` | `tests/test_gpu_runtime_ledger_and_voi.py` | Deterministic 8 GB VRAM slot ledger, zero-copy `GpuTensorBus`, contextual bandit VoI routing, calibrated risk bounds |
+| Two-Owner Dual-Control Footage Governance | Yes (mandatory) | `footage_quorum` | `production_ready` | `tests/test_footage_integrity.py` | Read-only clip mounts in `api`, `0440` finalized clips, retention reductions (`>= 7d` floor + 7d delay), purges & owner changes gated |
+| Lossless GOP Provenance & Merkle Audit Chain | Yes (`worker` / `api`) | `merkle_audit` | `production_ready` | `tests/test_merkle_audit.py` | Per-tenant append-only Merkle chain with Ed25519 epoch seals and clip provenance receipts |
+| Outbound notifications (Email / Telegram / SMS / WhatsApp / Slack / HA) | Optional | `outbound_notifications` | `production_ready` | `tests/test_notifications.py` | Provider configuration & egress SSRF allowlist |
+| Host-bound Ed25519 license enforcement | Production | `host_license_enforcement` | `production_ready` | `tests/test_license_device_id.py` | Valid license signed to host `/etc/machine-id` (16-char Device ID) |
+| TensorRT engine export (`FP16` / `INT8`) | GPU / Jetson host | `tensorrt_export` | `hardware_gated` | `tests/test_tensorrt_builder.py` | Built on target host only; `INT8` requires calibrated dataset + `--workspace-mb` |
+| NVIDIA Jetson Orin edge container | Yes (`arm64`) | `jetson_orin_edge` | `hardware_gated` | `tests/test_deepstream_pipeline.py` | JetPack `6.1` (`L4T 36.4`, `Dockerfile.jetson` + `docker-compose.jetson.yml`); generic ARM64 CPU-only inference is refused |
+| Zero-copy decode & GPU privacy masks (`F4.01`) | Hardware gated (NVDEC / NVMM / nvJPEG) | `zero_copy_decode` | `hardware_gated` | `tests/test_zero_copy_decode.py` | Requires NVIDIA NVDEC/NVMM hardware; falls back to host staging on unaccelerated USB inputs; live zero-copy telemetry hardening pending |
+| Opt-in NVENC WHEP & SEI PTS sync (`F4.02`) | Opt-in (`--profile whep`) | `whep_live` | `hardware_gated` | `tests/test_whep_nvenc_gateway.py` | Requires `streaming.whep_enabled=true`, `streaming.live_nvenc_enabled=true`, and hardware NVENC; instant WebSocket Live Engine fallback |
+| Natural-language video search | Optional | `nl_search` | `hardware_gated` | `tests/test_nl_search_api.py` | Requires `cv2`, `numpy`, `torch`, `open_clip`, and offline SigLIP/CLIP weights (`SENTINEL_SIGLIP_WEIGHTS` / `SENTINEL_CLIP_WEIGHTS`); blocks `pattern:*` clips |
+| C2PA 2.1 JUMBF, RFC 3161 TSA, PQ + TPM2_Quote (`F4.13`–`F4.14`) | Hardware gated | `c2pa_pq_tpm_provenance` | `hardware_gated` | `tests/test_pq_tpm_quote.py` | Ed25519 software receipts active; ML-DSA-65 requires `pqcrypto` and hardware attestation requires `/dev/tpmrm0` (honest unattested disclosure otherwise) |
+| PostgreSQL 17 HA backend (`F4.20`) | Opt-in overlay | `postgres_ha` | `experimental` | `tests/test_pg_ha_and_sdk_v4.py` | Requires `asyncpg` and `docker-compose.postgres.yml` with secret-file password injection; migration backfill & HA soak hardening in progress |
+| Optical tamper forensics & `QuietCoalescer` (`F4.03`) | Experimental (P3 stream) | `optical_tamper` | `experimental` | `tests/test_tamper_cuda.py` | Hysteresis-gated (`>= 2.0 s`) blackout, spray-blur, and redirect detector tested in isolation; disabled by default until live pipeline wiring |
+| Causal ST-GCN precursor forecasting (`F4.05`) | Experimental (GPU tensor) | `stgcn_causal_forecasting` | `experimental` | `tests/test_stgcn_causal.py` | Strictly left-padded temporal convolutions with zero future leakage and zero face identity linkage; live weight provisioning gated |
+| Metric monocular depth & 3D zones (`F4.06`) | Experimental (`CUDAExecutionProvider`) | `depth_3d_zones` | `experimental` | `tests/test_depth_3d_zones.py` | Affine least-squares scale + `solvePnP`; uncalibrated cameras fall back cleanly to 2D polygons |
+| CrossCamPredictor exit handover (`F4.08`) | Experimental | `crosscam_handover` | `experimental` | `tests/test_crosscam_predictor.py` | Topology-constrained exit-boundary ranking with empirical transit EMA; requires site camera-topology calibration |
+| Edge VLM post-incident triage (`F4.07`) | Co-residency gated | `vlm_triage` | `experimental` | `tests/test_edge_vlm_triage.py` | Blocked on `<= 8 GB` GPUs while live YOLO/Pose run (suspend mode or `>= 14 GB` SKU only); requires configured local VLM sidecar endpoint |
+| MiniFASNet-V2 Face PAD (`F4.11`) | Experimental (CUDA) | `face_pad` | `experimental` | `tests/test_face_pad.py` | Requires provisioned `minifasnet_v2_80x80.onnx` and `p2_minifasnet_80` zeroization receipt; fail-closed policy enforcement in progress |
+| GPU PrivacyRedactor & 3D Digital Twin (`F4.18`–`F4.19`) | Experimental | `privacy_redactor_3d_twin` | `experimental` | `tests/test_privacy_redactor.py` | Owner-only DisclosurePacks, React Three Fiber v9 GLB/PNG viewer, and Replay Wall; full clip-level redaction hardening in progress |
+| Multi-modal sensors (60 GHz mmWave radar, LWIR thermal, acoustic DOA & ONVIF PTZ, `F4.09`–`F4.12`) | Contract only | `multi_modal_sensors` | `contract_only` | `tests/test_radar_mmwave.py` | SSRF-restricted local/RFC1918 sensor contracts and PyTorch FFT DOA verified; no calibrated physical sensor adapters live-wired |
+| DP-FedAvg & E2EE GF(256) Shamir relay (`F4.15`–`F4.16`) | Contract only | `federated_dp` | `contract_only` | `tests/test_federated_dp.py` | Differential-privacy gradient aggregation and Shamir secret-sharing contracts verified; durable privacy accountant & live federation pending |
+| Multi-node mesh clustering | Contract only | `mesh_orchestration` | `contract_only` | `tests/test_mesh_cluster.py` | Single-node mode active; durable consensus fencing and multi-node lease handoff pending |
+| Signed TUF OTA fleet updates (`F4.17`) | Contract only | `fleet_ota` | `contract_only` | `tests/test_fleet_ota.py` | Requires `SENTINEL_OTA_PUBLIC_KEY_FILE`; TUF metadata verification tested; durable anti-rollback executor pending |
+| Sandboxed vision plugins | Contract only | `plugins` | `contract_only` | `tests/test_plugin_registry.py` | Metadata registry API only; sandboxed signed ONNX executors are not yet provisioned |
+| Specialist camera profiles (Parking, ALPR, Weapons, Smoke/Fire, Queue, Anti-Theft) | Explicitly gated | `parking_alpr_specialists` | `contract_only` | `tests/test_optional_capability_gates.py` | Returns unavailable until an approved specialist model and pipeline module are provisioned |
+
+> **Unsupported architecture policy:** Sentinel refuses CPU-only neural inference across all releases (`Dockerfile.inference` rejects `arm64`, and `sentinel.inference.gpu.require_gpu` fails closed when no verified CUDA GPU is visible). Use `Dockerfile.jetson` + `docker-compose.jetson.yml` on ARM64 NVIDIA Jetson Orin hosts.
 
 ## Camera profile visibility
 
