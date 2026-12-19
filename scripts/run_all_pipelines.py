@@ -735,13 +735,30 @@ class SharedInferenceRuntime:
                             except Exception:
                                 logger.debug("GPU tensor bus upload skipped", exc_info=True)
                         cam_action = voi_plan.actions.get(camera_id, 1)
+                        iobind_ms = (
+                            self.gpu_bus.last_pose_iobind_ms
+                            if self.gpu_bus is not None and self.gpu_bus.last_pose_iobind_ms > 0
+                            else None
+                        )
+                        pattern_gpu_ms = (
+                            float(self.pattern_stage.camera_gpu_ms(camera_id))
+                            if self.pattern_stage is not None
+                            and callable(getattr(self.pattern_stage, "camera_gpu_ms", None))
+                            else 0.0
+                        )
+                        extra_gpu_ms = (
+                            pattern_gpu_ms
+                            if pattern_gpu_ms > 0.0
+                            else (float(iobind_ms) if iobind_ms is not None else 0.0)
+                        )
+                        combined_gpu_ms = infer_ms + extra_gpu_ms
                         self.voi_scheduler.record_trajectory(
                             kinematic_entropy=0.85 if cam_action == ACTION_DETECT_POSE_BURST else 0.15,
                             epistemic_sd=camera_epi_sd.get(camera_id, 0.0),
                             zone_risk=min(1.0, 0.25 * len(runtime.definition.zones)),
                             nvml_headroom=voi_plan.nvml_headroom,
                             action_a=cam_action,
-                            gpu_ms=infer_ms,
+                            gpu_ms=combined_gpu_ms,
                             alert_info_gain=1.0 if camera_id in voi_plan.pinned_cameras else 0.0,
                             tenant_id=runtime.definition.tenant_id,
                         )
@@ -750,11 +767,6 @@ class SharedInferenceRuntime:
                         vram_total = self.vram_ledger.total_memory_mb
                         p2_kernels = self.vram_ledger.p2_face_kernels_for(camera_id)
                         p2_open = self.vram_ledger.is_p2_gate_open(camera_id)
-                        iobind_ms = (
-                            self.gpu_bus.last_pose_iobind_ms
-                            if self.gpu_bus is not None and self.gpu_bus.last_pose_iobind_ms > 0
-                            else None
-                        )
                         dev_label = self._device_label
                         voi_lam = voi_plan.lambda_shadow_price
 

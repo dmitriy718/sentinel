@@ -402,6 +402,7 @@ class ENetSession:
         self.device_id = int(device_id)
         self.gpu_mem_limit_bytes = int(gpu_mem_limit_bytes)
         self._vram_ledger = vram_ledger
+        self._closed = False
         reserve_mb = max(1, math.ceil(self.gpu_mem_limit_bytes / (1024 * 1024)))
         if vram_ledger is not None:
             from sentinel.gpu_runtime.vram_ledger import SLOT_RISK_FORENSIC_ORT  # noqa: PLC0415
@@ -495,6 +496,14 @@ class ENetSession:
 
     def get_providers(self) -> list[str]:
         return list(self._session.get_providers() or [])
+
+    def close(self) -> None:
+        if not self._closed and self._vram_ledger is not None:
+            from sentinel.gpu_runtime.vram_ledger import SLOT_RISK_FORENSIC_ORT  # noqa: PLC0415
+
+            self._vram_ledger.release(SLOT_RISK_FORENSIC_ORT, "risk_enet")
+        self._closed = True
+        self._session = None
 
     def infer_raw(self, windows: np.ndarray) -> np.ndarray:
         """Run FP16 E-Net over ``(N, T=8, D=18)`` sequences using fixed buckets ``(1, 2, 4, 8, 16)``.

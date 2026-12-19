@@ -17,17 +17,52 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import math
+import os
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from sentinel.patterns.catalog import MODEL_ID
 
 _CHUNK = 1024 * 1024
 
+STGCN_MODEL_NAME = "sentinel-stgcn-precursor-v1"
+STGCN_PT_FILENAME = "stgcn_precursor.pt"
+STGCN_ONNX_FILENAME = "stgcn_precursor.onnx"
+STGCN_MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024
+STGCN_REQUIRED_PROVENANCE = "clean_commercial"
+STGCN_ALLOWED_OPSETS: tuple[int, ...] = (17, 18)
+STGCN_TEMPORAL_WINDOW = 24
+PAIR_FEATURE_DIM = 8
+
+SINGLE_PERSON_STGCN_CLASSES: tuple[str, ...] = (
+    "rapid_arm_raise",
+    "postural_collapse",
+    "concealment_tuck",
+    "grab_and_egress",
+    "evasive_loiter",
+)
+PAIR_SCENE_PRECURSOR_CLASSES: tuple[str, ...] = (
+    "approach_surge",
+    "crowd_compression",
+    "tandem_tailgate",
+)
+PRECURSOR_CLASSES: tuple[str, ...] = (
+    *SINGLE_PERSON_STGCN_CLASSES,
+    *PAIR_SCENE_PRECURSOR_CLASSES,
+)
+
 
 class PoseModelError(RuntimeError):
     """The pose model is missing or fails verification."""
+
+
+class STGCNManifestError(RuntimeError):
+    """The ST-GCN precursor artifact or manifest is missing, tampered, or non-compliant."""
 
 
 @dataclass(frozen=True)
@@ -166,3 +201,257 @@ def select_pose_manifest(models_dir: Path | str) -> PoseModelSpec:
     if clean_path.is_file() and clean_path.stat().st_size > 1024:
         return RTMPOSE_T_COCO_CLEAN
     return POSE_MODEL
+
+
+# ── ST-GCN precursor artifact manifest & verification ────────────────────────
+
+
+@dataclass(frozen=True)
+class STGCNManifest:
+    """Pinned integrity & provenance manifest for ST-GCN precursor artifacts."""
+
+    name: str
+    filename: str
+    format: str  # "onnx" | "pt"
+    sha256: str
+    size_bytes: int
+    provenance: str
+    window_t: int
+    solo_classes: tuple[str, ...]
+    pair_classes: tuple[str, ...]
+    pair_feature_dim: int
+    hidden_channels: int = 24
+    pair_hidden_channels: int = 24
+    solo_temperature: float = 1.0
+    pair_temperature: float = 1.0
+    opset_version: int | None = None
+    created_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "name": self.name,
+            "filename": self.filename,
+            "format": self.format,
+            "sha256": self.sha256,
+            "size_bytes": int(self.size_bytes),
+            "provenance": self.provenance,
+            "window_t": int(self.window_t),
+            "solo_classes": list(self.solo_classes),
+            "pair_classes": list(self.pair_classes),
+            "pair_feature_dim": int(self.pair_feature_dim),
+            "hidden_channels": int(self.hidden_channels),
+            "pair_hidden_channels": int(self.pair_hidden_channels),
+            "solo_temperature": float(self.solo_temperature),
+            "pair_temperature": float(self.pair_temperature),
+            "created_at": self.created_at,
+        }
+        if self.opset_version is not None:
+            payload["opset_version"] = int(self.opset_version)
+        return payload
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> STGCNManifest:
+        if not isinstance(raw, dict):
+            raise STGCNManifestError("ST-GCN manifest must be a JSON object")
+        try:
+            name = str(raw.get("name", STGCN_MODEL_NAME))
+            filename = str(raw["filename"])
+            fmt = str(raw["format"]).strip().lower()
+            sha256 = str(raw["sha256"]).strip().lower()
+            size_bytes = int(raw["size_bytes"])
+            provenance = str(raw["provenance"]).strip()
+            window_t = int(raw.get("window_t", STGCN_TEMPORAL_WINDOW))
+            solo_classes = tuple(str(c) for c in raw["solo_classes"])
+            pair_classes = tuple(str(c) for c in raw["pair_classes"])
+            pair_feature_dim = int(raw.get("pair_feature_dim", PAIR_FEATURE_DIM))
+            hidden_channels = int(raw.get("hidden_channels", 24))
+            pair_hidden_channels = int(raw.get("pair_hidden_channels", 24))
+            solo_temperature = float(raw.get("solo_temperature", 1.0))
+            pair_temperature = float(raw.get("pair_temperature", 1.0))
+            raw_opset = raw.get("opset_version")
+            opset_version = int(raw_opset) if raw_opset is not None else None
+            created_at = str(raw.get("created_at", ""))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise STGCNManifestError(f"Malformed ST-GCN manifest fields: {exc}") from exc
+
+        if fmt not in {"onnx", "pt"}:
+            raise STGCNManifestError(f"Unsupported ST-GCN artifact format: {fmt!r}")
+        if not _SHA_RE.fullmatch(sha256):
+            raise STGCNManifestError("ST-GCN manifest SHA-256 must be 64 lowercase hex characters")
+        if size_bytes <= 0 or size_bytes > STGCN_MAX_CHECKPOINT_BYTES:
+            raise STGCNManifestError(
+                f"ST-GCN artifact size_bytes {size_bytes} out of bounds (1..{STGCN_MAX_CHECKPOINT_BYTES})"
+            )
+        if window_t != STGCN_TEMPORAL_WINDOW:
+            raise STGCNManifestError(f"Expected ST-GCN window_t={STGCN_TEMPORAL_WINDOW}, got {window_t}")
+        if pair_feature_dim != PAIR_FEATURE_DIM:
+            raise STGCNManifestError(f"Expected pair_feature_dim={PAIR_FEATURE_DIM}, got {pair_feature_dim}")
+        if solo_classes != SINGLE_PERSON_STGCN_CLASSES:
+            raise STGCNManifestError("ST-GCN manifest solo_classes does not match canonical classes")
+        if pair_classes != PAIR_SCENE_PRECURSOR_CLASSES:
+            raise STGCNManifestError("ST-GCN manifest pair_classes does not match canonical classes")
+        if hidden_channels <= 0 or pair_hidden_channels <= 0:
+            raise STGCNManifestError("ST-GCN hidden channel counts must be positive")
+        if not math.isfinite(solo_temperature) or solo_temperature <= 0.0:
+            raise STGCNManifestError("ST-GCN solo_temperature must be finite and positive")
+        if not math.isfinite(pair_temperature) or pair_temperature <= 0.0:
+            raise STGCNManifestError("ST-GCN pair_temperature must be finite and positive")
+        if fmt == "onnx" and opset_version not in STGCN_ALLOWED_OPSETS:
+            raise STGCNManifestError(
+                f"ST-GCN ONNX opset_version must be in {STGCN_ALLOWED_OPSETS}, got {opset_version!r}"
+            )
+        return cls(
+            name=name,
+            filename=filename,
+            format=fmt,
+            sha256=sha256,
+            size_bytes=size_bytes,
+            provenance=provenance,
+            window_t=window_t,
+            solo_classes=solo_classes,
+            pair_classes=pair_classes,
+            pair_feature_dim=pair_feature_dim,
+            hidden_channels=hidden_channels,
+            pair_hidden_channels=pair_hidden_channels,
+            solo_temperature=solo_temperature,
+            pair_temperature=pair_temperature,
+            opset_version=opset_version,
+            created_at=created_at,
+        )
+
+
+def stgcn_manifest_path_for(artifact_path: Path | str) -> Path:
+    """Return canonical sidecar manifest path ``<filename>.manifest.json``."""
+    p = Path(artifact_path)
+    return p.with_name(f"{p.name}.manifest.json")
+
+
+def _resolve_stgcn_manifest_path(artifact_path: Path) -> Path:
+    primary = stgcn_manifest_path_for(artifact_path)
+    if primary.is_file():
+        return primary
+    legacy = artifact_path.with_suffix(".manifest.json")
+    if legacy.is_file():
+        return legacy
+    return primary
+
+
+def write_stgcn_manifest(
+    artifact_path: Path | str,
+    *,
+    format: str | None = None,
+    provenance: str = STGCN_REQUIRED_PROVENANCE,
+    hidden_channels: int = 24,
+    pair_hidden_channels: int = 24,
+    solo_temperature: float = 1.0,
+    pair_temperature: float = 1.0,
+    opset_version: int | None = None,
+    manifest_out: Path | str | None = None,
+) -> STGCNManifest:
+    """Hash *artifact_path* in 1 MB chunks and atomically write its manifest."""
+    path = Path(artifact_path)
+    if not path.is_file():
+        raise STGCNManifestError(f"Cannot write manifest for missing ST-GCN artifact: {path.name}")
+    size = path.stat().st_size
+    if size <= 0 or size > STGCN_MAX_CHECKPOINT_BYTES:
+        raise STGCNManifestError(
+            f"ST-GCN artifact {path.name} size {size} exceeds max allowed {STGCN_MAX_CHECKPOINT_BYTES} bytes"
+        )
+    resolved_fmt = (format or ("onnx" if path.suffix.lower() == ".onnx" else "pt")).strip().lower()
+    if resolved_fmt == "onnx" and opset_version is None:
+        opset_version = 18
+    manifest = STGCNManifest(
+        name=STGCN_MODEL_NAME,
+        filename=path.name,
+        format=resolved_fmt,
+        sha256=sha256_file(path),
+        size_bytes=size,
+        provenance=str(provenance),
+        window_t=STGCN_TEMPORAL_WINDOW,
+        solo_classes=SINGLE_PERSON_STGCN_CLASSES,
+        pair_classes=PAIR_SCENE_PRECURSOR_CLASSES,
+        pair_feature_dim=PAIR_FEATURE_DIM,
+        hidden_channels=int(hidden_channels),
+        pair_hidden_channels=int(pair_hidden_channels),
+        solo_temperature=float(solo_temperature),
+        pair_temperature=float(pair_temperature),
+        opset_version=opset_version,
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    # Validate structural invariants before persisting.
+    STGCNManifest.from_dict(manifest.to_dict())
+    target = Path(manifest_out) if manifest_out is not None else stgcn_manifest_path_for(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return manifest
+
+
+def load_stgcn_manifest(manifest_path: Path | str) -> STGCNManifest:
+    path = Path(manifest_path)
+    if not path.is_file():
+        raise STGCNManifestError(f"ST-GCN manifest missing: {path.name}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise STGCNManifestError(f"Could not parse ST-GCN manifest {path.name}: {exc}") from exc
+    return STGCNManifest.from_dict(raw)
+
+
+def verify_stgcn_artifact(
+    artifact_path: Path | str,
+    manifest: STGCNManifest | None = None,
+    *,
+    max_bytes: int = STGCN_MAX_CHECKPOINT_BYTES,
+    required_provenance: str = STGCN_REQUIRED_PROVENANCE,
+) -> STGCNManifest:
+    """Verify ST-GCN artifact bounds (<= 16 MB), clean provenance, and chunked SHA-256."""
+    path = Path(artifact_path)
+    if not path.is_file():
+        raise STGCNManifestError(f"ST-GCN artifact is missing: {path.name}")
+    actual_size = path.stat().st_size
+    if actual_size <= 0 or actual_size > int(max_bytes):
+        raise STGCNManifestError(
+            f"ST-GCN artifact {path.name} size {actual_size} bytes exceeds limit ({int(max_bytes)} bytes)"
+        )
+    resolved = manifest if manifest is not None else load_stgcn_manifest(_resolve_stgcn_manifest_path(path))
+    if resolved.provenance != required_provenance:
+        raise STGCNManifestError(
+            f"ST-GCN artifact {path.name} provenance {resolved.provenance!r} != {required_provenance!r}"
+        )
+    expected_fmt = "onnx" if path.suffix.lower() == ".onnx" else "pt"
+    if resolved.format != expected_fmt:
+        raise STGCNManifestError(
+            f"ST-GCN artifact format mismatch for {path.name}: manifest={resolved.format!r}, file={expected_fmt!r}"
+        )
+    if actual_size != resolved.size_bytes:
+        raise STGCNManifestError(
+            f"ST-GCN artifact {path.name} size mismatch: expected {resolved.size_bytes}, got {actual_size}"
+        )
+    actual_sha = sha256_file(path)
+    if not hmac.compare_digest(actual_sha, resolved.sha256):
+        raise STGCNManifestError(f"ST-GCN artifact {path.name} SHA-256 mismatch")
+    return resolved
+
+
+def resolve_stgcn_model(models_dir: Path | str) -> tuple[Path, STGCNManifest] | None:
+    """Prefer verified ONNX over verified PyTorch ST-GCN checkpoint in *models_dir*."""
+    base = Path(models_dir)
+    for filename in (STGCN_ONNX_FILENAME, STGCN_PT_FILENAME):
+        candidate = base / filename
+        if candidate.is_file():
+            return candidate, verify_stgcn_artifact(candidate)
+    return None
+
+
+def stgcn_model_provisioned(config: Any) -> Path | None:
+    """Return provisioned ST-GCN artifact path in ``risk_models_dir(config)`` (ONNX preferred)."""
+    from sentinel.risk.manifest import risk_models_dir  # noqa: PLC0415
+
+    base = risk_models_dir(config)
+    for filename in (STGCN_ONNX_FILENAME, STGCN_PT_FILENAME):
+        candidate = base / filename
+        if candidate.is_file() and _resolve_stgcn_manifest_path(candidate).is_file():
+            return candidate
+    return None

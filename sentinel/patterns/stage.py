@@ -338,6 +338,9 @@ class _CamState:
     last_e_ratio: float = 0.0
     last_threshold_log_e: float = 2.9957
     last_stgcn_forecast: Any = None
+    last_pose_ms: float = 0.0
+    last_risk_ms: float = 0.0
+    last_stgcn_ms: float = 0.0
 
 
 @dataclass
@@ -466,6 +469,24 @@ class PatternStage:
             logger.info("Optional E-Net CUDA session not loaded (%s); running analytical e-process", redact(str(exc)))
             enet_sess = None
         common["enet_session"] = enet_sess
+        stgcn_forecaster = None
+        try:
+            from sentinel.patterns.manifest import stgcn_model_provisioned  # noqa: PLC0415
+            from sentinel.patterns.stgcn import CausalSTGCNForecaster  # noqa: PLC0415
+
+            stgcn_path = stgcn_model_provisioned(config)
+            if stgcn_path is not None:
+                stgcn_forecaster = CausalSTGCNForecaster(
+                    checkpoint_path=stgcn_path,
+                    device_id=device_id,
+                    vram_ledger=vram_ledger,
+                    require_cuda=True,
+                    require_verified=True,
+                )
+        except Exception as exc:
+            logger.info("Optional ST-GCN forecaster not loaded (%s); skipping precursor head", redact(str(exc)))
+            stgcn_forecaster = None
+        common["stgcn_forecaster"] = stgcn_forecaster
         try:
             from sentinel.patterns.manifest import pose_models_dir, resolve_pose_model  # noqa: PLC0415
             from sentinel.patterns.pose import PoseEngine, PoseWorker  # noqa: PLC0415
@@ -480,6 +501,15 @@ class PatternStage:
             )
             return cls(worker=PoseWorker(engine, gpu_bus=gpu_bus, start=start_worker), **common)
         except Exception as exc:  # missing model, no onnxruntime-gpu, no CUDA, bad outputs
+            for res in (enet_sess, stgcn_forecaster):
+                close_fn = getattr(res, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        logger.debug("Cleanup of optional risk resource failed", exc_info=True)
+            common["enet_session"] = None
+            common["stgcn_forecaster"] = None
             reason = redact(str(exc)) or exc.__class__.__name__
             logger.warning("Early Warning pattern stage not running: %s", reason)
             return cls(unavailable_reason=reason, **common)
@@ -499,6 +529,13 @@ class PatternStage:
     def stop(self) -> None:
         if self.worker is not None:
             self.worker.stop()
+        for res in (self._enet_session, self.stgcn_forecaster):
+            close_fn = getattr(res, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logger.debug("Optional risk resource close failed", exc_info=True)
         self.baseline.maybe_flush(force=True)
 
     # ── settings / controls ─────────────────────────────────────────────
@@ -589,6 +626,14 @@ class PatternStage:
             cam = self._cams.get(camera_id)
             return float(cam.last_epistemic_sd) if cam is not None else 0.0
 
+    def camera_gpu_ms(self, camera_id: int) -> float:
+        """Latest combined per-camera pose + risk + ST-GCN GPU latency in milliseconds."""
+        with self._lock:
+            cam = self._cams.get(camera_id)
+            if cam is None:
+                return 0.0
+            return float(cam.last_pose_ms + cam.last_risk_ms + cam.last_stgcn_ms)
+
     def camera_risk_snapshot(self, camera_id: int) -> dict[str, float]:
         cam = self._cams.get(camera_id)
         if cam is None:
@@ -651,9 +696,28 @@ class PatternStage:
         capture_ts: float | None = None,
     ) -> PatternFrame:
         with self._lock:
-            return self._process_unlocked(
+            out, pending_stgcn = self._process_unlocked(
                 camera_id, trace, frame, tracks, weapons, seq=seq, capture_ts=capture_ts
             )
+        if pending_stgcn is not None and self.stgcn_forecaster is not None:
+            cam, skel_batch, pair_batch, stgcn_ts = pending_stgcn
+            t0 = time.perf_counter()
+            try:
+                forecast = self.stgcn_forecaster.forecast(
+                    camera_id,
+                    skel_batch,
+                    pair_features=pair_batch,
+                    ts=stgcn_ts,
+                )
+            except Exception:
+                logger.debug("ST-GCN precursor forecast skipped on camera %s", camera_id, exc_info=True)
+            else:
+                stgcn_ms = (time.perf_counter() - t0) * 1000.0
+                with self._lock:
+                    if self._cams.get(camera_id) is cam:
+                        cam.last_stgcn_forecast = forecast
+                        cam.last_stgcn_ms = stgcn_ms
+        return out
 
     def _process_unlocked(
         self,
@@ -665,19 +729,19 @@ class PatternStage:
         *,
         seq: int = 0,
         capture_ts: float | None = None,
-    ) -> PatternFrame:
+    ) -> tuple[PatternFrame, tuple[_CamState, np.ndarray, np.ndarray | None, float] | None]:
         out = PatternFrame()
         settings = self._settings.get(camera_id)
         if not self.enabled or settings is None or not any(settings.pattern_on(k) for k in PATTERNS):
             if camera_id in self._cams:
                 self._cams.pop(camera_id, None)
                 self.scheduler.forget(camera_id)
-            return out
+            return out, None
         if not self.available:
             cam = self._cams.setdefault(camera_id, self._new_cam())
             cam.inactive = {k: "not_running" for k in PATTERNS if settings.pattern_on(k)}
             out.pt = self._pt(cam, settings, None, {}, capture_ts or 0.0) if cam.inactive else None
-            return out
+            return out, None
         cam = self._cams.setdefault(camera_id, self._new_cam())
         now = self._clock()
         ts = float(capture_ts) if capture_ts is not None else self._wall()
@@ -719,7 +783,7 @@ class PatternStage:
             solo_enabled=solo_on,
         )
         self._update_stillness(cam, persons, gate, ts)
-        self._ingest(cam, camera_id, ts, by_key)
+        ingested_poses = self._ingest(cam, camera_id, ts, by_key)
         self._trace_gate(cam, trace, gate, settings)
 
         candidates = self._candidates(gate, settings)
@@ -766,6 +830,7 @@ class PatternStage:
         frame_best_er = 0.0
         frame_best_cp = 1.0
         frame_best_thresh = cam.last_threshold_log_e
+        frame_risk_ms = 0.0
         for pattern in PATTERNS:
             if not settings.pattern_on(pattern):
                 continue
@@ -815,6 +880,7 @@ class PatternStage:
                         max_gap_s=spec_p.max_gap_s,
                     )
                 risk_ms = (time.perf_counter() - t0_gpu) * 1000.0
+                frame_risk_ms += risk_ms
                 frame_max_epi = max(frame_max_epi, decision_fire.epistemic_sd)
                 if decision_fire.e_ratio >= frame_best_er:
                     frame_best_er = decision_fire.e_ratio
@@ -864,30 +930,96 @@ class PatternStage:
         cam.last_e_ratio = frame_best_er
         cam.last_conformal_p = frame_best_cp
         cam.last_threshold_log_e = frame_best_thresh
+        cam.last_risk_ms = frame_risk_ms
         self._publish_camera_risk(camera_id, cam)
-        if self.stgcn_forecaster is not None and cam.kp_hist:
-            seqs = []
-            for hist in cam.kp_hist.values():
-                samples = getattr(hist, "_samples", None) or getattr(hist, "samples", None)
-                if samples and len(samples) >= 4:
-                    rows = []
-                    for s in list(samples)[-24:]:
-                        xy = np.nan_to_num(s.kps, nan=0.0).astype(np.float32)
-                        cf = np.nan_to_num(s.conf, nan=0.0).astype(np.float32)[:, None]
-                        rows.append(np.concatenate([xy, cf], axis=-1))
-                    if len(rows) < 24:
-                        pad = [np.zeros((17, 3), dtype=np.float32)] * (24 - len(rows))
-                        rows = pad + rows
-                    seqs.append(np.stack(rows, axis=0))
-            if seqs:
-                cam.last_stgcn_forecast = self.stgcn_forecaster.forecast(
-                    camera_id, np.stack(seqs, axis=0), ts=ts
-                )
+        pending_stgcn: tuple[_CamState, np.ndarray, np.ndarray | None, float] | None = None
+        if self.stgcn_forecaster is not None and ingested_poses > 0 and cam.kp:
+            prepared = self._prepare_stgcn_inputs(cam)
+            if prepared is not None:
+                skel_batch, pair_batch = prepared
+                pending_stgcn = (cam, skel_batch, pair_batch, ts)
+        if pending_stgcn is None:
+            cam.last_stgcn_ms = 0.0
         self._trace_inactive(cam, trace, inactive, settings)
         cam.inactive = inactive
         out.events = fired
         out.pt = self._pt(cam, settings, gate, by_key, ts)
-        return out
+        return out, pending_stgcn
+
+    @staticmethod
+    def _prepare_stgcn_inputs(cam: _CamState) -> tuple[np.ndarray, np.ndarray | None] | None:
+        """Build causally normalized solo ``(N, 24, 17, 3)`` and pairwise ``(P, 24, 8)`` ST-GCN tensors."""
+        from sentinel.patterns.stgcn import (  # noqa: PLC0415
+            PAIR_FEATURE_DIM,
+            STGCN_TEMPORAL_WINDOW,
+            build_causal_pair_features,
+            causal_normalize_skeleton_sequence,
+        )
+
+        eligible: list[tuple[int, list[Any], np.ndarray]] = []
+        for key in sorted(cam.kp):
+            hist = cam.kp[key]
+            samples = getattr(hist, "samples", None)
+            if not samples or len(samples) < 4:
+                continue
+            recent = list(samples)[-STGCN_TEMPORAL_WINDOW:]
+            raw_rows = np.empty((len(recent), 17, 3), dtype=np.float64)
+            for idx, s in enumerate(recent):
+                raw_rows[idx, :, :2] = np.asarray(s.kps, dtype=np.float64)
+                raw_rows[idx, :, 2] = np.asarray(s.conf, dtype=np.float64)
+            eligible.append((key, recent, raw_rows))
+            if len(eligible) >= 8:
+                break
+
+        if not eligible:
+            return None
+
+        solo_seqs: list[np.ndarray] = []
+        for _key, _recent, raw_rows in eligible:
+            norm = causal_normalize_skeleton_sequence(raw_rows)
+            if norm.shape[0] < STGCN_TEMPORAL_WINDOW:
+                pad_t = STGCN_TEMPORAL_WINDOW - norm.shape[0]
+                norm = np.pad(norm, ((pad_t, 0), (0, 0), (0, 0)), mode="constant")
+            solo_seqs.append(norm)
+
+        pair_seqs: list[np.ndarray] = []
+        group_size = float(len(cam.kp))
+        if len(eligible) >= 2:
+            for i in range(len(eligible)):
+                _ka, rec_a, raw_a = eligible[i]
+                ts_a = [float(s.ts) for s in rec_a]
+                for j in range(i + 1, len(eligible)):
+                    _kb, rec_b, raw_b = eligible[j]
+                    ts_b = [float(s.ts) for s in rec_b]
+                    aligned_a: list[np.ndarray] = []
+                    aligned_b: list[np.ndarray] = []
+                    aligned_ts: list[float] = []
+                    b_idx = 0
+                    for a_idx, ta in enumerate(ts_a):
+                        while b_idx + 1 < len(ts_b) and abs(ts_b[b_idx + 1] - ta) <= abs(ts_b[b_idx] - ta):
+                            b_idx += 1
+                        if abs(ts_b[b_idx] - ta) <= 0.25:
+                            aligned_a.append(raw_a[a_idx])
+                            aligned_b.append(raw_b[b_idx])
+                            aligned_ts.append(0.5 * (ta + ts_b[b_idx]))
+                    if len(aligned_ts) >= 2:
+                        pf = build_causal_pair_features(
+                            np.stack(aligned_a, axis=0),
+                            np.stack(aligned_b, axis=0),
+                            np.asarray(aligned_ts, dtype=np.float64),
+                            group_size=group_size,
+                        )
+                        if pf.shape[0] < STGCN_TEMPORAL_WINDOW:
+                            pad_p = STGCN_TEMPORAL_WINDOW - pf.shape[0]
+                            pf = np.pad(pf, ((pad_p, 0), (0, 0)), mode="constant")
+                        elif pf.shape[0] > STGCN_TEMPORAL_WINDOW:
+                            pf = pf[-STGCN_TEMPORAL_WINDOW:]
+                        if pf.shape == (STGCN_TEMPORAL_WINDOW, PAIR_FEATURE_DIM):
+                            pair_seqs.append(pf)
+
+        skel_batch = np.stack(solo_seqs, axis=0).astype(np.float32, copy=False)
+        pair_batch = np.stack(pair_seqs, axis=0).astype(np.float32, copy=False) if pair_seqs else None
+        return skel_batch, pair_batch
 
     # ── helpers ─────────────────────────────────────────────────────────
 
@@ -961,12 +1093,15 @@ class PatternStage:
             seconds = seconds + dt if speed < feat.STILL_SPEED else 0.0
             cam.stillness[p.key] = (seconds, ts)
 
-    def _ingest(self, cam: _CamState, camera_id: int, ts: float, by_key: dict[int, PersonState]) -> None:
+    def _ingest(self, cam: _CamState, camera_id: int, ts: float, by_key: dict[int, PersonState]) -> int:
+        ingested = 0
+        pose_ms_total = 0.0
         for result in self.worker.poll(camera_id):
             if ts - result.capture_ts > STALE_RESULT_S:
                 self.worker.counters.dropped["stale"] += len(result.keys)
                 continue
             cam.posed_ts.append(result.capture_ts)
+            pose_ms_total += max(0.0, float(getattr(result, "pose_ms", 0.0)))
             for i, key in enumerate(result.keys):
                 if key not in by_key:
                     continue
@@ -980,6 +1115,9 @@ class PatternStage:
                 )
                 cam.violations.discard(key)
                 cam.last_pose[key] = (result.capture_ts, result.keypoints[i], result.scores[i], result.boxes[i])
+                ingested += 1
+        cam.last_pose_ms = pose_ms_total
+        return ingested
 
     def _candidates(self, gate: GateResult, settings: EffectivePatternSettings) -> set[str]:
         out: set[str] = set()
