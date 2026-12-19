@@ -36,9 +36,10 @@ from sentinel.models.user import User
 from sentinel.patterns import calibration as cal
 from sentinel.patterns import catalog
 from sentinel.patterns.policy import calibration_is_current
-from sentinel.patterns.stage import redact, risk_camera_key
+from sentinel.patterns.stage import STATUS_KEY, redact, risk_camera_key
 from sentinel.risk.conformal import SCENE_REGIMES, validate_allowlisted_features
 from sentinel.risk.debiased_calibrator import clamp_propensity
+from sentinel.risk.drift import DRIFT_CODE_TO_STATE, DRIFT_NOMINAL, DRIFT_RECALIBRATION_RECOMMENDED
 from sentinel.risk.eprocess import EProcessConfig
 from sentinel.risk.manifest import (
     ENET_FEATURES,
@@ -114,6 +115,77 @@ async def read_transient_camera_risk(camera_ids: list[int]) -> dict[int, dict[st
     return out
 
 
+async def read_risk_drift_summary() -> dict[str, Any] | None:
+    """Best-effort fetch of ``drift_summary`` from main Redis ``sentinel:patterns:status``."""
+    try:
+        import redis.asyncio as redis_async  # noqa: PLC0415
+
+        client = redis_async.Redis.from_url(
+            load_config().redis.url,
+            socket_timeout=0.25,
+            socket_connect_timeout=0.25,
+        )
+        try:
+            raw = await client.get(STATUS_KEY)
+        finally:
+            await client.aclose()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    drift = parsed.get("drift_summary")
+    return drift if isinstance(drift, dict) else None
+
+
+def _filter_drift_for_tenant(
+    raw_drift: dict[str, Any] | None,
+    *,
+    allowed_camera_ids: set[int],
+    shadow_camera_ids: set[int],
+    privileged: bool,
+) -> dict[str, Any]:
+    """Filter streaming drift telemetry strictly to the requesting tenant's visible cameras."""
+    cameras_out: dict[str, dict[str, Any]] = {}
+    overall_code = DRIFT_NOMINAL
+    raw_cams = raw_drift.get("cameras") if isinstance(raw_drift, dict) else None
+    if isinstance(raw_cams, dict):
+        for raw_cid, cam_entry in sorted(raw_cams.items()):
+            try:
+                cid = int(raw_cid)
+            except (TypeError, ValueError):
+                continue
+            if cid not in allowed_camera_ids:
+                continue
+            if not privileged and cid in shadow_camera_ids:
+                continue
+            if not isinstance(cam_entry, dict):
+                continue
+            raw_code = cam_entry.get("state_code", DRIFT_NOMINAL)
+            if isinstance(raw_code, bool) or not isinstance(raw_code, (int, float)):
+                cam_code = DRIFT_NOMINAL
+            else:
+                cam_code = max(DRIFT_NOMINAL, min(DRIFT_RECALIBRATION_RECOMMENDED, int(raw_code)))
+            overall_code = max(overall_code, cam_code)
+            raw_patterns = cam_entry.get("patterns")
+            patterns_clean = dict(raw_patterns) if isinstance(raw_patterns, dict) else {}
+            cameras_out[str(cid)] = {
+                "state": DRIFT_CODE_TO_STATE[cam_code],
+                "state_code": cam_code,
+                "patterns": patterns_clean,
+            }
+    return {
+        "overall_state": DRIFT_CODE_TO_STATE[overall_code],
+        "overall_state_code": overall_code,
+        "cameras": cameras_out,
+    }
+
+
 def _classify_enet_manifest_error(message: str) -> str:
     lower = message.lower()
     if any(
@@ -172,6 +244,10 @@ def _enet_status_block() -> dict[str, Any]:
         "feature_dim": len(manifest.features),
         "pattern_dim": len(manifest.patterns),
         "scorer_version": manifest.scorer_version,
+        "calibration_dataset_sha256": manifest.calibration_dataset_sha256 or None,
+        "calibration_summary": dict(manifest.calibration_summary),
+        "signed": bool(manifest.signature_b64),
+        "signer_fingerprint": manifest.signer_fingerprint,
         "reason": None if size_ok else "size_mismatch",
         "error": None if size_ok else "E-Net ONNX size mismatch against manifest",
     }
@@ -205,11 +281,15 @@ async def risk_status(
         }
 
     transient_risk = await read_transient_camera_risk(cam_ids)
+    raw_drift = await read_risk_drift_summary()
     priv = _privileged(user)
     camera_entries: list[dict[str, Any]] = []
+    shadow_cam_ids: set[int] = set()
     for cam in cameras:
         row = settings_map.get(cam.id)
         is_shadow = bool(row.shadow) if row is not None else False
+        if is_shadow:
+            shadow_cam_ids.add(cam.id)
         telemetry = None if (is_shadow and not priv) else transient_risk.get(cam.id)
         entry: dict[str, Any] = {
             "camera_id": cam.id,
@@ -220,6 +300,13 @@ async def risk_status(
         if priv:
             entry["shadow"] = is_shadow
         camera_entries.append(entry)
+
+    drift_block = _filter_drift_for_tenant(
+        raw_drift,
+        allowed_camera_ids=set(cam_ids),
+        shadow_camera_ids=shadow_cam_ids,
+        privileged=priv,
+    )
 
     active_cals = (
         await session.execute(
@@ -245,6 +332,7 @@ async def risk_status(
             "e_floor": default_cfg.e_floor,
         },
         "enet": _enet_status_block(),
+        "drift": drift_block,
         "cameras": camera_entries,
         "calibrations": [
             {

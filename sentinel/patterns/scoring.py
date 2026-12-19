@@ -142,6 +142,9 @@ class FireDecision:
     conformal_p: float = 1.0
     epistemic_sd: float = 0.0
     aleatoric_sd: float = 0.0
+    eta_eff: float = 0.0
+    alpha_t: float = 0.05
+    alpha_target: float = 0.05
 
 
 class EventGate:
@@ -336,6 +339,9 @@ class SequentialRiskGate(EventGate):
                 conformal_p=aci.p_conf,
                 epistemic_sd=unc.sigma_epi,
                 aleatoric_sd=unc.sigma_ale,
+                eta_eff=unc.eta_eff,
+                alpha_t=aci.alpha_t,
+                alpha_target=aci_engine.alpha_target,
             )
 
         cfg_p0 = (meta.get("eprocess_cfg") or {}).get("p0")
@@ -403,6 +409,9 @@ class SequentialRiskGate(EventGate):
                 conformal_p=aci.p_conf,
                 epistemic_sd=unc.sigma_epi,
                 aleatoric_sd=unc.sigma_ale,
+                eta_eff=unc.eta_eff,
+                alpha_t=aci.alpha_t,
+                alpha_target=aci_engine.alpha_target,
             )
 
         ok, gate_reason, escalation = self._apply_cooldown_and_shadow_cap(result.pattern, stage, shadow)
@@ -418,6 +427,9 @@ class SequentialRiskGate(EventGate):
             conformal_p=aci.p_conf,
             epistemic_sd=unc.sigma_epi,
             aleatoric_sd=unc.sigma_ale,
+            eta_eff=unc.eta_eff,
+            alpha_t=aci.alpha_t,
+            alpha_target=aci_engine.alpha_target,
         )
 
     def prune(self, live_groups: set[tuple[str, frozenset]]) -> None:

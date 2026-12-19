@@ -46,7 +46,7 @@ FORBIDDEN_LABEL_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Risk drift monitor states (Rank 30 wires RiskDriftMonitor).
+# Risk drift monitor states (wired via RiskDriftMonitor in sentinel.risk.drift).
 RISK_DRIFT_NOMINAL = 0
 RISK_DRIFT_WARNING = 1
 RISK_DRIFT_RECALIBRATION_RECOMMENDED = 2
@@ -352,6 +352,28 @@ class PrometheusMetricsRegistry:
                 "pattern": str(pattern),
             },
         )
+
+    def apply_risk_drift_summary(self, summary: dict[str, Any] | None) -> None:
+        """Populate ``sentinel_risk_drift_state`` gauges from a :meth:`RiskDriftMonitor.summary` dict."""
+        if not isinstance(summary, dict):
+            return
+        cameras = summary.get("cameras")
+        if not isinstance(cameras, dict):
+            return
+        with self._lock:
+            for cam_id, cam_entry in sorted(cameras.items()):
+                if not isinstance(cam_entry, dict):
+                    continue
+                patterns = cam_entry.get("patterns")
+                if not isinstance(patterns, dict):
+                    continue
+                for pat_name, pat_entry in sorted(patterns.items()):
+                    if not isinstance(pat_entry, dict):
+                        continue
+                    raw_code = pat_entry.get("state_code")
+                    if isinstance(raw_code, bool) or not isinstance(raw_code, (int, float)):
+                        continue
+                    self.set_risk_drift_state(str(cam_id), str(pat_name), int(raw_code))
 
     @staticmethod
     def _format_label_key(labels: dict[str, Any] | None) -> str:

@@ -508,6 +508,8 @@ class ENetSession:
         gpu_mem_limit_bytes: int = ENET_GPU_MEM_LIMIT_BYTES,
         manifest: ENetManifest | None = None,
         verify: bool = True,
+        signing_public_key_pem: bytes | str | Any | None = None,
+        require_signature: bool = False,
         vram_ledger: Any | None = None,
     ) -> None:
         self.model_path = Path(model_path)
@@ -524,7 +526,12 @@ class ENetSession:
             self.gpu_info = require_gpu(self.device_id)
 
             if verify:
-                self.manifest: ENetManifest | None = verify_enet_model(self.model_path, manifest)
+                self.manifest: ENetManifest | None = verify_enet_model(
+                    self.model_path,
+                    manifest,
+                    signing_public_key_pem=signing_public_key_pem,
+                    require_signature=require_signature,
+                )
             else:
                 self.manifest = manifest
 

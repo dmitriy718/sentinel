@@ -100,6 +100,7 @@ from typing import Any, Callable
 import numpy as np
 
 from sentinel.inference.zones import point_in_polygon
+from sentinel.metrics.exporter import global_metrics_registry
 from sentinel.patterns import features as feat
 from sentinel.patterns import messages
 from sentinel.patterns.baseline import MotionBaseline
@@ -131,6 +132,7 @@ from sentinel.patterns.scoring import (
 )
 from sentinel.patterns.settings import EffectivePatternSettings
 from sentinel.risk.conformal import ObservationUncertainty, classify_scene_regime
+from sentinel.risk.drift import RiskDriftMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -387,6 +389,7 @@ class PatternStage:
         stgcn_shadow_mode: bool | None = None,
         stgcn_inactive_reason: str | None = None,
         chain_tracker: PrecursorChainTracker | None = None,
+        drift_monitor: RiskDriftMonitor | None = None,
         spool_dir: Path | str | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -418,6 +421,7 @@ class PatternStage:
         self._stgcn_shadow_forecasts: int = 0
         self._stgcn_shadow_confirmed: int = 0
         self.chain_tracker = chain_tracker if chain_tracker is not None else PrecursorChainTracker()
+        self.drift_monitor = drift_monitor if drift_monitor is not None else RiskDriftMonitor()
         self.scheduler = BurstScheduler(
             budget_per_s=self.config.pose_budget_per_s,
             max_burst_cameras=self.config.max_burst_cameras,
@@ -640,6 +644,7 @@ class PatternStage:
             self._cams.pop(camera_id, None)
             self.scheduler.forget(camera_id)
             self.chain_tracker.forget_camera(camera_id)
+            self.drift_monitor.reset(camera_id)
 
     def poll_throttle(self, redis_client, *, force: bool = False) -> str:
         """Poll ``sentinel:control:throttle`` every 5 s (F2).
@@ -696,6 +701,10 @@ class PatternStage:
             "e_ratio": round(float(cam.last_e_ratio), 4),
             "conformal_p": round(float(cam.last_conformal_p), 4),
         }
+
+    def drift_summary(self, *, camera_ids: Sequence[int] | None = None) -> dict[str, Any]:
+        """Return aggregated streaming risk drift telemetry."""
+        return self.drift_monitor.summary(camera_ids=camera_ids)
 
     def set_risk_calibration(
         self,
@@ -842,6 +851,7 @@ class PatternStage:
                 self._cams.pop(camera_id, None)
                 self.scheduler.forget(camera_id)
                 self.chain_tracker.forget_camera(camera_id)
+                self.drift_monitor.reset(camera_id)
             return out, None
         if not self.available:
             cam = self._cams.setdefault(camera_id, self._new_cam())
@@ -990,6 +1000,15 @@ class PatternStage:
                     )
                 risk_ms = (time.perf_counter() - t0_gpu) * 1000.0
                 frame_risk_ms += risk_ms
+                drift_snap = self.drift_monitor.observe(
+                    camera_id,
+                    pattern,
+                    eta_eff=decision_fire.eta_eff,
+                    is_ood=(decision_fire.reason == "ood_abstain"),
+                    alpha_t=decision_fire.alpha_t,
+                    alpha_target=decision_fire.alpha_target,
+                )
+                global_metrics_registry.set_risk_drift_state(camera_id, pattern, drift_snap.state_code)
                 frame_max_epi = max(frame_max_epi, decision_fire.epistemic_sd)
                 if decision_fire.e_ratio >= frame_best_er:
                     frame_best_er = decision_fire.e_ratio
@@ -2013,6 +2032,7 @@ class PatternStage:
             "throttle": self._throttle,
             "shed": self.scheduler.shed,
             "stgcn": self._stgcn_status(),
+            "drift_summary": self.drift_monitor.summary(),
             "cameras": cameras,
             "metrics": self.metrics(),
         }
