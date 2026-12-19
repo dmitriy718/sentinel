@@ -416,6 +416,10 @@ def verify_stgcn_artifact(
             f"ST-GCN artifact {path.name} size {actual_size} bytes exceeds limit ({int(max_bytes)} bytes)"
         )
     resolved = manifest if manifest is not None else load_stgcn_manifest(_resolve_stgcn_manifest_path(path))
+    if manifest is None and resolved.filename != path.name:
+        raise STGCNManifestError(
+            f"ST-GCN sidecar manifest filename mismatch: expected {resolved.filename!r}, got {path.name!r}"
+        )
     if resolved.provenance != required_provenance:
         raise STGCNManifestError(
             f"ST-GCN artifact {path.name} provenance {resolved.provenance!r} != {required_provenance!r}"

@@ -124,12 +124,17 @@ def _load_corpus(
         return arrays, PROVENANCE_CLEAN
 
     if isinstance(corpus_path_or_cfg, Mapping):
-        arrays = {k: np.asarray(v) for k, v in corpus_path_or_cfg.items()}
-        prov = str(arrays.get("provenance", PROVENANCE_CLEAN))
+        raw_prov = corpus_path_or_cfg.get("provenance")
+        if isinstance(raw_prov, np.ndarray) and raw_prov.ndim == 0:
+            prov = str(raw_prov.item()).strip()
+        else:
+            prov = str(raw_prov or "").strip()
         if prov != STGCN_REQUIRED_PROVENANCE:
             raise STGCNManifestError(
-                f"Refusing non-commercial corpus provenance {prov!r}; expected {STGCN_REQUIRED_PROVENANCE!r}"
+                f"Refusing non-commercial or unverified corpus provenance {prov!r}; "
+                f"expected {STGCN_REQUIRED_PROVENANCE!r}"
             )
+        arrays = {k: np.asarray(v) for k, v in corpus_path_or_cfg.items() if k != "provenance"}
         return arrays, prov
 
     p = Path(corpus_path_or_cfg)

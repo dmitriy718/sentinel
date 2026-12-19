@@ -8,6 +8,7 @@ left-padded causal temporal convolutions so frame ``t`` never sees ``t + k``.
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -578,6 +579,8 @@ class CausalSTGCNForecaster:
         self._ort_input_names: tuple[str, str] = ("skeletons", "pair_features")
         self._ort_output_names: tuple[str, str] = ("solo_logits", "pair_logits")
         self._coalescer = coalescer or QuietCoalescer(hold_s=1.5, cooldown_s=90.0)
+        self._infer_lock = threading.Lock()
+        self._closed = False
 
         if self.vram_ledger is not None and self.vram_budget_mb > 0:
             self.vram_ledger.reserve(self._vram_slot, self._reserved_tag, self.vram_budget_mb)
@@ -690,6 +693,17 @@ class CausalSTGCNForecaster:
             win = np.pad(win, pad_width, mode="constant")
         return np.ascontiguousarray(win, dtype=np.float32)
 
+    def _empty_forecast(self, camera_id: int) -> PrecursorForecast:
+        return PrecursorForecast(
+            camera_id=int(camera_id),
+            scores={k: 0.0 for k in PRECURSOR_CLASSES},
+            epistemic_sd=0.0,
+            time_to_contact_s=6.0,
+            confirmed_precursor=None,
+            emit_alert=False,
+            device=self.device,
+        )
+
     def forecast(
         self,
         camera_id: int,
@@ -702,15 +716,7 @@ class CausalSTGCNForecaster:
         if arr.ndim != 4 or arr.shape[2:] != (17, 3):
             raise ValueError(f"Expected (N, T, 17, 3) keypoints, got {tuple(arr.shape)}")
         if arr.shape[0] == 0 or arr.shape[1] == 0:
-            return PrecursorForecast(
-                camera_id=int(camera_id),
-                scores={k: 0.0 for k in PRECURSOR_CLASSES},
-                epistemic_sd=0.0,
-                time_to_contact_s=6.0,
-                confirmed_precursor=None,
-                emit_alert=False,
-                device=self.device,
-            )
+            return self._empty_forecast(camera_id)
 
         win = self._pad_temporal(arr)
 
@@ -724,103 +730,117 @@ class CausalSTGCNForecaster:
             if p_arr.shape[0] > 0 and p_arr.shape[1] > 0:
                 pair_win = self._pad_temporal(p_arr)
 
-        if self.backend == "onnx":
-            if self._ort_session is None:
-                raise RuntimeError("CausalSTGCNForecaster has been closed")
-            pair_feed = (
-                pair_win
-                if pair_win is not None
-                else np.zeros((1, STGCN_TEMPORAL_WINDOW, PAIR_FEATURE_DIM), dtype=np.float32)
+        with self._infer_lock:
+            if self._closed:
+                return self._empty_forecast(camera_id)
+            if self.backend == "onnx":
+                session = self._ort_session
+                if session is None:
+                    return self._empty_forecast(camera_id)
+                pair_feed = (
+                    pair_win
+                    if pair_win is not None
+                    else np.zeros((1, STGCN_TEMPORAL_WINDOW, PAIR_FEATURE_DIM), dtype=np.float32)
+                )
+                raw_solo, raw_pair = session.run(
+                    list(self._ort_output_names),
+                    {
+                        self._ort_input_names[0]: win,
+                        self._ort_input_names[1]: pair_feed,
+                    },
+                )
+                solo_pooled = _sigmoid_np(raw_solo).max(axis=0)
+                pair_pooled = (
+                    _sigmoid_np(raw_pair).max(axis=0)
+                    if pair_win is not None
+                    else np.zeros(len(PAIR_SCENE_PRECURSOR_CLASSES), dtype=np.float32)
+                )
+                epi_sd = 0.0
+            else:
+                net = self.net
+                if net is None:
+                    return self._empty_forecast(camera_id)
+                dev = torch.device(self.device)
+                skel_t = torch.from_numpy(win).to(device=dev)
+                pair_t = torch.from_numpy(pair_win).to(device=dev) if pair_win is not None else None
+                try:
+                    with torch.no_grad():
+                        net.eval()
+                        solo_probs = torch.sigmoid(net.forward_solo(skel_t))  # (N, 5)
+                        pair_probs_t = torch.sigmoid(net.forward_pair(pair_t)) if pair_t is not None else None
+
+                        # Lightweight 3-pass MC dispersion without touching faces/track IDs
+                        net.train()
+                        solo_samples = torch.stack(
+                            [torch.sigmoid(net.forward_solo(skel_t)) for _ in range(3)],
+                            dim=0,
+                        )
+                        if pair_t is not None:
+                            pair_samples = torch.stack(
+                                [torch.sigmoid(net.forward_pair(pair_t)) for _ in range(3)],
+                                dim=0,
+                            )
+                            epi_sd = float(
+                                0.5 * (solo_samples.std(dim=0).mean().item() + pair_samples.std(dim=0).mean().item())
+                            )
+                        else:
+                            epi_sd = float(solo_samples.std(dim=0).mean().item())
+                finally:
+                    net.eval()
+
+                solo_pooled = solo_probs.max(dim=0).values.detach().cpu().numpy()
+                pair_pooled = (
+                    pair_probs_t.max(dim=0).values.detach().cpu().numpy()
+                    if pair_probs_t is not None
+                    else np.zeros(len(PAIR_SCENE_PRECURSOR_CLASSES), dtype=np.float32)
+                )
+
+            # Physical kinematic modulation from causal velocity magnitude (keeps priors calm & responsive)
+            vel = float(np.linalg.norm(np.diff(win[:, :, :, :2], axis=1), axis=-1).max()) if win.shape[1] >= 2 else 0.0
+            ttc = max(0.2, min(6.0, 6.0 / (1.0 + 4.0 * vel)))
+
+            scores: dict[str, float] = {}
+            for idx, name in enumerate(SINGLE_PERSON_STGCN_CLASSES):
+                scores[name] = round(float(max(0.0, min(1.0, solo_pooled[idx]))), 4)
+            for idx, name in enumerate(PAIR_SCENE_PRECURSOR_CLASSES):
+                scores[name] = round(float(max(0.0, min(1.0, pair_pooled[idx]))), 4)
+
+            top_name = max(scores, key=lambda k: scores[k])
+            top_score = scores[top_name]
+
+            # Anonymized spatial body regions active in latest frame (no PII)
+            wrist_energy = float(np.linalg.norm(win[:, -1, 9:11, :2], axis=-1).mean())
+            hip_energy = float(np.linalg.norm(win[:, -1, 11:13, :2], axis=-1).mean())
+            regions = tuple(
+                r
+                for r, val in (("upper_limb", wrist_energy), ("torso", hip_energy))
+                if math.isfinite(val) and val > 0.05
             )
-            raw_solo, raw_pair = self._ort_session.run(
-                list(self._ort_output_names),
-                {
-                    self._ort_input_names[0]: win,
-                    self._ort_input_names[1]: pair_feed,
-                },
+
+            # Quiet hysteresis check before emitting any precursor state transition
+            decision = self._coalescer.evaluate(
+                int(camera_id),
+                f"stgcn:{top_name}",
+                active=(top_score >= 0.68 and epi_sd < 0.25),
+                ts=ts,
+                confidence=top_score,
             )
-            solo_pooled = _sigmoid_np(raw_solo).max(axis=0)
-            pair_pooled = (
-                _sigmoid_np(raw_pair).max(axis=0)
-                if pair_win is not None
-                else np.zeros(len(PAIR_SCENE_PRECURSOR_CLASSES), dtype=np.float32)
+            return PrecursorForecast(
+                camera_id=int(camera_id),
+                scores=scores,
+                epistemic_sd=round(epi_sd, 4),
+                time_to_contact_s=round(ttc, 3),
+                confirmed_precursor=top_name if decision.confirmed else None,
+                emit_alert=decision.emit,
+                contributing_regions=regions,
+                device=self.device,
             )
-            epi_sd = 0.0
-        else:
-            if self.net is None:
-                raise RuntimeError("CausalSTGCNForecaster has been closed")
-            dev = torch.device(self.device)
-            skel_t = torch.from_numpy(win).to(device=dev)
-            pair_t = torch.from_numpy(pair_win).to(device=dev) if pair_win is not None else None
-            with torch.no_grad():
-                self.net.eval()
-                solo_probs = torch.sigmoid(self.net.forward_solo(skel_t))  # (N, 5)
-                pair_probs_t = torch.sigmoid(self.net.forward_pair(pair_t)) if pair_t is not None else None
-
-                # Lightweight 3-pass MC dispersion without touching faces/track IDs
-                self.net.train()
-                solo_samples = torch.stack([torch.sigmoid(self.net.forward_solo(skel_t)) for _ in range(3)], dim=0)
-                if pair_t is not None:
-                    pair_samples = torch.stack(
-                        [torch.sigmoid(self.net.forward_pair(pair_t)) for _ in range(3)],
-                        dim=0,
-                    )
-                    epi_sd = float(0.5 * (solo_samples.std(dim=0).mean().item() + pair_samples.std(dim=0).mean().item()))
-                else:
-                    epi_sd = float(solo_samples.std(dim=0).mean().item())
-                self.net.eval()
-
-            solo_pooled = solo_probs.max(dim=0).values.detach().cpu().numpy()
-            pair_pooled = (
-                pair_probs_t.max(dim=0).values.detach().cpu().numpy()
-                if pair_probs_t is not None
-                else np.zeros(len(PAIR_SCENE_PRECURSOR_CLASSES), dtype=np.float32)
-            )
-
-        # Physical kinematic modulation from causal velocity magnitude (keeps priors calm & responsive)
-        vel = float(np.linalg.norm(np.diff(win[:, :, :, :2], axis=1), axis=-1).max()) if win.shape[1] >= 2 else 0.0
-        ttc = max(0.2, min(6.0, 6.0 / (1.0 + 4.0 * vel)))
-
-        scores: dict[str, float] = {}
-        for idx, name in enumerate(SINGLE_PERSON_STGCN_CLASSES):
-            scores[name] = round(float(max(0.0, min(1.0, solo_pooled[idx]))), 4)
-        for idx, name in enumerate(PAIR_SCENE_PRECURSOR_CLASSES):
-            scores[name] = round(float(max(0.0, min(1.0, pair_pooled[idx]))), 4)
-
-        top_name = max(scores, key=lambda k: scores[k])
-        top_score = scores[top_name]
-
-        # Anonymized spatial body regions active in latest frame (no PII)
-        wrist_energy = float(np.linalg.norm(win[:, -1, 9:11, :2], axis=-1).mean())
-        hip_energy = float(np.linalg.norm(win[:, -1, 11:13, :2], axis=-1).mean())
-        regions = tuple(
-            r
-            for r, val in (("upper_limb", wrist_energy), ("torso", hip_energy))
-            if math.isfinite(val) and val > 0.05
-        )
-
-        # Quiet hysteresis check before emitting any precursor state transition
-        decision = self._coalescer.evaluate(
-            int(camera_id),
-            f"stgcn:{top_name}",
-            active=(top_score >= 0.68 and epi_sd < 0.25),
-            ts=ts,
-            confidence=top_score,
-        )
-        return PrecursorForecast(
-            camera_id=int(camera_id),
-            scores=scores,
-            epistemic_sd=round(epi_sd, 4),
-            time_to_contact_s=round(ttc, 3),
-            confirmed_precursor=top_name if decision.confirmed else None,
-            emit_alert=decision.emit,
-            contributing_regions=regions,
-            device=self.device,
-        )
 
     def close(self) -> None:
-        if self.vram_ledger is not None and self._reserved_mb > 0:
-            self.vram_ledger.release(self._vram_slot, self._reserved_tag)
-            self._reserved_mb = 0
-        self._ort_session = None
-        self.net = None
+        with self._infer_lock:
+            self._closed = True
+            if self.vram_ledger is not None and self._reserved_mb > 0:
+                self.vram_ledger.release(self._vram_slot, self._reserved_tag)
+                self._reserved_mb = 0
+            self._ort_session = None
+            self.net = None

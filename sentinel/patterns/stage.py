@@ -711,6 +711,9 @@ class PatternStage:
                 )
             except Exception:
                 logger.debug("ST-GCN precursor forecast skipped on camera %s", camera_id, exc_info=True)
+                with self._lock:
+                    if self._cams.get(camera_id) is cam:
+                        cam.last_stgcn_ms = 0.0
             else:
                 stgcn_ms = (time.perf_counter() - t0) * 1000.0
                 with self._lock:
@@ -934,7 +937,10 @@ class PatternStage:
         self._publish_camera_risk(camera_id, cam)
         pending_stgcn: tuple[_CamState, np.ndarray, np.ndarray | None, float] | None = None
         if self.stgcn_forecaster is not None and ingested_poses > 0 and cam.kp:
-            prepared = self._prepare_stgcn_inputs(cam)
+            prepared = self._prepare_stgcn_inputs(
+                cam,
+                group_size=float(max(len(by_key), len(cam.kp))),
+            )
             if prepared is not None:
                 skel_batch, pair_batch = prepared
                 pending_stgcn = (cam, skel_batch, pair_batch, ts)
@@ -947,7 +953,11 @@ class PatternStage:
         return out, pending_stgcn
 
     @staticmethod
-    def _prepare_stgcn_inputs(cam: _CamState) -> tuple[np.ndarray, np.ndarray | None] | None:
+    def _prepare_stgcn_inputs(
+        cam: _CamState,
+        *,
+        group_size: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None] | None:
         """Build causally normalized solo ``(N, 24, 17, 3)`` and pairwise ``(P, 24, 8)`` ST-GCN tensors."""
         from sentinel.patterns.stgcn import (  # noqa: PLC0415
             PAIR_FEATURE_DIM,
@@ -983,7 +993,7 @@ class PatternStage:
             solo_seqs.append(norm)
 
         pair_seqs: list[np.ndarray] = []
-        group_size = float(len(cam.kp))
+        eff_group_size = float(len(cam.kp)) if group_size is None else float(group_size)
         if len(eligible) >= 2:
             for i in range(len(eligible)):
                 _ka, rec_a, raw_a = eligible[i]
@@ -1007,7 +1017,7 @@ class PatternStage:
                             np.stack(aligned_a, axis=0),
                             np.stack(aligned_b, axis=0),
                             np.asarray(aligned_ts, dtype=np.float64),
-                            group_size=group_size,
+                            group_size=eff_group_size,
                         )
                         if pf.shape[0] < STGCN_TEMPORAL_WINDOW:
                             pad_p = STGCN_TEMPORAL_WINDOW - pf.shape[0]

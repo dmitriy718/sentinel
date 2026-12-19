@@ -607,3 +607,186 @@ def test_pattern_stage_from_config_prefers_onnx_and_stop_releases_vram(tmp_path:
     assert ledger.slot(SLOT_RISK_FORENSIC_ORT).allocated_mb == 24
     stage.stop()
     assert ledger.slot(SLOT_RISK_FORENSIC_ORT).allocated_mb == 0
+
+
+def test_forecaster_concurrent_forecast_and_close_thread_safety():
+    ledger = VRAMLedger(total_memory_mb=8192, device_index=0)
+    forecaster = CausalSTGCNForecaster(
+        device="cpu",
+        vram_ledger=ledger,
+        vram_budget_mb=32,
+        require_cuda=False,
+    )
+    rng = np.random.default_rng(77)
+    skel = rng.normal(0.0, 0.4, size=(2, STGCN_TEMPORAL_WINDOW, 17, 3)).astype(np.float32)
+    skel[:, :, :, 2] = 0.9
+    pair = rng.normal(0.0, 0.4, size=(1, STGCN_TEMPORAL_WINDOW, 8)).astype(np.float32)
+
+    errors: list[Exception] = []
+    barrier = threading.Barrier(4)
+
+    def _worker(cam_id: int) -> None:
+        try:
+            barrier.wait(timeout=3.0)
+            for step in range(8):
+                out = forecaster.forecast(camera_id=cam_id, keypoints_sequence=skel, pair_features=pair, ts=float(step))
+                assert set(out.scores) == set(PRECURSOR_CLASSES)
+                if step == 3 and cam_id == 1:
+                    # Verify net stays cleanly in eval mode between serialized forecast calls
+                    with forecaster._infer_lock:
+                        if forecaster.net is not None:
+                            assert forecaster.net.training is False
+                if step == 5 and cam_id == 2:
+                    forecaster.close()
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(cid,), daemon=True) for cid in range(1, 5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    assert not errors
+    assert ledger.slot(SLOT_YOLO_PYTORCH).allocated_mb == 0
+
+    # Calling forecast() after close() returns calm empty output cleanly (never raises)
+    after = forecaster.forecast(camera_id=9, keypoints_sequence=skel, pair_features=pair, ts=99.0)
+    assert set(after.scores) == set(PRECURSOR_CLASSES)
+    assert all(v == 0.0 for v in after.scores.values())
+    assert after.emit_alert is False
+
+
+def test_trainer_rejects_mapping_without_provenance_and_accepts_clean_commercial(tmp_path: Path):
+    base_mapping = {
+        "primary_skeletons": np.zeros((4, STGCN_TEMPORAL_WINDOW, 17, 3), dtype=np.float32),
+        "pair_features": np.zeros((4, STGCN_TEMPORAL_WINDOW, 8), dtype=np.float32),
+        "solo_labels": np.zeros((4, 5), dtype=np.float32),
+        "pair_labels": np.zeros((4, 3), dtype=np.float32),
+        "is_hard_negative": np.zeros((4,), dtype=bool),
+    }
+    # Missing provenance must fail closed!
+    with pytest.raises(STGCNManifestError):
+        _train_stgcn_on_device(base_mapping, tmp_path / "missing_prov", epochs=1, device=torch.device("cpu"))
+
+    # Explicit non-commercial provenance must fail closed!
+    byod_mapping = dict(base_mapping, provenance="research_byod")
+    with pytest.raises(STGCNManifestError):
+        _train_stgcn_on_device(byod_mapping, tmp_path / "byod_prov", epochs=1, device=torch.device("cpu"))
+
+    # Explicit clean_commercial provenance succeeds cleanly
+    clean_mapping = dict(base_mapping, provenance="clean_commercial")
+    summary = _train_stgcn_on_device(
+        clean_mapping,
+        tmp_path / "clean_prov",
+        epochs=1,
+        device=torch.device("cpu"),
+        export_onnx=False,
+    )
+    assert summary["provenance"] == "clean_commercial"
+
+
+def test_verify_sidecar_filename_mismatch_and_stage_crowd_actor_norm_and_error_ms_reset(tmp_path: Path):
+    # 1. Sidecar manifest filename mismatch fails closed
+    net = CausalSTGCNNet()
+    orig_pt = tmp_path / STGCN_PT_FILENAME
+    torch.save({k: v.detach().cpu() for k, v in net.state_dict().items()}, orig_pt)
+    write_stgcn_manifest(orig_pt, format="pt", provenance="clean_commercial")
+
+    renamed_pt = tmp_path / "renamed_other.pt"
+    renamed_pt.write_bytes(orig_pt.read_bytes())
+    stgcn_manifest_path_for(renamed_pt).write_text(
+        stgcn_manifest_path_for(orig_pt).read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    with pytest.raises(STGCNManifestError, match="filename mismatch"):
+        verify_stgcn_artifact(renamed_pt)
+
+    # 2. Crowd actor_norm uses max(len(by_key), len(cam.kp)), and error path resets last_stgcn_ms to 0.0
+    worker = _FakePoseWorker()
+    seen_pairs: list[np.ndarray | None] = []
+    should_fail = {"flag": False}
+
+    class _CrowdProbeForecaster:
+        def forecast(self, camera_id: int, keypoints_sequence: np.ndarray, *, pair_features=None, ts=None):
+            seen_pairs.append(None if pair_features is None else np.array(pair_features, copy=True))
+            if should_fail["flag"]:
+                raise RuntimeError("transient CUDA fault")
+            return PrecursorForecast(
+                camera_id=camera_id,
+                scores={k: 0.1 for k in PRECURSOR_CLASSES},
+                epistemic_sd=0.01,
+                time_to_contact_s=5.0,
+                confirmed_precursor=None,
+                emit_alert=False,
+                device="cuda:0",
+            )
+
+    stage = PatternStage(worker=worker, stgcn_forecaster=_CrowdProbeForecaster(), spool_dir=tmp_path / "spool")
+    stage.set_settings(
+        1,
+        EffectivePatternSettings(
+            camera_id=1,
+            enabled=True,
+            sensitivity="standard",
+            shadow=False,
+            patterns={"rapid_approach": True},
+        ),
+    )
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # 6 tracked people in scene, but only 2 receive poses (simulating MAX_CROPS_PER_FRAME cap)
+    tracks = [
+        SimpleNamespace(
+            track_id=10 + i,
+            class_name="person",
+            bbox=(100.0 + i * 90.0, 220.0, 180.0 + i * 90.0, 520.0),
+            velocity=(2.0, 0.0),
+            created_at=0.0,
+        )
+        for i in range(6)
+    ]
+
+    for step in range(4):
+        ts = 200.0 + step * 0.1
+        kp1, cf1, b1 = _make_standing_kps(140.0 + step * 4.0)
+        kp2, cf2, b2 = _make_standing_kps(230.0 - step * 4.0)
+        worker.pending.append(
+            PoseResult(
+                camera_id=1,
+                seq=step + 1,
+                capture_ts=ts,
+                keys=[10, 11],
+                boxes=[b1, b2],
+                keypoints=np.stack([kp1, kp2], axis=0),
+                scores=np.stack([cf1, cf2], axis=0),
+                pose_ms=1.0,
+            )
+        )
+        stage.process(1, _NullTrace(), frame, tracks, seq=step + 1, capture_ts=ts)
+
+    assert len(seen_pairs) == 1
+    assert seen_pairs[0] is not None
+    # actor_norm column (index 7) reflects all 6 tracked people (6 / 12 = 0.5), NOT just 2 posed!
+    assert seen_pairs[0][0, -1, 7] == pytest.approx(6.0 / 12.0, abs=1e-5)
+
+    # Seed non-zero last_stgcn_ms then trigger a forecast exception -> must reset last_stgcn_ms to 0.0!
+    stage._cams[1].last_stgcn_ms = 4.25
+    should_fail["flag"] = True
+    kp1, cf1, b1 = _make_standing_kps(160.0)
+    kp2, cf2, b2 = _make_standing_kps(210.0)
+    worker.pending.append(
+        PoseResult(
+            camera_id=1,
+            seq=5,
+            capture_ts=200.4,
+            keys=[10, 11],
+            boxes=[b1, b2],
+            keypoints=np.stack([kp1, kp2], axis=0),
+            scores=np.stack([cf1, cf2], axis=0),
+            pose_ms=1.0,
+        )
+    )
+    stage.process(1, _NullTrace(), frame, tracks, seq=5, capture_ts=200.4)
+    assert stage._cams[1].last_stgcn_ms == 0.0
