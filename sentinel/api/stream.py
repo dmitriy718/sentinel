@@ -26,18 +26,22 @@ import secrets
 import threading
 import time
 from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
 from typing import Any, Literal
 
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
+from sentinel.api.stream_auth import (
+    CLOSE_FORBIDDEN,
+    CLOSE_NOT_FOUND,
+    CLOSE_UNAVAILABLE,
+    revalidate_stream_ticket,
+)
 from sentinel.config import load_config
-from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.services import session_revocation
@@ -244,6 +248,8 @@ async def create_stream_ticket(
         "token_version": user.token_version,
         "sid": claims.get("sid"),
     }
+    if claims.get("exp") is not None:
+        payload["exp"] = claims.get("exp")
     if body.purpose == "live":
         payload.update(
             {
@@ -395,66 +401,22 @@ async def _latest_still(camera_id: int) -> bytes | None:
             pass
 
 
+def _http_status_for_revalidation(close_code: int | None) -> int:
+    return {
+        CLOSE_FORBIDDEN: 403,
+        CLOSE_NOT_FOUND: 404,
+        CLOSE_UNAVAILABLE: 503,
+    }.get(close_code or 0, 401)
+
+
 async def _stream_still_authorized(
     db_bind: Any,
     camera_id: int,
     ticket_payload: dict[str, Any] | None,
 ) -> bool:
-    if db_bind is None:
-        return True
-    if not ticket_payload or ticket_payload.get("tenant_id") is None:
-        return False
-    try:
-        ticket_tenant_id = int(ticket_payload["tenant_id"])
-        maker = async_sessionmaker(bind=db_bind, expire_on_commit=False)
-        async with maker() as db:
-            cam_row = await get_tenant_entity(
-                db, Camera, camera_id, ticket_tenant_id, not_deleted=True
-            )
-            if cam_row is None:
-                return False
-            if ticket_payload.get("user_id") is not None:
-                user_row = await get_tenant_entity(
-                    db, User, int(ticket_payload["user_id"]), ticket_tenant_id
-                )
-                if (
-                    user_row is None
-                    or not user_row.is_active
-                    or user_row.password_change_required
-                ):
-                    return False
-                if (
-                    ticket_payload.get("token_version") is not None
-                    and user_row.token_version != int(ticket_payload["token_version"])
-                ):
-                    return False
-                if (
-                    ticket_payload.get("role") is not None
-                    and user_row.role != ticket_payload["role"]
-                ):
-                    return False
-                sid = ticket_payload.get("sid")
-                if sid is not None:
-                    sess_row = await db.get(AuthSession, int(sid))
-                    if (
-                        sess_row is None
-                        or sess_row.user_id != user_row.id
-                        or sess_row.revoked_at is not None
-                    ):
-                        return False
-                    expires_at = sess_row.expires_at
-                    if expires_at is not None and expires_at.tzinfo is None:
-                        expires_at = expires_at.replace(tzinfo=timezone.utc)
-                    if expires_at is None or expires_at <= datetime.now(timezone.utc):
-                        return False
-    except Exception:
-        logger.warning(
-            "Stream authorization recheck failed for camera %s; closing stream",
-            camera_id,
-            exc_info=True,
-        )
-        return False
-    return True
+    """Fail-closed MJPEG revalidation delegated to :func:`revalidate_stream_ticket`."""
+    result = await revalidate_stream_ticket(db_bind, camera_id, ticket_payload)
+    return result.ok
 
 
 async def _mjpeg_generator(
@@ -463,6 +425,7 @@ async def _mjpeg_generator(
     ticket_payload: dict[str, Any] | None = None,
     db_bind: Any = None,
     max_duration_s: float = _MJPEG_MAX_DURATION_S,
+    recheck_interval_s: float | None = None,
     revocation_hub: session_revocation.SessionRevocationHub | None = None,
 ) -> AsyncGenerator[bytes, None]:
     """Yield MJPEG parts from the still refreshed by the capture reader.
@@ -471,9 +434,10 @@ async def _mjpeg_generator(
     refreshes the still at 5 fps instead of its idle 1 fps, enforces a bounded
     session duration (default 300s), subscribes to ``session_revocation`` for
     immediate termination on logout/demotion/deactivation/bulk revocation, and
-    periodically re-validates revocation and camera deletion.
+    periodically re-validates revocation and camera deletion (always failing
+    closed on missing DB bind or DB/unexpected errors).
     """
-    client = get_transient_redis_async()
+    client = None
     key = legacy_frame_key(camera_id)
     demand_key = legacy_frame_demand_key(camera_id)
     started_at = time.monotonic()
@@ -485,24 +449,28 @@ async def _mjpeg_generator(
     hub = revocation_hub or session_revocation.get_hub()
     revoked_event = asyncio.Event()
     unsubscribe = None
-    user_id_raw = ticket_payload.get("user_id") if ticket_payload else None
-    if user_id_raw is not None:
-        target_user_id = int(user_id_raw)
-        loop = asyncio.get_running_loop()
+    user_id_raw = ticket_payload.get("user_id") if isinstance(ticket_payload, dict) else None
+    if user_id_raw is not None and not isinstance(user_id_raw, bool):
+        try:
+            target_user_id = int(user_id_raw)
+        except (TypeError, ValueError):
+            target_user_id = None
+        if target_user_id is not None:
+            loop = asyncio.get_running_loop()
 
-        def _on_revocation(user_ids: set[int]) -> None:
-            if target_user_id not in user_ids or loop.is_closed():
-                return
-            try:
-                running = asyncio.get_running_loop()
-            except RuntimeError:
-                running = None
-            if running is loop:
-                revoked_event.set()
-            else:
-                loop.call_soon_threadsafe(revoked_event.set)
+            def _on_revocation(user_ids: set[int]) -> None:
+                if target_user_id not in user_ids or loop.is_closed():
+                    return
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is loop:
+                    revoked_event.set()
+                else:
+                    loop.call_soon_threadsafe(revoked_event.set)
 
-        unsubscribe = hub.subscribe(_on_revocation)
+            unsubscribe = hub.subscribe(_on_revocation)
 
     async def _sleep_or_wakeup(timeout_s: float) -> None:
         if revoked_event.is_set():
@@ -513,15 +481,19 @@ async def _mjpeg_generator(
             pass
 
     try:
-        if db_bind is not None and not await _stream_still_authorized(
-            db_bind, camera_id, ticket_payload
-        ):
+        if not await _stream_still_authorized(db_bind, camera_id, ticket_payload):
             return
+        client = get_transient_redis_async()
         while True:
             now = time.monotonic()
             if max_duration_s > 0 and (now - started_at) >= max_duration_s:
                 break
-            if revoked_event.is_set() or (now - last_recheck >= _MJPEG_RECHECK_INTERVAL_S):
+            interval = (
+                _MJPEG_RECHECK_INTERVAL_S
+                if recheck_interval_s is None
+                else recheck_interval_s
+            )
+            if revoked_event.is_set() or (now - last_recheck >= interval):
                 revoked_event.clear()
                 last_recheck = now
                 if not await _stream_still_authorized(db_bind, camera_id, ticket_payload):
@@ -531,7 +503,7 @@ async def _mjpeg_generator(
                     await client.set(demand_key, b"1", ex=_PREVIEW_DEMAND_TTL)
                     last_demand = now
                 frame_data = await client.get(key)
-            except redis_lib.RedisError:
+            except (redis_lib.RedisError, OSError):
                 await _sleep_or_wakeup(0.5)
                 continue
             if frame_data and (
@@ -557,10 +529,11 @@ async def _mjpeg_generator(
                 unsubscribe()
             except Exception:
                 pass
-        try:
-            await client.aclose()
-        except Exception:
-            pass
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
 
 async def _require_still(camera_id: int) -> bytes:
@@ -585,8 +558,12 @@ async def stream_camera(
 ):
     """Setup MJPEG stream of raw frames (zone editor and camera setup)."""
     ticket_payload = await asyncio.to_thread(_consume_ticket_payload, ticket, camera_id, "stream")
-    tenant_id = int(ticket_payload["tenant_id"])
-    await _get_owned_camera(session, camera_id, tenant_id)
+    reval = await revalidate_stream_ticket(session, camera_id, ticket_payload)
+    if not reval.ok:
+        raise HTTPException(
+            status_code=_http_status_for_revalidation(reval.close_code),
+            detail=reval.reason,
+        )
     await _require_still(camera_id)
     return StreamingResponse(
         _mjpeg_generator(camera_id, ticket_payload=ticket_payload, db_bind=session.bind),
@@ -622,8 +599,12 @@ async def preview_stream(
 ):
     """Stream setup frames published by the capture reader."""
     ticket_payload = await asyncio.to_thread(_consume_ticket_payload, ticket, camera_id, "preview")
-    tenant_id = int(ticket_payload["tenant_id"])
-    await _get_owned_camera(session, camera_id, tenant_id)
+    reval = await revalidate_stream_ticket(session, camera_id, ticket_payload)
+    if not reval.ok:
+        raise HTTPException(
+            status_code=_http_status_for_revalidation(reval.close_code),
+            detail=reval.reason,
+        )
     await _require_still(camera_id)
     return StreamingResponse(
         _mjpeg_generator(camera_id, ticket_payload=ticket_payload, db_bind=session.bind),

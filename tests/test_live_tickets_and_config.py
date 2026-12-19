@@ -161,12 +161,17 @@ async def test_preview_is_unavailable_without_a_still(authed_client, main_redis,
 
 
 @pytest.mark.asyncio
-async def test_mjpeg_generator_keeps_the_preview_demand_alive(transient):
-    transient.set(transient_redis.legacy_frame_key(5), b"\xff\xd8a", ex=5)
-    generator = stream._mjpeg_generator(5)
+async def test_mjpeg_generator_keeps_the_preview_demand_alive(transient, db_engine):
+    engine, tenant, camera = db_engine
+    transient.set(transient_redis.legacy_frame_key(camera.id), b"\xff\xd8a", ex=5)
+    generator = stream._mjpeg_generator(
+        camera.id,
+        ticket_payload={"tenant_id": tenant.id, "user_id": 1, "role": "owner", "token_version": 1},
+        db_bind=engine,
+    )
     part = await generator.__anext__()
     assert b"Content-Type: image/jpeg" in part and part.rstrip().endswith(b"\xff\xd8a")
-    assert transient.ttl(transient_redis.legacy_frame_demand_key(5)) > 0
+    assert transient.ttl(transient_redis.legacy_frame_demand_key(camera.id)) > 0
     await generator.aclose()
 
 

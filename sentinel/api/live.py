@@ -22,27 +22,23 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Literal
 
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, WebSocket
 from pydantic import BaseModel
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.api.stream import TicketError, redeem_ticket
+from sentinel.api.stream_auth import revalidate_stream_ticket
 from sentinel.config import load_config
-from sentinel.models.auth_session import AuthSession
-from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.services import live_relay
 from sentinel.services.live_relay import (
     CLOSE_FORBIDDEN,
     CLOSE_LIMIT,
-    CLOSE_NOT_FOUND,
     CLOSE_SESSION_ENDED,
     CLOSE_UNAUTHORIZED,
     CLOSE_UNAVAILABLE,
@@ -130,12 +126,6 @@ async def update_live_preferences(
     return _preferences(user, body.mode)
 
 
-def _as_utc(value: datetime | None) -> datetime | None:
-    if value is not None and value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value
-
-
 @dataclass(frozen=True)
 class LiveIdentity:
     """Detached snapshot of the validated user (safe after the DB session ends)."""
@@ -146,59 +136,22 @@ class LiveIdentity:
 
 
 async def validate_live_session(
-    session: AsyncSession,
-    payload: dict[str, Any],
+    session: AsyncSession | None,
+    payload: dict[str, Any] | None,
     camera_id: int,
 ) -> tuple[LiveIdentity | None, int | None, str]:
-    """Re-check the ticket's user and camera. Returns ``(identity, close_code, reason)``."""
-    session.expire_all()
-    try:
-        user = (
-            await session.execute(select(User).where(User.id == int(payload["user_id"])))
-        ).scalar_one_or_none()
-        if user is None or not user.is_active:
-            return None, CLOSE_UNAUTHORIZED, "Account is not active"
-        if user.tenant_id != int(payload["tenant_id"]):
-            return None, CLOSE_FORBIDDEN, "Camera belongs to another organization"
-        if user.password_change_required:
-            return None, CLOSE_UNAUTHORIZED, "Password change required"
-        if user.token_version != payload.get("token_version"):
-            return None, CLOSE_UNAUTHORIZED, "Session was signed out"
-        if user.role != payload.get("role"):
-            return None, CLOSE_UNAUTHORIZED, "Role changed; reconnecting"
-        sid = payload.get("sid")
-        if sid is not None:
-            auth_session = (
-                await session.execute(
-                    select(AuthSession).where(
-                        AuthSession.id == int(sid), AuthSession.user_id == user.id
-                    )
-                )
-            ).scalar_one_or_none()
-            expires_at = _as_utc(auth_session.expires_at) if auth_session is not None else None
-            if (
-                auth_session is None
-                or auth_session.revoked_at is not None
-                or expires_at is None
-                or expires_at <= datetime.now(timezone.utc)
-            ):
-                return None, CLOSE_UNAUTHORIZED, "Session was signed out"
-        camera = (
-            await session.execute(
-                select(Camera.id).where(
-                    Camera.id == camera_id,
-                    Camera.tenant_id == user.tenant_id,
-                    Camera.deleted_at.is_(None),
-                )
-            )
-        ).scalar_one_or_none()
-        if camera is None:
-            return None, CLOSE_NOT_FOUND, "Camera not found"
-        return LiveIdentity(user.id, user.tenant_id, user.role), None, ""
-    except (KeyError, TypeError, ValueError):
-        return None, CLOSE_UNAUTHORIZED, "Invalid stream ticket"
-    finally:
-        await session.rollback()
+    """Fail-closed ticket revalidation. Returns ``(identity, close_code, reason)``."""
+    result = await revalidate_stream_ticket(
+        session,
+        camera_id,
+        payload,
+        require_role=True,
+    )
+    if not result.ok:
+        return None, result.close_code or CLOSE_UNAUTHORIZED, result.reason
+    if result.user_id is None or result.tenant_id is None or result.role is None:
+        return None, CLOSE_UNAVAILABLE, "Authorization service unavailable"
+    return LiveIdentity(result.user_id, result.tenant_id, result.role), None, ""
 
 
 async def _audit(
@@ -225,7 +178,10 @@ async def _audit(
         await session.commit()
     except Exception:
         logger.exception("Could not audit %s for camera %s", action, camera_id)
-        await session.rollback()
+        try:
+            await session.rollback()
+        except Exception:
+            logger.debug("Audit rollback failed for camera %s", camera_id, exc_info=True)
 
 
 def _deadline(payload: dict[str, Any], max_hours: float) -> float:
@@ -304,7 +260,16 @@ async def _supervise(
             pass
         now = time.monotonic()
         if forced or now >= next_check:
-            _user, code, reason = await validate_live_session(session, payload, camera_id)
+            try:
+                _user, code, reason = await validate_live_session(session, payload, camera_id)
+            except Exception:
+                logger.warning(
+                    "Live stream revalidation failed unexpectedly for camera %s; closing socket",
+                    camera_id,
+                    exc_info=True,
+                )
+                viewer.request_close(CLOSE_UNAVAILABLE, "Authorization service unavailable")
+                return
             if code is not None:
                 viewer.request_close(code, reason)
                 return
@@ -355,7 +320,16 @@ async def live_socket(
         await _close(websocket, code, exc.detail)
         return
 
-    user, code, reason = await validate_live_session(session, payload, camera_id)
+    try:
+        user, code, reason = await validate_live_session(session, payload, camera_id)
+    except Exception:
+        logger.warning(
+            "Live stream initial authorization failed unexpectedly for camera %s",
+            camera_id,
+            exc_info=True,
+        )
+        await _close(websocket, CLOSE_UNAVAILABLE, "Authorization service unavailable")
+        return
     if user is None:
         await _close(websocket, code or CLOSE_UNAUTHORIZED, reason)
         return
@@ -453,5 +427,7 @@ async def live_socket(
             except Exception:
                 pass
             raise
+        except Exception:
+            logger.warning("Disconnect audit failed for camera %s", camera_id, exc_info=True)
         if viewer.close_code not in {1000, 1001, 1005, 1006}:
             await _close(websocket, viewer.close_code or 1000, viewer.close_reason)
