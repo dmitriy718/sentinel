@@ -6,6 +6,19 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [4.4.0] - 2026-12-19
+
+### Summary
+
+Sentinel **4.4.0** completes Milestone 4 (Ranks 25–32) of the 40-subsystem production hardening progression: lazy D2H copy instrumentation & honest zero-copy GPU decode wiring (F-17), end-to-end MediaMTX/Nginx/Compose WHEP transport & demand-gated `LiveEncoderManager` (F-16), verifiable schema-2.0 privacy redaction & pixel-level bystander leak elimination, production-wired optical tamper forensics with `TamperConfig` & replay validation (F-18), Ed25519-signed causal ST-GCN manifests with shadow-mode gating & fail-closed default `allow_untrained=False`, online streaming `RiskDriftMonitor` & 500-trajectory conformal calibration replay, timestamped `MultiModalFusionEngine` with 4-point OpenCV thermal calibration & HIL fixtures, and tenant-attributed operational PAD telemetry strictly separated from ISO/IEC 30107-3 labeled evaluation with 95% Wilson CIs (F-22).
+
+### Added & Hardened
+
+- **Zero-Copy Decode, WHEP Transport, Privacy Redaction & Tamper Forensics (Ranks 25–28):** Lazy `CapturedGPUFrame.ensure_cpu_bgr()` & `DecodeTransferStats` (`d2h_bytes_copied == 0` GPU passthrough) + `benchmark_decode_pipeline` (F-17); `mediamtx.yml` `:8554`/`:8189`, Nginx `/whep/` RFC 9725 proxy + `Location`/`ETag`, Compose `0400` publish secret enforced in `mediamtx_http_auth`, and demand-gated `LiveEncoderManager` in `run_all_pipelines.py` (F-16); removed `64×64` black stub in `api/privacy.py`, pixel-level exempt-mask subtraction eliminating bystander overlap leaks, atomic signed v2.0 ZIP manifests + `/verify` & `/download`; `TamperConfig`, valid-interior Laplacian, day→night EMA, `check_hz` throttle, PTZ/reconnect `reset_reference`, and production `camera_tamper` alerts (F-18).
+- **Signed ST-GCN, Conformal Drift, Multi-Modal Fusion & PAD Eval (Ranks 29–32):** Ed25519 signing + eval metrics on `STGCNManifest`, fail-closed `allow_untrained=False`, shadow-mode gating, and `/api/patterns/status` `stgcn` block; `sentinel/risk/drift.py` (`RiskDriftMonitor`), Ed25519 `ENetManifest` signing, and `tests/fixtures/risk_calibration_replay.json`; `sentinel/sensors/fusion.py` (`MultiModalFusionEngine`), tenant-scoped radar/thermal/acoustic adapters, 4-point homography calibration, honest `synthetic_probe`, and 16-trial HIL replay; tenant/model-threaded `PADOperationalTelemetry` (`not_certification_evidence=True`) + ISO/IEC 30107-3 `evaluate_labeled_pad_dataset` with 95% Wilson CIs (F-22).
+
+---
+
 ## [4.3.0] - 2026-12-19
 
 ### Summary

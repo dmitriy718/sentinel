@@ -46,7 +46,7 @@ WORKDIR /opt/sentinel
 COPY --chown=sentinel:sentinel sentinel/ ./sentinel/
 COPY --chown=sentinel:sentinel scripts/ ./scripts/
 
-ARG SENTINEL_VERSION=4.3.0
+ARG SENTINEL_VERSION=4.4.0
 LABEL org.opencontainers.image.title="sentinel-inference" \
       org.opencontainers.image.description="Sentinel by Horizon GPU inference runtime (YOLO, ByteTrack, YuNet/SFace, RTMPose-t)" \
       org.opencontainers.image.version="${SENTINEL_VERSION}" \
