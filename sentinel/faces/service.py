@@ -35,7 +35,10 @@ from sentinel.faces.matching import (
     AUTO_ENROLL_MIN_IOD,
     ENROLL_SAMPLE_SPACING_S,
     Gallery,
+    NovelFaceClusterQueue,
+    PAIRWISE_MIN,
     ProvisionalMap,
+    RECOGNIZED,
     Sample,
     TrackState,
     auto_enroll_tier,
@@ -101,11 +104,13 @@ class FacesService:
         self._gallery_checked: dict[int, float] = {}
         self._tracks: OrderedDict[tuple[int, int], TrackState] = OrderedDict()
         self._provisional = ProvisionalMap(clock=clock)
+        self._novel_clusters = NovelFaceClusterQueue(clock=clock)
         self._traces: dict[int, object] = {}
         self.metrics = {
             "crops_consumed": 0, "crops_stale": 0, "crops_rejected": 0, "crops_gate_closed": 0,
             "nogroup_recreated": 0, "recognized": 0, "uncertain": 0, "novel": 0,
-            "enroll_proposed": 0, "events_emitted": 0,
+            "enroll_proposed": 0, "cluster_enrolled": 0, "cluster_skipped_ambiguous": 0,
+            "events_emitted": 0,
         }
         self.last_crop_at: float | None = None
         self.running = True
@@ -171,6 +176,14 @@ class FacesService:
         now = self._clock()
         for key in [k for k, s in self._tracks.items() if now - s.last_seen > TRACK_IDLE_S]:
             del self._tracks[key]
+        self._novel_clusters.prune()
+
+    @property
+    def active_clusters(self) -> int:
+        return len(self._novel_clusters)
+
+    def active_clusters_by_camera(self) -> dict[int, int]:
+        return self._novel_clusters.active_counts_by_camera()
 
     def clear_provisional(self, enroll_key: str) -> bool:
         """Remove a pending provisional entry and unblock any track waiting on it."""
@@ -302,6 +315,7 @@ class FacesService:
                 return
             packet["st"] = "known"
             self.metrics["recognized"] += 1
+            self._novel_clusters.clear_matching(camera_id, emb, threshold=RECOGNIZED)
             try:
                 self.transient.set(resolved_key(camera_id, track_id), str(agreed), ex=RESOLVED_TTL_S)
             except Exception:
@@ -389,22 +403,71 @@ class FacesService:
                 track=track_id,
             )
             return
-        ready = state.offer_sample(Sample(emb, quality, capture_ts, thumb), tier=tier)
+        sample = Sample(emb, quality, capture_ts, thumb)
+        ready = state.offer_sample(sample, tier=tier)
+        if ready:
+            samples = list(state.collected)
+            first_ts = state.first_ts or samples[0].ts
+            packet.update(st="new", n=f"{len(samples)}/{len(samples)}")
+            self._publish(camera_id, packet)
+            self._emit_enroll_new(
+                camera_id=camera_id,
+                track_id=track_id,
+                state=state,
+                trace=trace,
+                who=who,
+                samples=samples,
+                first_ts=first_ts,
+                via_cluster=False,
+            )
+            return
+
+        cluster_status, cluster_samples = self._novel_clusters.offer(
+            camera_id, sample, tier=tier, min_spacing_s=ENROLL_SAMPLE_SPACING_S
+        )
+        if cluster_status == "ready" and cluster_samples:
+            first_ts = cluster_samples[0].ts
+            packet.update(st="new", n=f"{len(cluster_samples)}/{len(cluster_samples)}")
+            self._publish(camera_id, packet)
+            self._emit_enroll_new(
+                camera_id=camera_id,
+                track_id=track_id,
+                state=state,
+                trace=trace,
+                who=who,
+                samples=cluster_samples,
+                first_ts=first_ts,
+                via_cluster=True,
+            )
+            return
+        if cluster_status == "skipped_ambiguous":
+            self.metrics["cluster_skipped_ambiguous"] += 1
+
         target = state.target_samples
         packet.update(st="new", n=f"{len(state.collected)}/{target}")
         self._publish(camera_id, packet)
-        if not ready:
-            trace.emit_throttled(
-                f"collect:{camera_id}:{track_id}:{len(state.collected)}", 30.0, "face",
-                f"identity: {who} is a new person → collecting enrollment samples "
-                f"{len(state.collected)}/{target} (at least {ENROLL_SAMPLE_SPACING_S:g} s apart)",
-                track=track_id,
-            )
-            return
-        samples = list(state.collected)
-        first_ts = state.first_ts or samples[0].ts
+        trace.emit_throttled(
+            f"collect:{camera_id}:{track_id}:{len(state.collected)}", 30.0, "face",
+            f"identity: {who} is a new person → collecting enrollment samples "
+            f"{len(state.collected)}/{target} (at least {ENROLL_SAMPLE_SPACING_S:g} s apart)",
+            track=track_id,
+        )
+
+    def _emit_enroll_new(
+        self,
+        *,
+        camera_id: int,
+        track_id: int,
+        state: TrackState,
+        trace,
+        who: str,
+        samples: list[Sample],
+        first_ts: float,
+        via_cluster: bool,
+    ) -> None:
         enroll_key = f"{camera_id}:{track_id}:{first_ts:.3f}"
         best_thumb = max(samples, key=lambda s: float(s.quality.get("sharpness", 0))).thumb
+        mean = quality_weighted_mean(samples)
         self._emit("enroll_new", camera_id, lambda mid, ts: {
             "enroll_key": enroll_key, "track": track_id, "first_ts": first_ts,
             "samples": [
@@ -417,8 +480,21 @@ class FacesService:
         state.enrolled = True
         state.enroll_key = enroll_key
         state.abort_collection()
-        self._provisional.add(enroll_key, quality_weighted_mean(samples))
+        self._novel_clusters.clear_matching(camera_id, mean, threshold=PAIRWISE_MIN)
+        for sample in samples:
+            self._novel_clusters.clear_matching(camera_id, sample.embedding, threshold=PAIRWISE_MIN)
+        for (cam_id, _tid), other_state in self._tracks.items():
+            if cam_id == camera_id and other_state is not state and other_state.collected:
+                if any(
+                    (other_vec := l2n(s.embedding)).shape == mean.shape
+                    and float(np.dot(mean, other_vec)) >= PAIRWISE_MIN
+                    for s in other_state.collected
+                ):
+                    other_state.abort_collection()
+        self._provisional.add(enroll_key, mean)
         self.metrics["enroll_proposed"] += 1
+        if via_cluster:
+            self.metrics["cluster_enrolled"] += 1
         trace.emit(
             "face",
             f"identity: {who} is a new person at a consented site → proposed as a provisional identity "
@@ -437,8 +513,14 @@ class FacesService:
             "last_crop_received_at": self.last_crop_at,
             "gallery_versions": {str(t): g.version for t, g in self._galleries.items()},
             "provisional_pending": len(self._provisional),
+            "active_clusters": self.active_clusters,
+            "active_clusters_by_camera": {
+                str(cam): cnt for cam, cnt in self.active_clusters_by_camera().items()
+            },
         }
-        envelope = messages.build_envelope(messages.HEARTBEAT_PURPOSE, "heartbeat", 0, body)
+        envelope = messages.build_envelope(
+            messages.HEARTBEAT_PURPOSE, "heartbeat", 0, body, ts=self._wall()
+        )
         try:
             self.main.set(HEARTBEAT_KEY, json.dumps(envelope), ex=30)
             self.main.hset(METRICS_KEY, mapping={k: str(v) for k, v in self.metrics.items()})

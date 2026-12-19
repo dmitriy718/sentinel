@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -58,6 +58,9 @@ AUTO_ENROLL_MIN_SHARPNESS = 38.0
 AUTO_ENROLL_MIN_SCORE = 0.80
 PROVISIONAL_CAP = 256
 PROVISIONAL_TTL_S = 120.0
+NOVEL_CLUSTER_MATCH = 0.52
+NOVEL_CLUSTER_TTL_S = 180.0
+NOVEL_CLUSTER_MAX_PER_CAMERA = 48
 STRONG_ABOVE = 0.55
 ENROLL_REJECTED_KEY_PREFIX = "sentinel:faces:enroll_rejected:"
 
@@ -430,6 +433,207 @@ class ProvisionalMap:
     def __len__(self) -> int:
         self._prune()
         return len(self._items)
+
+
+@dataclass
+class NovelFaceCluster:
+    """Pending cross-track enrollment samples for one novel face on a camera."""
+
+    cluster_id: int
+    camera_id: int
+    samples: list[Sample] = field(default_factory=list)
+    tiers: list[str] = field(default_factory=list)
+    mean: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
+    first_ts: float = 0.0
+    last_sample_ts: float = 0.0
+    updated_at: float = 0.0
+
+    @property
+    def target_samples(self) -> int:
+        if self.tiers and all(t == "tier_a" for t in self.tiers):
+            return ENROLL_SAMPLES_FAST
+        return ENROLL_SAMPLES
+
+
+class NovelFaceClusterQueue:
+    """Per-camera cross-track sample accumulator defeating ByteTrack ID churn.
+
+    Groups novel face crops across track IDs using centroid matching, strict
+    pairwise consistency against *every* sample already in the candidate
+    cluster (preventing cluster-mean chaining drift), and an ambiguity margin
+    against the runner-up cluster in the same camera.
+    """
+
+    def __init__(
+        self,
+        cluster_match: float = NOVEL_CLUSTER_MATCH,
+        ttl_s: float = NOVEL_CLUSTER_TTL_S,
+        max_clusters_per_camera: int = NOVEL_CLUSTER_MAX_PER_CAMERA,
+        *,
+        margin: float = MARGIN,
+        clock=None,
+    ) -> None:
+        self.cluster_match = float(cluster_match)
+        self.ttl_s = float(ttl_s)
+        self.max_clusters_per_camera = int(max_clusters_per_camera)
+        self.margin = float(margin)
+        self._clock = clock
+        self._next_id = 1
+        self._by_camera: dict[int, OrderedDict[int, NovelFaceCluster]] = {}
+
+    def _prune_camera(
+        self,
+        camera_id: int,
+        *,
+        now: float | None = None,
+        sample_ts: float | None = None,
+    ) -> int:
+        clusters = self._by_camera.get(camera_id)
+        if not clusters:
+            return 0
+        expired = [
+            cid
+            for cid, c in clusters.items()
+            if (now is not None and now - c.updated_at > self.ttl_s)
+            or (sample_ts is not None and sample_ts - c.last_sample_ts > self.ttl_s)
+        ]
+        for cid in expired:
+            del clusters[cid]
+        if not clusters:
+            self._by_camera.pop(camera_id, None)
+        return len(expired)
+
+    def prune(self, now: float | None = None) -> int:
+        eff_now = now if now is not None else (self._clock() if self._clock is not None else None)
+        if eff_now is None:
+            return 0
+        removed = 0
+        for cam_id in list(self._by_camera):
+            removed += self._prune_camera(cam_id, now=eff_now)
+        return removed
+
+    def offer(
+        self,
+        camera_id: int,
+        sample: Sample,
+        *,
+        tier: str,
+        min_spacing_s: float = ENROLL_SAMPLE_SPACING_S,
+    ) -> tuple[str, list[Sample] | None]:
+        """Offer one gated novel crop; returns ``(status, samples_or_none)``.
+
+        Status is one of ``"queued" | "skipped_ambiguous" | "too_soon" | "ready"``.
+        """
+        emb = l2n(sample.embedding)
+        if emb.ndim != 1 or emb.shape[0] == 0:
+            return "skipped_ambiguous", None
+        now_ttl = self._clock() if self._clock is not None else sample.ts
+        self._prune_camera(camera_id, now=now_ttl, sample_ts=sample.ts)
+        cam_clusters = self._by_camera.get(camera_id)
+
+        scores: list[tuple[float, NovelFaceCluster]] = []
+        if cam_clusters:
+            for cluster in cam_clusters.values():
+                if cluster.mean.shape == emb.shape:
+                    scores.append((float(np.dot(emb, cluster.mean)), cluster))
+            scores.sort(key=lambda item: item[0], reverse=True)
+
+        if not scores or scores[0][0] < self.cluster_match:
+            if self.max_clusters_per_camera <= 0:
+                return "queued", None
+            if cam_clusters is None:
+                cam_clusters = OrderedDict()
+                self._by_camera[camera_id] = cam_clusters
+            cid = self._next_id
+            self._next_id += 1
+            cluster = NovelFaceCluster(
+                cluster_id=cid,
+                camera_id=camera_id,
+                samples=[sample],
+                tiers=[tier],
+                mean=emb,
+                first_ts=sample.ts,
+                last_sample_ts=sample.ts,
+                updated_at=now_ttl,
+            )
+            cam_clusters[cid] = cluster
+            while len(cam_clusters) > self.max_clusters_per_camera:
+                cam_clusters.popitem(last=False)
+            return "queued", None
+
+        top1, best = scores[0]
+        top2 = scores[1][0] if len(scores) > 1 else -1.0
+        if top1 - top2 < self.margin:
+            return "skipped_ambiguous", None
+
+        all_tier_a = tier == "tier_a" and all(t == "tier_a" for t in best.tiers)
+        pairwise_min = PAIRWISE_MIN if all_tier_a else PAIRWISE_MIN_TIER_B
+        for existing in best.samples:
+            existing_vec = l2n(existing.embedding)
+            if existing_vec.shape != emb.shape or float(np.dot(emb, existing_vec)) < pairwise_min:
+                return "skipped_ambiguous", None
+
+        if sample.ts - best.last_sample_ts < min_spacing_s:
+            return "too_soon", None
+
+        best.samples.append(sample)
+        best.tiers.append(tier)
+        best.last_sample_ts = sample.ts
+        best.updated_at = now_ttl
+        best.mean = quality_weighted_mean(best.samples)
+        assert cam_clusters is not None
+        cam_clusters.move_to_end(best.cluster_id)
+
+        if len(best.samples) >= best.target_samples:
+            del cam_clusters[best.cluster_id]
+            if not cam_clusters:
+                self._by_camera.pop(camera_id, None)
+            return "ready", list(best.samples)
+        return "queued", None
+
+    def clear_matching(
+        self,
+        camera_id: int,
+        emb: np.ndarray,
+        *,
+        threshold: float | None = None,
+    ) -> int:
+        clusters = self._by_camera.get(camera_id)
+        if not clusters:
+            return 0
+        vec = l2n(emb)
+        if vec.ndim != 1 or vec.shape[0] == 0:
+            return 0
+        thresh = self.cluster_match if threshold is None else float(threshold)
+        to_remove: list[int] = []
+        for cid, cluster in clusters.items():
+            matched = cluster.mean.shape == vec.shape and float(np.dot(vec, cluster.mean)) >= thresh
+            if not matched:
+                for sample in cluster.samples:
+                    s_vec = l2n(sample.embedding)
+                    if s_vec.shape == vec.shape and float(np.dot(vec, s_vec)) >= thresh:
+                        matched = True
+                        break
+            if matched:
+                to_remove.append(cid)
+        for cid in to_remove:
+            del clusters[cid]
+        if not clusters:
+            self._by_camera.pop(camera_id, None)
+        return len(to_remove)
+
+    def active_count(self, camera_id: int | None = None) -> int:
+        self.prune()
+        if camera_id is None:
+            return sum(len(clusters) for clusters in self._by_camera.values())
+        return len(self._by_camera.get(camera_id, ()))
+
+    def active_counts_by_camera(self) -> dict[int, int]:
+        self.prune()
+        return {cam_id: len(clusters) for cam_id, clusters in self._by_camera.items() if clusters}
+
+    def __len__(self) -> int:
+        return self.active_count()
 
 
 def worker_enroll_decision(
