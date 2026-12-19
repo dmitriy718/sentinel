@@ -16,10 +16,12 @@ live 1:N everywhere. The owner unlocks it by reclassifying the camera as
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from sentinel.compliance.jurisdictions import (
     BASIS_INCIDENT,
     RULES_BY_KEY,
+    RULES_VERSION,
     EffectiveRules,
     resolve_rules,
 )
@@ -94,6 +96,24 @@ class CameraGateInput:
 
 
 @dataclass(frozen=True)
+class PolicyDecisionStep:
+    """One ordered policy-evaluation step recorded in ``GateDecision.decision_trace``."""
+
+    check: str
+    passed: bool
+    reason_code: str | None = None
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "check": self.check,
+            "passed": self.passed,
+            "reason_code": self.reason_code,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
 class GateDecision:
     open: bool
     reason_code: str
@@ -103,11 +123,42 @@ class GateDecision:
     watchlist_allowed: bool
     unknown_logging_allowed: bool
     jurisdiction_keys: tuple[str, ...] = ()
+    decision_trace: tuple[PolicyDecisionStep, ...] = ()
+    rules_version: str = RULES_VERSION
+    matched_rule_keys: tuple[str, ...] = ()
+    evaluated_at: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "open": self.open,
+            "reason_code": self.reason_code,
+            "reason_text": self.reason_text,
+            "unlock_hint": self.unlock_hint,
+            "live_matching_allowed": self.live_matching_allowed,
+            "watchlist_allowed": self.watchlist_allowed,
+            "unknown_logging_allowed": self.unknown_logging_allowed,
+            "jurisdiction_keys": list(self.jurisdiction_keys),
+            "matched_rule_keys": list(self.matched_rule_keys),
+            "rules_version": self.rules_version,
+            "evaluated_at": self.evaluated_at,
+            "decision_trace": [step.to_dict() for step in self.decision_trace],
+        }
+
+
+def _evaluated_at_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _closed(
-    code: str, text: str, hint: str, rules: EffectiveRules | None = None
+    code: str,
+    text: str,
+    hint: str,
+    rules: EffectiveRules | None = None,
+    *,
+    trace: list[PolicyDecisionStep] | None = None,
+    evaluated_at: str | None = None,
 ) -> GateDecision:
+    rule_keys = rules.rule_keys if rules else ()
     return GateDecision(
         open=False,
         reason_code=code,
@@ -116,7 +167,11 @@ def _closed(
         live_matching_allowed=False,
         watchlist_allowed=False,
         unknown_logging_allowed=False,
-        jurisdiction_keys=rules.rule_keys if rules else (),
+        jurisdiction_keys=rule_keys,
+        decision_trace=tuple(trace or ()),
+        rules_version=rules.rules_version if rules else RULES_VERSION,
+        matched_rule_keys=rule_keys,
+        evaluated_at=evaluated_at or _evaluated_at_iso(),
     )
 
 
@@ -130,81 +185,181 @@ def _label(rules: EffectiveRules, source: str) -> tuple[str, str]:
 
 def evaluate_camera_gate(inp: CameraGateInput) -> GateDecision:
     """Decide whether face capture (and live 1:N matching) is allowed for a camera."""
+    evaluated_at = _evaluated_at_iso()
+    trace: list[PolicyDecisionStep] = []
+
     if not inp.faces_enabled:
+        text = "Off: face recognition kill switch is engaged (faces.enabled=false)"
+        trace.append(PolicyDecisionStep("master_enabled", False, R_KILL_SWITCH, text))
         return _closed(
             R_KILL_SWITCH,
-            "Off: face recognition kill switch is engaged (faces.enabled=false)",
+            text,
             "Set faces.enabled=true in the configuration.",
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(PolicyDecisionStep("master_enabled", True, None, "faces.enabled=true"))
+
     if not inp.face_recognition_enabled:
+        text = "Off: face recognition is turned off for this camera"
+        trace.append(PolicyDecisionStep("camera_enabled", False, R_CAMERA_DISABLED, text))
         return _closed(
             R_CAMERA_DISABLED,
-            "Off: face recognition is turned off for this camera",
+            text,
             "An owner turns on face recognition for this camera (dual control if 2+ owners).",
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep("camera_enabled", True, None, "camera.face_recognition_enabled=true")
+    )
+
     if inp.onboarding_state == ONBOARDING_AWAITING_CONFIRMATION:
+        text = "Waiting: upgraded install awaiting owner confirmation of face recognition onboarding"
+        trace.append(
+            PolicyDecisionStep("onboarding_state", False, R_AWAITING_CONFIRMATION, text)
+        )
         return _closed(
             R_AWAITING_CONFIRMATION,
-            "Waiting: upgraded install awaiting owner confirmation of face recognition onboarding",
+            text,
             "The owner completes onboarding: confirm site location and acknowledge the notice kit.",
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
     if inp.onboarding_state != ONBOARDING_ACTIVE:
+        text = "Waiting: face recognition onboarding has not been completed"
+        trace.append(
+            PolicyDecisionStep("onboarding_state", False, R_ONBOARDING_NOT_STARTED, text)
+        )
         return _closed(
             R_ONBOARDING_NOT_STARTED,
-            "Waiting: face recognition onboarding has not been completed",
+            text,
             "The owner completes the ~60 s onboarding: site location, camera audiences, notice kit.",
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep("onboarding_state", True, None, f"onboarding_state={inp.onboarding_state}")
+    )
+
     if not inp.acknowledged_policy_hash:
+        text = "Waiting: the biometric policy and notice kit have not been acknowledged"
+        trace.append(
+            PolicyDecisionStep("policy_acknowledged", False, R_POLICY_NOT_ACKNOWLEDGED, text)
+        )
         return _closed(
             R_POLICY_NOT_ACKNOWLEDGED,
-            "Waiting: the biometric policy and notice kit have not been acknowledged",
+            text,
             "The owner reviews and acknowledges the current biometric policy.",
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep("policy_acknowledged", True, None, "biometric policy acknowledged")
+    )
+
     if inp.acknowledged_policy_hash != inp.current_policy_hash:
+        text = "Waiting: the biometric policy text changed since it was acknowledged"
+        trace.append(PolicyDecisionStep("policy_hash_match", False, R_POLICY_CHANGED, text))
         return _closed(
             R_POLICY_CHANGED,
-            "Waiting: the biometric policy text changed since it was acknowledged",
+            text,
             "The owner re-acknowledges the updated biometric policy.",
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep(
+            "policy_hash_match", True, None, "acknowledged policy hash matches current policy"
+        )
+    )
 
     country = (inp.country or "").strip()
     if not country:
+        text = "Waiting: site location is not set"
+        trace.append(
+            PolicyDecisionStep("site_country_set", False, R_JURISDICTION_INCOMPLETE, text)
+        )
         return _closed(
             R_JURISDICTION_INCOMPLETE,
-            "Waiting: site location is not set",
+            text,
             "Set the site's country, state, and city in site settings.",
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
     rules = resolve_rules(country, inp.region, inp.city, inp.site_type)
+    trace.append(PolicyDecisionStep("site_country_set", True, None, f"country={rules.country}"))
+
     if rules.country == "US" and not rules.region:
+        text = "Waiting: site state is not set (US sites need a state)"
+        trace.append(
+            PolicyDecisionStep("site_region_set", False, R_JURISDICTION_INCOMPLETE, text)
+        )
         return _closed(
             R_JURISDICTION_INCOMPLETE,
-            "Waiting: site state is not set (US sites need a state)",
+            text,
             "Set the site's state and city in site settings.",
             rules,
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep("site_region_set", True, None, f"region={rules.region or 'n/a'}")
+    )
+
     if not rules.supported:
+        text = f"Blocked: no face recognition rules for country {rules.country}"
+        trace.append(
+            PolicyDecisionStep("jurisdiction_supported", False, R_JURISDICTION_UNSUPPORTED, text)
+        )
         return _closed(
             R_JURISDICTION_UNSUPPORTED,
-            f"Blocked: no face recognition rules for country {rules.country}",
+            text,
             "Not available for this country yet; contact support if the location is wrong.",
             rules,
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep(
+            "jurisdiction_supported",
+            True,
+            None,
+            f"matched_rules={','.join(rules.rule_keys)}",
+        )
+    )
+
     if inp.audience not in AUDIENCES:
+        text = "Waiting: camera audience is not classified"
+        trace.append(PolicyDecisionStep("camera_audience_valid", False, R_INVALID_AUDIENCE, text))
         return _closed(
             R_INVALID_AUDIENCE,
-            "Waiting: camera audience is not classified",
+            text,
             "Classify the camera audience in camera settings.",
             rules,
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep("camera_audience_valid", True, None, f"audience={inp.audience}")
+    )
 
     if rules.disabled:
         name, cite = _label(rules, "disabled")
+        text = f"Blocked: live 1:N face matching is disabled in {name} — {cite}"
+        trace.append(
+            PolicyDecisionStep("jurisdiction_enabled", False, R_JURISDICTION_DISABLED, text)
+        )
         return _closed(
             R_JURISDICTION_DISABLED,
-            f"Blocked: live 1:N face matching is disabled in {name} — {cite}",
+            text,
             "Not unlockable at this site; live matching is unavailable here.",
             rules,
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(PolicyDecisionStep("jurisdiction_enabled", True, None, f"tier={rules.tier}"))
+
     if inp.audience == AUDIENCE_PUBLIC_FACING and rules.public_facing_blocked:
         name, cite = _label(rules, "public_block")
         if rules.consented_population_only:
@@ -217,32 +372,73 @@ def evaluate_camera_gate(inp: CameraGateInput) -> GateDecision:
                 "Public-facing cameras cannot be enabled here; employee-only or "
                 "consented-population cameras can."
             )
+        text = f"Blocked: {name} public-facing camera — {cite}"
+        trace.append(
+            PolicyDecisionStep("public_facing_allowed", False, R_PUBLIC_FACING_BLOCKED, text)
+        )
         return _closed(
             R_PUBLIC_FACING_BLOCKED,
-            f"Blocked: {name} public-facing camera — {cite}",
+            text,
             hint,
             rules,
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep(
+            "public_facing_allowed",
+            True,
+            None,
+            f"audience={inp.audience}, public_facing_blocked={rules.public_facing_blocked}",
+        )
+    )
+
     if inp.audience == AUDIENCE_RESIDENTIAL_PRIVATE:
+        text = "Blocked: live 1:N matching is off for residential-private cameras"
+        trace.append(
+            PolicyDecisionStep("residential_private_allowed", False, R_RESIDENTIAL_PRIVATE, text)
+        )
         return _closed(
             R_RESIDENTIAL_PRIVATE,
-            "Blocked: live 1:N matching is off for residential-private cameras",
+            text,
             "Reclassify as consented_population once every enrolled person has signed "
             "a written release.",
             rules,
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep(
+            "residential_private_allowed", True, None, "audience is not residential_private"
+        )
+    )
+
     if (
         rules.consented_population_only
         and inp.audience != AUDIENCE_CONSENTED_POPULATION
     ):
         name, cite = _label(rules, "consent")
+        text = f"Blocked: {name} allows matching only on consented-population cameras — {cite}"
+        trace.append(
+            PolicyDecisionStep("consented_tier_audience", False, R_CONSENTED_TIER_AUDIENCE, text)
+        )
         return _closed(
             R_CONSENTED_TIER_AUDIENCE,
-            f"Blocked: {name} allows matching only on consented-population cameras — {cite}",
+            text,
             "Reclassify the camera as consented_population if every enrolled person seen "
             "by it has signed a written release.",
             rules,
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep(
+            "consented_tier_audience",
+            True,
+            None,
+            f"consented_population_only={rules.consented_population_only}",
+        )
+    )
 
     present = frozenset(inp.attestations)
     missing = sorted(rules.required_attestations - present)
@@ -250,24 +446,56 @@ def evaluate_camera_gate(inp: CameraGateInput) -> GateDecision:
         names = ", ".join(ATTESTATION_LABELS.get(a, a) for a in missing)
         first = rules.sources.get(f"attest:{missing[0]}")
         where = RULES_BY_KEY[first].display_name if first else "this jurisdiction"
+        text = f"Waiting: {where} requires {names}"
+        trace.append(
+            PolicyDecisionStep("required_attestations", False, R_MISSING_ATTESTATIONS, text)
+        )
         return _closed(
             R_MISSING_ATTESTATIONS,
-            f"Waiting: {where} requires {names}",
+            text,
             f"The owner records: {names}.",
             rules,
+            trace=trace,
+            evaluated_at=evaluated_at,
         )
+    trace.append(
+        PolicyDecisionStep(
+            "required_attestations",
+            True,
+            None,
+            f"required={len(rules.required_attestations)}, present={len(present)}",
+        )
+    )
 
     watchlist_allowed = (
         BASIS_INCIDENT in rules.allowed_bases.get("watchlist", frozenset())
         and rules.incident_requires <= present
     )
+    trace.append(
+        PolicyDecisionStep(
+            "notice_and_basis_posture",
+            True,
+            None,
+            (
+                f"notices={len(rules.notice_requirements)}, "
+                f"watchlist_allowed={watchlist_allowed}, "
+                f"unknown_logging_allowed={rules.unknown_logging_allowed}"
+            ),
+        )
+    )
+    open_text = "Open: face capture and live matching allowed"
+    trace.append(PolicyDecisionStep("gate_open", True, R_OPEN, open_text))
     return GateDecision(
         open=True,
         reason_code=R_OPEN,
-        reason_text="Open: face capture and live matching allowed",
+        reason_text=open_text,
         unlock_hint="",
         live_matching_allowed=True,
         watchlist_allowed=watchlist_allowed,
         unknown_logging_allowed=rules.unknown_logging_allowed,
         jurisdiction_keys=rules.rule_keys,
+        decision_trace=tuple(trace),
+        rules_version=rules.rules_version,
+        matched_rule_keys=rules.rule_keys,
+        evaluated_at=evaluated_at,
     )

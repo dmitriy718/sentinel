@@ -113,6 +113,13 @@ class Identity:
     sample_yaws: list[float] = field(default_factory=list)
     provisional: bool = False
     model_name: str = "sface-2021dec"
+    expires_at: float | None = None
+
+    def is_expired(self, now_ts: float | None = None) -> bool:
+        if self.expires_at is None:
+            return False
+        eff_now = time.time() if now_ts is None else float(now_ts)
+        return not (self.expires_at > eff_now)
 
 
 @dataclass(frozen=True)
@@ -210,22 +217,34 @@ class Gallery:
         *,
         model_name: str | None = None,
         recognized_threshold: float | None = None,
+        now_ts: float | None = None,
     ) -> MatchResult:
         emb = l2n(emb)
         dim = int(emb.shape[0]) if emb.ndim == 1 else 0
+        eff_now = time.time() if now_ts is None else float(now_ts)
         target_model = model_name or self.model_name
         bucket_key: str | None = target_model if target_model in self._by_model else (None if model_name is None else target_model)
         indexed = self._match_indices.get((bucket_key, dim))
         if indexed is not None:
             id_list, vec_idx = indexed
             g_scores = vec_idx.group_max_scores(emb, len(id_list))
-            scores = [(float(g_scores[i]), id_list[i]) for i in range(len(id_list)) if g_scores[i] > -1.5]
+            scores = []
+            for i in range(len(id_list)):
+                if g_scores[i] <= -1.5:
+                    continue
+                ident_id = id_list[i]
+                ident = self.identities.get(ident_id)
+                if ident is not None and ident.is_expired(eff_now):
+                    continue
+                scores.append((float(g_scores[i]), ident_id))
         else:
             candidates = self._by_model.get(target_model)
             if candidates is None and model_name is None:
                 candidates = list(self.identities.values())
             scores = []
             for ident in candidates or ():
+                if ident.is_expired(eff_now):
+                    continue
                 compatible = [s for s in ident.samples if s.shape == emb.shape]
                 if compatible:
                     scores.append((max(float(np.dot(emb, s)) for s in compatible), ident.identity_id))
@@ -268,9 +287,17 @@ class Gallery:
                         return True
         return False
 
-    def growth_allowed(self, identity_id: int, similarity: float, margin: float, yaw: float) -> bool:
+    def growth_allowed(
+        self,
+        identity_id: int,
+        similarity: float,
+        margin: float,
+        yaw: float,
+        *,
+        now_ts: float | None = None,
+    ) -> bool:
         ident = self.identities.get(identity_id)
-        if ident is None or len(ident.samples) >= MAX_SAMPLES_PER_IDENTITY:
+        if ident is None or ident.is_expired(now_ts) or len(ident.samples) >= MAX_SAMPLES_PER_IDENTITY:
             return False
         if similarity < GROWTH_MIN or margin < MARGIN:
             return False
@@ -1043,11 +1070,13 @@ def worker_enroll_decision(
     embeddings: list[np.ndarray],
     *,
     qualities: Sequence[dict] | None = None,
+    now_ts: float | None = None,
 ) -> tuple[str, int | None, float]:
     """Server-side dedup at persist time (panel round 2, binding).
 
     Returns ("create" | "attach" | "discard" | "suppressed", identity_id, top1).
     """
+    eff_now = time.time() if now_ts is None else float(now_ts)
     if qualities is not None and len(qualities) == len(embeddings):
         mean = quality_weighted_mean(
             [Sample(e, q if isinstance(q, dict) else {}, 0.0, b"") for e, q in zip(embeddings, qualities)]
@@ -1058,6 +1087,8 @@ def worker_enroll_decision(
         return "suppressed", None, 0.0
     scores = []
     for ident in gallery.identities.values():
+        if ident.is_expired(eff_now):
+            continue
         compatible = [s for s in ident.samples if s.shape == mean.shape]
         if compatible:
             scores.append((max(float(np.dot(mean, s)) for s in compatible), ident.identity_id))

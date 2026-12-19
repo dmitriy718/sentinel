@@ -29,8 +29,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
 from sentinel.capabilities import face_models_provisioned
-from sentinel.compliance.gate import AUDIENCES, ONBOARDING_ACTIVE, evaluate_camera_gate
-from sentinel.compliance.jurisdictions import normalize_country
+from sentinel.compliance.gate import AUDIENCES, ONBOARDING_ACTIVE, GateDecision, evaluate_camera_gate
+from sentinel.compliance.jurisdictions import (
+    COUNSEL_STATUS_REVIEWED,
+    RULES,
+    RULES_VERSION,
+    normalize_country,
+    resolve_rules,
+)
 from sentinel.compliance.policy import BIOMETRIC_POLICY_TEXT, BIOMETRIC_POLICY_VERSION, current_policy_hash
 from sentinel.config import load_config
 from sentinel.faces import crypto
@@ -159,6 +165,63 @@ async def _tenant_site(session: AsyncSession, tenant_id: int) -> Site | None:
     ).scalars().first()
 
 
+def _gate_out(gate: GateDecision) -> dict:
+    return {
+        "open": gate.open,
+        "reason_code": gate.reason_code,
+        "reason": gate.reason_text,
+        "hint": gate.unlock_hint,
+        "rules_version": gate.rules_version,
+        "matched_rule_keys": list(gate.matched_rule_keys),
+        "evaluated_at": gate.evaluated_at,
+        "decision_trace": [step.to_dict() for step in gate.decision_trace],
+    }
+
+
+def _gate_trace_summary(gate: GateDecision) -> dict:
+    return {
+        "open": gate.open,
+        "reason_code": gate.reason_code,
+        "rules_version": gate.rules_version,
+        "matched_rule_keys": list(gate.matched_rule_keys),
+        "evaluated_at": gate.evaluated_at,
+        "steps": [
+            {"check": s.check, "passed": s.passed, "reason_code": s.reason_code}
+            for s in gate.decision_trace
+        ],
+    }
+
+
+async def _evaluate_tenant_camera_gates(
+    session: AsyncSession,
+    tenant_id: int,
+    *,
+    settings: FaceSettings | None,
+    faces_enabled: bool,
+    cameras: list[Camera] | None = None,
+) -> list[tuple[Camera, Site | None, GateDecision]]:
+    if cameras is None:
+        cameras = (
+            await session.execute(
+                tenant_select(Camera, tenant_id, Camera.deleted_at.is_(None)).order_by(Camera.id)
+            )
+        ).scalars().all()
+    sites = {
+        s.id: s
+        for s in (
+            await session.execute(tenant_select(Site, tenant_id))
+        ).scalars().all()
+    }
+    evaluated: list[tuple[Camera, Site | None, GateDecision]] = []
+    for camera in cameras:
+        cam_site = sites.get(camera.site_id) if camera.site_id else None
+        gate = evaluate_camera_gate(
+            gate_input_for(camera, settings, cam_site, faces_enabled=faces_enabled)
+        )
+        evaluated.append((camera, cam_site, gate))
+    return evaluated
+
+
 async def _chain(session: AsyncSession, tenant_id: int, action: str, actor_id: int, **payload) -> None:
     await global_merkle_engine.append_block(
         session, tenant_id=tenant_id, action=action, payload=payload, actor_id=actor_id, commit=False
@@ -204,6 +267,9 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
         except Exception:
             pass
     settings = await _settings(session, user.tenant_id)
+    evaluated_cameras = await _evaluate_tenant_camera_gates(
+        session, user.tenant_id, settings=settings, faces_enabled=config.faces.enabled
+    )
     models_ready = face_models_provisioned(config)
     recognized_threshold = _finite_or_default(
         settings.recognized_threshold if settings is not None else None, RECOGNIZED
@@ -218,6 +284,7 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
         "ready": bool(config.faces.enabled and models_ready and beat and beat.get("state") == "ready"),
         "embedding_model": EMBEDDING_MODEL,
         "embedding_dim": EMBEDDING_DIM,
+        "rules_version": RULES_VERSION,
         "thresholds": {
             "recognized": recognized_threshold,
             "watchlist": watchlist_threshold,
@@ -235,6 +302,46 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
         },
         "onboarding_state": settings.onboarding_state if settings else "not_started",
         "auto_enroll": bool(settings and settings.auto_enroll_consented),
+        "cameras": [
+            {
+                "camera_id": cam.id,
+                "audience": cam.audience,
+                "face_recognition_enabled": bool(cam.face_recognition_enabled),
+                "gate": _gate_out(gate),
+            }
+            for cam, _cam_site, gate in evaluated_cameras
+        ],
+    }
+
+
+@router.get("/jurisdictions")
+async def list_jurisdictions(user: User = Depends(get_current_user)):
+    """Supported jurisdiction policy rules and counsel review status (no personal data)."""
+    _ = user
+    return {
+        "rules_version": RULES_VERSION,
+        "jurisdictions": [
+            {
+                "key": rule.key,
+                "display_name": rule.display_name,
+                "short_cite": rule.short_cite,
+                "tier": rule.tier,
+                "consented_population_only": rule.consented_population_only,
+                "unknown_logging_allowed": rule.unknown_logging_allowed,
+                "max_log_retention_days": rule.max_log_retention_days,
+                "max_watchlist_days": rule.max_watchlist_days,
+                "notice_requirements": list(rule.notice_requirements),
+                "required_attestations": list(rule.required_attestations),
+                "incident_requires": list(rule.incident_requires),
+                "monitor_only": rule.monitor_only,
+                "effective_date": rule.effective_date.isoformat(),
+                "needs_counsel_review": rule.needs_counsel_review,
+                "counsel_review_status": rule.counsel_review_status,
+                "review_notes": rule.review_notes,
+                "citations": list(rule.citations),
+            }
+            for rule in RULES
+        ],
     }
 
 
@@ -274,9 +381,14 @@ async def get_onboarding(user: User = Depends(get_current_user), session: AsyncS
             "name": camera.name,
             "audience": camera.audience,
             "face_recognition_enabled": bool(camera.face_recognition_enabled),
-            "gate": {"open": gate.open, "reason": gate.reason_text, "hint": gate.unlock_hint},
+            "gate": _gate_out(gate),
             "auto_enroll": {"active": allowed, "reason": reason},
         })
+    eff_rules = (
+        resolve_rules(site.country, site.region, site.city, site.site_type)
+        if site is not None
+        else None
+    )
     pending = (
         await session.execute(
             tenant_select(
@@ -289,6 +401,24 @@ async def get_onboarding(user: User = Depends(get_current_user), session: AsyncS
     ).scalars().all()
     return {
         "onboarding_state": settings.onboarding_state if settings else "not_started",
+        "rules_version": RULES_VERSION,
+        "needs_counsel_review": eff_rules.needs_counsel_review if eff_rules is not None else False,
+        "counsel_review_status": (
+            eff_rules.counsel_review_status if eff_rules is not None else COUNSEL_STATUS_REVIEWED
+        ),
+        "jurisdiction": (
+            {
+                "supported": eff_rules.supported,
+                "tier": eff_rules.tier,
+                "rules_version": eff_rules.rules_version,
+                "matched_rule_keys": list(eff_rules.rule_keys),
+                "needs_counsel_review": eff_rules.needs_counsel_review,
+                "counsel_review_status": eff_rules.counsel_review_status,
+                "pending_counsel_rule_keys": list(eff_rules.pending_counsel_rule_keys),
+            }
+            if eff_rules is not None
+            else None
+        ),
         "policy": {
             "version": BIOMETRIC_POLICY_VERSION,
             "text": BIOMETRIC_POLICY_TEXT,
@@ -333,8 +463,31 @@ async def set_site(body: SiteBody, user: User = Depends(get_current_user),
     ).scalars().all()
     for camera in cameras:
         camera.site_id = site.id
-    await log_audit(session, user.tenant_id, user.id, "faces.site_set", "site", str(site.id),
-                    {"country": site.country, "region": site.region})
+    settings = await _settings(session, user.tenant_id)
+    config = load_config()
+    eff_rules = resolve_rules(site.country, site.region, site.city, site.site_type)
+    gate_traces = {
+        str(cam.id): _gate_trace_summary(
+            evaluate_camera_gate(gate_input_for(cam, settings, site, faces_enabled=config.faces.enabled))
+        )
+        for cam in cameras
+    }
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        "faces.site_set",
+        "site",
+        str(site.id),
+        {
+            "country": site.country,
+            "region": site.region,
+            "rules_version": RULES_VERSION,
+            "needs_counsel_review": eff_rules.needs_counsel_review,
+            "counsel_review_status": eff_rules.counsel_review_status,
+            "gate_traces": gate_traces,
+        },
+    )
     await _chain(session, user.tenant_id, "faces.site_set", user.id, site_id=site.id, country=site.country,
                  region=site.region)
     await session.commit()
@@ -352,8 +505,24 @@ async def acknowledge_policy(body: AcknowledgeBody, user: User = Depends(get_cur
     settings.acknowledged_by = user.id
     settings.acknowledged_at = utcnow()
     settings.onboarding_state = ONBOARDING_ACTIVE
-    await log_audit(session, user.tenant_id, user.id, "faces.policy_acknowledged", "face_settings", None,
-                    {"policy_version": BIOMETRIC_POLICY_VERSION})
+    config = load_config()
+    evaluated = await _evaluate_tenant_camera_gates(
+        session, user.tenant_id, settings=settings, faces_enabled=config.faces.enabled
+    )
+    gate_traces = {str(cam.id): _gate_trace_summary(gate) for cam, _cam_site, gate in evaluated}
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        "faces.policy_acknowledged",
+        "face_settings",
+        None,
+        {
+            "policy_version": BIOMETRIC_POLICY_VERSION,
+            "rules_version": RULES_VERSION,
+            "gate_traces": gate_traces,
+        },
+    )
     await _chain(session, user.tenant_id, "faces.policy_acknowledged", user.id, policy_hash=body.policy_hash)
     await session.commit()
     return {"onboarding_state": settings.onboarding_state}
@@ -383,9 +552,25 @@ async def update_camera_faces(camera_id: int, body: CameraFaceBody, user: User =
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
     requests = []
+    settings = await _settings(session, user.tenant_id)
+    cam_site = (
+        await get_tenant_entity(session, Site, camera.site_id, user.tenant_id)
+        if camera.site_id
+        else None
+    )
+    faces_enabled = load_config().faces.enabled
     if body.face_recognition_enabled is False:
         camera.face_recognition_enabled = False
-        await log_audit(session, user.tenant_id, user.id, "faces.camera_disabled", "camera", str(camera.id), {})
+        gate = evaluate_camera_gate(gate_input_for(camera, settings, cam_site, faces_enabled=faces_enabled))
+        await log_audit(
+            session,
+            user.tenant_id,
+            user.id,
+            "faces.camera_disabled",
+            "camera",
+            str(camera.id),
+            {"rules_version": RULES_VERSION, "gate_trace_summary": _gate_trace_summary(gate)},
+        )
     elif body.face_recognition_enabled is True and not camera.face_recognition_enabled:
         requests.append(await create_change_request(session, user, "faces.camera.enable", {"camera_id": camera.id}))
     if body.audience is not None and body.audience != camera.audience:
@@ -395,8 +580,20 @@ async def update_camera_faces(camera_id: int, body: CameraFaceBody, user: User =
             ))
         else:
             camera.audience = body.audience
-            await log_audit(session, user.tenant_id, user.id, "faces.camera_audience_changed", "camera",
-                            str(camera.id), {"audience": body.audience})
+            gate = evaluate_camera_gate(gate_input_for(camera, settings, cam_site, faces_enabled=faces_enabled))
+            await log_audit(
+                session,
+                user.tenant_id,
+                user.id,
+                "faces.camera_audience_changed",
+                "camera",
+                str(camera.id),
+                {
+                    "audience": body.audience,
+                    "rules_version": RULES_VERSION,
+                    "gate_trace_summary": _gate_trace_summary(gate),
+                },
+            )
     await session.commit()
     applied = [await run_inline_if_ready(session, r) for r in requests]
     await session.commit()
@@ -443,7 +640,19 @@ async def disable_auto_enroll(user: User = Depends(get_current_user),
     _owner_or_admin(user)  # restricting: immediate, any owner or admin
     settings = await _settings(session, user.tenant_id, create=True)
     settings.auto_enroll_consented = False
-    await log_audit(session, user.tenant_id, user.id, "faces.auto_enroll_disabled", "face_settings", None, {})
+    evaluated = await _evaluate_tenant_camera_gates(
+        session, user.tenant_id, settings=settings, faces_enabled=load_config().faces.enabled
+    )
+    gate_traces = {str(cam.id): _gate_trace_summary(gate) for cam, _cam_site, gate in evaluated}
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        "faces.auto_enroll_disabled",
+        "face_settings",
+        None,
+        {"rules_version": RULES_VERSION, "gate_traces": gate_traces},
+    )
     await _chain(session, user.tenant_id, "faces.auto_enroll_disabled", user.id)
     await session.commit()
     return {"auto_enroll_consented": False}
@@ -577,12 +786,7 @@ async def auto_enroll_diagnostics(
             "name": camera.name,
             "audience": camera.audience,
             "face_recognition_enabled": bool(camera.face_recognition_enabled),
-            "gate": {
-                "open": gate.open,
-                "reason_code": gate.reason_code,
-                "reason": gate.reason_text,
-                "hint": gate.unlock_hint,
-            },
+            "gate": _gate_out(gate),
             "auto_enroll": {"active": allowed, "reason": reason},
             "active_clusters": active_clusters,
             "live_funnel": lf,

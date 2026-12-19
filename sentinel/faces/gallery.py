@@ -31,6 +31,14 @@ def _naive_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
 
 
+def _utc_timestamp(value: datetime | None) -> float | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc).timestamp()
+    return value.astimezone(timezone.utc).timestamp()
+
+
 def encrypt_embedding(tenant_id: int, face_id: int, sample_id: int, vec: np.ndarray) -> bytes:
     data = l2n(vec).astype("<f4").tobytes()
     return crypto.encrypt(EMBEDDING_PURPOSE, data, (tenant_id, face_id, sample_id, EMBEDDING_MODEL))
@@ -105,7 +113,15 @@ async def load_gallery(session: AsyncSession, tenant_id: int, *, now: datetime |
         except crypto.FaceCryptoError:
             continue  # a tampered or foreign blob never enters the gallery
         ident = identities.setdefault(
-            (face.id, mname), Identity(face.id, [], [], bool(face.provisional), model_name=mname)
+            (face.id, mname),
+            Identity(
+                face.id,
+                [],
+                [],
+                bool(face.provisional),
+                model_name=mname,
+                expires_at=_utc_timestamp(face.expires_at),
+            ),
         )
         ident.samples.append(l2n(vec))
         yaw = (sample.quality or {}).get("yaw")

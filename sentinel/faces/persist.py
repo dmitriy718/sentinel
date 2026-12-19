@@ -150,16 +150,24 @@ class FaceEventPersister:
             face_id = int(face_id)
         except (TypeError, ValueError):
             return None
-        return (
+        now = utcnow()
+        face = (
             await session.execute(
                 tenant_select(
                     KnownFace,
                     tenant_id,
                     KnownFace.id == face_id,
-                    *active_identity_filter(utcnow()),
+                    *active_identity_filter(now),
                 )
             )
         ).scalar_one_or_none()
+        if face is None:
+            return None
+        if face.release_id is not None:
+            release = await get_tenant_entity(session, FaceRelease, face.release_id, tenant_id)
+            if release is None or release.revoked_at is not None or _naive(release.term_end) <= now:
+                return None
+        return face
 
     async def _log_sighting(self, session, env, tenant_id: int, face: KnownFace, similarity: float, band: str | None,
                             thumb_sealed: str | None, blob_kind: str) -> bool:

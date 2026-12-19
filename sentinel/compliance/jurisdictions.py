@@ -21,6 +21,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from types import MappingProxyType
+from typing import Literal
 
 RULES_VERSION = "2026-12-14"
 
@@ -83,6 +84,11 @@ MINOR_REQUIRED_EVIDENCE = "verified_parental_consent"
 MINOR_ACCEPTABLE_BASES = frozenset({BASIS_WRITTEN_RELEASE, BASIS_CONSENT})
 
 VERIFY_WITH_COUNSEL = "verify with counsel"
+
+CounselReviewStatus = Literal["reviewed", "pending_external_counsel"]
+COUNSEL_STATUS_REVIEWED: CounselReviewStatus = "reviewed"
+COUNSEL_STATUS_PENDING: CounselReviewStatus = "pending_external_counsel"
+COUNSEL_REVIEW_STATUSES = frozenset({COUNSEL_STATUS_REVIEWED, COUNSEL_STATUS_PENDING})
 
 EEA_COUNTRIES = frozenset(
     {
@@ -262,6 +268,8 @@ class JurisdictionRule:
     regions: frozenset | None = None
     cities: frozenset | None = None
     site_types: frozenset | None = None
+    counsel_review_status: CounselReviewStatus = COUNSEL_STATUS_REVIEWED
+    review_notes: str = ""
 
     def __post_init__(self) -> None:
         if self.tier not in TIERS:
@@ -271,6 +279,15 @@ class JurisdictionRule:
                 raise ValueError(
                     f"{self.key}: unknown basis in {cat}: {set(bases) - BASES}"
                 )
+        if self.counsel_review_status not in COUNSEL_REVIEW_STATUSES:
+            raise ValueError(
+                f"{self.key}: unknown counsel_review_status {self.counsel_review_status!r}"
+            )
+        if (
+            VERIFY_WITH_COUNSEL in self.notes.lower()
+            and self.counsel_review_status != COUNSEL_STATUS_PENDING
+        ):
+            object.__setattr__(self, "counsel_review_status", COUNSEL_STATUS_PENDING)
 
     def applies(
         self, country: str, region: str | None, city: str | None, site_type: str | None
@@ -285,7 +302,10 @@ class JurisdictionRule:
 
     @property
     def needs_counsel_review(self) -> bool:
-        return VERIFY_WITH_COUNSEL in self.notes.lower()
+        return (
+            self.counsel_review_status == COUNSEL_STATUS_PENDING
+            or VERIFY_WITH_COUNSEL in self.notes.lower()
+        )
 
 
 _US_BASES = _bases(
@@ -349,6 +369,8 @@ RULES: tuple = (
             "acknowledgement and notice kit. Unknown logging capped at 7 days."
         ),
         countries=frozenset({"US"}),
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline mapped to FTC Act §5 and 2023 Biometric Policy Statement.",
     ),
     # ---- Illinois ------------------------------------------------------------
     JurisdictionRule(
@@ -379,6 +401,8 @@ RULES: tuple = (
         ),
         countries=frozenset({"US"}),
         regions=frozenset({"IL"}),
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline mapped to 740 ILCS 14/15(a)-(b) (BIPA); public-facing hard-blocked.",
     ),
     # ---- Texas ---------------------------------------------------------------
     JurisdictionRule(
@@ -403,6 +427,8 @@ RULES: tuple = (
         notes="Consent before capture for a commercial purpose. Incident basis disallowed.",
         countries=frozenset({"US"}),
         regions=frozenset({"TX"}),
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline mapped to Tex. Bus. & Com. Code §503.001 (CUBI) and TDPSA.",
     ),
     # ---- Washington ----------------------------------------------------------
     JurisdictionRule(
@@ -437,6 +463,11 @@ RULES: tuple = (
         ),
         countries=frozenset({"US"}),
         regions=frozenset({"WA"}),
+        counsel_review_status=COUNSEL_STATUS_PENDING,
+        review_notes=(
+            "Pending external counsel verification of RCW 19.375 security exception interaction "
+            "with Washington My Health My Data Act (RCW 19.373) biometric scope."
+        ),
     ),
     # ---- Colorado ------------------------------------------------------------
     JurisdictionRule(
@@ -466,6 +497,8 @@ RULES: tuple = (
         ),
         countries=frozenset({"US"}),
         regions=frozenset({"CO"}),
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline mapped to C.R.S. §6-1-1314 (HB24-1130) biometric requirements.",
     ),
     # ---- Maryland ------------------------------------------------------------
     JurisdictionRule(
@@ -491,6 +524,11 @@ RULES: tuple = (
         ),
         countries=frozenset({"US"}),
         regions=frozenset({"MD"}),
+        counsel_review_status=COUNSEL_STATUS_PENDING,
+        review_notes=(
+            "Pending external counsel verification of MODPA §14-4607 strict-necessity standard "
+            "for security-purpose facial recognition processing."
+        ),
     ),
     JurisdictionRule(
         key="US-MD-BALTIMORE",
@@ -519,6 +557,11 @@ RULES: tuple = (
         countries=frozenset({"US"}),
         regions=frozenset({"MD"}),
         cities=frozenset({"baltimore", "baltimore city"}),
+        counsel_review_status=COUNSEL_STATUS_PENDING,
+        review_notes=(
+            "Pending external counsel confirmation that Baltimore Ord. 21-038 sunset (Dec 31, 2022) "
+            "remains unrenewed and no successor local ordinance applies."
+        ),
     ),
     # ---- New York ------------------------------------------------------------
     JurisdictionRule(
@@ -540,6 +583,8 @@ RULES: tuple = (
         notes="No statewide private-sector biometric privacy statute; overlays below apply.",
         countries=frozenset({"US"}),
         regions=frozenset({"NY"}),
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline; NYC commercial and NY K-12 overlays enforce stricter local rules.",
     ),
     JurisdictionRule(
         key="US-NY-NYC",
@@ -569,6 +614,8 @@ RULES: tuple = (
         countries=frozenset({"US"}),
         regions=frozenset({"NY"}),
         cities=NYC_CITY_NAMES,
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline mapped to NYC Admin. Code §§22-1201–22-1205 and 6 RCNY §6-61.",
     ),
     JurisdictionRule(
         key="US-NY-K12",
@@ -601,6 +648,11 @@ RULES: tuple = (
         countries=frozenset({"US"}),
         regions=frozenset({"NY"}),
         site_types=frozenset({"k12_school"}),
+        counsel_review_status=COUNSEL_STATUS_PENDING,
+        review_notes=(
+            "Pending external counsel verification of NY State Tech. Law §106-b and NYSED Sept. 27, 2023 "
+            "determination scope across private vs. public K-12 sites (conservatively blocked for all K-12)."
+        ),
     ),
     # ---- Oregon / Portland ---------------------------------------------------
     JurisdictionRule(
@@ -630,6 +682,8 @@ RULES: tuple = (
         countries=frozenset({"US"}),
         regions=frozenset({"OR"}),
         cities=frozenset({"portland"}),
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline mapped to Portland City Code Ch. 34.10 public-accommodation ban.",
     ),
     # ---- California ----------------------------------------------------------
     JurisdictionRule(
@@ -652,6 +706,8 @@ RULES: tuple = (
         notes="Notice at collection plus a 'Limit the Use of My SPI' contact line.",
         countries=frozenset({"US"}),
         regions=frozenset({"CA"}),
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline mapped to CCPA/CPRA Cal. Civ. Code §§1798.100, 1798.121, 1798.140(ae).",
     ),
     # ---- Other comprehensive-privacy-law states ------------------------------
     JurisdictionRule(
@@ -684,6 +740,11 @@ RULES: tuple = (
         ),
         countries=frozenset({"US"}),
         regions=US_OTHER_COMPREHENSIVE_STATES,
+        counsel_review_status=COUNSEL_STATUS_PENDING,
+        review_notes=(
+            "Pending external counsel verification of state list, applicability thresholds, effective dates, "
+            "and opt-in sensitive-data consent requirements across covered US states."
+        ),
     ),
     # ---- United Kingdom ------------------------------------------------------
     JurisdictionRule(
@@ -723,6 +784,11 @@ RULES: tuple = (
             "365 days is a product cap, not statutory. " + VERIFY_WITH_COUNSEL
         ),
         countries=frozenset({"GB"}),
+        counsel_review_status=COUNSEL_STATUS_PENDING,
+        review_notes=(
+            "Pending external UK counsel verification of UK GDPR Art. 9, DPA 2018 Sch. 1 substantial "
+            "public interest condition, DPIA/APD requirements, and 365-day product watchlist cap."
+        ),
     ),
     # ---- EU / EEA ------------------------------------------------------------
     JurisdictionRule(
@@ -753,6 +819,8 @@ RULES: tuple = (
             "future item (AI Act roadmap)."
         ),
         countries=EEA_COUNTRIES,
+        counsel_review_status=COUNSEL_STATUS_REVIEWED,
+        review_notes="Internal statutory baseline; live 1:N disabled across all EU/EEA member states under GDPR Art. 9 / EU AI Act.",
     ),
 )
 
@@ -803,6 +871,18 @@ class EffectiveRules:
     @property
     def incident_basis_allowed(self) -> bool:
         return BASIS_INCIDENT in self.allowed_bases.get("watchlist", frozenset())
+
+    @property
+    def pending_counsel_rule_keys(self) -> tuple[str, ...]:
+        return tuple(k for k in self.rule_keys if RULES_BY_KEY[k].needs_counsel_review)
+
+    @property
+    def needs_counsel_review(self) -> bool:
+        return bool(self.pending_counsel_rule_keys)
+
+    @property
+    def counsel_review_status(self) -> CounselReviewStatus:
+        return COUNSEL_STATUS_PENDING if self.needs_counsel_review else COUNSEL_STATUS_REVIEWED
 
 
 def normalize_country(country: str | None) -> str:
@@ -1007,3 +1087,135 @@ def clamp_watchlist_days(rules: EffectiveRules, requested_days: int) -> int:
 
 def clamp_unknown_log_days(rules: EffectiveRules, requested_days: int) -> int:
     return max(0, min(int(requested_days), rules.unknown_log_max_days))
+
+
+def _escape_md_cell(value: str) -> str:
+    return value.replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _format_audience_posture(rule: JurisdictionRule) -> str:
+    if rule.tier == TIER_DISABLED_1N:
+        return "`disabled_1n` (all audiences blocked)"
+    if rule.tier == TIER_BLOCKED_PUBLIC_1N and rule.consented_population_only:
+        return "`blocked_public_1n` + `consented_population` only"
+    if rule.tier == TIER_BLOCKED_PUBLIC_1N:
+        return "`blocked_public_1n` (employee_only / consented_population)"
+    if rule.tier == TIER_CONSENTED_ONLY:
+        return "`consented_only` (`consented_population` only)"
+    return "`default_on_ack` (public_facing / employee_only / consented_population)"
+
+
+def _format_bases(rule: JurisdictionRule) -> str:
+    parts = []
+    for cat in LABEL_CATEGORIES:
+        bases = sorted(rule.allowed_bases.get(cat, frozenset()))
+        parts.append(f"{cat}: {', '.join(bases) if bases else 'none'}")
+    return "; ".join(parts)
+
+
+def _format_auto_enroll_posture(rule: JurisdictionRule) -> str:
+    if rule.tier == TIER_DISABLED_1N:
+        return "Blocked (`disabled_1n`)"
+    if "US" not in rule.countries:
+        return "Blocked (US sites only)"
+    return "Consented-population cameras only (US site + dual-control attestation + daily cap)"
+
+
+def export_jurisdiction_policy_matrix_markdown() -> str:
+    """Render a deterministic Markdown legal-policy matrix for all supported jurisdictions."""
+    total = len(RULES)
+    pending = [r for r in RULES if r.needs_counsel_review]
+    reviewed = [r for r in RULES if not r.needs_counsel_review]
+
+    lines: list[str] = [
+        "# Jurisdiction Face-Recognition Policy Matrix",
+        "",
+        f"> **Rules Version:** `{RULES_VERSION}`  ",
+        f"> **Supported Rule Rows:** {total} total (`{len(reviewed)}` `reviewed` internal statutory baseline; "
+        f"`{len(pending)}` `pending_external_counsel`)  ",
+        "> **Disclaimer:** This matrix is generated directly from `sentinel/compliance/jurisdictions.py` and is **not legal advice**. "
+        "Rows marked `pending_external_counsel` correspond to rules flagged `VERIFY_WITH_COUNSEL` and have **not** received external legal sign-off; "
+        "they remain release gates until cleared by qualified counsel.",
+        "",
+        "## Summary",
+        "",
+        f"- **Internal statutory baseline (`reviewed`):** {', '.join(f'`{r.key}`' for r in reviewed)}",
+        f"- **Pending external counsel sign-off (`pending_external_counsel`):** {', '.join(f'`{r.key}`' for r in pending)}",
+        "- **Unsupported countries:** Fail closed (`supported=False`, `disabled_1n`, zero retention/matching).",
+        "- **Residential-private cameras:** Closed for live 1:N matching in every jurisdiction; owner must reclassify to `consented_population` once written releases are collected.",
+        "- **Minors:** Require `verified_parental_consent` under `written_release` or `consent` bases only (incident and employment bases are never permitted for minors).",
+        "",
+        "## Supported Jurisdictions Matrix",
+        "",
+        "| Key | Jurisdiction | Short Cite | Effective Date | Tier & Audience Posture | Notices | Attestations & Incident Prereqs | Enrollment & Release Bases | Retention Caps (Log / Watchlist / Unknown) | Auto-Enroll Posture | Counsel Review Status | Review Notes |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+
+    for rule in RULES:
+        notices = (
+            ", ".join(f"`{n}`" for n in rule.notice_requirements)
+            if rule.notice_requirements
+            else "None"
+        )
+        attest_parts = []
+        if rule.required_attestations:
+            attest_parts.append(
+                "Required: " + ", ".join(f"`{a}`" for a in rule.required_attestations)
+            )
+        if rule.incident_requires:
+            attest_parts.append(
+                "Incident: " + ", ".join(f"`{a}`" for a in rule.incident_requires)
+            )
+        attest_str = "; ".join(attest_parts) if attest_parts else "None"
+
+        unk_str = f"{UNKNOWN_LOG_MAX_DAYS}d" if rule.unknown_logging_allowed else "Disabled"
+        wl_str = (
+            f"{rule.max_watchlist_days}d (product cap {MAX_WATCHLIST_DAYS}d)"
+            if rule.max_watchlist_days > MAX_WATCHLIST_DAYS
+            else f"{rule.max_watchlist_days}d"
+        )
+        retention_str = f"{rule.max_log_retention_days}d / {wl_str} / {unk_str}"
+        status_cell = f"`{rule.counsel_review_status}`"
+        if rule.monitor_only:
+            status_cell += " (monitor-only)"
+
+        row = [
+            f"`{rule.key}`",
+            _escape_md_cell(rule.display_name),
+            _escape_md_cell(rule.short_cite),
+            rule.effective_date.isoformat(),
+            _escape_md_cell(_format_audience_posture(rule)),
+            _escape_md_cell(notices),
+            _escape_md_cell(attest_str),
+            _escape_md_cell(_format_bases(rule)),
+            _escape_md_cell(retention_str),
+            _escape_md_cell(_format_auto_enroll_posture(rule)),
+            status_cell,
+            _escape_md_cell(rule.review_notes or rule.notes),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+
+    lines.extend(
+        [
+            "",
+            "## Pending External Counsel Sign-Off Checklist",
+            "",
+            "The following rules are explicitly marked `pending_external_counsel` (`VERIFY_WITH_COUNSEL`) and have **not** been independently signed off by external counsel:",
+            "",
+        ]
+    )
+
+    for rule in pending:
+        lines.append(f"### `{rule.key}` — {rule.display_name} ({rule.short_cite})")
+        lines.append("")
+        lines.append(f"- **Counsel Review Status:** `{rule.counsel_review_status}`")
+        lines.append(f"- **Effective Date:** `{rule.effective_date.isoformat()}`")
+        lines.append(f"- **Tier:** `{rule.tier}`" + (" (`monitor_only=True`)" if rule.monitor_only else ""))
+        lines.append(f"- **Review Action Needed:** {rule.review_notes}")
+        lines.append(f"- **Rule Notes:** {rule.notes}")
+        lines.append("- **Statutory / Regulatory Citations:**")
+        for citation in rule.citations:
+            lines.append(f"  - {citation}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
