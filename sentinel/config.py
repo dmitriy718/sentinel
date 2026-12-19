@@ -56,26 +56,42 @@ def is_placeholder_password(password: str) -> bool:
     return "change_me" in normalized or "changeme" in normalized
 
 
+def _env_is_production() -> bool:
+    """Return True when the active process environment explicitly targets production."""
+    raw = os.getenv("SENTINEL_ENVIRONMENT") or os.getenv("SENTINEL_ENV") or ""
+    return raw.strip().lower() == "production"
+
+
 def _url_with_password(
     url: str,
     password_file: str | None,
     *,
     allowed_schemes: frozenset[str] = _REDIS_URL_SCHEMES,
+    strict: bool = False,
+    service_label: str = "Redis",
 ) -> str:
     """Return ``url`` with the password read from ``password_file`` injected.
 
-    The file is read once at configuration load. Unreadable or empty files
-    leave the URL unchanged so optional services degrade instead of failing
-    startup (production DB credential checks run on ``SentinelConfig``).
+    The file is read once at configuration load. When ``strict=True`` (used in
+    production), a configured but missing, unreadable, or empty password file
+    raises :class:`ValueError` instead of falling back to an unauthenticated URL.
     The password is never logged.
     """
     if not password_file:
         return url
     try:
         password = Path(password_file).read_text(encoding="utf-8").strip()
-    except OSError:
+    except OSError as exc:
+        if strict:
+            raise ValueError(
+                f"{service_label} password_file {password_file!r} is missing or unreadable in production"
+            ) from exc
         return url
     if not password:
+        if strict:
+            raise ValueError(
+                f"{service_label} password_file {password_file!r} is empty in production"
+            )
         return url
     from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
@@ -112,6 +128,7 @@ class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8000
     workers: int = 1
+    debug: bool = False
 
 
 class RedisConfig(BaseModel):
@@ -122,11 +139,29 @@ class RedisConfig(BaseModel):
     password_file: str | None = None
     transient_password_file: str | None = None
 
+    @staticmethod
+    def _url_with_password(
+        url: str,
+        password_file: str | None,
+        *,
+        strict: bool = False,
+    ) -> str:
+        return _url_with_password(
+            url,
+            password_file,
+            allowed_schemes=_REDIS_URL_SCHEMES,
+            strict=strict,
+            service_label="Redis",
+        )
+
     @model_validator(mode="after")
     def _inject_passwords(self) -> "RedisConfig":
-        self.url = _url_with_password(self.url, self.password_file)
-        self.transient_url = _url_with_password(
-            self.transient_url, self.transient_password_file
+        strict = _env_is_production()
+        self.url = self._url_with_password(
+            self.url, self.password_file, strict=strict
+        )
+        self.transient_url = self._url_with_password(
+            self.transient_url, self.transient_password_file, strict=strict
         )
         return self
 
@@ -158,8 +193,17 @@ class InferenceConfig(BaseModel):
     input_size: int = Field(default=640, ge=160, le=1280, multiple_of=32)
     batch_size: int = Field(default=1, ge=1, le=8)
     resource_mode: Literal["efficiency", "balanced", "detail"] = "balanced"
-    face_recognition_enabled: bool = False
-    face_model: Literal["buffalo_s"] = "buffalo_s"
+    # Deprecated compatibility aliases — authoritative face settings are
+    # ``FacesConfig.enabled`` and the pinned ``sface-2021dec`` face model
+    # manifest in ``sentinel.faces.model_manifest``.
+    face_recognition_enabled: bool = Field(
+        default=False,
+        deprecated="Deprecated compatibility alias; use faces.enabled (FacesConfig.enabled) instead.",
+    )
+    face_model: Literal["buffalo_s"] = Field(
+        default="buffalo_s",
+        deprecated="Deprecated compatibility alias; runtime uses pinned sface-2021dec (sentinel.faces.model_manifest).",
+    )
     face_detection_size: int = Field(default=320, ge=160, le=640, multiple_of=32)
     hardware_acceleration: Literal["auto", "deepstream", "gstreamer_nvmm", "cuda", "cpu"] = "auto"
     deepstream_enabled: bool = False
@@ -328,6 +372,23 @@ class SentinelConfig(BaseSettings):
         if is_placeholder_password(password):
             raise ValueError(
                 "Refusing known placeholder or weak database password in production"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_production_redis_credentials(self) -> "SentinelConfig":
+        """Refuse missing, unreadable, or empty configured Redis password files in production."""
+        if self.environment != "production":
+            return self
+        if self.redis.password_file:
+            self.redis.url = RedisConfig._url_with_password(
+                self.redis.url, self.redis.password_file, strict=True
+            )
+        if self.redis.transient_password_file:
+            self.redis.transient_url = RedisConfig._url_with_password(
+                self.redis.transient_url,
+                self.redis.transient_password_file,
+                strict=True,
             )
         return self
 

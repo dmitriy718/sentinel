@@ -7,6 +7,7 @@ available.
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
@@ -82,9 +83,12 @@ from sentinel.middleware.rate_limit import RateLimitMiddleware
 from sentinel.middleware.security_headers import SecurityHeadersMiddleware
 from sentinel.services import session_revocation
 from sentinel.services.live_relay import origin_allowed
+from sentinel.startup_validation import validate_startup_config
 from sentinel.migrations import run_migrations
 from sentinel.models.base import Base, get_engine
 import sentinel.models  # noqa: F401 -- registers all tables with Base.metadata
+
+logger = logging.getLogger(__name__)
 
 _application_config = load_config()
 _interactive_docs_enabled = _application_config.environment != "production"
@@ -270,15 +274,50 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     config = load_config()
     app.state.config = config
     app.state.started_at = time.monotonic()
+
+    report = validate_startup_config(config, role="api")
+    app.state.startup_validation = report
+    for finding in report.warnings:
+        logger.warning(
+            "Startup validation warning [%s/%s]: %s",
+            finding.component,
+            finding.code,
+            finding.message,
+        )
+    for finding in report.errors:
+        logger.error(
+            "Startup validation error [%s/%s]: %s",
+            finding.component,
+            finding.code,
+            finding.message,
+        )
+    if config.environment == "production" and not report.ok:
+        summary = "; ".join(f"{f.code}: {f.message}" for f in report.errors)
+        raise RuntimeError(
+            f"Refusing to start Sentinel in production with fatal configuration errors: {summary}"
+        )
+
     engine = get_engine(config.database.url, echo=config.database.echo)
     app.state.engine = engine
     heartbeat = None
+    revocation_listener_started = False
     try:
         # A packaged appliance must be able to start against an empty volume.
         # Account bootstrap remains an explicit deployment step.
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         await run_migrations(engine)
+        if config.redis.url:
+            try:
+                await session_revocation.get_hub().start_remote_listener(
+                    wait_ready_timeout=0.25 if config.environment != "test" else 0.0
+                )
+                revocation_listener_started = True
+            except Exception:
+                logger.debug(
+                    "Session revocation remote listener could not start; periodic re-checks still apply",
+                    exc_info=True,
+                )
         if config.remote.admin_url:
             from sentinel.remote import HeartbeatClient
 
@@ -290,6 +329,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             heartbeat.start()
         yield
     finally:
+        if revocation_listener_started:
+            await session_revocation.get_hub().stop_remote_listener()
         if heartbeat is not None:
             heartbeat.stop()
         await engine.dispose()
@@ -537,9 +578,17 @@ async def readiness_check(request: Request):
     from sentinel.api.system import get_service_status
 
     result = await get_service_status(request)
+    startup_report = getattr(request.app.state, "startup_validation", None)
+    if startup_report is None:
+        startup_report = validate_startup_config(load_config(), role="api")
+    is_ready = result.status == "ok" and startup_report.ok
+    payload = result.model_dump()
+    if not is_ready:
+        payload["status"] = "degraded"
+    payload["startup_validation"] = startup_report.summary_dict()
     return JSONResponse(
-        status_code=200 if result.status == "ok" else 503,
-        content=result.model_dump(),
+        status_code=200 if is_ready else 503,
+        content=payload,
     )
 
 

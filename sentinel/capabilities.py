@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import platform
@@ -230,11 +231,170 @@ def _capability_fixture_mode() -> bool:
     )
 
 
+def _probe_nl_search_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
+    """Truthfully probe image/vector dependencies, storage, and local offline VLM weights."""
+    has_cv2 = importlib.util.find_spec("cv2") is not None
+    has_numpy = importlib.util.find_spec("numpy") is not None
+    missing = [name for name, ok in (("cv2", has_cv2), ("numpy", has_numpy)) if not ok]
+    if missing:
+        return (
+            False,
+            False,
+            f"Missing required image/vector dependencies: {', '.join(missing)}",
+        )
+    clips_dir = Path(config.storage.clips_dir)
+    if not clips_dir.is_dir():
+        return (
+            True,
+            False,
+            f"Clips storage directory is not accessible: {clips_dir}",
+        )
+    has_torch = importlib.util.find_spec("torch") is not None
+    has_clip_pkg = (
+        importlib.util.find_spec("open_clip") is not None
+        or importlib.util.find_spec("clip") is not None
+    )
+    siglip_path = os.getenv("SENTINEL_SIGLIP_WEIGHTS", "").strip()
+    clip_path = os.getenv("SENTINEL_CLIP_WEIGHTS", "").strip()
+    weights_provisioned = (
+        (bool(siglip_path) and Path(siglip_path).is_file())
+        or (bool(clip_path) and Path(clip_path).is_file())
+    )
+    if not (has_torch and has_clip_pkg and weights_provisioned):
+        return (
+            True,
+            False,
+            "Requires local offline SigLIP/CLIP weights (SENTINEL_SIGLIP_WEIGHTS or SENTINEL_CLIP_WEIGHTS) and torch/open_clip",
+        )
+    return (True, True, None)
+
+
+def _probe_early_warning_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
+    if not config.patterns.enabled:
+        return (True, False, "Disabled in configuration (patterns.enabled=false)")
+    from sentinel.patterns.manifest import pose_model_provisioned  # noqa: PLC0415
+
+    if not pose_model_provisioned(config):
+        return (
+            True,
+            False,
+            "Pose model is not provisioned: run scripts/download_models.py --pose",
+        )
+    return (True, True, None)
+
+
+def _probe_whep_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
+    if not config.streaming.whep_enabled:
+        return (True, False, "Disabled in configuration (streaming.whep_enabled=false)")
+    if not config.streaming.live_nvenc_enabled:
+        return (
+            True,
+            False,
+            "WHEP requires streaming.live_nvenc_enabled=true for hardware H.264 publish",
+        )
+    from sentinel.inference.live_nvenc import detect_nvenc_capability  # noqa: PLC0415
+
+    nvenc = detect_nvenc_capability()
+    if not nvenc.available:
+        return (
+            True,
+            False,
+            f"Hardware NVENC encoder unavailable (detected: {nvenc.encoder_name})",
+        )
+    return (True, True, None)
+
+
+def _probe_optical_tamper_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
+    has_torch = importlib.util.find_spec("torch") is not None
+    if not has_torch:
+        return (False, False, "PyTorch runtime is not installed for optical tamper forensics")
+    tamper_cfg = getattr(config, "tamper", None)
+    if not bool(getattr(tamper_cfg, "enabled", False)):
+        return (
+            True,
+            False,
+            "Optical tamper forensics stage is not enabled in the live inference pipeline",
+        )
+    return (True, True, None)
+
+
+def _probe_vlm_triage_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
+    vlm_cfg = getattr(config, "vlm", None)
+    endpoint = None
+    if vlm_cfg is not None and getattr(vlm_cfg, "enabled", False):
+        endpoint = getattr(vlm_cfg, "local_endpoint", None)
+    if not endpoint:
+        return (True, False, "No local VLM sidecar endpoint is configured")
+    return (True, True, None)
+
+
+def _probe_face_pad_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
+    if not config.faces.enabled:
+        return (True, False, "Face recognition is disabled (faces.enabled=false)")
+    from sentinel.faces.model_manifest import face_models_dir  # noqa: PLC0415
+
+    pad_path = face_models_dir(config) / "minifasnet_v2_80x80.onnx"
+    try:
+        provisioned = pad_path.is_file() and pad_path.stat().st_size > 0
+    except OSError:
+        provisioned = False
+    if not provisioned:
+        return (
+            True,
+            False,
+            "MiniFASNet-V2 PAD model (minifasnet_v2_80x80.onnx) is not provisioned",
+        )
+    return (True, True, None)
+
+
+def _probe_postgres_ha_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
+    has_asyncpg = importlib.util.find_spec("asyncpg") is not None
+    if not has_asyncpg:
+        return (False, False, "PostgreSQL async driver (asyncpg) is not installed")
+    if not config.database.url.lower().startswith(("postgresql", "postgres")):
+        return (
+            True,
+            False,
+            "SQLite backend active; configure a PostgreSQL database URL to enable HA mode",
+        )
+    return (True, True, None)
+
+
+def _probe_ota_capability() -> tuple[bool, bool, str | None]:
+    key_file = os.getenv("SENTINEL_OTA_PUBLIC_KEY_FILE", "").strip()
+    if key_file and Path(key_file).is_file():
+        return (True, True, None)
+    return (
+        True,
+        False,
+        "OTA release-authority public key is not configured (SENTINEL_OTA_PUBLIC_KEY_FILE)",
+    )
+
+
 def capability_manifest(config: SentinelConfig) -> dict:
     model_ready = model_is_provisioned(config)
     model_caps = model_capabilities(config)
     is_test_env = _capability_fixture_mode()
     faces_ready = face_models_provisioned(config)
+    nl_available, nl_ready, nl_reason = _probe_nl_search_capability(config)
+    ew_available, ew_ready, ew_reason = _probe_early_warning_capability(config)
+    whep_available, whep_ready, whep_reason = _probe_whep_capability(config)
+    tamper_available, tamper_ready, tamper_reason = _probe_optical_tamper_capability(config)
+    vlm_available, vlm_ready, vlm_reason = _probe_vlm_triage_capability(config)
+    pad_available, pad_ready, pad_reason = _probe_face_pad_capability(config)
+    pg_available, pg_ready, pg_reason = _probe_postgres_ha_capability(config)
+    ota_available, ota_ready, ota_reason = _probe_ota_capability()
+
+    if not config.faces.enabled:
+        face_cap_ready = False
+        face_cap_reason: str | None = "Face recognition is disabled (faces.enabled=false)"
+    else:
+        face_cap_ready = faces_ready or is_test_env
+        face_cap_reason = (
+            None
+            if face_cap_ready
+            else "Face models are not provisioned: run scripts/download_models.py --face"
+        )
 
     definitions = [
         ("live_view", True, True, "Live camera view", None),
@@ -261,16 +421,86 @@ def capability_manifest(config: SentinelConfig) -> dict:
         (
             "face_recognition",
             True,
-            faces_ready or is_test_env,
+            face_cap_ready,
             "Face recognition",
-            None if (faces_ready or is_test_env) else "Face models are not provisioned: run scripts/download_models.py --face",
+            face_cap_reason,
         ),
         (
             "nl_search",
-            True,
-            True,
+            nl_available,
+            nl_ready,
             "Natural-language video search",
-            None,
+            nl_reason,
+        ),
+        (
+            "early_warning",
+            ew_available,
+            ew_ready,
+            "Early Warning physical-event patterns",
+            ew_reason,
+        ),
+        (
+            "whep_live",
+            whep_available,
+            whep_ready,
+            "Low-latency WHEP / NVENC live video",
+            whep_reason,
+        ),
+        (
+            "optical_tamper",
+            tamper_available,
+            tamper_ready,
+            "Optical camera tamper forensics",
+            tamper_reason,
+        ),
+        (
+            "vlm_triage",
+            vlm_available,
+            vlm_ready,
+            "Local VLM incident triage",
+            vlm_reason,
+        ),
+        (
+            "face_pad",
+            pad_available,
+            pad_ready,
+            "Face presentation-attack detection (PAD)",
+            pad_reason,
+        ),
+        (
+            "postgres_ha",
+            pg_available,
+            pg_ready,
+            "PostgreSQL high-availability database",
+            pg_reason,
+        ),
+        (
+            "multi_modal_sensors",
+            True,
+            False,
+            "Multi-modal sensor fusion (radar, thermal, acoustic)",
+            "No calibrated radar, thermal, or acoustic sensor adapters configured",
+        ),
+        (
+            "plugins",
+            True,
+            False,
+            "Sandboxed vision plugins",
+            "Plugin registry is metadata-only; sandboxed signed ONNX executors are not provisioned",
+        ),
+        (
+            "mesh",
+            True,
+            False,
+            "Multi-node mesh clustering",
+            "Single-node mode active; multi-node mesh peers are not configured",
+        ),
+        (
+            "ota",
+            ota_available,
+            ota_ready,
+            "Signed OTA fleet updates",
+            ota_reason,
         ),
     ]
     capabilities = [

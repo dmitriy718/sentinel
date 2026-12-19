@@ -36,6 +36,7 @@ from sentinel.api.deps import (
 )
 from sentinel.config import load_config
 from sentinel.capabilities import capability_manifest, model_is_provisioned
+from sentinel.startup_validation import validate_startup_config
 from sentinel.inference.gpu import STATUS_KEY as INFERENCE_STATUS_KEY
 from sentinel.inference.gpu import read_status as read_inference_status
 from sentinel.inference.recommendation import (
@@ -59,10 +60,17 @@ router = APIRouter(prefix="/api/system", tags=["system"])
 
 @router.get("/capabilities")
 async def get_capabilities(
+    request: Request,
     user: User = Depends(get_current_user),
 ):
     """Return only features backed by the installed runtime/model contract."""
-    return capability_manifest(load_config())
+    config = load_config()
+    manifest = capability_manifest(config)
+    report = getattr(request.app.state, "startup_validation", None)
+    if report is None:
+        report = validate_startup_config(config, role="api")
+    manifest["startup_validation"] = report.summary_dict()
+    return manifest
 
 
 # ---------------------------------------------------------------------------
@@ -928,11 +936,15 @@ async def get_continuity(
 
 @router.get("/readiness")
 async def get_readiness_center(
+    request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Actionable edge-appliance readiness, scoped to the current tenant."""
     config = load_config()
+    startup_report = getattr(request.app.state, "startup_validation", None)
+    if startup_report is None:
+        startup_report = validate_startup_config(config, role="api")
     camera_result = await session.execute(
         select(Camera).where(
             Camera.tenant_id == user.tenant_id,
@@ -1027,12 +1039,27 @@ async def get_readiness_center(
                 else "Export or remove old evidence"
             ),
         },
+        {
+            "key": "startup_validation",
+            "ready": startup_report.ok,
+            "detail": (
+                f"Passed ({len(startup_report.warnings)} warnings)"
+                if startup_report.ok
+                else f"{len(startup_report.errors)} fatal startup configuration error(s)"
+            ),
+            "action": (
+                None
+                if startup_report.ok
+                else "Resolve fatal findings in startup_validation before accepting traffic"
+            ),
+        },
     ]
     return {
         "ready": all(check["ready"] for check in checks),
         "architecture": platform_lib.machine().lower(),
         "resource_mode": config.inference.resource_mode,
         "checks": checks,
+        "startup_validation": startup_report.summary_dict(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -1131,11 +1158,12 @@ async def get_outbound_map(
 
 @router.get("/commissioning-report")
 async def get_commissioning_report(
+    request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Download a concise, customer-safe handoff report."""
-    readiness = await get_readiness_center(user, session)
+    readiness = await get_readiness_center(request, user, session)
     continuity = await _continuity_snapshot(user.tenant_id, session)
     payload = {
         "product": "Sentinel by Horizon",
@@ -1156,11 +1184,12 @@ async def get_commissioning_report(
 
 @router.get("/support-bundle")
 async def get_support_bundle(
+    request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Return a small sanitized diagnostic bundle with no secrets or footage."""
-    readiness = await get_readiness_center(user, session)
+    readiness = await get_readiness_center(request, user, session)
     continuity = await _continuity_snapshot(user.tenant_id, session)
     outbound = await get_outbound_map(user, session)
     config = load_config()
