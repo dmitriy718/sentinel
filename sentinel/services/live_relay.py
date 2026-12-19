@@ -35,6 +35,7 @@ import redis.asyncio  # noqa: F401  (redis_lib.asyncio)
 
 from sentinel.metrics.exporter import global_metrics_registry
 from sentinel.patterns.catalog import PATTERNS, SIGNAL_LEVELS, STAGES
+from sentinel.patterns.manifest import PRECURSOR_CLASSES
 from sentinel.services import session_revocation
 from sentinel.services.live_identity import (
     FACE_BANDS,
@@ -191,12 +192,13 @@ def _int_box(value: Any) -> list[int] | None:
     return [int(round(v)) for v in nums]
 
 
-def _sanitize_pt(raw_pt: Any, *, role: str) -> dict[str, Any] | None:
+def _sanitize_pt(raw_pt: Any, *, role: str, mode: str = "guard") -> dict[str, Any] | None:
     """Rebuild the optional ``pt`` pattern layer (plan §6 F7, F11).
 
     Never carries track IDs or identities. For ``viewer`` sockets on shadow
     cameras (``sh: True``), ``stage``, ``risk`` and ``groups`` are stripped so
-    shadow scoring never leaks to viewers.
+    shadow scoring never leaks to viewers. Compact ST-GCN precursor hints
+    (``sg``) are exposed only to ``owner``/``admin`` sockets in ``analyst`` mode.
     """
     if not isinstance(raw_pt, dict):
         return None
@@ -234,6 +236,7 @@ def _sanitize_pt(raw_pt: Any, *, role: str) -> dict[str, Any] | None:
             sk_clean
             or raw_pt.get("stage") in STAGES
             or isinstance(raw_pt.get("rk"), dict)
+            or isinstance(raw_pt.get("sg"), dict)
         )
         sk_clean = []
     out: dict[str, Any] = {"sk": sk_clean, "inactive": inactive}
@@ -264,12 +267,24 @@ def _sanitize_pt(raw_pt: Any, *, role: str) -> dict[str, Any] | None:
                     "cp": max(0.0, min(1.0, cp)),
                     "es": max(0.0, min(9.99, es)),
                 }
+        raw_sg = raw_pt.get("sg")
+        if privileged and mode == "analyst" and isinstance(raw_sg, dict):
+            top_p = raw_sg.get("top_precursor")
+            ttc = _num(raw_sg.get("ttc_s"), digits=2)
+            conf = _num(raw_sg.get("conf"), digits=3)
+            if isinstance(top_p, str) and top_p in PRECURSOR_CLASSES and ttc is not None and conf is not None:
+                out["sg"] = {
+                    "top_precursor": top_p,
+                    "ttc_s": max(0.0, min(10.0, ttc)),
+                    "conf": max(0.0, min(1.0, conf)),
+                }
         if is_shadow and privileged:
             out["sh"] = True
     if (
         not out["sk"]
         and "risk" not in out
         and "rk" not in out
+        and "sg" not in out
         and not out["inactive"]
         and not had_shadow_fields
     ):
@@ -305,7 +320,7 @@ def sanitize_packet(
             "zones": zones[:64],
             "focus": [i for i in packet.get("focus") or [] if _int(i) is not None][:64],
         }
-        pt_clean = _sanitize_pt(packet.get("pt"), role=role)
+        pt_clean = _sanitize_pt(packet.get("pt"), role=role, mode=mode)
         if pt_clean is not None:
             out_p["pt"] = pt_clean
         return out_p

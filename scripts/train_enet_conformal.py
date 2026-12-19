@@ -4,9 +4,9 @@
 GPU-only invariant:
 - Calls :func:`sentinel.inference.gpu.require_gpu` before allocating any model or
   dataset tensors. Never trains or exports on CPU.
-- Trains a 3-layer Temporal-MLP over propensity-weighted ``(B, T=8, D=18)``
+- Trains a 3-layer Temporal-MLP over propensity-weighted ``(B, T=8, D=25)``
   ``FEATURE_ALLOWLIST`` sequences minimizing composite Pinball + Brier + log-wealth
-  regret (Kelly/GRO) loss.
+  regret (Kelly/GRO) loss across all 10 Early Warning patterns.
 - Exports a pure FP16 opset-18 ONNX graph (``enet_fp16.onnx``) using exclusively
   ``MatMul``, ``Add``, ``Relu``, ``Tanh``, and ``Mul`` operators (zero ``int64``
   host shape tensors so ONNX Runtime initializes cleanly with
@@ -23,6 +23,7 @@ import json
 import math
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -111,7 +112,7 @@ def _onnx_node(op_type: str, inputs: list[str], outputs: list[str], name: str) -
 
 
 class TemporalENetMLP(nn.Module):
-    """3-layer spatio-temporal MLP over ``(B, T=8, D=18)`` with zero shape/index ops."""
+    """3-layer spatio-temporal MLP over ``(B, T=8, D=25)`` with zero shape/index ops."""
 
     def __init__(
         self,
@@ -231,15 +232,63 @@ def serialize_enet_fp16_onnx(model: TemporalENetMLP) -> bytes:
 
 @dataclass(frozen=True)
 class TrainingDataset:
-    sequences: np.ndarray  # (N, 8, 18) float16
+    sequences: np.ndarray  # (N, 8, 25) float16
     pattern_idx: np.ndarray  # (N,) int64
     labels: np.ndarray  # (N,) float32
     base_logits: np.ndarray  # (N,) float32
     ht_weights: np.ndarray  # (N,) float32
 
 
+PROVENANCE_CLEAN = "clean_commercial"
+
+_NONNEG_FEATURES: frozenset[str] = frozenset(
+    {
+        "min_distance",
+        "object_wrist_distance",
+        "dwell_s",
+        "overlap_low_velocity_s",
+        "post_fall_stillness_s",
+        "wrist_torso_dwell_s",
+        "egress_accel",
+        "follow_distance",
+        "pacing_reversals",
+    }
+)
+_UNIT_INTERVAL_FEATURES: frozenset[str] = frozenset(
+    {
+        "pocket_tuck_ratio",
+        "crouch_shield_ratio",
+    }
+)
+_CORR_INTERVAL_FEATURES: frozenset[str] = frozenset({"tandem_speed_corr"})
+
+_CORPUS_CLASS_TO_PATTERN: dict[str, str] = {
+    "rapid_arm_raise": "contact_impulse",
+    "postural_collapse": "person_down",
+    "concealment_tuck": "concealment_egress",
+    "grab_and_egress": "concealment_egress",
+    "evasive_loiter": "evasive_shielding",
+    "approach_surge": "rapid_approach",
+    "crowd_compression": "crowd_convergence",
+    "tandem_tailgate": "tailgating_bypass",
+}
+
+
+def _clamp_synthetic_feature(fname: str, val: float) -> float:
+    """Enforce physical positivity and domain bounds on synthetic allowlisted features."""
+    if fname in _NONNEG_FEATURES:
+        return max(0.0, float(val))
+    if fname in _UNIT_INTERVAL_FEATURES:
+        return min(1.0, max(0.0, float(val)))
+    if fname in _CORR_INTERVAL_FEATURES:
+        return min(1.0, max(-1.0, float(val)))
+    if fname == "group_size":
+        return max(1.0, float(val))
+    return float(val)
+
+
 def build_synthetic_bootstrap_dataset(*, samples_per_pattern: int = 80, seed: int = 42) -> TrainingDataset:
-    """Generate propensity-weighted ``(T=8, D=18)`` allowlisted sequences across all 7 patterns."""
+    """Generate propensity-weighted ``(T=8, D=25)`` allowlisted sequences across all 10 patterns."""
     rng = np.random.default_rng(seed)
     seqs: list[np.ndarray] = []
     p_idxs: list[int] = []
@@ -260,12 +309,8 @@ def build_synthetic_bootstrap_dataset(*, samples_per_pattern: int = 80, seed: in
                     sign = 1.0 if prior.weight >= 0.0 else -1.0
                     shift = sign * (1.85 * ramp) if is_pos else (-0.35 * sign)
                     noise = float(rng.normal(0.0, 0.45))
-                    val = prior.mean + (shift + noise) * prior.std
-                    if fname in {"min_distance", "object_wrist_distance", "dwell_s", "overlap_low_velocity_s", "post_fall_stillness_s"}:
-                        val = max(0.0, val)
-                    if fname == "group_size":
-                        val = max(1.0, val)
-                    fdict[fname] = float(val)
+                    val = _clamp_synthetic_feature(fname, prior.mean + (shift + noise) * prior.std)
+                    fdict[fname] = val
                 frames.append(validate_allowlisted_features(fdict))
             seq_fp16 = standardize_allowlist_window(frames)
             base_l = cal.logit_prior(pat_name, frames[-1])
@@ -288,8 +333,113 @@ def build_synthetic_bootstrap_dataset(*, samples_per_pattern: int = 80, seed: in
     )
 
 
+def load_corpus_dataset(corpus_path: Path | str) -> TrainingDataset:
+    """Load a clean-commercial behavioral corpus exported by ``scripts/datasets_patterns.py``.
+
+    Fails closed if top-level or any per-window ``provenance`` is missing or not
+    ``"clean_commercial"``. Expands benign foils and sibling classes as ``y=0``
+    negatives across all 10 patterns so every pattern calibrates ``null_mgf_log_z``
+    cleanly without falling back to ``delta_bound``.
+    """
+    path = Path(corpus_path)
+    meta_path = path / "metadata.json" if path.is_dir() else path
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Corpus metadata file not found: {meta_path}")
+    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Corpus metadata must be a JSON object")
+    top_prov = raw.get("provenance")
+    if top_prov != PROVENANCE_CLEAN:
+        raise ValueError(
+            f"Corpus provenance must be {PROVENANCE_CLEAN!r}, got {top_prov!r} (refusing non-commercial data)"
+        )
+
+    npz_path = meta_path.with_name("corpus.npz")
+    if npz_path.is_file():
+        with np.load(npz_path, allow_pickle=False) as npz:
+            if "enet_feature_names" in npz:
+                names = [str(n) for n in npz["enet_feature_names"].tolist()]
+                disallowed = [n for n in names if n not in catalog.FEATURE_ALLOWLIST]
+                if disallowed:
+                    raise ValueError(f"Corpus npz contains non-allowlisted features: {disallowed}")
+
+    windows = raw.get("windows")
+    if not isinstance(windows, list) or not windows:
+        raise ValueError("Corpus metadata contains no windows")
+
+    seqs: list[np.ndarray] = []
+    p_idxs: list[int] = []
+    labels: list[float] = []
+    logits: list[float] = []
+    ht_ws: list[float] = []
+    neg_expansion_scale = 0.25
+
+    for idx, entry in enumerate(windows):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Corpus window {idx} is not a JSON object")
+        rec_prov = entry.get("provenance")
+        if rec_prov != PROVENANCE_CLEAN:
+            raise ValueError(
+                f"Corpus window {idx} provenance must be {PROVENANCE_CLEAN!r}, got {rec_prov!r}"
+            )
+        raw_frames = entry.get("frames")
+        if not isinstance(raw_frames, list) or not raw_frames:
+            raise ValueError(f"Corpus window {idx} has no frames")
+        frames = [validate_allowlisted_features(f) for f in raw_frames]
+        seq_fp16 = standardize_allowlist_window(frames)
+        pi = clamp_propensity(float(entry.get("sampling_propensity", 1.0)))
+        role_w = max(1e-3, float(entry.get("role_weight", 1.0)))
+        base_w = role_w / pi
+
+        cls_name = str(entry.get("class_name", ""))
+        mapped_pat = _CORPUS_CLASS_TO_PATTERN.get(cls_name, str(entry.get("pattern", "")))
+        is_hn = bool(entry.get("is_hard_negative", False)) or int(entry.get("label", 0)) == 0
+
+        if is_hn:
+            # Benign hard-negative foils are valid H0 negatives for every pattern.
+            for pat_idx, pat_name in enumerate(ENET_PATTERNS):
+                seqs.append(seq_fp16)
+                p_idxs.append(pat_idx)
+                labels.append(0.0)
+                logits.append(float(cal.logit_prior(pat_name, frames[-1])))
+                ht_ws.append(base_w * neg_expansion_scale)
+        else:
+            if mapped_pat not in catalog.PATTERNS:
+                raise ValueError(f"Unknown pattern {mapped_pat!r} in corpus window {idx}")
+            target_idx = ENET_PATTERNS.index(mapped_pat)
+            seqs.append(seq_fp16)
+            p_idxs.append(target_idx)
+            labels.append(1.0)
+            logits.append(float(entry.get("base_logit", cal.logit_prior(mapped_pat, frames[-1]))))
+            ht_ws.append(base_w)
+
+            # Sibling-class negatives ensure every pattern has H0 coverage even without foils.
+            for pat_idx, pat_name in enumerate(ENET_PATTERNS):
+                if pat_idx == target_idx:
+                    continue
+                seqs.append(seq_fp16)
+                p_idxs.append(pat_idx)
+                labels.append(0.0)
+                logits.append(float(cal.logit_prior(pat_name, frames[-1])))
+                ht_ws.append(base_w * neg_expansion_scale)
+
+    ht_arr = np.asarray(ht_ws, dtype=np.float32)
+    ht_arr = ht_arr / max(float(np.mean(ht_arr)), 1e-6)
+    return TrainingDataset(
+        sequences=np.stack(seqs, axis=0).astype(np.float16),
+        pattern_idx=np.asarray(p_idxs, dtype=np.int64),
+        labels=np.asarray(labels, dtype=np.float32),
+        base_logits=np.asarray(logits, dtype=np.float32),
+        ht_weights=ht_arr,
+    )
+
+
 def load_exported_json_dataset(input_json: Path | str) -> TrainingDataset:
     raw = json.loads(Path(input_json).read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and "provenance" in raw and raw.get("provenance") != PROVENANCE_CLEAN:
+        raise ValueError(
+            f"Refusing non-commercial provenance {raw.get('provenance')!r} in E-Net training JSON"
+        )
     windows = raw.get("windows") if isinstance(raw, dict) else None
     if not isinstance(windows, list) or not windows:
         raise ValueError("Exported training JSON contains no windows")
@@ -301,6 +451,10 @@ def load_exported_json_dataset(input_json: Path | str) -> TrainingDataset:
     ht_ws: list[float] = []
 
     for entry in windows:
+        if isinstance(entry, dict) and "provenance" in entry and entry.get("provenance") != PROVENANCE_CLEAN:
+            raise ValueError(
+                f"Refusing non-commercial window provenance {entry.get('provenance')!r} in E-Net training JSON"
+            )
         pat_name = str(entry["pattern"])
         if pat_name not in catalog.PATTERNS:
             raise ValueError(f"Unknown pattern {pat_name!r} in training window")
@@ -326,6 +480,162 @@ def load_exported_json_dataset(input_json: Path | str) -> TrainingDataset:
         base_logits=np.asarray(logits, dtype=np.float32),
         ht_weights=ht_arr,
     )
+
+
+def merge_training_datasets(datasets: Sequence[TrainingDataset]) -> TrainingDataset:
+    """Concatenate one or more :class:`TrainingDataset` sources and re-normalize HT weights."""
+    if not datasets:
+        raise ValueError("At least one TrainingDataset is required")
+    if len(datasets) == 1:
+        return datasets[0]
+    seqs = np.concatenate([d.sequences for d in datasets], axis=0).astype(np.float16)
+    p_idx = np.concatenate([d.pattern_idx for d in datasets], axis=0).astype(np.int64)
+    lbls = np.concatenate([d.labels for d in datasets], axis=0).astype(np.float32)
+    lgts = np.concatenate([d.base_logits for d in datasets], axis=0).astype(np.float32)
+    ht_w = np.concatenate([d.ht_weights for d in datasets], axis=0).astype(np.float32)
+    ht_w = ht_w / max(float(np.mean(ht_w)), 1e-6)
+    return TrainingDataset(
+        sequences=seqs,
+        pattern_idx=p_idx,
+        labels=lbls,
+        base_logits=lgts,
+        ht_weights=ht_w,
+    )
+
+
+def ensure_multiclass_negative_coverage(
+    dataset: TrainingDataset,
+    *,
+    min_negatives_per_pattern: int = 8,
+    seed: int = 42,
+) -> TrainingDataset:
+    """Ensure every pattern has ``y=0`` negatives drawn from benign foils or sibling classes."""
+    rng = np.random.default_rng(seed)
+    extra_seqs: list[np.ndarray] = []
+    extra_p: list[int] = []
+    extra_y: list[float] = []
+    extra_l: list[float] = []
+    extra_w: list[float] = []
+
+    neg_pool = np.flatnonzero(dataset.labels < 0.5)
+    for pat_idx, pat_name in enumerate(ENET_PATTERNS):
+        cur_neg = int(np.sum((dataset.pattern_idx == pat_idx) & (dataset.labels < 0.5)))
+        needed = max(0, int(min_negatives_per_pattern) - cur_neg)
+        if needed == 0:
+            continue
+        sibling_pool = np.flatnonzero(dataset.pattern_idx != pat_idx)
+        donor_pool = neg_pool if neg_pool.size > 0 else sibling_pool
+        if donor_pool.size == 0:
+            continue
+        chosen = rng.choice(donor_pool, size=needed, replace=donor_pool.size < needed)
+        prior_bias = float(catalog.PATTERNS[pat_name].bias)
+        for src_i in chosen:
+            extra_seqs.append(dataset.sequences[int(src_i)])
+            extra_p.append(pat_idx)
+            extra_y.append(0.0)
+            extra_l.append(prior_bias)
+            extra_w.append(0.25)
+
+    if not extra_seqs:
+        return dataset
+
+    addon = TrainingDataset(
+        sequences=np.stack(extra_seqs, axis=0).astype(np.float16),
+        pattern_idx=np.asarray(extra_p, dtype=np.int64),
+        labels=np.asarray(extra_y, dtype=np.float32),
+        base_logits=np.asarray(extra_l, dtype=np.float32),
+        ht_weights=np.asarray(extra_w, dtype=np.float32),
+    )
+    return merge_training_datasets([dataset, addon])
+
+
+def load_training_dataset(
+    *,
+    synthetic_bootstrap: bool = False,
+    corpus_path: Path | str | None = None,
+    input_json: Path | str | None = None,
+    samples_per_pattern: int = 80,
+    seed: int = 42,
+) -> TrainingDataset:
+    """Load and compose training data from any combination of bootstrap, corpus, and input JSON."""
+    parts: list[TrainingDataset] = []
+    if synthetic_bootstrap:
+        parts.append(build_synthetic_bootstrap_dataset(samples_per_pattern=samples_per_pattern, seed=seed))
+    if corpus_path is not None:
+        parts.append(load_corpus_dataset(corpus_path))
+    if input_json is not None:
+        parts.append(load_exported_json_dataset(input_json))
+    if not parts:
+        raise ValueError("At least one data source is required (--synthetic-bootstrap, --corpus, or --input-json)")
+    merged = merge_training_datasets(parts)
+    return ensure_multiclass_negative_coverage(merged, seed=seed)
+
+
+def calibrate_null_mgf_log_z(
+    cal_out: np.ndarray,
+    p_cal: np.ndarray,
+    y_cal: np.ndarray,
+    *,
+    delta_bound: float = ENET_DEFAULT_DELTA_BOUND,
+) -> dict[str, float]:
+    """Compute Empirical-Bernstein 99% upper confidence bound on per-pattern null log-MGF."""
+    cal_arr = np.asarray(cal_out, dtype=np.float64)
+    p_arr = np.asarray(p_cal, dtype=np.int64)
+    y_arr = np.asarray(y_cal, dtype=np.float64)
+    bound = float(delta_bound)
+    span = math.exp(bound) - math.exp(-bound)
+    log_inv_d = math.log(100.0)
+    null_mgf_log_z: dict[str, float] = {}
+
+    for pat_idx, pat_name in enumerate(ENET_PATTERNS):
+        mask = (y_arr < 0.5) & (p_arr == pat_idx)
+        if not np.any(mask):
+            mask = y_arr < 0.5
+        if np.any(mask):
+            r_vals = np.clip(cal_arr[mask, pat_idx], -bound, bound)
+            exp_r = np.exp(r_vals)
+            n_r = float(exp_r.size)
+            mean_e = float(np.mean(exp_r))
+            var_e = float(np.var(exp_r, ddof=1)) if exp_r.size > 1 else (math.exp(bound) ** 2)
+            ucb_z = mean_e + math.sqrt(2.0 * var_e * log_inv_d / n_r) + (3.0 * span * log_inv_d) / n_r
+            # Since exp(r) <= exp(bound) deterministically, log(E[exp(r)]) <= bound is an exact upper bound.
+            null_mgf_log_z[pat_name] = round(min(bound, math.log(max(ucb_z, 1.0))), 6)
+        else:
+            null_mgf_log_z[pat_name] = round(bound, 6)
+    return null_mgf_log_z
+
+
+def _stratified_train_cal_split(
+    pattern_idx: np.ndarray,
+    labels: np.ndarray,
+    *,
+    cal_fraction: float = 0.20,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic stratified train/calibration split ensuring per-(pattern, label) coverage."""
+    rng = np.random.default_rng(seed)
+    tr_parts: list[int] = []
+    cal_parts: list[int] = []
+    p_arr = np.asarray(pattern_idx, dtype=np.int64)
+    y_bin = (np.asarray(labels, dtype=np.float32) >= 0.5).astype(np.int64)
+
+    for pat_i in range(len(ENET_PATTERNS)):
+        for y_v in (0, 1):
+            idxs = np.flatnonzero((p_arr == pat_i) & (y_bin == y_v))
+            if idxs.size == 0:
+                continue
+            shuffled = rng.permutation(idxs)
+            if shuffled.size == 1:
+                tr_parts.append(int(shuffled[0]))
+            else:
+                n_cal = max(1, int(round(cal_fraction * shuffled.size)))
+                n_cal = min(n_cal, shuffled.size - 1)
+                cal_parts.extend(int(i) for i in shuffled[:n_cal])
+                tr_parts.extend(int(i) for i in shuffled[n_cal:])
+
+    if not cal_parts:
+        cal_parts = list(tr_parts)
+    return np.asarray(tr_parts, dtype=np.int64), np.asarray(cal_parts, dtype=np.int64)
 
 
 def train_and_export_enet(
@@ -355,13 +665,9 @@ def train_and_export_enet(
     l0_all = torch.as_tensor(dataset.base_logits, dtype=torch.float32, device=device)
     w_all = torch.as_tensor(dataset.ht_weights, dtype=torch.float32, device=device)
 
-    n_total = x_all.shape[0]
-    perm_gen = torch.Generator(device="cpu")
-    perm_gen.manual_seed(seed)
-    perm = torch.randperm(n_total, generator=perm_gen).to(device)
-    split = max(1, int(0.8 * n_total))
-    tr_idx = perm[:split]
-    cal_idx = perm[split:] if split < n_total else perm
+    tr_idx_np, cal_idx_np = _stratified_train_cal_split(dataset.pattern_idx, dataset.labels, seed=seed)
+    tr_idx = torch.as_tensor(tr_idx_np, dtype=torch.long, device=device)
+    cal_idx = torch.as_tensor(cal_idx_np, dtype=torch.long, device=device)
 
     x_tr, p_tr, y_tr, l0_tr, w_tr = (
         x_all[tr_idx],
@@ -409,28 +715,17 @@ def train_and_export_enet(
 
     # Switch to exact FP16 inference weights on CUDA and calibrate held-out null log-MGF per pattern.
     model_fp16 = model.half().eval()
-    null_mgf_log_z: dict[str, float] = {}
     with torch.no_grad():
         x_cal_fp16 = x_all[cal_idx].to(dtype=torch.float16)
-        cal_out = model_fp16(x_cal_fp16)[:, 0, :].to(dtype=torch.float64)
-        y_cal = y_all[cal_idx]
-        p_cal = p_all[cal_idx]
-        for pat_idx, pat_name in enumerate(ENET_PATTERNS):
-            mask = (y_cal < 0.5) & (p_cal == pat_idx)
-            if not torch.any(mask):
-                mask = y_cal < 0.5
-            if torch.any(mask):
-                r_vals = torch.clamp(cal_out[mask, pat_idx], -delta_bound, delta_bound)
-                exp_r = torch.exp(r_vals)
-                n_r = float(exp_r.numel())
-                mean_e = float(torch.mean(exp_r).item())
-                var_e = float(torch.var(exp_r, unbiased=True).item()) if exp_r.numel() > 1 else (math.exp(delta_bound) ** 2)
-                span = math.exp(delta_bound) - math.exp(-delta_bound)
-                log_inv_d = math.log(100.0)
-                ucb_z = mean_e + math.sqrt(2.0 * var_e * log_inv_d / n_r) + (3.0 * span * log_inv_d) / n_r
-                null_mgf_log_z[pat_name] = round(math.log(max(ucb_z, 1.0)), 6)
-            else:
-                null_mgf_log_z[pat_name] = round(float(delta_bound), 6)
+        cal_out_np = model_fp16(x_cal_fp16)[:, 0, :].detach().to(device="cpu", dtype=torch.float64).numpy()
+        p_cal_np = p_all[cal_idx].detach().cpu().numpy()
+        y_cal_np = y_all[cal_idx].detach().cpu().numpy()
+    null_mgf_log_z = calibrate_null_mgf_log_z(
+        cal_out_np,
+        p_cal_np,
+        y_cal_np,
+        delta_bound=delta_bound,
+    )
 
     torch.cuda.synchronize(gpu.device_index)
 
@@ -477,27 +772,44 @@ async def trigger_conformal_warmup_invalidation(database_url: str) -> int:
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train FP16 E-Net on CUDA and export opset-18 ONNX.")
-    src = parser.add_mutually_exclusive_group(required=True)
-    src.add_argument("--synthetic-bootstrap", action="store_true", help="Train on synthetic allowlisted trajectories.")
-    src.add_argument("--input-json", type=Path, help="Path to JSON exported by /api/patterns/risk/export-training-windows.")
+    parser.add_argument(
+        "--synthetic-bootstrap",
+        action="store_true",
+        help="Train on synthetic allowlisted trajectories (composable with --corpus and --input-json).",
+    )
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        default=None,
+        help="Path to clean-commercial behavioral corpus directory or metadata.json (composable with --input-json).",
+    )
+    parser.add_argument(
+        "--input-json",
+        type=Path,
+        default=None,
+        help="Path to JSON exported by /api/patterns/risk/export-training-windows or hard-negative windows JSON.",
+    )
     parser.add_argument("--out", type=Path, required=True, help="Output directory for enet_fp16.onnx and manifest.")
     parser.add_argument("--epochs", type=int, default=45, help="CUDA training epochs (default: 45).")
     parser.add_argument("--samples-per-pattern", type=int, default=80, help="Bootstrap samples per pattern.")
     parser.add_argument("--device", type=int, default=0, help="CUDA device index (default: 0).")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     parser.add_argument("--invalidate-db", type=str, default=None, help="Optional SQLAlchemy DB URL to refresh stale calibrations.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.synthetic_bootstrap and args.corpus is None and args.input_json is None:
+        parser.error("at least one data source is required: --synthetic-bootstrap, --corpus, or --input-json")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    if args.synthetic_bootstrap:
-        dataset = build_synthetic_bootstrap_dataset(
-            samples_per_pattern=args.samples_per_pattern,
-            seed=args.seed,
-        )
-    else:
-        dataset = load_exported_json_dataset(args.input_json)
+    dataset = load_training_dataset(
+        synthetic_bootstrap=bool(args.synthetic_bootstrap),
+        corpus_path=args.corpus,
+        input_json=args.input_json,
+        samples_per_pattern=args.samples_per_pattern,
+        seed=args.seed,
+    )
 
     _model, onnx_path, manifest = train_and_export_enet(
         dataset,

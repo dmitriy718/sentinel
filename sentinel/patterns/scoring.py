@@ -260,6 +260,7 @@ class SequentialRiskGate(EventGate):
         }
         self.enet_session = enet_session
         self.risk_metadata: dict[str, dict[str, Any]] = {}
+        self._stgcn_null_residuals: dict[str, deque[float]] = {p: deque(maxlen=256) for p in PATTERNS}
 
     def configure_pattern_risk(
         self,
@@ -293,8 +294,12 @@ class SequentialRiskGate(EventGate):
         observation: Any | None = None,
         regime: str = "low_crowd:day",
         mean_override: Mapping[str, float] | None = None,
+        stgcn_forecast: Any | None = None,
     ) -> FireDecision:
-        from sentinel.risk.eprocess import standardize_allowlist_window  # noqa: PLC0415
+        from sentinel.risk.eprocess import (  # noqa: PLC0415
+            standardize_allowlist_window,
+            stgcn_pattern_tilted_evalue,
+        )
 
         meta = self.risk_metadata.get(result.pattern) or {}
         hessian_inv = meta.get("hessian_inv")
@@ -345,6 +350,15 @@ class SequentialRiskGate(EventGate):
             enet_vals = self.enet_session.infer_tilted_evalues(seq_fp16[None, :, :], pattern=result.pattern)
             enet_e = float(enet_vals[0])
 
+        stgcn_null_buf = self._stgcn_null_residuals.setdefault(result.pattern, deque(maxlen=256))
+        cfg_stgcn_log_z = (meta.get("eprocess_cfg") or {}).get("stgcn_null_mgf_log_z")
+        stgcn_e, stgcn_raw_delta = stgcn_pattern_tilted_evalue(
+            result.pattern,
+            stgcn_forecast,
+            null_residuals=stgcn_null_buf,
+            manifest_log_z=float(cfg_stgcn_log_z) if isinstance(cfg_stgcn_log_z, (int, float)) else None,
+        )
+
         step = self.eprocess.observe(
             key,
             unc.prob_attenuated,
@@ -353,7 +367,11 @@ class SequentialRiskGate(EventGate):
             alpha_t=aci.alpha_t,
             p0=p0,
             enet_tilted_e=enet_e,
+            stgcn_tilted_e=stgcn_e,
         )
+        # Strictly F_{s-1}-measurable null calibration: update buffer only AFTER step e-value evaluation.
+        if stgcn_raw_delta is not None and not result.over:
+            stgcn_null_buf.append(stgcn_raw_delta)
 
         if not (step.fired and result.over):
             reason = "persisting" if (result.over or step.log_e > 0.0) else "below"

@@ -1,7 +1,7 @@
 """Pinned manifest and SHA-256 verification for custom-trained FP16 E-Net ONNX models.
 
 Privacy invariant: E-Net operates exclusively over allowlisted physical scalar
-sequences ``(B, T=8, D=18)`` from :data:`sentinel.patterns.catalog.FEATURE_ALLOWLIST`.
+sequences ``(B, T=8, D=25)`` from :data:`sentinel.patterns.catalog.FEATURE_ALLOWLIST`.
 Nothing in :mod:`sentinel.risk` ever imports ``sentinel.faces.*`` or persists
 tracker IDs, bounding boxes, crops, or biometric identifiers.
 """
@@ -24,7 +24,7 @@ from sentinel.patterns.catalog import FEATURE_ALLOWLIST, PATTERNS, SCORER_VERSIO
 _CHUNK = 1024 * 1024
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
-ENET_MODEL_NAME = "sentinel-enet-conformal-v1"
+ENET_MODEL_NAME = "sentinel-enet-conformal-v2"
 ENET_FILENAME = "enet_fp16.onnx"
 ENET_MANIFEST_FILENAME = "enet_fp16.manifest.json"
 ENET_OPSET_VERSION = 18
@@ -78,6 +78,7 @@ class ENetManifest:
         if not isinstance(raw, dict):
             raise ENetManifestError("E-Net manifest must be a JSON object")
         try:
+            name = str(raw["name"]).strip()
             sha256 = str(raw["sha256"]).strip().lower()
             size_bytes = int(raw["size_bytes"])
             opset_version = int(raw.get("opset_version", ENET_OPSET_VERSION))
@@ -87,8 +88,16 @@ class ENetManifest:
             delta_bound = float(raw.get("delta_bound", ENET_DEFAULT_DELTA_BOUND))
             raw_mgf = raw.get("null_mgf_log_z") or {}
         except (KeyError, TypeError, ValueError) as exc:
+            if isinstance(exc, KeyError) and exc.args and exc.args[0] == "name":
+                raise ENetManifestError(
+                    f"E-Net manifest schema mismatch: missing 'name' (expected {ENET_MODEL_NAME!r})"
+                ) from exc
             raise ENetManifestError(f"Malformed E-Net manifest fields: {exc}") from exc
 
+        if name != ENET_MODEL_NAME:
+            raise ENetManifestError(
+                f"E-Net manifest schema mismatch: expected name={ENET_MODEL_NAME!r}, got {name!r}"
+            )
         if not _SHA_RE.fullmatch(sha256):
             raise ENetManifestError("Manifest SHA-256 must be 64 lowercase hex characters")
         if size_bytes <= 0:
@@ -101,9 +110,15 @@ class ENetManifest:
         if disallowed:
             raise ValueError(f"Manifest contains non-allowlisted features: {disallowed}")
         if features != ENET_FEATURES:
-            raise ENetManifestError("Manifest feature ordering does not match canonical FEATURE_ALLOWLIST")
+            raise ENetManifestError(
+                f"Manifest feature ordering does not match canonical FEATURE_ALLOWLIST "
+                f"(expected {len(ENET_FEATURES)} features, got {len(features)})"
+            )
         if patterns != ENET_PATTERNS:
-            raise ENetManifestError("Manifest pattern ordering does not match canonical PATTERNS")
+            raise ENetManifestError(
+                f"Manifest pattern ordering does not match canonical PATTERNS "
+                f"(expected {len(ENET_PATTERNS)} patterns, got {len(patterns)})"
+            )
         if not math.isfinite(delta_bound) or delta_bound <= 0.0 or delta_bound > 5.0:
             raise ENetManifestError("Manifest delta_bound must be in (0, 5]")
 
@@ -115,7 +130,7 @@ class ENetManifest:
             null_mgf_log_z[pat] = val
 
         return cls(
-            name=str(raw.get("name", ENET_MODEL_NAME)),
+            name=name,
             filename=str(raw.get("filename", ENET_FILENAME)),
             sha256=sha256,
             size_bytes=size_bytes,

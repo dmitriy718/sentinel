@@ -119,7 +119,7 @@ from sentinel.patterns.catalog import (
 )
 from sentinel.patterns.gate import GateResult, Group, InteractionGate, PersonState, WeaponBox, WeaponValidator
 from sentinel.patterns.history import KeypointHistory
-from sentinel.patterns.manifest import POSE_MODEL
+from sentinel.patterns.manifest import POSE_MODEL, PRECURSOR_CLASSES
 from sentinel.patterns.scoring import (
     EventGate,
     FireDecision,
@@ -144,6 +144,7 @@ THROTTLE_KEY = "sentinel:control:throttle"
 THROTTLE_POLL_S = 5.0
 THROTTLE_KEEP_S = 30.0
 STALE_RESULT_S = 0.5
+STALE_STGCN_S = 2.0
 MAX_CROPS_PER_FRAME = 16
 MAX_SKELETONS = 4
 WINDOW_S = 1.0
@@ -338,6 +339,7 @@ class _CamState:
     last_e_ratio: float = 0.0
     last_threshold_log_e: float = 2.9957
     last_stgcn_forecast: Any = None
+    last_stgcn_ts: float = -math.inf
     last_pose_ms: float = 0.0
     last_risk_ms: float = 0.0
     last_stgcn_ms: float = 0.0
@@ -719,7 +721,26 @@ class PatternStage:
                 with self._lock:
                     if self._cams.get(camera_id) is cam:
                         cam.last_stgcn_forecast = forecast
+                        cam.last_stgcn_ts = stgcn_ts
                         cam.last_stgcn_ms = stgcn_ms
+                        sg = self._stgcn_summary(forecast)
+                        if sg is not None:
+                            confirmed = getattr(forecast, "confirmed_precursor", None) is not None
+                            if out.pt is not None:
+                                if "risk" in out.pt or cam.gate_open or confirmed:
+                                    out.pt["sg"] = sg
+                            elif confirmed:
+                                settings = self._settings.get(camera_id)
+                                pt_new: dict[str, Any] = {
+                                    "sk": [],
+                                    "inactive": sorted(
+                                        p for p in cam.inactive if settings is not None and settings.pattern_on(p)
+                                    ),
+                                    "sg": sg,
+                                }
+                                if settings is not None and settings.shadow:
+                                    pt_new["sh"] = True
+                                out.pt = pt_new
         return out
 
     def _process_unlocked(
@@ -834,6 +855,7 @@ class PatternStage:
         frame_best_cp = 1.0
         frame_best_thresh = cam.last_threshold_log_e
         frame_risk_ms = 0.0
+        fresh_stgcn = self._fresh_stgcn_forecast(cam, ts)
         for pattern in PATTERNS:
             if not settings.pattern_on(pattern):
                 continue
@@ -872,6 +894,7 @@ class PatternStage:
                         calibration=cal_p,
                         observation=obs_unc,
                         regime=regime,
+                        stgcn_forecast=fresh_stgcn,
                     )
                 else:
                     decision_fire = cam.events.observe(
@@ -889,7 +912,7 @@ class PatternStage:
                     frame_best_er = decision_fire.e_ratio
                     frame_best_cp = decision_fire.conformal_p
                     frame_best_thresh = decision_fire.threshold_log_e or frame_best_thresh
-                self._trace_crossing(cam, trace, pattern, result, group_key, decision_fire, risk_ms)
+                self._trace_crossing(cam, trace, pattern, result, group_key, decision_fire, risk_ms, ts=ts)
                 if decision_fire.fire:
                     causal_window: list[dict[str, float]] | None = None
                     if isinstance(cam.events, SequentialRiskGate):
@@ -1487,16 +1510,30 @@ class PatternStage:
                 f" · log_e={decision.log_e:.2f}/{decision.threshold_log_e:.2f}"
                 f" conf_p={decision.conformal_p:.3f} epi_sd={decision.epistemic_sd:.2f}"
             )
+        sg = self._stgcn_summary(self._fresh_stgcn_forecast(cam, float(ts)))
+        stgcn_note = (
+            f" · stgcn={sg['top_precursor']} ttc={sg['ttc_s']:.2f}s conf={sg['conf']:.2f}"
+            if sg is not None
+            else ""
+        )
         if trace is not None:
+            trace_extra: dict[str, Any] = {}
+            if sg is not None:
+                trace_extra = {
+                    "stgcn_precursor": sg["top_precursor"],
+                    "stgcn_ttc_s": sg["ttc_s"],
+                    "stgcn_conf": sg["conf"],
+                }
             trace.emit(
                 "pattern",
                 f"pattern: EVENT {spec.label} → {stage.replace('_', ' ')} stage · score {result.score:.2f} "
-                f"vs threshold {result.threshold:.2f} ({'; '.join(notes)}){risk_note} · signals: {signals}",
+                f"vs threshold {result.threshold:.2f} ({'; '.join(notes)}){risk_note}{stgcn_note} · signals: {signals}",
                 pattern=result.pattern, stage=stage, score=round(result.score, 3),
                 threshold=round(result.threshold, 3), shadow=settings.shadow, event=payload["msg_id"],
                 log_e=round(decision.log_e, 3) if decision else 0.0,
                 conf_p=round(decision.conformal_p, 4) if decision else 1.0,
                 epi_sd=round(decision.epistemic_sd, 3) if decision else 0.0,
+                **trace_extra,
             )
         return payload
 
@@ -1556,6 +1593,8 @@ class PatternStage:
         group,
         decision: FireDecision | None = None,
         risk_ms: float = 0.0,
+        *,
+        ts: float | None = None,
     ) -> None:
         over = result.over
         if over and not cam.over.get(pattern) and trace is not None:
@@ -1566,14 +1605,29 @@ class PatternStage:
                     f" conf_p={decision.conformal_p:.3f} epi_sd={decision.epistemic_sd:.2f}"
                     f" · {risk_ms:.2f} ms"
                 )
+            fresh_fc = self._fresh_stgcn_forecast(cam, ts) if ts is not None else cam.last_stgcn_forecast
+            sg = self._stgcn_summary(fresh_fc)
+            stgcn_str = (
+                f" · stgcn={sg['top_precursor']} ttc={sg['ttc_s']:.2f}s conf={sg['conf']:.2f}"
+                if sg is not None
+                else ""
+            )
+            trace_extra: dict[str, Any] = {}
+            if sg is not None:
+                trace_extra = {
+                    "stgcn_precursor": sg["top_precursor"],
+                    "stgcn_ttc_s": sg["ttc_s"],
+                    "stgcn_conf": sg["conf"],
+                }
             trace.emit_throttled(
                 f"pattern-cross:{pattern}", 2.0, "pattern",
                 f"pattern: {PATTERNS[pattern].label} score {result.score:.2f} ≥ threshold "
-                f"{result.threshold:.2f} ({'calibrated' if result.calibrated else 'uncalibrated'}){risk_str}",
+                f"{result.threshold:.2f} ({'calibrated' if result.calibrated else 'uncalibrated'}){risk_str}{stgcn_str}",
                 pattern=pattern, score=round(result.score, 3),
                 log_e=round(decision.log_e, 3) if decision else 0.0,
                 conf_p=round(decision.conformal_p, 4) if decision else 1.0,
                 epi_sd=round(decision.epistemic_sd, 3) if decision else 0.0,
+                **trace_extra,
             )
         cam.over[pattern] = over
 
@@ -1594,6 +1648,46 @@ class PatternStage:
                                      f"pattern: {PATTERNS[pattern].label} active again", pattern=pattern)
 
     # ── live layer ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _fresh_stgcn_forecast(cam: _CamState, ts: float) -> Any | None:
+        fc = cam.last_stgcn_forecast
+        if fc is None or cam.last_stgcn_ts == -math.inf:
+            return None
+        if ts - cam.last_stgcn_ts > STALE_STGCN_S or cam.last_stgcn_ts > ts + 1e-6:
+            return None
+        return fc
+
+    @staticmethod
+    def _stgcn_summary(forecast: Any | None) -> dict[str, Any] | None:
+        if forecast is None:
+            return None
+        scores = getattr(forecast, "scores", None)
+        if not isinstance(scores, dict) or not scores:
+            return None
+        confirmed = getattr(forecast, "confirmed_precursor", None)
+        if isinstance(confirmed, str) and confirmed in PRECURSOR_CLASSES and confirmed in scores:
+            top_name = confirmed
+        else:
+            valid_items = [
+                (k, float(v))
+                for k, v in scores.items()
+                if k in PRECURSOR_CLASSES and isinstance(v, (int, float)) and math.isfinite(float(v))
+            ]
+            if not valid_items:
+                return None
+            top_name = max(valid_items, key=lambda kv: kv[1])[0]
+        raw_conf = float(scores[top_name])
+        if not math.isfinite(raw_conf) or raw_conf <= 0.0:
+            return None
+        raw_ttc = float(getattr(forecast, "time_to_contact_s", 0.0))
+        if not math.isfinite(raw_ttc):
+            raw_ttc = 0.0
+        return {
+            "top_precursor": top_name,
+            "ttc_s": round(max(0.0, min(10.0, raw_ttc)), 2),
+            "conf": round(max(0.0, min(1.0, raw_conf)), 3),
+        }
 
     def _pt(self, cam: _CamState, settings, gate: GateResult | None, by_key, ts: float) -> dict | None:
         pt: dict[str, Any] = {}
@@ -1637,10 +1731,18 @@ class PatternStage:
                     "cp": round(float(min(1.0, max(0.0, cam.last_conformal_p))), 3),
                     "es": round(float(min(9.99, max(0.0, cam.last_epistemic_sd))), 2),
                 }
+        fresh_stgcn = self._fresh_stgcn_forecast(cam, ts)
+        sg = self._stgcn_summary(fresh_stgcn)
+        if sg is not None and (
+            "risk" in pt
+            or (gate is not None and gate.open)
+            or getattr(fresh_stgcn, "confirmed_precursor", None) is not None
+        ):
+            pt["sg"] = sg
         pt["inactive"] = sorted(p for p in cam.inactive if settings.pattern_on(p))
         if settings.shadow:
             pt["sh"] = True
-        if not pt["sk"] and "risk" not in pt and not pt["inactive"]:
+        if not pt["sk"] and "risk" not in pt and "sg" not in pt and not pt["inactive"]:
             return None
         return pt
 

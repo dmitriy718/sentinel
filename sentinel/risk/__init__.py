@@ -40,6 +40,7 @@ from sentinel.risk.debiased_calibrator import (
 )
 from sentinel.risk.eprocess import (
     CUDA_PROVIDER,
+    PATTERN_TO_STGCN_PRECURSORS,
     ContinuousTimeEProcess,
     ENetSession,
     EProcessConfig,
@@ -48,6 +49,7 @@ from sentinel.risk.eprocess import (
     predictable_betting_fraction,
     simulate_eprocess_batch,
     standardize_allowlist_window,
+    stgcn_pattern_tilted_evalue,
     tilt_center_log_mgf,
 )
 from sentinel.risk.manifest import (
@@ -90,6 +92,7 @@ __all__ = [
     "ENET_WINDOW_T",
     "MAX_PROPENSITY",
     "MIN_PROPENSITY",
+    "PATTERN_TO_STGCN_PRECURSORS",
     "SCENE_REGIMES",
     "ConformalDecision",
     "ContinuousTimeEProcess",
@@ -124,6 +127,7 @@ __all__ = [
     "solve_ht_irls",
     "standardize_allowlist_window",
     "standardize_pattern_features",
+    "stgcn_pattern_tilted_evalue",
     "tilt_center_log_mgf",
     "unpack_hessian_inv",
     "validate_allowlisted_features",

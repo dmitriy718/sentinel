@@ -6,7 +6,7 @@ All queries are strictly tenant-scoped:
 - ``owner/admin``: ``GET /api/patterns/risk/fairness`` (Benjamini-Hochberg step-up FDR +
   Empirical-Bernstein precision intervals + James-Stein shrunk camera intercepts)
 - ``owner`` (strict ``require_tenant_owner``): ``GET /api/patterns/risk/export-training-windows``
-  (exports propensity-weighted ``(T=8, D=18)`` ``FEATURE_ALLOWLIST`` sequences for
+  (exports propensity-weighted ``(T=8, D=25)`` ``FEATURE_ALLOWLIST`` sequences for
   ``scripts/train_enet_conformal.py``; zero pixels, zero boxes, zero track IDs,
   zero biometric/face joins, audited in the Merkle chain).
 """
@@ -36,7 +36,7 @@ from sentinel.models.user import User
 from sentinel.patterns import calibration as cal
 from sentinel.patterns import catalog
 from sentinel.patterns.policy import calibration_is_current
-from sentinel.patterns.stage import risk_camera_key
+from sentinel.patterns.stage import redact, risk_camera_key
 from sentinel.risk.conformal import SCENE_REGIMES, validate_allowlisted_features
 from sentinel.risk.debiased_calibrator import clamp_propensity
 from sentinel.risk.eprocess import EProcessConfig
@@ -44,6 +44,7 @@ from sentinel.risk.manifest import (
     ENET_FEATURES,
     ENET_FILENAME,
     ENET_MANIFEST_FILENAME,
+    ENET_MODEL_NAME,
     ENET_PATTERNS,
     ENET_WINDOW_T,
     ENetManifestError,
@@ -113,6 +114,16 @@ async def read_transient_camera_risk(camera_ids: list[int]) -> dict[int, dict[st
     return out
 
 
+def _classify_enet_manifest_error(message: str) -> str:
+    lower = message.lower()
+    if any(
+        token in lower
+        for token in ("schema mismatch", "does not match canonical", "expected opset", "expected window_t")
+    ):
+        return "schema_mismatch"
+    return "invalid_manifest"
+
+
 def _enet_status_block() -> dict[str, Any]:
     config = load_config()
     base = risk_models_dir(config)
@@ -121,27 +132,37 @@ def _enet_status_block() -> dict[str, Any]:
     if not (onnx_path.is_file() and manifest_path.is_file()):
         return {
             "provisioned": False,
+            "expected_name": ENET_MODEL_NAME,
             "filename": ENET_FILENAME,
             "sha256": None,
             "opset_version": None,
             "window_t": ENET_WINDOW_T,
             "feature_dim": len(ENET_FEATURES),
+            "pattern_dim": len(ENET_PATTERNS),
+            "reason": "not_provisioned",
+            "error": None,
         }
     try:
         manifest = load_enet_manifest(manifest_path)
         size_ok = onnx_path.stat().st_size == manifest.size_bytes
-    except (ENetManifestError, OSError):
+    except (ENetManifestError, OSError, ValueError) as exc:
+        err_text = redact(str(exc)) or exc.__class__.__name__
         return {
             "provisioned": False,
+            "expected_name": ENET_MODEL_NAME,
             "filename": ENET_FILENAME,
             "sha256": None,
             "opset_version": None,
             "window_t": ENET_WINDOW_T,
             "feature_dim": len(ENET_FEATURES),
+            "pattern_dim": len(ENET_PATTERNS),
+            "reason": _classify_enet_manifest_error(err_text),
+            "error": err_text,
         }
     return {
         "provisioned": bool(size_ok),
         "name": manifest.name,
+        "expected_name": ENET_MODEL_NAME,
         "filename": manifest.filename,
         "sha256": manifest.sha256 if size_ok else None,
         "size_bytes": manifest.size_bytes,
@@ -149,7 +170,10 @@ def _enet_status_block() -> dict[str, Any]:
         "dtype": manifest.dtype,
         "window_t": manifest.window_t,
         "feature_dim": len(manifest.features),
+        "pattern_dim": len(manifest.patterns),
         "scorer_version": manifest.scorer_version,
+        "reason": None if size_ok else "size_mismatch",
+        "error": None if size_ok else "E-Net ONNX size mismatch against manifest",
     }
 
 

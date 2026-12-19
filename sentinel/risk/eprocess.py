@@ -42,7 +42,7 @@ from sentinel.risk.manifest import (
 
 CUDA_PROVIDER = "CUDAExecutionProvider"
 
-# Build canonical global prior table across all 18 allowlisted features for (T=8, D=18) E-Net windows.
+# Build canonical global prior table across all 25 allowlisted features for (T=8, D=25) E-Net windows.
 _GLOBAL_FEATURE_PRIORS: dict[str, Prior] = {}
 for _spec in PATTERNS.values():
     for _fname, _prior in _spec.priors.items():
@@ -68,7 +68,7 @@ def standardize_allowlist_window(
     *,
     window_t: int = ENET_WINDOW_T,
 ) -> np.ndarray:
-    """Convert ``1..T`` allowlisted feature dicts into ``(T=8, D=18)`` FP16 tensor.
+    """Convert ``1..T`` allowlisted feature dicts into ``(T=8, D=25)`` FP16 tensor.
 
     Raises ``ValueError`` if any frame contains a key outside ``FEATURE_ALLOWLIST``.
     Missing features in a frame default to their catalog prior mean (standardized 0.0).
@@ -128,6 +128,92 @@ def tilt_center_log_mgf(
     return np.exp(clipped - psi)
 
 
+#: Canonical mapping from each Early Warning pattern to corroborating ST-GCN precursor classes.
+PATTERN_TO_STGCN_PRECURSORS: dict[str, tuple[str, ...]] = {
+    "contact_impulse": ("rapid_arm_raise",),
+    "multi_person_rapid_movement": ("rapid_arm_raise", "approach_surge"),
+    "person_down": ("postural_collapse",),
+    "concealment_egress": ("concealment_tuck", "grab_and_egress"),
+    "evasive_shielding": ("evasive_loiter",),
+    "rapid_approach": ("approach_surge",),
+    "crowd_convergence": ("crowd_compression",),
+    "tailgating_bypass": ("tandem_tailgate",),
+    "weapon_near_hand": ("rapid_arm_raise",),
+    "extended_dwell": (),
+}
+
+STGCN_MIN_NULL_CALIBRATION_SAMPLES = 16
+
+
+def stgcn_pattern_tilted_evalue(
+    pattern: str,
+    forecast: Any | None,
+    *,
+    null_residuals: Sequence[float] | np.ndarray | None = None,
+    manifest_log_z: float | None = None,
+    delta_bound: float = ENET_DEFAULT_DELTA_BOUND,
+    min_null_samples: int = STGCN_MIN_NULL_CALIBRATION_SAMPLES,
+) -> tuple[float | None, float | None]:
+    """Compute an epistemic-attenuated, strictly tilt-centered ST-GCN step e-value.
+
+    Returns ``(tilted_e, raw_delta)`` where ``tilted_e`` satisfies ``E_{H0}[tilted_e | F_{s-1}] <= 1``
+    via :func:`tilt_center_log_mgf`. During cold start (when neither ``manifest_log_z`` nor
+    ``min_null_samples`` prior ``F_{s-1}`` null residuals are available), ``psi = delta_bound``
+    is applied so ``tilted_e <= 1.0`` deterministically and can never inflate false alerts under ``H0``.
+    """
+    if forecast is None:
+        return None, None
+    precursors = PATTERN_TO_STGCN_PRECURSORS.get(pattern, ())
+    if not precursors:
+        return None, None
+    scores = getattr(forecast, "scores", None)
+    if not isinstance(scores, Mapping) or not scores:
+        return None, None
+
+    matched = [
+        float(scores[c])
+        for c in precursors
+        if c in scores and isinstance(scores[c], (int, float)) and math.isfinite(float(scores[c]))
+    ]
+    if not matched:
+        return None, None
+
+    p_sg = min(1.0 - 1e-4, max(1e-4, max(matched)))
+    logit_sg = math.log(p_sg / (1.0 - p_sg))
+    epi_raw = getattr(forecast, "epistemic_sd", 0.0)
+    if isinstance(epi_raw, bool) or not isinstance(epi_raw, (int, float)) or not math.isfinite(float(epi_raw)):
+        return None, None
+    epi_sd = max(0.0, float(epi_raw))
+    atten = 1.0 / math.sqrt(1.0 + (math.pi / 8.0) * (epi_sd ** 2))
+    bound = max(0.1, float(delta_bound))
+    raw_delta = max(-bound, min(bound, logit_sg * atten))
+
+    has_null_cal = null_residuals is not None and len(null_residuals) >= max(1, int(min_null_samples))
+    if manifest_log_z is not None and math.isfinite(float(manifest_log_z)):
+        tilted = tilt_center_log_mgf(
+            raw_delta,
+            manifest_log_z=float(manifest_log_z),
+            null_residuals=null_residuals if has_null_cal else None,
+            delta_bound=bound,
+        )
+    elif has_null_cal:
+        tilted = tilt_center_log_mgf(
+            raw_delta,
+            manifest_log_z=0.0,
+            null_residuals=null_residuals,
+            delta_bound=bound,
+        )
+    else:
+        # Cold-start fail-safe: psi = delta_bound guarantees exp(raw_delta - psi) <= 1.0 under H0.
+        tilted = tilt_center_log_mgf(
+            raw_delta,
+            manifest_log_z=bound,
+            null_residuals=None,
+            delta_bound=bound,
+        )
+    return float(np.asarray(tilted, dtype=np.float64).item()), float(raw_delta)
+
+
 @dataclass(frozen=True)
 class EProcessConfig:
     alpha_target: float = 0.05
@@ -136,6 +222,7 @@ class EProcessConfig:
     e_floor: float = 0.05
     p0_default: float = 0.16
     enet_mix_weight: float = 0.30
+    stgcn_mix_weight: float = 0.15
 
     def __post_init__(self) -> None:
         if not (ALPHA_MIN <= self.alpha_target <= ALPHA_MAX):
@@ -150,6 +237,10 @@ class EProcessConfig:
             raise ValueError("p0_default must be in [0.01, 0.90]")
         if not (0.0 <= self.enet_mix_weight <= 1.0):
             raise ValueError("enet_mix_weight must be in [0, 1]")
+        if not (0.0 <= self.stgcn_mix_weight <= 1.0):
+            raise ValueError("stgcn_mix_weight must be in [0, 1]")
+        if self.enet_mix_weight + self.stgcn_mix_weight > 0.85:
+            raise ValueError("enet_mix_weight + stgcn_mix_weight must be <= 0.85")
 
 
 @dataclass
@@ -253,6 +344,7 @@ class ContinuousTimeEProcess:
         alpha_t: float | None = None,
         p0: float | None = None,
         enet_tilted_e: float | None = None,
+        stgcn_tilted_e: float | None = None,
     ) -> EProcessStep:
         cfg = self.config
         p_val = min(1.0, max(0.0, float(p_hat)))
@@ -285,9 +377,26 @@ class ContinuousTimeEProcess:
         g_s = ((p_val - p0_val) / (p0_val * (1.0 - p0_val))) * cadence
         e_lin = max(cfg.e_floor, 1.0 + lam * g_s)
 
-        if enet_tilted_e is not None and math.isfinite(float(enet_tilted_e)) and float(enet_tilted_e) > 0.0:
-            w_mix = cfg.enet_mix_weight
-            e_step = max(cfg.e_floor, (1.0 - w_mix) * e_lin + w_mix * float(enet_tilted_e))
+        w_enet = (
+            cfg.enet_mix_weight
+            if (enet_tilted_e is not None and math.isfinite(float(enet_tilted_e)) and float(enet_tilted_e) > 0.0)
+            else 0.0
+        )
+        w_stgcn = (
+            cfg.stgcn_mix_weight
+            if (stgcn_tilted_e is not None and math.isfinite(float(stgcn_tilted_e)) and float(stgcn_tilted_e) > 0.0)
+            else 0.0
+        )
+        if w_enet > 0.0 or w_stgcn > 0.0:
+            w_lin = max(0.0, 1.0 - w_enet - w_stgcn)
+            e_mix = w_lin * e_lin
+            if w_enet > 0.0:
+                e_enet_safe = cfg.e_floor + (1.0 - cfg.e_floor) * float(enet_tilted_e)
+                e_mix += w_enet * e_enet_safe
+            if w_stgcn > 0.0:
+                e_stgcn_safe = cfg.e_floor + (1.0 - cfg.e_floor) * float(stgcn_tilted_e)
+                e_mix += w_stgcn * e_stgcn_safe
+            e_step = max(cfg.e_floor, e_mix)
         else:
             e_step = e_lin
 
@@ -506,10 +615,10 @@ class ENetSession:
         self._session = None
 
     def infer_raw(self, windows: np.ndarray) -> np.ndarray:
-        """Run FP16 E-Net over ``(N, T=8, D=18)`` sequences using fixed buckets ``(1, 2, 4, 8, 16)``.
+        """Run FP16 E-Net over ``(N, T=8, D=25)`` sequences using fixed buckets ``(1, 2, 4, 8, 16)``.
 
         Returns:
-            ``(N, P=7)`` float32 bounded log-density-ratio residuals in ``[-delta_bound, delta_bound]``.
+            ``(N, P=10)`` float32 bounded log-density-ratio residuals in ``[-delta_bound, delta_bound]``.
         """
         arr = np.asarray(windows, dtype=np.float16)
         if arr.ndim == 2:
