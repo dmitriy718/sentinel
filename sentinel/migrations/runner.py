@@ -39,6 +39,7 @@ from sentinel.models.fleet import (
     E2EEKeyEnvelope,
     FederatedSiteKey,
     FleetOTABundle,
+    OTAAntiRollbackState,
 )
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
@@ -66,7 +67,7 @@ from sentinel.utils.camera_source import (
 
 logger = logging.getLogger("sentinel.migrations")
 
-MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 30))
+MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 31))
 MIGRATION_006_TASK_NAME = "incident_alerts_backfill"
 MIGRATION_006_BATCH_SIZE = 200
 MIGRATION_006_MAX_TRACKED_MALFORMED = 500
@@ -1437,6 +1438,21 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
         applied_now.append("029")
         applied.add("029")
 
+    if "030" not in applied:
+        async with engine.begin() as connection:
+            if connection.dialect.name == "postgresql":
+                await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+            await _migrate_030_ota_anti_rollback_and_staging(connection)
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "030", "applied_at": _migration_timestamp()},
+            )
+        applied_now.append("030")
+        applied.add("030")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
@@ -1993,3 +2009,81 @@ async def _migrate_029_mesh_fencing_and_handoff(connection) -> None:
             "UPDATE mesh_stream_leases SET handoff_status = 'active' "
             "WHERE handoff_status IS NULL OR handoff_status = ''"
         )
+
+
+async def _migrate_030_ota_anti_rollback_and_staging(connection) -> None:
+    """Create durable ota_anti_rollback_state table, add OTA staging columns, and backfill sequence watermarks."""
+    for model in (FleetOTABundle, OTAAntiRollbackState):
+        await connection.run_sync(
+            lambda sync, m=model: m.__table__.create(sync, checkfirst=True)
+        )
+
+    await _add_missing_columns(connection, FleetOTABundle)
+
+    tables = await _table_names(connection)
+    if "fleet_ota_bundles" not in tables:
+        return
+
+    false_lit = "FALSE" if connection.dialect.name == "postgresql" else "0"
+    await connection.exec_driver_sql(
+        f"UPDATE fleet_ota_bundles SET artifact_verified = {false_lit} "
+        "WHERE artifact_verified IS NULL"
+    )
+
+    max_rows = (
+        await connection.execute(
+            text(
+                "SELECT tenant_id, COALESCE(MAX(ota_sequence), 0) AS max_seq "
+                "FROM fleet_ota_bundles GROUP BY tenant_id"
+            )
+        )
+    ).fetchall()
+
+    now = _checkpoint_timestamp(connection.dialect.name)
+    for tenant_id, max_seq in max_rows:
+        active_rows = (
+            await connection.execute(
+                text(
+                    "SELECT id, ota_sequence FROM fleet_ota_bundles "
+                    "WHERE tenant_id = :tenant_id "
+                    "AND status IN ('canary_active', 'rolled_out') "
+                    "ORDER BY ota_sequence DESC, id DESC LIMIT 2"
+                ),
+                {"tenant_id": int(tenant_id)},
+            )
+        ).fetchall()
+        active_bundle_id = int(active_rows[0][0]) if active_rows else None
+        active_sequence = int(active_rows[0][1]) if active_rows else 0
+        previous_bundle_id = int(active_rows[1][0]) if len(active_rows) > 1 else None
+
+        params = {
+            "tenant_id": int(tenant_id),
+            "highest_verified_sequence": int(max_seq or 0),
+            "active_sequence": active_sequence,
+            "active_bundle_id": active_bundle_id,
+            "previous_bundle_id": previous_bundle_id,
+            "updated_at": now,
+        }
+        if connection.dialect.name == "postgresql":
+            await connection.execute(
+                text(
+                    "INSERT INTO ota_anti_rollback_state "
+                    "(tenant_id, highest_verified_sequence, active_sequence, "
+                    "active_bundle_id, previous_bundle_id, updated_at) "
+                    "VALUES (:tenant_id, :highest_verified_sequence, :active_sequence, "
+                    ":active_bundle_id, :previous_bundle_id, :updated_at) "
+                    "ON CONFLICT (tenant_id) DO NOTHING"
+                ),
+                params,
+            )
+        else:
+            await connection.execute(
+                text(
+                    "INSERT OR IGNORE INTO ota_anti_rollback_state "
+                    "(tenant_id, highest_verified_sequence, active_sequence, "
+                    "active_bundle_id, previous_bundle_id, updated_at) "
+                    "VALUES (:tenant_id, :highest_verified_sequence, :active_sequence, "
+                    ":active_bundle_id, :previous_bundle_id, :updated_at)"
+                ),
+                params,
+            )

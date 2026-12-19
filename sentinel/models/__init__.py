@@ -29,6 +29,7 @@ from sentinel.models.fleet import (
     E2EEKeyEnvelope,
     FederatedSiteKey,
     FleetOTABundle,
+    OTAAntiRollbackState,
 )
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
@@ -137,6 +138,7 @@ __all__ = [
     "MigrationCheckpoint",
     "MotionProposalConfig",
     "OUTBOX_MODELS",
+    "OTAAntiRollbackState",
     "OnboardingProgress",
     "OwnerApprovalKey",
     "PROVENANCE_MODELS",

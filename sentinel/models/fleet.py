@@ -16,6 +16,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -44,12 +45,48 @@ class FleetOTABundle(Base):
     target_version: Mapped[str] = mapped_column(String(32), nullable=False)
     manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     signature_b64: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending_quorum")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="manifest_staged")
     change_request_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("footage_change_requests.id", ondelete="SET NULL"), nullable=True
     )
+    artifact_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    artifact_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    artifact_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    artifact_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    staged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rolled_back_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    health_gate_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class OTAAntiRollbackState(Base):
+    """Durable per-tenant monotonic OTA anti-rollback watermark and active slot pointers.
+
+    Stored independently of ``fleet_ota_bundles`` so pruning historical bundle rows
+    can never allow a sequence downgrade or replay.
+    """
+
+    __tablename__ = "ota_anti_rollback_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("tenants.id"), nullable=False, unique=True, index=True
+    )
+    highest_verified_sequence: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    active_sequence: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    active_bundle_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    previous_bundle_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
 
 
