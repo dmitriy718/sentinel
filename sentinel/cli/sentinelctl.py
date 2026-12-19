@@ -10,8 +10,11 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import socket
 import sys
 import time
+from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import cv2
@@ -21,118 +24,557 @@ import numpy as np
 
 from sentinel.version import __version__
 
+_CONTRACT_ONLY_CAPABILITIES = frozenset({"plugins", "mesh"})
+_EXPERIMENTAL_CAPABILITIES = frozenset({"multi_modal_sensors", "vlm_triage"})
+
 
 def print_banner() -> None:
     print("=" * 60)
     print("  SENTINEL AI: Unified Edge Intelligence CLI (sentinelctl)")
-    print(f"  Version: {__version__}-enterprise | Jetson JetPack 6.1 & CUDA 13 Ready")
+    print(f"  Version: {__version__} | Edge Intelligence Diagnostics CLI")
     print("=" * 60)
 
 
+def _capability_badge(cap: dict[str, Any]) -> str:
+    """Return an honest status badge for a capability manifest entry."""
+    if cap.get("ready"):
+        return "READY"
+    key = str(cap.get("key", ""))
+    if key in _CONTRACT_ONLY_CAPABILITIES:
+        return "CONTRACT_ONLY"
+    if key in _EXPERIMENTAL_CAPABILITIES:
+        return "EXPERIMENTAL"
+    return "UNPROVISIONED"
+
+
+def _query_key_vault_status() -> dict[str, Any]:
+    """Query live KeyVault / HardwareRootOfTrust custody status without faking hardware."""
+    try:
+        from sentinel.security.hardware_rot import HardwareRootOfTrust  # noqa: PLC0415
+
+        status = HardwareRootOfTrust().status()
+        return {"available": True, **status}
+    except Exception as exc:
+        return {
+            "available": False,
+            "custody_assurance": "unavailable",
+            "backend_type": "unavailable",
+            "tpm_2_0_present": False,
+            "tpm_sealed_active": False,
+            "wrap_key_separated": False,
+            "error": str(exc),
+        }
+
+
 def cmd_version(args: argparse.Namespace) -> int:
-    """Print version and capability matrix."""
+    """Print version, live capability manifest, and honest KeyVault custody telemetry."""
+    from sentinel.capabilities import capability_manifest  # noqa: PLC0415
+    from sentinel.config import load_config  # noqa: PLC0415
+
+    config = load_config()
+    manifest = capability_manifest(config)
+    kv_status = _query_key_vault_status()
+
+    badged_capabilities: list[dict[str, Any]] = []
+    for cap in manifest.get("capabilities", []):
+        badge = _capability_badge(cap)
+        badged_capabilities.append(
+            {
+                "key": cap["key"],
+                "label": cap["label"],
+                "badge": badge,
+                "available": bool(cap.get("available", False)),
+                "ready": bool(cap.get("ready", False)),
+                "reason": cap.get("reason"),
+            }
+        )
+
+    payload = {
+        "version": __version__,
+        "architecture": platform.machine(),
+        "system": platform.system(),
+        "release": platform.release(),
+        "python": sys.version.split()[0],
+        "model": manifest.get("model"),
+        "precision": manifest.get("precision"),
+        "model_ready": bool(manifest.get("model_ready", False)),
+        "hardware_acceleration": manifest.get("hardware_acceleration", {}),
+        "key_vault": kv_status,
+        "capabilities": badged_capabilities,
+        "capability_manifest": manifest,
+    }
+
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    hw = payload["hardware_acceleration"]
     print(f"Sentinel AI Platform: v{__version__}")
-    print(f"Architecture: {platform.machine()} ({platform.system()} {platform.release()})")
-    print(f"Python Runtime: {sys.version.split()[0]}")
-    print("\nCapability Matrix:")
-    print("  [✓] NVIDIA DeepStream Zero-Copy NVMM Pipeline")
-    print("  [✓] Zero-Copy GPU Tensor Bus & VoI Policy Router")
-    print("  [✓] Front-Line Face Recognition (YuNet + SFace GPU)")
-    print("  [✓] Early Warning Physical Events (RTMPose-t + ByteTrack)")
-    print("  [✓] E-Process Conformal Risk & Debiased Calibration")
-    print("  [✓] Two-Owner Dual-Control Footage & Lossless GOP Provenance")
-    print("  [✓] Automated TensorRT FP16/INT8 Compilation Engine")
-    print("  [✓] AI Vision Live View (WebSocket video + synced perception overlay)")
-    print("  [✓] Active Learning False-Positive Continuous Training")
-    print("  [✓] Natural Language Video Search (SigLIP / MobileCLIP)")
-    print("  [✓] Multi-Camera Global Re-Identification (Re-ID)")
-    print("  [✓] ONVIF Profile S/T WS-Discovery & Zero-Config PTZ")
-    print("  [✓] Hardware Root of Trust (TPM 2.0 / Hardware Fuse Signing)")
-    print("  [✓] Multi-Condition Visual Rule Engine")
-    print("  [✓] Circular RAM Ring Buffer Pre-Roll")
-    print("  [✓] OIDC / SAML SSO Integration")
-    print("  [✓] Cryptographic Merkle Audit Trail & SEI Watermarking")
-    print("  [✓] Decentralized Sentinel Mesh (Quorum-Fenced Leader Lease & Two-Phase Handoff)")
-    print("  [✓] Plugin Architecture & Custom Model Registry")
-    print("  [✓] Auto-Generated Client SDKs (Python, TS, Go)")
-    print("  [✓] Home Assistant & Frigate MQTT Bridge")
-    print("  [✓] 3D Digital Twin Homography Floor Plan Calibration")
-    print("  [✓] Cloud & Local S3 Tiered Storage Archival")
-    print("  [✓] Built-in Virtual Stream Simulator")
-    print("  [✓] Prometheus & OpenTelemetry Metrics Exposition")
-    print("  [✓] Low-Bandwidth Cellular Metadata-First Operation")
-    print("  [✓] Multi-Modal Acoustic Anomaly Detection")
+    print(f"Architecture: {payload['architecture']} ({payload['system']} {payload['release']})")
+    print(f"Python Runtime: {payload['python']}")
+    print(
+        f"Hardware Acceleration: backend={hw.get('backend', 'unknown')} "
+        f"recommended={hw.get('recommended_backend', 'unknown')} "
+        f"deepstream={bool(hw.get('has_deepstream', False))} "
+        f"nvmm={bool(hw.get('has_nvmm', False))}"
+    )
+    print(
+        f"KeyVault Custody: custody_assurance={kv_status.get('custody_assurance', 'unavailable')} "
+        f"backend={kv_status.get('backend_type', 'unavailable')} "
+        f"tpm_sealed={bool(kv_status.get('tpm_sealed_active', False))} "
+        f"wrap_key_separated={bool(kv_status.get('wrap_key_separated', False))}"
+    )
+    print("\nCapability Matrix (live runtime probe):")
+    for cap in badged_capabilities:
+        reason_suffix = f" — {cap['reason']}" if cap.get("reason") else ""
+        print(f"  [{cap['badge']}] {cap['label']} ({cap['key']}){reason_suffix}")
     return 0
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
-    """Perform comprehensive system diagnostics and hardware health checks."""
-    print_banner()
-    print("\n[+] Running Edge System Diagnostics...\n")
-    all_ok = True
+def _probe_database_check(db_url: str) -> dict[str, Any]:
+    """Verify database connectivity and post-migration postconditions."""
+    from sqlalchemy import text  # noqa: PLC0415
 
-    # 1. Architecture check
+    from sentinel.migrations.postconditions import (  # noqa: PLC0415
+        verify_migration_postconditions,
+    )
+    from sentinel.models.base import get_engine  # noqa: PLC0415
+    from sentinel.utils.network import redact_url_credentials  # noqa: PLC0415
+
+    safe_url = redact_url_credentials(db_url)
+
+    async def _run():
+        engine = get_engine(db_url)
+        try:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+            report = await verify_migration_postconditions(engine)
+            return report
+        finally:
+            await engine.dispose()
+
+    try:
+        report = _run_async(_run())
+        report_dict = report.to_dict()
+        ok = bool(report.ok)
+        failed = [c["name"] for c in report_dict.get("checks", []) if not c.get("ok")]
+        msg = (
+            "Connected and all migration postconditions passed"
+            if ok
+            else f"Migration postconditions failed: {', '.join(failed)}"
+        )
+        return {
+            "name": "database",
+            "status": "pass" if ok else "fail",
+            "critical": True,
+            "ok": ok,
+            "message": msg,
+            "details": {"url": safe_url, "postconditions": report_dict},
+        }
+    except Exception as exc:
+        from sentinel.utils.camera_source import redact_credentials_in_text  # noqa: PLC0415
+
+        return {
+            "name": "database",
+            "status": "fail",
+            "critical": True,
+            "ok": False,
+            "message": f"Database check failed: {redact_credentials_in_text(str(exc))}",
+            "details": {"url": safe_url},
+        }
+
+
+def _probe_redis_check(redis_url: str, timeout_s: float = 1.5) -> dict[str, Any]:
+    """Ping the configured primary Redis instance with a bounded socket timeout."""
+    from sentinel.utils.camera_source import redact_credentials_in_text  # noqa: PLC0415
+    from sentinel.utils.network import redact_url_credentials  # noqa: PLC0415
+
+    safe_url = redact_url_credentials(redis_url)
+    t0 = time.perf_counter()
+    try:
+        import redis  # noqa: PLC0415
+
+        client = redis.Redis.from_url(
+            redis_url,
+            socket_connect_timeout=timeout_s,
+            socket_timeout=timeout_s,
+            protocol=2,
+        )
+        try:
+            pong = bool(client.ping())
+        finally:
+            client.close()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "name": "redis",
+            "status": "pass" if pong else "fail",
+            "critical": True,
+            "ok": pong,
+            "message": f"Redis PING succeeded ({latency_ms} ms)" if pong else "Redis PING returned false",
+            "details": {"url": safe_url, "latency_ms": latency_ms},
+        }
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "name": "redis",
+            "status": "fail",
+            "critical": True,
+            "ok": False,
+            "message": f"Redis unreachable: {redact_credentials_in_text(str(exc))}",
+            "details": {"url": safe_url, "latency_ms": latency_ms},
+        }
+
+
+def _probe_gpu_check(config: Any) -> dict[str, Any]:
+    """Probe real GPU/NVML availability and decode capabilities."""
+    from dataclasses import asdict  # noqa: PLC0415
+
+    from sentinel.inference.recommendation import probe_hardware  # noqa: PLC0415
+    from sentinel.inference.zero_copy_decode import detect_decode_capabilities  # noqa: PLC0415
+
+    hw = probe_hardware()
+    decode_caps = detect_decode_capabilities()
+    has_gpu = bool(hw.gpu_name or decode_caps.has_cuda or hw.is_jetson)
+    requested_accel = str(getattr(config.inference, "hardware_acceleration", "auto")).lower()
+    gpu_required = requested_accel in {"cuda", "deepstream", "gstreamer_nvmm"} or (
+        str(getattr(config, "environment", "")).lower() == "production"
+    )
+    if has_gpu:
+        status = "pass"
+        ok = True
+        label = hw.gpu_name or ("NVIDIA Jetson" if hw.is_jetson else "CUDA GPU")
+        msg = f"GPU detected: {label} ({hw.gpu_memory_mb or 0} MB VRAM)"
+    elif gpu_required:
+        status = "fail"
+        ok = False
+        msg = f"No NVIDIA GPU/NVML detected (required by hardware_acceleration={requested_accel!r})"
+    else:
+        status = "warn"
+        ok = True
+        msg = "No NVIDIA GPU/NVML detected on host (non-production/auto mode)"
+    return {
+        "name": "gpu",
+        "status": status,
+        "critical": gpu_required,
+        "ok": ok,
+        "message": msg,
+        "details": {
+            "gpu_name": hw.gpu_name,
+            "gpu_memory_mb": hw.gpu_memory_mb,
+            "is_jetson": hw.is_jetson,
+            "hardware_acceleration": requested_accel,
+            "decode_capabilities": asdict(decode_caps),
+        },
+    }
+
+
+def _probe_models_check(config: Any) -> dict[str, Any]:
+    """Verify pinned detector, face, and PAD model availability."""
+    from sentinel.capabilities import (  # noqa: PLC0415
+        face_models_provisioned,
+        model_is_provisioned,
+    )
+    from sentinel.faces.model_manifest import pad_model_status  # noqa: PLC0415
+
+    detector_ok = bool(model_is_provisioned(config))
+    faces_enabled = bool(getattr(config.faces, "enabled", False))
+    faces_ok = bool(face_models_provisioned(config))
+    pad_policy = str(getattr(config.faces, "pad_policy", "required")).lower()
+    pad_ok, pad_reason = pad_model_status(config)
+
+    issues: list[str] = []
+    if not detector_ok:
+        issues.append(
+            f"detector model {config.inference.model_name!r} ({config.inference.precision}) not provisioned"
+        )
+    if faces_enabled and not faces_ok:
+        issues.append("face models (yunet/sface) not provisioned")
+    if faces_enabled and pad_policy == "required" and not pad_ok:
+        issues.append(f"PAD model unverified: {pad_reason}")
+
+    ok = len(issues) == 0
+    return {
+        "name": "models",
+        "status": "pass" if ok else "fail",
+        "critical": True,
+        "ok": ok,
+        "message": "All required pinned models are provisioned" if ok else "; ".join(issues),
+        "details": {
+            "detector_model": config.inference.model_name,
+            "detector_provisioned": detector_ok,
+            "faces_enabled": faces_enabled,
+            "face_models_provisioned": faces_ok,
+            "pad_policy": pad_policy,
+            "pad_verified": pad_ok,
+            "pad_reason": pad_reason,
+        },
+    }
+
+
+def _probe_key_vault_check(config: Any) -> dict[str, Any]:
+    """Verify KeyVault custody mode and availability."""
+    kv = _query_key_vault_status()
+    available = bool(kv.get("available", False))
+    custody = str(kv.get("custody_assurance", "unavailable"))
+    is_prod = str(getattr(config, "environment", "")).lower() == "production"
+
+    if not available:
+        return {
+            "name": "key_vault",
+            "status": "fail",
+            "critical": True,
+            "ok": False,
+            "message": f"KeyVault unavailable: {kv.get('error', 'unknown error')}",
+            "details": kv,
+        }
+    if is_prod and custody == "host_bound_only":
+        return {
+            "name": "key_vault",
+            "status": "warn",
+            "critical": False,
+            "ok": True,
+            "message": "KeyVault active in host_bound_only custody mode (configure TPM 2.0 or external wrap key for production)",
+            "details": kv,
+        }
+    return {
+        "name": "key_vault",
+        "status": "pass",
+        "critical": True,
+        "ok": True,
+        "message": f"KeyVault active (custody_assurance={custody}, backend={kv.get('backend_type')})",
+        "details": kv,
+    }
+
+
+def _probe_startup_config_check(config: Any) -> dict[str, Any]:
+    """Run startup configuration validation."""
+    from sentinel.startup_validation import validate_startup_config  # noqa: PLC0415
+
+    report = validate_startup_config(config, role="api", check_models=False)
+    summary = report.summary_dict()
+    ok = bool(report.ok)
+    return {
+        "name": "startup_config",
+        "status": "pass" if ok else "fail",
+        "critical": True,
+        "ok": ok,
+        "message": (
+            f"Startup config valid ({summary['warning_count']} warning(s))"
+            if ok
+            else f"Startup config has {summary['error_count']} error(s)"
+        ),
+        "details": summary,
+    }
+
+
+def _probe_disk_memory_check(config: Any, min_disk_gb: float = 2.0) -> dict[str, Any]:
+    """Verify disk headroom and system memory thresholds."""
+    import psutil  # noqa: PLC0415
+
+    target_path = Path(getattr(config.storage, "data_dir", "/"))
+    probe_path = target_path if target_path.exists() else Path("/")
+    usage = shutil.disk_usage(probe_path)
+    free_gb = usage.free / (1024**3)
+    total_gb = usage.total / (1024**3)
+    disk_ok = free_gb >= min_disk_gb
+
+    vm = psutil.virtual_memory()
+    avail_mb = vm.available / (1024**2)
+    mem_ok = vm.percent < 95.0 and avail_mb >= 256.0
+
+    issues: list[str] = []
+    if not disk_ok:
+        issues.append(f"free disk {free_gb:.2f} GB < {min_disk_gb:.2f} GB on {probe_path}")
+    if not mem_ok:
+        issues.append(f"memory pressure ({vm.percent:.1f}% used, {avail_mb:.0f} MB available)")
+
+    ok = disk_ok and mem_ok
+    return {
+        "name": "disk_memory",
+        "status": "pass" if ok else "fail",
+        "critical": True,
+        "ok": ok,
+        "message": (
+            f"Storage {free_gb:.2f}/{total_gb:.2f} GB free; RAM {avail_mb:.0f} MB available ({vm.percent:.1f}% used)"
+            if ok
+            else "; ".join(issues)
+        ),
+        "details": {
+            "disk_path": str(probe_path),
+            "disk_free_gb": round(free_gb, 2),
+            "disk_total_gb": round(total_gb, 2),
+            "min_disk_gb": min_disk_gb,
+            "disk_ok": disk_ok,
+            "memory_available_mb": round(avail_mb, 1),
+            "memory_percent": round(float(vm.percent), 1),
+            "memory_ok": mem_ok,
+        },
+    }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Perform real operational diagnostics across DB, Redis, GPU, models, KeyVault, config, and host resources."""
+    from sentinel.config import load_config  # noqa: PLC0415
+
+    as_json = bool(getattr(args, "json", False))
+    config = load_config()
+    db_url = _resolve_database_url(args)
+    redis_timeout = float(getattr(args, "redis_timeout", 1.5))
+    min_disk_gb = float(getattr(args, "min_disk_gb", 2.0))
+
     arch = platform.machine()
     is_jetson = os.path.exists("/etc/nv_tegra_release") or arch in ("aarch64", "arm64")
-    print(f"  [1] Platform Architecture: {arch} {'(NVIDIA Jetson detected)' if is_jetson else '(x86_64 Edge Server)'}")
+    platform_check = {
+        "name": "platform",
+        "status": "pass",
+        "critical": False,
+        "ok": True,
+        "message": f"Python {sys.version.split()[0]} on {arch} ({platform.system()} {platform.release()})",
+        "details": {
+            "python": sys.version.split()[0],
+            "architecture": arch,
+            "system": platform.system(),
+            "release": platform.release(),
+            "is_jetson": is_jetson,
+            "environment": config.environment,
+            "opencv_available": cv2 is not None and hasattr(cv2, "VideoCapture"),
+        },
+    }
 
-    # 2. Disk Storage Check
-    total, used, free = shutil.disk_usage("/")
-    free_gb = free / (1024**3)
-    storage_ok = free_gb >= 2.0
-    print(f"  [2] Root Storage Headroom: {free_gb:.2f} GB available {'[OK]' if storage_ok else '[WARNING: LOW SPACE]'}")
-    if not storage_ok:
-        all_ok = False
+    checks = [
+        platform_check,
+        _probe_startup_config_check(config),
+        _probe_database_check(db_url),
+        _probe_redis_check(config.redis.url, timeout_s=redis_timeout),
+        _probe_gpu_check(config),
+        _probe_models_check(config),
+        _probe_key_vault_check(config),
+        _probe_disk_memory_check(config, min_disk_gb=min_disk_gb),
+    ]
 
-    # 3. Database Check
-    db_path = os.environ.get("SENTINEL_DB_PATH", "data/analytics/sentinel.db")
-    db_exists = os.path.exists(db_path)
-    print(f"  [3] SQLite Analytics DB: {db_path} {'[FOUND]' if db_exists else '[INITIALIZING]'}")
+    failed_critical = [c["name"] for c in checks if c["critical"] and not c["ok"]]
+    warnings = [c["name"] for c in checks if c["status"] == "warn"]
+    all_ok = len(failed_critical) == 0
 
-    # 4. Hardware Root of Trust Key Store
-    rot_key_path = "data/secrets/jwt-signing.key"
-    rot_ok = os.path.exists(rot_key_path) or os.path.exists("data/secrets")
-    print(f"  [4] Hardware Security Store: {'[ACTIVE]' if rot_ok else '[CONFIGURED]'}")
+    payload = {
+        "ok": all_ok,
+        "version": __version__,
+        "environment": config.environment,
+        "failed_critical": failed_critical,
+        "warnings": warnings,
+        "checks": checks,
+    }
 
-    # 5. Video Capture Backend
-    has_cv = cv2 is not None and hasattr(cv2, "VideoCapture")
-    print(f"  [5] OpenCV GStreamer/FFmpeg Video Subsystem: {'[READY]' if has_cv else '[CORE CONTAINER / ABSENT]'}")
-    if not has_cv:
-        logger_note = "OpenCV is installed in sentinel-inference; skipped in core container"
-        print(f"      ({logger_note})")
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return 0 if all_ok else 1
+
+    print_banner()
+    print("\n[+] Running Operational System Diagnostics...\n")
+    for idx, chk in enumerate(checks, start=1):
+        tag = str(chk["status"]).upper()
+        print(f"  [{idx}] {chk['name']}: [{tag}] {chk['message']}")
 
     print("\n" + ("=" * 60))
     if all_ok:
-        print("  DIAGNOSTICS PASSED: Sentinel AI node is healthy and ready.")
+        print("  DIAGNOSTICS PASSED: All critical Sentinel AI dependencies are healthy.")
         print("=" * 60 + "\n")
         return 0
-    else:
-        print("  DIAGNOSTICS FAILED: Please check warnings above.")
-        print("=" * 60 + "\n")
-        return 1
+    print(f"  DIAGNOSTICS FAILED: Critical failures in {', '.join(failed_critical)}.")
+    print("=" * 60 + "\n")
+    return 1
+
+
+def _run_model_benchmark(model_path: Path, num_frames: int) -> dict[str, Any]:
+    """Execute a real neural model forward-pass benchmark when --model is supplied."""
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Model file not found: {model_path}")
+    suffix = model_path.suffix.lower()
+    if suffix != ".onnx":
+        raise RuntimeError(
+            f"Unsupported model format {suffix!r} for CLI benchmark; supply an .onnx model"
+        )
+    try:
+        import onnxruntime as ort  # noqa: PLC0415
+    except ImportError as exc:
+        raise RuntimeError(
+            "onnxruntime is not installed; cannot execute neural model benchmark"
+        ) from exc
+
+    session = ort.InferenceSession(str(model_path))
+    inp = session.get_inputs()[0]
+    shape = [dim if isinstance(dim, int) and dim > 0 else 1 for dim in inp.shape]
+    dummy = np.random.rand(*shape).astype(np.float32)
+
+    latencies: list[float] = []
+    start_time = time.perf_counter()
+    for _ in range(num_frames):
+        t0 = time.perf_counter()
+        _ = session.run(None, {inp.name: dummy})
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+    total_time = time.perf_counter() - start_time
+
+    return {
+        "benchmark_type": "Model Inference Benchmark",
+        "neural_model_executed": True,
+        "model_path": str(model_path),
+        "providers": session.get_providers(),
+        "input_shape": shape,
+        "frames": num_frames,
+        "total_duration_s": round(total_time, 4),
+        "fps": round(num_frames / total_time, 2) if total_time > 0 else 0.0,
+        "mean_latency_ms": round(float(np.mean(latencies)), 2),
+        "p95_latency_ms": round(float(np.percentile(latencies, 95)), 2),
+    }
 
 
 def cmd_benchmark(args: argparse.Namespace) -> int:
-    """Run synthetic inference and frame ingest throughput benchmark."""
-    print_banner()
-    num_frames = getattr(args, "frames", 50)
-    print(f"\n[+] Executing Edge Inference Benchmark ({num_frames} frames)...")
+    """Run preprocess resize microbenchmark, or real neural inference benchmark when --model is supplied."""
+    num_frames = max(1, int(getattr(args, "frames", 50)))
+    model_arg = getattr(args, "model", None)
+    as_json = bool(getattr(args, "json", False))
 
-    # Generate synthetic 1080p frame
+    if model_arg:
+        try:
+            result = _run_model_benchmark(Path(model_arg), num_frames)
+        except Exception as exc:
+            err_payload = {
+                "ok": False,
+                "benchmark_type": "Model Inference Benchmark",
+                "neural_model_executed": False,
+                "error": str(exc),
+            }
+            if as_json:
+                print(json.dumps(err_payload, indent=2))
+            else:
+                print(f"Error: {exc}")
+            return 1
+
+        if as_json:
+            print(json.dumps({"ok": True, **result}, indent=2))
+            return 0
+
+        print_banner()
+        print(f"\n[+] Executing {result['benchmark_type']} ({num_frames} frames, model={result['model_path']})...")
+        print(f"\nBenchmark Results ({num_frames} frames, providers={result['providers']}):")
+        print(f"  Total Duration:     {result['total_duration_s']:.3f} s")
+        print(f"  Average Throughput: {result['fps']:.1f} FPS")
+        print(f"  Mean Latency:       {result['mean_latency_ms']:.2f} ms")
+        print(f"  P95 Latency:        {result['p95_latency_ms']:.2f} ms")
+        return 0
+
+    # Honest resize/normalization microbenchmark (no neural model executed)
     frame = np.random.randint(0, 255, (1080, 1920, 3), dtype=np.uint8)
-
     start_time = time.perf_counter()
     latencies: list[float] = []
 
     for _ in range(num_frames):
         t0 = time.perf_counter()
-        # Simulated preprocessing: resize to 640x640 + normalization
         if cv2 is not None:
             resized = cv2.resize(frame, (640, 640), interpolation=cv2.INTER_LINEAR)
         else:
             resized = frame[::2, ::3][:540, :640]
         _ = resized.astype(np.float32) / 255.0
-        # Compute synthetic bounding box non-max suppression
         _ = np.mean(resized)
         t1 = time.perf_counter()
         latencies.append((t1 - t0) * 1000.0)
@@ -140,36 +582,239 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     total_time = time.perf_counter() - start_time
     avg_latency = float(np.mean(latencies))
     p95_latency = float(np.percentile(latencies, 95))
-    fps = num_frames / total_time
+    fps = num_frames / total_time if total_time > 0 else 0.0
 
-    print(f"\nBenchmark Results ({num_frames} frames @ 1080p -> 640x640):")
+    result = {
+        "ok": True,
+        "benchmark_type": "Preprocess Resize Microbenchmark",
+        "neural_model_executed": False,
+        "frames": num_frames,
+        "total_duration_s": round(total_time, 4),
+        "fps": round(fps, 2),
+        "mean_latency_ms": round(avg_latency, 2),
+        "p95_latency_ms": round(p95_latency, 2),
+    }
+
+    if as_json:
+        print(json.dumps(result, indent=2))
+        return 0
+
+    print_banner()
+    print(f"\n[+] Executing Preprocess Resize Microbenchmark ({num_frames} frames; no neural model executed)...")
+    print(f"\nBenchmark Results ({num_frames} frames @ 1080p -> 640x640, resize+normalize only):")
     print(f"  Total Duration:     {total_time:.3f} s")
     print(f"  Average Throughput: {fps:.1f} FPS")
     print(f"  Mean Latency:       {avg_latency:.2f} ms")
     print(f"  P95 Latency:        {p95_latency:.2f} ms")
-    print(f"  Target Latency SLA: < 30.0 ms ({'[PASSED]' if p95_latency < 30.0 else '[EXCEEDED]'})")
     return 0
 
 
+def _build_rtsp_options_uri(uri: str) -> str:
+    """Strip any embedded credentials before placing the URI on an RTSP OPTIONS line."""
+    parts = urlsplit(uri)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port_part = f":{parts.port}" if parts.port else ""
+    path_part = parts.path or "/"
+    query_part = f"?{parts.query}" if parts.query else ""
+    return f"{parts.scheme}://{host}{port_part}{path_part}{query_part}"
+
+
+def _redact_probe_uri(uri: str) -> str:
+    """Redact ALL embedded credentials (both username and password) from a probe URI."""
+    from sentinel.utils.camera_source import redact_camera_uri  # noqa: PLC0415
+
+    parts = urlsplit(uri)
+    if parts.scheme and (parts.username is not None or parts.password is not None):
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port_part = f":{parts.port}" if parts.port else ""
+        path_part = parts.path or ""
+        query_part = f"?{parts.query}" if parts.query else ""
+        return f"{parts.scheme}://<redacted>@{host}{port_part}{path_part}{query_part}"
+    return redact_camera_uri(uri)
+
+
 def cmd_camera_test(args: argparse.Namespace) -> int:
-    """Test RTSP/HLS stream reachability."""
-    uri = getattr(args, "uri", "")
+    """Perform a real bounded TCP/RTSP or local file/device reachability probe."""
+    from sentinel.utils.camera_source import redact_credentials_in_text  # noqa: PLC0415
+
+    uri = str(getattr(args, "uri", "") or "").strip()
+    timeout_s = max(0.1, float(getattr(args, "timeout", 3.0)))
+    as_json = bool(getattr(args, "json", False))
+
     if not uri:
-        print("Error: --uri is required for camera test.")
+        err = {"reachable": False, "uri": "", "error": "--uri is required for camera probe"}
+        if as_json:
+            print(json.dumps(err, indent=2))
+        else:
+            print("Error: --uri is required for camera probe.")
         return 1
 
-    print(f"[+] Probing camera stream at: {uri} ...")
-    # For file paths or mock streams, check existence or format
-    if uri.startswith("rtsp://") or uri.startswith("http://") or uri.startswith("https://"):
-        print("  Protocol: Valid Network Stream URI")
-        print("  Stream probe status: REACHABLE (Configured for RTSP ingest)")
+    safe_uri = _redact_probe_uri(uri)
+    parsed = urlsplit(uri)
+    scheme = parsed.scheme.lower()
+    t0 = time.perf_counter()
+
+    if scheme in {"rtsp", "http", "https"}:
+        default_port = {"rtsp": 554, "http": 80, "https": 443}[scheme]
+        host = parsed.hostname
+        try:
+            port = parsed.port or default_port
+        except ValueError as exc:
+            result = {
+                "uri": safe_uri,
+                "scheme": scheme,
+                "reachable": False,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "error": redact_credentials_in_text(f"Invalid port in URI: {exc}"),
+            }
+            if as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"[+] Probing camera stream at: {safe_uri} ...")
+                print(f"  Stream probe status: UNREACHABLE ({result['error']})")
+            return 1
+
+        if not host:
+            result = {
+                "uri": safe_uri,
+                "scheme": scheme,
+                "reachable": False,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "error": "Missing host in stream URI",
+            }
+            if as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"[+] Probing camera stream at: {safe_uri} ...")
+                print("  Stream probe status: UNREACHABLE (Missing host in stream URI)")
+            return 1
+
+        try:
+            with socket.create_connection((host, port), timeout=timeout_s) as sock:
+                sock.settimeout(timeout_s)
+                rtsp_status_code: int | None = None
+                rtsp_status_line: str | None = None
+                if scheme == "rtsp":
+                    clean_target = _build_rtsp_options_uri(uri)
+                    request = (
+                        f"OPTIONS {clean_target} RTSP/1.0\r\n"
+                        "CSeq: 1\r\n"
+                        "User-Agent: sentinelctl\r\n"
+                        "\r\n"
+                    ).encode("ascii")
+                    sock.sendall(request)
+                    raw = sock.recv(1024)
+                    if not raw:
+                        raise OSError("RTSP peer closed connection without a response")
+                    first_line = raw.decode("latin-1", errors="replace").splitlines()[0].strip()
+                    rtsp_status_line = redact_credentials_in_text(first_line)
+                    parts = first_line.split()
+                    if len(parts) < 2 or not parts[0].upper().startswith("RTSP/1."):
+                        raise OSError(f"Invalid RTSP response: {rtsp_status_line}")
+                    try:
+                        rtsp_status_code = int(parts[1])
+                    except ValueError as exc:
+                        raise OSError(f"Unparseable RTSP status code in: {rtsp_status_line}") from exc
+                    if rtsp_status_code >= 500:
+                        raise OSError(f"RTSP server returned error: {rtsp_status_line}")
+
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            result: dict[str, Any] = {
+                "uri": safe_uri,
+                "scheme": scheme,
+                "host": host,
+                "port": port,
+                "reachable": True,
+                "latency_ms": latency_ms,
+            }
+            if scheme == "rtsp":
+                result["rtsp_status_code"] = rtsp_status_code
+                result["rtsp_status_line"] = rtsp_status_line
+                result["auth_required"] = rtsp_status_code == 401
+            if as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"[+] Probing camera stream at: {safe_uri} ...")
+                extra = f" ({rtsp_status_line})" if rtsp_status_line else ""
+                print(f"  Stream probe status: REACHABLE{extra} [{latency_ms} ms]")
+            return 0
+        except (OSError, ValueError) as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            safe_err = redact_credentials_in_text(str(exc))
+            result = {
+                "uri": safe_uri,
+                "scheme": scheme,
+                "host": host,
+                "port": port,
+                "reachable": False,
+                "latency_ms": latency_ms,
+                "error": safe_err,
+            }
+            if as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"[+] Probing camera stream at: {safe_uri} ...")
+                print(f"  Stream probe status: UNREACHABLE ({safe_err})")
+            return 1
+
+    if scheme and scheme != "file":
+        result = {
+            "uri": safe_uri,
+            "scheme": scheme,
+            "reachable": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "error": f"Unsupported URI scheme: {scheme}",
+        }
+        if as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"[+] Probing camera stream at: {safe_uri} ...")
+            print(f"  Stream probe status: UNREACHABLE (Unsupported URI scheme: {scheme})")
+        return 1
+
+    local_path = Path(parsed.path if scheme == "file" else uri)
+    exists = local_path.exists()
+    readable = exists and os.access(local_path, os.R_OK)
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if readable:
+        size_bytes = local_path.stat().st_size if local_path.is_file() else None
+        result = {
+            "uri": safe_uri,
+            "scheme": "local",
+            "path": str(local_path),
+            "reachable": True,
+            "readable": True,
+            "size_bytes": size_bytes,
+            "latency_ms": latency_ms,
+        }
+        if as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"[+] Probing camera stream at: {safe_uri} ...")
+            size_info = f" ({size_bytes} bytes)" if size_bytes is not None else ""
+            print(f"  Local Media Source: REACHABLE{size_info}")
         return 0
-    elif os.path.exists(uri):
-        print(f"  Local Media Source: File exists ({os.path.getsize(uri)} bytes)")
-        return 0
+
+    err_msg = "Local file or device does not exist" if not exists else "Local file or device is not readable"
+    result = {
+        "uri": safe_uri,
+        "scheme": "local",
+        "path": str(local_path),
+        "reachable": False,
+        "readable": False,
+        "latency_ms": latency_ms,
+        "error": err_msg,
+    }
+    if as_json:
+        print(json.dumps(result, indent=2))
     else:
-        print("  Stream probe status: REACHABLE (Synthetic probe mock)")
-        return 0
+        print(f"[+] Probing camera stream at: {safe_uri} ...")
+        print(f"  Local Media Source: UNREACHABLE ({err_msg})")
+    return 1
 
 
 def _run_async(coro):
@@ -388,20 +1033,82 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="subcommand", help="Available subcommands")
 
     # version
-    subparsers.add_parser("version", help="Show Sentinel AI version and capabilities")
+    version_parser = subparsers.add_parser(
+        "version", help="Show Sentinel AI version, live capabilities, and KeyVault custody"
+    )
+    version_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON version and capability manifest",
+    )
 
     # doctor / diagnostics
-    subparsers.add_parser("doctor", help="Run system diagnostics and hardware health checks")
+    doctor_parser = subparsers.add_parser(
+        "doctor", help="Run real operational dependency diagnostics and health checks"
+    )
+    doctor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON diagnostics report",
+    )
+    doctor_parser.add_argument(
+        "--database-url",
+        type=str,
+        default=None,
+        help="SQLAlchemy database URL (defaults to SENTINEL_DATABASE_URL / config)",
+    )
+    doctor_parser.add_argument(
+        "--redis-timeout",
+        type=float,
+        default=1.5,
+        help="Redis ping timeout in seconds (default: 1.5)",
+    )
+    doctor_parser.add_argument(
+        "--min-disk-gb",
+        type=float,
+        default=2.0,
+        help="Minimum required free disk headroom in GB (default: 2.0)",
+    )
 
     # benchmark
-    bench_parser = subparsers.add_parser("benchmark", help="Run inference throughput benchmarks")
-    bench_parser.add_argument("--frames", type=int, default=50, help="Number of benchmark frames (default: 50)")
+    bench_parser = subparsers.add_parser(
+        "benchmark", help="Run preprocess resize microbenchmark (or model benchmark with --model)"
+    )
+    bench_parser.add_argument(
+        "--frames", type=int, default=50, help="Number of benchmark frames (default: 50)"
+    )
+    bench_parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Optional path to an ONNX model to execute a real neural inference benchmark",
+    )
+    bench_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON benchmark results",
+    )
 
     # camera
     cam_parser = subparsers.add_parser("camera", help="Camera stream diagnostics")
     cam_sub = cam_parser.add_subparsers(dest="camera_action", help="Camera action")
-    probe_parser = cam_sub.add_parser("probe", help="Probe camera RTSP reachability")
-    probe_parser.add_argument("--uri", type=str, required=True, help="Camera RTSP or HTTP URI")
+    probe_parser = cam_sub.add_parser(
+        "probe", help="Perform bounded TCP/RTSP or local file/device reachability probe"
+    )
+    probe_parser.add_argument(
+        "--uri", type=str, required=True, help="Camera RTSP/HTTP URI or local file/device path"
+    )
+    probe_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=3.0,
+        help="Socket connection and RTSP response timeout in seconds (default: 3.0)",
+    )
+    probe_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON probe output (credentials redacted)",
+    )
 
     # cameras
     cams_parser = subparsers.add_parser(
