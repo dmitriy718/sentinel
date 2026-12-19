@@ -11,12 +11,33 @@ import ssl
 import typing
 from urllib.parse import SplitResult, urlsplit
 
-import httpcore
-from httpcore._backends.anyio import AnyIOBackend
-from httpcore._backends.sync import SyncBackend
-import httpx
-from httpx._config import DEFAULT_LIMITS, Limits, create_ssl_context
-from httpx._types import CertTypes
+try:
+    import httpcore
+    from httpcore._backends.anyio import AnyIOBackend
+    from httpcore._backends.sync import SyncBackend
+    import httpx
+    from httpx._config import DEFAULT_LIMITS, Limits, create_ssl_context
+    from httpx._types import CertTypes
+
+    _HAS_HTTPX = True
+    _AsyncNetworkBackendBase: type[typing.Any] = httpcore.AsyncNetworkBackend
+    _SyncNetworkBackendBase: type[typing.Any] = httpcore.NetworkBackend
+    _AsyncHTTPTransportBase: type[typing.Any] = httpx.AsyncHTTPTransport
+    _SyncHTTPTransportBase: type[typing.Any] = httpx.HTTPTransport
+except ImportError:  # pragma: no cover - optional in GPU inference container
+    httpcore = None  # type: ignore[assignment]
+    AnyIOBackend = None  # type: ignore[assignment]
+    SyncBackend = None  # type: ignore[assignment]
+    httpx = None  # type: ignore[assignment]
+    DEFAULT_LIMITS = None  # type: ignore[assignment]
+    Limits = typing.Any  # type: ignore[assignment,misc]
+    create_ssl_context = None  # type: ignore[assignment]
+    CertTypes = typing.Any  # type: ignore[assignment,misc]
+    _HAS_HTTPX = False
+    _AsyncNetworkBackendBase = object
+    _SyncNetworkBackendBase = object
+    _AsyncHTTPTransportBase = object
+    _SyncHTTPTransportBase = object
 
 INTERNAL_SERVICE_HOSTS: frozenset[str] = frozenset(
     {
@@ -450,7 +471,7 @@ def _verify_connected_peer(stream: typing.Any) -> None:
             )
 
 
-class _PinnedPublicAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+class _PinnedPublicAsyncNetworkBackend(_AsyncNetworkBackendBase):
     """Async network backend that resolves once and dials only validated public IPs."""
 
     def __init__(
@@ -459,6 +480,8 @@ class _PinnedPublicAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
         inner: httpcore.AsyncNetworkBackend | None = None,
         pinned_ips: dict[tuple[str, int], list[str]] | None = None,
     ) -> None:
+        if not _HAS_HTTPX:
+            raise RuntimeError("httpx and httpcore are required for pinned outbound clients")
         self._inner = inner or AnyIOBackend()
         self._pinned_ips: dict[tuple[str, int], list[str]] = {}
         if pinned_ips:
@@ -528,7 +551,7 @@ class _PinnedPublicAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
-class _PinnedPublicSyncNetworkBackend(httpcore.NetworkBackend):
+class _PinnedPublicSyncNetworkBackend(_SyncNetworkBackendBase):
     """Sync network backend that resolves once and dials only validated public IPs."""
 
     def __init__(
@@ -537,6 +560,8 @@ class _PinnedPublicSyncNetworkBackend(httpcore.NetworkBackend):
         inner: httpcore.NetworkBackend | None = None,
         pinned_ips: dict[tuple[str, int], list[str]] | None = None,
     ) -> None:
+        if not _HAS_HTTPX:
+            raise RuntimeError("httpx and httpcore are required for pinned outbound clients")
         self._inner = inner or SyncBackend()
         self._pinned_ips: dict[tuple[str, int], list[str]] = {}
         if pinned_ips:
@@ -606,7 +631,7 @@ class _PinnedPublicSyncNetworkBackend(httpcore.NetworkBackend):
         self._inner.sleep(seconds)
 
 
-class PinnedPublicAsyncTransport(httpx.AsyncHTTPTransport):
+class PinnedPublicAsyncTransport(_AsyncHTTPTransportBase):
     """HTTPX async transport pinning each connection to a validated public IP.
 
     Preserves the original ``Host`` header and TLS SNI ``sni_hostname`` while
@@ -628,6 +653,8 @@ class PinnedPublicAsyncTransport(httpx.AsyncHTTPTransport):
         retries: int = 0,
         socket_options: typing.Iterable[typing.Any] | None = None,
     ) -> None:
+        if not _HAS_HTTPX:
+            raise RuntimeError("httpx and httpcore are required for pinned outbound clients")
         self._allow_http = allow_http
         self._reject_redirects = reject_redirects
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=False)
@@ -660,7 +687,7 @@ class PinnedPublicAsyncTransport(httpx.AsyncHTTPTransport):
         return response
 
 
-class PinnedPublicSyncTransport(httpx.HTTPTransport):
+class PinnedPublicSyncTransport(_SyncHTTPTransportBase):
     """Synchronous counterpart of ``PinnedPublicAsyncTransport``."""
 
     def __init__(
@@ -678,6 +705,8 @@ class PinnedPublicSyncTransport(httpx.HTTPTransport):
         retries: int = 0,
         socket_options: typing.Iterable[typing.Any] | None = None,
     ) -> None:
+        if not _HAS_HTTPX:
+            raise RuntimeError("httpx and httpcore are required for pinned outbound clients")
         self._allow_http = allow_http
         self._reject_redirects = reject_redirects
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=False)
@@ -721,6 +750,8 @@ def create_safe_public_async_client(
     **kwargs: typing.Any,
 ) -> httpx.AsyncClient:
     """Create an ``httpx.AsyncClient`` hardened against SSRF and DNS rebinding."""
+    if not _HAS_HTTPX:
+        raise RuntimeError("httpx and httpcore are required for pinned outbound clients")
     if kwargs.pop("follow_redirects", False):
         raise ValueError("follow_redirects=True is forbidden for public outbound clients")
     if kwargs.pop("trust_env", False):
