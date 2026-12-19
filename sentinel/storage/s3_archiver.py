@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
-from sentinel.utils.security import decrypt_value, get_device_key
+from sentinel.utils.security import decrypt_with_device_keys
 
 logger = logging.getLogger("sentinel.storage.s3_archiver")
 
@@ -159,7 +159,7 @@ class S3ArchivalEngine:
             return ""
         if raw_value.startswith("gAAAA"):
             try:
-                plain = decrypt_value(raw_value, get_device_key())
+                plain = decrypt_with_device_keys(raw_value)
             except (InvalidToken, ValueError) as exc:
                 raise RuntimeError("Stored S3 secret access key could not be decrypted") from exc
             if not plain or plain == raw_value:

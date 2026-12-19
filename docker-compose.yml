@@ -375,7 +375,7 @@ services:
     mem_limit: 96m
 
   mediamtx:
-    image: bluenviron/mediamtx:1.9.3
+    image: bluenviron/mediamtx:1.9.3@sha256:e3e9cd157344567a1a67f6c6606dcc7772b4ff589c23131832ffba3f92b97ca6
     profiles: ["whep"]
     restart: unless-stopped
     init: true

@@ -15,7 +15,7 @@ from sentinel.utils.network import (
     UnsafeURL,
     validate_public_webhook_destination,
 )
-from sentinel.utils.security import decrypt_value, get_device_key
+from sentinel.utils.security import decrypt_with_device_keys
 
 logger = logging.getLogger("sentinel.notifications.webhook")
 
@@ -51,7 +51,7 @@ async def deliver_webhook_attempt(
     stored_secret = webhook.secret
     try:
         secret = (
-            decrypt_value(stored_secret, get_device_key())
+            decrypt_with_device_keys(stored_secret)
             if stored_secret.startswith("gAAAA")
             else stored_secret
         )

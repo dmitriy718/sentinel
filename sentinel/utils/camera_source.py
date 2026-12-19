@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 
-from sentinel.utils.security import decrypt_value, encrypt_value, get_device_key
+from sentinel.utils.security import (
+    decrypt_with_device_keys,
+    encrypt_value,
+    get_device_key,
+)
 
 _PREFIX = "enc:v1:"
 
@@ -18,10 +22,10 @@ def protect_camera_uri(uri: str, source_type: str) -> str:
 
 
 def reveal_camera_uri(value: str) -> str:
-    """Return a plaintext camera URI, supporting legacy unencrypted rows."""
+    """Return a plaintext camera URI, supporting legacy unencrypted rows and key rotation."""
     if not value.startswith(_PREFIX):
         return value
-    return decrypt_value(value.removeprefix(_PREFIX), get_device_key())
+    return decrypt_with_device_keys(value.removeprefix(_PREFIX))
 
 
 def camera_source_fingerprint(uri: str, source_type: str) -> str:

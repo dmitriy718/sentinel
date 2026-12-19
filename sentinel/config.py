@@ -17,23 +17,57 @@ from pydantic import AliasChoices, BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings
 
 
-class DatabaseConfig(BaseModel):
-    url: str = "sqlite+aiosqlite:////mnt/sentinel-data/analytics/sentinel.db"
-    echo: bool = False
+_REDIS_URL_SCHEMES = frozenset({"redis", "rediss"})
+_DATABASE_URL_SCHEMES = frozenset(
+    {
+        "postgresql",
+        "postgresql+asyncpg",
+        "postgresql+psycopg",
+        "postgresql+psycopg2",
+        "postgres",
+        "mysql",
+        "mysql+aiomysql",
+        "mysql+pymysql",
+    }
+)
+KNOWN_PLACEHOLDER_DB_PASSWORDS = frozenset(
+    {
+        "sentinel_pg_change_me",
+        "change_me",
+        "changeme",
+        "password",
+        "password123",
+        "postgres",
+        "admin",
+        "admin123",
+        "secret",
+        "sentinel",
+        "default",
+        "example",
+    }
+)
 
 
-class ServerConfig(BaseModel):
-    host: str = "127.0.0.1"
-    port: int = 8000
-    workers: int = 1
+def is_placeholder_password(password: str) -> bool:
+    """Return True when ``password`` is empty or a known weak/placeholder value."""
+    normalized = password.strip().lower()
+    if not normalized or normalized in KNOWN_PLACEHOLDER_DB_PASSWORDS:
+        return True
+    return "change_me" in normalized or "changeme" in normalized
 
 
-def _url_with_password(url: str, password_file: str | None) -> str:
+def _url_with_password(
+    url: str,
+    password_file: str | None,
+    *,
+    allowed_schemes: frozenset[str] = _REDIS_URL_SCHEMES,
+) -> str:
     """Return ``url`` with the password read from ``password_file`` injected.
 
     The file is read once at configuration load. Unreadable or empty files
     leave the URL unchanged so optional services degrade instead of failing
-    startup. The password is never logged.
+    startup (production DB credential checks run on ``SentinelConfig``).
+    The password is never logged.
     """
     if not password_file:
         return url
@@ -43,19 +77,41 @@ def _url_with_password(url: str, password_file: str | None) -> str:
         return url
     if not password:
         return url
-    from urllib.parse import quote, urlsplit, urlunsplit
+    from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
     parts = urlsplit(url)
-    if parts.scheme not in {"redis", "rediss"} or not parts.hostname:
+    if parts.scheme.lower() not in allowed_schemes or not parts.hostname:
         return url
     host = parts.hostname
     if ":" in host:
         host = f"[{host}]"
-    user = quote(parts.username, safe="") if parts.username else ""
+    user = quote(unquote(parts.username), safe="") if parts.username else ""
     netloc = f"{user}:{quote(password, safe='')}@{host}"
     if parts.port:
         netloc += f":{parts.port}"
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+class DatabaseConfig(BaseModel):
+    url: str = "sqlite+aiosqlite:////mnt/sentinel-data/analytics/sentinel.db"
+    password_file: str | None = None
+    echo: bool = False
+
+    @model_validator(mode="after")
+    def _inject_password(self) -> "DatabaseConfig":
+        self.url = _url_with_password(
+            self.url, self.password_file, allowed_schemes=_DATABASE_URL_SCHEMES
+        )
+        return self
+
+    def __repr__(self) -> str:  # never leak DB credentials in logs or tracebacks
+        return f"DatabaseConfig(url=<redacted>, echo={self.echo!r})"
+
+
+class ServerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8000
+    workers: int = 1
 
 
 class RedisConfig(BaseModel):
@@ -239,6 +295,41 @@ class SentinelConfig(BaseSettings):
         data = dict(values or {})
         _apply_legacy_env(data)
         return data
+
+    @model_validator(mode="after")
+    def _validate_production_database_credentials(self) -> "SentinelConfig":
+        """Refuse missing or known placeholder DB passwords in production."""
+        if self.environment != "production":
+            return self
+        from urllib.parse import unquote, urlsplit
+
+        parts = urlsplit(self.database.url)
+        if parts.scheme.lower() not in _DATABASE_URL_SCHEMES:
+            return self
+        password = unquote(parts.password) if parts.password is not None else None
+        if password is None and self.database.password_file:
+            try:
+                file_password = Path(self.database.password_file).read_text(
+                    encoding="utf-8"
+                ).strip()
+            except OSError as exc:
+                raise ValueError(
+                    f"Database password_file {self.database.password_file!r} is missing or unreadable in production"
+                ) from exc
+            if not file_password:
+                raise ValueError(
+                    f"Database password_file {self.database.password_file!r} is empty in production"
+                )
+            password = file_password
+        if password is None:
+            raise ValueError(
+                "Networked database URL requires a password or password_file in production"
+            )
+        if is_placeholder_password(password):
+            raise ValueError(
+                "Refusing known placeholder or weak database password in production"
+            )
+        return self
 
     @classmethod
     def settings_customise_sources(

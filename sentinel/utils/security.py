@@ -128,3 +128,27 @@ def decrypt_value(encrypted: str, key: bytes) -> str:
     """
     f = Fernet(key)
     return f.decrypt(encrypted.encode()).decode()
+
+
+def get_device_keys() -> list[bytes]:
+    """Return ``[current_key]`` plus ``previous_key`` when ``encryption.key.previous`` exists."""
+    keys = [get_device_key()]
+    prev_path = _default_secret_dir() / "encryption.key.previous"
+    if prev_path.exists():
+        prev_key = prev_path.read_bytes().strip()
+        if prev_key and prev_key != keys[0]:
+            Fernet(prev_key)
+            keys.append(prev_key)
+    return keys
+
+
+def decrypt_with_device_keys(encrypted: str) -> str:
+    """Decrypt a Fernet value trying the current key then ``encryption.key.previous``."""
+    last_exc: Exception | None = None
+    for key in get_device_keys():
+        try:
+            return decrypt_value(encrypted, key)
+        except Exception as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc

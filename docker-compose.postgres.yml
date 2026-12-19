@@ -1,10 +1,59 @@
 ###############################################################################
 # Sentinel 4.0 PostgreSQL 17 High-Availability Overlay (F4.20)
 # Usage: docker compose -f docker-compose.yml -f docker-compose.postgres.yml up
+#
+# Credentials are injected via secret files (POSTGRES_PASSWORD_FILE and
+# SENTINEL_DATABASE__PASSWORD_FILE). Never pass plaintext placeholder passwords
+# in production. To supply an operator-managed password file, mount it and set
+# SENTINEL_PG_PASSWORD_FILE.
 ###############################################################################
+x-postgres-client: &postgres-client
+  depends_on:
+    postgres:
+      condition: service_healthy
+  environment:
+    SENTINEL_DATABASE__URL: postgresql+asyncpg://sentinel@postgres:5432/sentinel
+    SENTINEL_DATABASE__PASSWORD_FILE: ${SENTINEL_PG_PASSWORD_FILE:-/mnt/sentinel-data/postgres-secrets/postgres.password}
+
 services:
+  postgres-init:
+    image: sentinel-core:4.0.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "0:0"
+    restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+    volumes:
+      - sentinel-data:/mnt/sentinel-data
+    healthcheck:
+      disable: true
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        install -d -o 10001 -g 70 -m 0750 /mnt/sentinel-data/postgres-secrets
+        && umask 077
+        && secret=/mnt/sentinel-data/postgres-secrets/postgres.password;
+        if [ ! -s $$secret ]; then
+        python -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(32))' > $$secret.tmp
+        && mv $$secret.tmp $$secret;
+        fi;
+        chown 10001:70 $$secret && chmod 0440 $$secret
+
   postgres:
-    image: postgres:17.2-alpine
+    image: postgres:17.2-alpine@sha256:7e5df973a74872482e320dcbdeb055e178d6f42de0558b083892c50cda833c96
     restart: unless-stopped
     init: true
     read_only: true
@@ -18,17 +67,26 @@ services:
       - FOWNER
       - SETGID
       - SETUID
+    depends_on:
+      postgres-init:
+        condition: service_completed_successfully
     networks:
       - backend
     environment:
       POSTGRES_DB: sentinel
       POSTGRES_USER: sentinel
-      POSTGRES_PASSWORD: ${SENTINEL_PG_PASSWORD:-sentinel_pg_change_me}
+      POSTGRES_PASSWORD_FILE: ${SENTINEL_PG_PASSWORD_FILE:-/run/postgres-secrets/postgres.password}
     tmpfs:
       - /var/run/postgresql:size=32m,nosuid
       - /tmp:size=32m,noexec,nosuid
     volumes:
       - postgres-data:/var/lib/postgresql/data
+      - type: volume
+        source: sentinel-data
+        target: /run/postgres-secrets
+        read_only: true
+        volume:
+          subpath: postgres-secrets
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinel"]
       interval: 10s
@@ -37,18 +95,19 @@ services:
     mem_limit: 512m
 
   api:
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      SENTINEL_DATABASE__URL: postgresql+asyncpg://sentinel:${SENTINEL_PG_PASSWORD:-sentinel_pg_change_me}@postgres:5432/sentinel
+    <<: *postgres-client
 
   worker:
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      SENTINEL_DATABASE__URL: postgresql+asyncpg://sentinel:${SENTINEL_PG_PASSWORD:-sentinel_pg_change_me}@postgres:5432/sentinel
+    <<: *postgres-client
+
+  watchdog:
+    <<: *postgres-client
+
+  inference:
+    <<: *postgres-client
+
+  faces:
+    <<: *postgres-client
 
 volumes:
   postgres-data:
