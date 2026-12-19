@@ -30,6 +30,8 @@ from sentinel.storage.s3_archiver import S3SigV4Signer, global_s3_archiver
 from sentinel.utils.audit import log_audit
 from sentinel.utils.network import (
     UnsafeURL,
+    create_safe_public_async_client,
+    pop_validated_ips,
     validate_public_webhook_destination,
     validate_webhook_url_syntax,
 )
@@ -278,6 +280,7 @@ async def test_s3_connection(
     require_owner_or_admin(current_user)
     config = await global_s3_archiver.get_or_create_config(db, current_user.tenant_id)
     await _validate_s3_endpoint_url(config.endpoint_url)
+    pinned_ips = pop_validated_ips(config.endpoint_url)
     secret_access_key = _resolve_s3_secret(config)
     should_probe = bool(probe or (payload.probe if payload is not None else False))
 
@@ -317,12 +320,18 @@ async def test_s3_connection(
         }
 
     try:
-        async with httpx.AsyncClient(
-            follow_redirects=False,
-            trust_env=False,
+        async with create_safe_public_async_client(
             timeout=5.0,
+            allow_http=urlsplit(config.endpoint_url).scheme.lower() == "http",
+            pinned_ips=pinned_ips,
+            client_cls=httpx.AsyncClient,
         ) as client:
             resp = await client.head(test_url)
+    except UnsafeURL as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except (httpx.HTTPError, OSError) as exc:
         result = OperationResult(
             status="failed",

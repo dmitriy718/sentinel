@@ -19,6 +19,8 @@ import redis as redis_lib
 from sentinel.config import load_config
 from sentinel.license import get_device_id, validate_license
 from sentinel.utils.network import (
+    create_safe_public_async_client,
+    pop_validated_ips,
     validate_public_webhook_destination,
     validate_webhook_url_syntax,
 )
@@ -138,6 +140,19 @@ class HeartbeatClient:
             "alert_count_today": alert_count,
         }
 
+    async def _post_heartbeat_async(
+        self, target: str, payload: dict, headers: dict[str, str]
+    ) -> httpx.Response:
+        await validate_public_webhook_destination(target)
+        pinned_ips = pop_validated_ips(target)
+        async with create_safe_public_async_client(
+            timeout=10.0,
+            allow_http=False,
+            pinned_ips=pinned_ips,
+            client_cls=httpx.AsyncClient,
+        ) as client:
+            return await client.post(target, json=payload, headers=headers)
+
     def _send_heartbeat(self) -> bool:
         """Send a single heartbeat to the admin server."""
         try:
@@ -149,13 +164,7 @@ class HeartbeatClient:
             target = f"{self.admin_url.rstrip('/')}/api/heartbeat"
             if urlsplit(target).scheme.lower() != "https":
                 raise ValueError("HTTPS is required")
-            asyncio.run(validate_public_webhook_destination(target))
-            with httpx.Client(
-                timeout=10,
-                follow_redirects=False,
-                trust_env=False,
-            ) as client:
-                response = client.post(target, json=payload, headers=headers)
+            response = asyncio.run(self._post_heartbeat_async(target, payload, headers))
 
             if response.status_code == 200:
                 return True

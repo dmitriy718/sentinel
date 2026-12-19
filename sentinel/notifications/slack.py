@@ -9,7 +9,11 @@ from datetime import datetime, timezone
 
 import httpx
 
-from sentinel.utils.network import validate_slack_webhook_destination
+from sentinel.utils.network import (
+    create_safe_public_async_client,
+    pop_validated_ips,
+    validate_slack_webhook_destination,
+)
 
 logger = logging.getLogger("sentinel.notifications.slack")
 
@@ -114,10 +118,12 @@ async def send_slack_alert(
 
     try:
         await validate_slack_webhook_destination(webhook_url)
-        async with httpx.AsyncClient(
+        pinned_ips = pop_validated_ips(webhook_url)
+        async with create_safe_public_async_client(
             timeout=httpx.Timeout(10.0, connect=3.0),
-            follow_redirects=False,
-            trust_env=False,
+            allow_http=False,
+            pinned_ips=pinned_ips,
+            client_cls=httpx.AsyncClient,
         ) as client:
             response = await client.post(
                 webhook_url,

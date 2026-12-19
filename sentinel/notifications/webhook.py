@@ -8,11 +8,15 @@ import json
 import logging
 from datetime import datetime, timezone
 
+from urllib.parse import urlsplit
+
 import httpx
 
 from sentinel.models.webhook import Webhook
 from sentinel.utils.network import (
     UnsafeURL,
+    create_safe_public_async_client,
+    pop_validated_ips,
     validate_public_webhook_destination,
 )
 from sentinel.utils.security import decrypt_with_device_keys
@@ -47,6 +51,7 @@ async def deliver_webhook_attempt(
         await validate_public_webhook_destination(webhook.url)
     except UnsafeURL:
         return False, None, "destination_rejected"
+    pinned_ips = pop_validated_ips(webhook.url)
 
     stored_secret = webhook.secret
     try:
@@ -66,18 +71,21 @@ async def deliver_webhook_attempt(
         "X-Sentinel-Delivery": delivery_id,
     }
     try:
-        async with httpx.AsyncClient(
+        async with create_safe_public_async_client(
             timeout=httpx.Timeout(10.0, connect=3.0),
-            follow_redirects=False,
-            trust_env=False,
+            allow_http=urlsplit(webhook.url).scheme.lower() == "http",
+            pinned_ips=pinned_ips,
+            client_cls=httpx.AsyncClient,
         ) as client:
             response = await client.post(
                 webhook.url, content=body, headers=headers
             )
+    except UnsafeURL:
+        return False, None, "destination_rejected"
     except httpx.TimeoutException:
         return False, None, "timeout"
     except httpx.HTTPError:
         return False, None, "network_error"
-    if response.status_code >= 400:
+    if not (200 <= response.status_code < 300):
         return False, response.status_code, f"http_{response.status_code}"
     return True, response.status_code, None

@@ -311,6 +311,11 @@ services:
       disable: true
     mem_limit: 1g
 
+  # Outbound notification/webhook worker: application-layer IP pinning blocks
+  # DNS rebinding, IPv6-mapped/6to4/Teredo, CGNAT, and redirects; pair with
+  # host nftables/DOCKER-USER egress rules (see docs/OUTBOUND_DATA.md §6) to
+  # block RFC1918, loopback, CGNAT, and cloud metadata (169.254.169.254,
+  # fd00:ec2::254) from worker egress while allowing internal backend Redis/DNS.
   worker:
     <<: *core-service
     healthcheck:
@@ -397,8 +402,11 @@ services:
 networks:
   # nginx joins only "frontend"; Redis only "backend"; the API bridges both.
   # "backend" is not internal: inference must reach networked cameras and the
-  # worker must deliver notifications. Frame and crop traffic stays on the
-  # internal "transient" network with no route outside the host.
+  # worker must deliver notifications. Enforce host nftables / DOCKER-USER
+  # egress filtering on worker outbound traffic per docs/OUTBOUND_DATA.md §6
+  # (or set backend internal: true in air-gapped deployments with no webhooks).
+  # Frame and crop traffic stays on the internal "transient" network with no
+  # route outside the host.
   frontend:
     ipam:
       config:

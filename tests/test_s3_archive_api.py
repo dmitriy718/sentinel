@@ -73,7 +73,14 @@ async def test_s3_archive_api_lifecycle(authed_client):
     assert probe_data["status"] == "completed"
     assert probe_data["verified"] is True
     assert probe_data["details"]["http_status"] == 404
-    cls_mock.assert_called_once_with(follow_redirects=False, trust_env=False, timeout=5.0)
+    from sentinel.utils.network import PinnedPublicAsyncTransport
+
+    cls_mock.assert_called_once()
+    call_kwargs = cls_mock.call_args.kwargs
+    assert isinstance(call_kwargs["transport"], PinnedPublicAsyncTransport)
+    assert call_kwargs["follow_redirects"] is False
+    assert call_kwargs["trust_env"] is False
+    assert call_kwargs["timeout"] == 5.0
     mock_client.head.assert_awaited_once()
 
     # 3c. Test connection with network error -> honest failed status

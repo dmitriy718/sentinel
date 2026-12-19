@@ -340,9 +340,14 @@ async def test_s3_test_connection_honest_signed_only_and_probed_outcomes():
             assert d2["status"] == "completed"
             assert d2["verified"] is True
             assert d2["details"]["http_status"] == 200
-            cls_mock.assert_called_once_with(
-                follow_redirects=False, trust_env=False, timeout=5.0
-            )
+            from sentinel.utils.network import PinnedPublicAsyncTransport
+
+            cls_mock.assert_called_once()
+            call_kwargs = cls_mock.call_args.kwargs
+            assert isinstance(call_kwargs["transport"], PinnedPublicAsyncTransport)
+            assert call_kwargs["follow_redirects"] is False
+            assert call_kwargs["trust_env"] is False
+            assert call_kwargs["timeout"] == 5.0
 
             # probe=True with HTTP 403 -> failed, verified=False
             denied_client = AsyncMock()

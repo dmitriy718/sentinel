@@ -29,6 +29,8 @@ from sentinel.models.sso import SSOIdentityLink, SSOProvider
 from sentinel.models.user import User
 from sentinel.utils.network import (
     UnsafeURL,
+    create_safe_public_async_client,
+    pop_validated_ips,
     validate_public_webhook_destination,
     validate_webhook_url_syntax,
 )
@@ -220,6 +222,7 @@ class OIDCClient:
             endpoint = await validate_sso_endpoint_url(endpoint)
         except UnsafeURL as exc:
             raise SSOAuthenticationError(f"Unsafe OIDC token endpoint: {exc}") from exc
+        pinned_ips = pop_validated_ips(endpoint)
 
         data = {
             "grant_type": "authorization_code",
@@ -230,7 +233,12 @@ class OIDCClient:
             "code_verifier": code_verifier,
         }
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with create_safe_public_async_client(
+                timeout=10.0,
+                allow_http=urllib.parse.urlsplit(endpoint).scheme.lower() == "http",
+                pinned_ips=pinned_ips,
+                client_cls=httpx.AsyncClient,
+            ) as client:
                 res = await client.post(endpoint, data=data)
         except Exception as exc:
             logger.warning("OIDC token exchange transport error for provider %s", provider.id)
@@ -265,12 +273,18 @@ class OIDCClient:
             userinfo_url = await validate_sso_endpoint_url(provider.userinfo_endpoint)
         except UnsafeURL as exc:
             raise SSOAuthenticationError(f"Unsafe OIDC userinfo endpoint: {exc}") from exc
+        pinned_ips = pop_validated_ips(userinfo_url)
         if not access_token:
             raise SSOAuthenticationError("Missing OIDC access token")
 
         headers = {"Authorization": f"Bearer {access_token}"}
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with create_safe_public_async_client(
+                timeout=10.0,
+                allow_http=urllib.parse.urlsplit(userinfo_url).scheme.lower() == "http",
+                pinned_ips=pinned_ips,
+                client_cls=httpx.AsyncClient,
+            ) as client:
                 res = await client.get(userinfo_url, headers=headers)
         except Exception as exc:
             logger.warning("OIDC userinfo transport error for provider %s", provider.id)
