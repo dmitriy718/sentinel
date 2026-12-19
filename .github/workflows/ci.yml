@@ -146,6 +146,11 @@ jobs:
           python -m pip install --require-hashes -r requirements-core.lock
           python -m pip install --require-hashes --no-deps --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements-inference-amd64.lock
           python -m pip install -r requirements-dev.txt
+      - name: Required 6-axis failure-path integration gate
+        env:
+          SENTINEL_ENV: test
+          SENTINEL_REDIS_URL: redis://127.0.0.1:6379/0
+        run: python -m pytest -m integration_hardening -v
       - name: Migrations, destructive recovery, stream revocation & GPU/WHEP contracts
         env:
           SENTINEL_ENV: test
@@ -155,13 +160,25 @@ jobs:
             tests/test_migration_runner.py \
             tests/test_migrations_4_0.py \
             tests/test_migration_012.py \
+            tests/test_migration_resilience_and_legacy_datasets.py \
+            tests/test_camera_credential_migration_007.py \
             tests/test_footage_integrity.py \
             tests/test_footage_executor.py \
+            tests/test_footage_outbox_state_machine.py \
+            tests/test_cleanup_outbox.py \
             tests/test_auth_adversarial_integration.py \
             tests/test_cross_tenant_mutations.py \
+            tests/test_stream_revalidation_fail_closed.py \
+            tests/test_stream_tickets_hardening.py \
             tests/test_vram_ledger_4_0.py \
+            tests/test_vram_ledger_leases_and_coordinator.py \
             tests/test_gpu_runtime_ledger_and_voi.py \
-            tests/test_whep_nvenc_gateway.py
+            tests/test_merkle_proof_and_evidence_verifier.py \
+            tests/test_privacy_disclosure_export.py \
+            tests/test_key_vault_custody.py \
+            tests/test_whep_nvenc_gateway.py \
+            tests/test_whep_transport_contracts.py \
+            tests/test_watchdog_and_readiness.py
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"

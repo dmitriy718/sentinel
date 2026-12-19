@@ -469,7 +469,9 @@ def test_pipeline_bytetrack_filters_low_score_boxes_from_rules_live_and_trace(tm
     monkeypatch.setattr(
         pipe,
         "_trigger_alert",
-        lambda frame, alert_type, class_name, confidence, bbox, zone_id: alerts_fired.append((alert_type, confidence)),
+        lambda frame, alert_type, class_name, confidence, bbox, zone_id, **_kw: alerts_fired.append(
+            (alert_type, confidence)
+        ),
     )
     published_packets: list[dict] = []
     pipe.live = SimpleNamespace(

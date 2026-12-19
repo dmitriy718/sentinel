@@ -276,7 +276,7 @@ async def test_migration_027_catches_legacy_db_with_007_already_applied_and_plai
         # Part 2: Restore healthy encryption -> Migration 027 encrypts plaintext row and completes cleanly
         monkeypatch.setattr(runner_mod, "protect_camera_uri", real_protect)
         applied = await run_migrations(engine)
-        assert applied == ["027"]
+        assert applied == list(MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("027") :])
 
         async with engine.connect() as conn:
             stored_uri, stored_fp = (
