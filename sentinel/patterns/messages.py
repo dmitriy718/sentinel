@@ -88,6 +88,8 @@ class PatternEventPayload(BaseModel):
     conformal_p: float | None = Field(default=None, ge=0.0, le=1.0)
     epistemic_sd: float | None = Field(default=None, ge=0.0)
     window_features: list[dict[str, float]] | None = Field(default=None, max_length=8)
+    chain_stages: list[str] | None = None
+    compound_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @field_validator("msg_id")
     @classmethod
@@ -134,6 +136,30 @@ class PatternEventPayload(BaseModel):
                 cleaned_frame[key] = float(number)
             cleaned_window.append(cleaned_frame)
         return cleaned_window
+
+    @field_validator("chain_stages")
+    @classmethod
+    def _chain_stages(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if len(value) < 2 or len(value) > 6:
+            raise ValueError("chain_stages must contain between 2 and 6 stages")
+        cleaned: list[str] = []
+        for stage_name in value:
+            if not isinstance(stage_name, str) or stage_name not in PATTERNS:
+                raise ValueError(f"unknown chain stage {stage_name!r}")
+            cleaned.append(stage_name)
+        return cleaned
+
+    @field_validator("compound_confidence")
+    @classmethod
+    def _compound_confidence(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        val = float(value)
+        if not math.isfinite(val):
+            raise ValueError("compound_confidence must be finite")
+        return val
 
     @model_validator(mode="after")
     def _stage_matches_catalog(self) -> PatternEventPayload:

@@ -104,6 +104,7 @@ from sentinel.patterns import features as feat
 from sentinel.patterns import messages
 from sentinel.patterns.baseline import MotionBaseline
 from sentinel.patterns.burst import BurstScheduler
+from sentinel.patterns.chaining import PrecursorChainTracker
 from sentinel.patterns.catalog import (
     BURST_PRIORITY,
     MODEL_ID,
@@ -383,6 +384,7 @@ class PatternStage:
         transient_redis_client=None,
         enet_session=None,
         stgcn_forecaster=None,
+        chain_tracker: PrecursorChainTracker | None = None,
         spool_dir: Path | str | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -401,6 +403,7 @@ class PatternStage:
         self._transient_error_at = -math.inf
         self._enet_session = enet_session
         self.stgcn_forecaster = stgcn_forecaster
+        self.chain_tracker = chain_tracker if chain_tracker is not None else PrecursorChainTracker()
         self.scheduler = BurstScheduler(
             budget_per_s=self.config.pose_budget_per_s,
             max_burst_cameras=self.config.max_burst_cameras,
@@ -590,6 +593,7 @@ class PatternStage:
             self._settings.pop(camera_id, None)
             self._cams.pop(camera_id, None)
             self.scheduler.forget(camera_id)
+            self.chain_tracker.forget_camera(camera_id)
 
     def poll_throttle(self, redis_client, *, force: bool = False) -> str:
         """Poll ``sentinel:control:throttle`` every 5 s (F2).
@@ -772,6 +776,7 @@ class PatternStage:
             if camera_id in self._cams:
                 self._cams.pop(camera_id, None)
                 self.scheduler.forget(camera_id)
+                self.chain_tracker.forget_camera(camera_id)
             return out, None
         if not self.available:
             cam = self._cams.setdefault(camera_id, self._new_cam())
@@ -950,6 +955,7 @@ class PatternStage:
                         decision_fire.escalation,
                         decision_fire,
                         window_features=causal_window,
+                        group_key=group_key,
                     )
                     if payload is not None:
                         fired.append(payload)
@@ -1458,8 +1464,24 @@ class PatternStage:
         decision: FireDecision | None = None,
         *,
         window_features: list[dict[str, float]] | None = None,
+        group_key: frozenset[int] | None = None,
+        chain_stages: list[str] | None = None,
+        compound_confidence: float | None = None,
     ) -> dict | None:
         from sentinel.utils.envelope import new_msg_id  # noqa: PLC0415
+
+        if chain_stages is None:
+            subject_keys = [k for k in group_key if k >= 0] if group_key is not None else None
+            chain_match = self.chain_tracker.observe(
+                camera_id,
+                result.pattern,
+                float(result.score),
+                float(ts),
+                subject_keys=subject_keys,
+            )
+            if chain_match is not None:
+                chain_stages = list(chain_match.chain_stages)
+                compound_confidence = chain_match.compound_confidence
 
         spec = PATTERNS[result.pattern]
         fps = cam.effective_fps if spec.keypoint_based else cam.inference_fps
@@ -1498,6 +1520,12 @@ class PatternStage:
                     else None
                 ),
                 window_features=window_features,
+                chain_stages=chain_stages,
+                compound_confidence=(
+                    round(min(1.0, max(0.0, float(compound_confidence))), 4)
+                    if compound_confidence is not None
+                    else None
+                ),
             ).model_dump(exclude_none=True)
         except Exception:
             logger.exception("Could not build pattern event payload")
@@ -1528,18 +1556,29 @@ class PatternStage:
             if sg is not None
             else ""
         )
+        chain_note = (
+            f" · chain={' -> '.join(chain_stages)} compound={float(compound_confidence):.2f}"
+            if chain_stages and compound_confidence is not None
+            else ""
+        )
         if trace is not None:
             trace_extra: dict[str, Any] = {}
             if sg is not None:
-                trace_extra = {
-                    "stgcn_precursor": sg["top_precursor"],
-                    "stgcn_ttc_s": sg["ttc_s"],
-                    "stgcn_conf": sg["conf"],
-                }
+                trace_extra.update(
+                    {
+                        "stgcn_precursor": sg["top_precursor"],
+                        "stgcn_ttc_s": sg["ttc_s"],
+                        "stgcn_conf": sg["conf"],
+                    }
+                )
+            if chain_stages and compound_confidence is not None:
+                trace_extra["chain_stages"] = list(chain_stages)
+                trace_extra["compound_confidence"] = round(float(compound_confidence), 4)
             trace.emit(
                 "pattern",
                 f"pattern: EVENT {spec.label} → {stage.replace('_', ' ')} stage · score {result.score:.2f} "
-                f"vs threshold {result.threshold:.2f} ({'; '.join(notes)}){risk_note}{stgcn_note} · signals: {signals}",
+                f"vs threshold {result.threshold:.2f} ({'; '.join(notes)}){risk_note}{stgcn_note}{chain_note}"
+                f" · signals: {signals}",
                 pattern=result.pattern, stage=stage, score=round(result.score, 3),
                 threshold=round(result.threshold, 3), shadow=settings.shadow, event=payload["msg_id"],
                 log_e=round(decision.log_e, 3) if decision else 0.0,
