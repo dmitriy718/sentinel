@@ -478,9 +478,6 @@ class NovelFaceCluster:
     first_ts: float = 0.0
     last_sample_ts: float = 0.0
     updated_at: float = 0.0
-    recent_uncertain: deque[float] = field(
-        default_factory=lambda: deque(maxlen=UNCERTAIN_WINDOW_SIZE)
-    )
 
     @property
     def target_samples(self) -> int:
@@ -651,15 +648,10 @@ class NovelFaceClusterQueue:
                 self._guards_by_camera[camera_id] = guards
             gid = self._next_guard_id
             self._next_guard_id += 1
-            seed_window = (
-                deque(best_cluster.recent_uncertain, maxlen=UNCERTAIN_WINDOW_SIZE)
-                if best_cluster is not None
-                else deque(maxlen=UNCERTAIN_WINDOW_SIZE)
-            )
             guard = _UncertainGuard(
                 guard_id=gid,
                 mean=best_cluster.mean.copy() if best_cluster is not None else vec,
-                recent_uncertain=seed_window,
+                recent_uncertain=deque(maxlen=UNCERTAIN_WINDOW_SIZE),
                 last_ts=ts,
                 updated_at=now_ttl,
             )
@@ -675,8 +667,6 @@ class NovelFaceClusterQueue:
                 guard.updated_at = now_ttl
             assert guards is not None
             guards.move_to_end(guard.guard_id)
-        if best_cluster is not None:
-            best_cluster.recent_uncertain.append(sim)
 
         tripped = sim >= UNCERTAIN_HARD_ABORT or (guard is not None and guard.tripped)
         if tripped:
@@ -754,12 +744,6 @@ class NovelFaceClusterQueue:
                 self._by_camera[camera_id] = cam_clusters
             cid = self._next_id
             self._next_id += 1
-            matching_guard = self._best_guard(camera_id, emb)
-            seed_window = (
-                deque(matching_guard.recent_uncertain, maxlen=UNCERTAIN_WINDOW_SIZE)
-                if matching_guard is not None
-                else deque([float(similarity)], maxlen=UNCERTAIN_WINDOW_SIZE)
-            )
             cluster = NovelFaceCluster(
                 cluster_id=cid,
                 camera_id=camera_id,
@@ -769,7 +753,6 @@ class NovelFaceClusterQueue:
                 first_ts=sample.ts,
                 last_sample_ts=sample.ts,
                 updated_at=now_ttl,
-                recent_uncertain=seed_window,
             )
             cam_clusters[cid] = cluster
             while len(cam_clusters) > self.max_clusters_per_camera:
@@ -796,7 +779,6 @@ class NovelFaceClusterQueue:
         best.last_sample_ts = sample.ts
         best.updated_at = now_ttl
         best.mean = quality_weighted_mean(best.samples)
-        best.recent_uncertain.append(float(similarity))
         assert cam_clusters is not None
         cam_clusters.move_to_end(best.cluster_id)
 

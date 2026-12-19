@@ -245,7 +245,7 @@ def _crop_fields(
     }
 
 
-def _make_service(gallery: Gallery, *, clock=None, wall=None):
+def _make_service(gallery: Gallery, *, auto_enroll: bool = True, clock=None, wall=None):
     from sentinel.faces.service import FacesService
 
     transient = fakeredis.FakeRedis()
@@ -261,7 +261,9 @@ def _make_service(gallery: Gallery, *, clock=None, wall=None):
         embedder=embedder,
         transient=transient,
         main=main,
-        load_context=lambda cam: CameraFaceContext(cam, 1, _Gate(True), True, "on"),
+        load_context=lambda cam: CameraFaceContext(
+            cam, 1, _Gate(True), auto_enroll, "on" if auto_enroll else "automatic enrollment is not enabled"
+        ),
         load_gallery=lambda tid: gallery,
         load_version=lambda tid: gallery.version,
         trace_factory=lambda cam: traces.setdefault(cam, _Trace()),
@@ -503,3 +505,81 @@ def test_low_quality_novel_frames_do_not_flush_uncertain_window_and_bystander_un
     events = _read_events(main, now=now[0])
     assert len(events) == 1 and events[0].type == "enroll_new"
     assert len(events[0].payload["samples"]) == 2
+
+
+def test_rapid_too_soon_clean_novels_do_not_resurrect_stale_uncertain():
+    visitor = _basis(0)
+    novel_p = _basis(1)
+
+    # Pure NovelFaceClusterQueue check:
+    # novel(0.18) -> uncertain(0.33) -> 5 rapid clean novel ("too_soon") -> isolated uncertain(0.33)
+    now = [100.0]
+    q = NovelFaceClusterQueue(ttl_s=30.0, clock=lambda: now[0])
+    assert q.offer(
+        1,
+        Sample(_subject_frame(visitor, novel_p, 0.18, jitter_seed=1), TIER_B_QUALITY, 100.0, b"n1"),
+        tier="tier_b",
+        similarity=0.18,
+    ) == ("queued", None)
+    assert q.record_uncertain(1, _subject_frame(visitor, novel_p, 0.33, jitter_seed=2), 0.33, ts=100.1) is False
+    assert q.active_count(1) == 1
+
+    # 5 rapid clean novel crops (< 0.8s spacing -> "too_soon") evict the old 0.33 from _UncertainGuard
+    for i in range(5):
+        ts = 100.2 + i * 0.1
+        now[0] = ts
+        assert q.offer(
+            1,
+            Sample(_subject_frame(visitor, novel_p, 0.18, jitter_seed=10 + i), TIER_B_QUALITY, ts, f"fast{i}".encode()),
+            tier="tier_b",
+            similarity=0.18,
+        ) == ("too_soon", None)
+
+    # A later isolated uncertain(0.33) MUST NOT resurrect the evicted 0.33 or abort the cluster
+    now[0] = 100.75
+    assert q.record_uncertain(1, _subject_frame(visitor, novel_p, 0.33, jitter_seed=20), 0.33, ts=100.75) is False
+    assert q.active_count(1) == 1
+
+    # Spaced clean novel crops complete enrollment without false abort
+    now[0] = 101.0
+    assert q.offer(
+        1,
+        Sample(_subject_frame(visitor, novel_p, 0.19, jitter_seed=21), TIER_B_QUALITY, 101.0, b"n2"),
+        tier="tier_b",
+        similarity=0.19,
+    ) == ("queued", None)
+    now[0] = 102.0
+    st, ready = q.offer(
+        1,
+        Sample(_subject_frame(visitor, novel_p, 0.20, jitter_seed=22), TIER_B_QUALITY, 102.0, b"n3"),
+        tier="tier_b",
+        similarity=0.20,
+    )
+    assert st == "ready" and ready is not None and len(ready) == 3
+    assert q.active_count(1) == 0
+
+
+def test_recognize_only_camera_never_retains_uncertain_guard_embeddings():
+    now = [6000.0]
+    visitor = _basis(0)
+    person = _basis(1)
+    svc, emb, _t, main, traces = _make_service(
+        Gallery([Identity(1, [visitor])], [], 1),
+        auto_enroll=False,
+        clock=lambda: now[0],
+        wall=lambda: now[0],
+    )
+
+    for idx, sim in enumerate([0.34, 0.38], start=1):
+        now[0] += 1.0
+        emb.next = _subject_frame(visitor, person, sim, jitter_seed=idx)
+        svc.handle_crop(_crop_fields(1, 70, quality=TIER_B_QUALITY, ts=now[0]))
+
+    assert _read_events(main, now=now[0]) == []
+    assert svc._novel_clusters._guards_by_camera == {}
+    assert svc.active_clusters == 0
+    assert svc.metrics["uncertain"] == 2
+    assert svc.metrics["uncertain_aborted"] == 0
+    assert any("not recognised, not enrolled" in line for line in traces[1].lines)
+    assert not any("pausing enrollment" in line or "enrollment aborted" in line for line in traces[1].lines)
+

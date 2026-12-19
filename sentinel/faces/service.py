@@ -355,7 +355,9 @@ class FacesService:
             self.metrics["uncertain"] += 1
             packet["st"] = "uncertain"
             self._publish(camera_id, packet)
-            if payload.get("overlapping") or payload.get("box_jump"):
+            if not ctx.auto_enroll or payload.get("overlapping") or payload.get("box_jump"):
+                if not ctx.auto_enroll:
+                    state.abort_collection()
                 trace.emit_throttled(
                     f"uncertain:{camera_id}:{track_id}", 5.0, "face",
                     f"identity: {who} is uncertain (closest similarity {result.top1:.2f} is between the "
