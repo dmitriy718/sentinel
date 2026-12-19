@@ -7,13 +7,33 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Response
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_current_user, require_owner_or_admin, require_platform_admin
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner_or_admin,
+    require_platform_admin,
+)
 from sentinel.metrics.exporter import global_metrics_registry
 from sentinel.models.user import User
-from sentinel.services.live_metrics import sample_live_metrics
+from sentinel.services.live_metrics import (
+    sample_database_observability_metrics,
+    sample_live_metrics,
+)
 
 router = APIRouter(tags=["metrics"])
+
+
+async def _refresh_operational_metrics(db: AsyncSession | None) -> None:
+    """Best-effort refresh of live Redis, capability, outbox, and migration metrics."""
+    await sample_live_metrics()
+    global_metrics_registry.sample_capability_metrics()
+    await sample_database_observability_metrics(
+        db,
+        registry=global_metrics_registry,
+        timeout=1.5,
+    )
 
 
 @router.get(
@@ -23,6 +43,7 @@ router = APIRouter(tags=["metrics"])
 )
 async def get_prometheus_metrics(
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     """Standard Prometheus scrape endpoint formatted in Prometheus text format (version 0.0.4).
 
@@ -30,7 +51,7 @@ async def get_prometheus_metrics(
     process-wide cross-tenant counters and gauges.
     """
     require_platform_admin(current_user)
-    await sample_live_metrics()
+    await _refresh_operational_metrics(db)
     text_metrics = global_metrics_registry.generate_prometheus_text()
     return Response(content=text_metrics, media_type="text/plain; version=0.0.4; charset=utf-8")
 
@@ -41,9 +62,11 @@ async def get_prometheus_metrics(
 )
 async def get_metrics_summary(
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    """Retrieve full in-memory metrics registry as JSON (platform administrator only)."""
+    """Retrieve full in-memory metrics registry and health thresholds as JSON (platform admin only)."""
     require_platform_admin(current_user)
+    await _refresh_operational_metrics(db)
     return global_metrics_registry.get_summary_dict()
 
 
