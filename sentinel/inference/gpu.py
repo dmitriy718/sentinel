@@ -73,14 +73,23 @@ def require_gpu(device_index: int = 0) -> GPUInfo:
     )
 
 
-def publish_status(redis_client, state: str, *, gpu: GPUInfo | None = None, reason: str | None = None) -> None:
+def publish_status(
+    redis_client,
+    state: str,
+    *,
+    gpu: GPUInfo | None = None,
+    reason: str | None = None,
+    decode_telemetry: dict[str, Any] | None = None,
+) -> None:
     """Best-effort status for the readiness center (expires if inference dies)."""
-    payload = {
+    payload: dict[str, Any] = {
         "state": state,
         "gpu": asdict(gpu) if gpu else None,
         "reason": (reason or "")[:300] or None,
         "updated_at": time.time(),
     }
+    if decode_telemetry is not None:
+        payload["decode_telemetry"] = decode_telemetry
     try:
         redis_client.set(STATUS_KEY, json.dumps(payload), ex=STATUS_TTL_SECONDS)
     except Exception:

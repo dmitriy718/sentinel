@@ -165,7 +165,7 @@ CAPABILITY_CONTRACT: tuple[CapabilityContractEntry, ...] = (
     CapabilityContractEntry(
         capability_id="zero_copy_decode",
         maturity="hardware_gated",
-        runtime_key=None,
+        runtime_key="zero_copy_decode",
         verification_gate="tests/test_zero_copy_decode.py",
         doc_anchor="zero_copy_decode",
     ),

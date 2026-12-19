@@ -50,6 +50,12 @@ from sentinel.inference.live import (
     TransientPublisher,
 )
 from sentinel.inference.pipeline import DetectionPipeline
+from sentinel.inference.zero_copy_decode import (
+    DecodeCapabilities,
+    ZeroCopyFrameSource,
+    detect_decode_capabilities,
+    select_decode_backend,
+)
 from sentinel.license import validate_license
 from sentinel.models.base import get_engine
 from sentinel.models.camera import Camera
@@ -74,6 +80,7 @@ class CameraDefinition:
     source_type: str
     zones: list[dict]
     profile_config: dict
+    decode_backend: str = "auto"
 
 
 @dataclass
@@ -82,6 +89,109 @@ class CameraRuntime:
     pipeline: DetectionPipeline
     reader: CaptureReader
     last_seq: int = 0
+
+
+def build_zero_copy_source_for_camera(
+    definition: CameraDefinition,
+    config,
+    *,
+    vram_ledger=None,
+    caps: DecodeCapabilities | None = None,
+) -> ZeroCopyFrameSource | None:
+    """Create an opt-in :class:`ZeroCopyFrameSource` according to decode_backend config."""
+    cam_req = str(getattr(definition, "decode_backend", "auto") or "auto").strip().lower()
+    cfg_req = str(getattr(config.inference, "decode_backend", "auto") or "auto").strip().lower()
+    requested = cam_req if cam_req and cam_req != "auto" else cfg_req
+    if requested in {"opencv_cpu", "cpu"}:
+        return None
+    return ZeroCopyFrameSource(
+        camera_id=definition.camera_id,
+        source_uri=definition.source_uri,
+        source_type=definition.source_type,
+        requested_backend=requested,  # type: ignore[arg-type]
+        nvdec_max_surfaces=int(getattr(config.inference, "nvdec_max_surfaces", 3)),
+        vram_ledger=vram_ledger,
+        caps=caps,
+    )
+
+
+def aggregate_decode_telemetry(
+    cameras: dict[int, CameraRuntime],
+    config,
+    *,
+    caps: DecodeCapabilities | None = None,
+) -> dict:
+    """Aggregate honest decode transfer telemetry across active camera readers."""
+    eff_caps = caps or detect_decode_capabilities()
+    cfg_req = str(getattr(config.inference, "decode_backend", "auto") or "auto").strip().lower()
+    default_backend = select_decode_backend("rtsp", cfg_req, caps=eff_caps)  # type: ignore[arg-type]
+
+    if not cameras:
+        return {
+            "backend_selected": default_backend,
+            "decode_mode": "host_copy_fallback"
+            if default_backend in {"ffmpeg_pinned", "opencv_cpu"}
+            else "gpu_zero_copy",
+            "zero_copy_active": False,
+            "frames_decoded": 0,
+            "zero_copy_frames": 0,
+            "d2h_bytes_copied": 0,
+            "h2d_bytes_copied": 0,
+            "host_copies_count": 0,
+            "cameras": {},
+        }
+
+    per_cam: dict[str, dict] = {}
+    frames_decoded = 0
+    zero_copy_frames = 0
+    d2h_bytes = 0
+    h2d_bytes = 0
+    host_copies = 0
+    modes: set[str] = set()
+    backends: list[str] = []
+    all_zc_active = True
+
+    for cam_id, runtime in sorted(cameras.items()):
+        tele = runtime.reader.decode_telemetry()
+        per_cam[str(cam_id)] = tele
+        frames_decoded += int(tele.get("frames_decoded", 0))
+        zero_copy_frames += int(tele.get("zero_copy_frames", 0))
+        d2h_bytes += int(tele.get("d2h_bytes_copied", 0))
+        h2d_bytes += int(tele.get("h2d_bytes_copied", 0))
+        host_copies += int(tele.get("host_copies_count", 0))
+        modes.add(str(tele.get("decode_mode", "host_copy_fallback")))
+        backends.append(str(tele.get("backend_selected", default_backend)))
+        if not bool(tele.get("zero_copy_active", False)):
+            all_zc_active = False
+
+    if "host_copy_fallback" in modes or h2d_bytes > 0:
+        decode_mode = "host_copy_fallback"
+        zero_copy_active = False
+    elif "gpu_lazy_d2h" in modes or d2h_bytes > 0 or host_copies > 0:
+        decode_mode = "gpu_lazy_d2h"
+        zero_copy_active = False
+    elif zero_copy_frames > 0 and all_zc_active:
+        decode_mode = "gpu_zero_copy"
+        zero_copy_active = True
+    else:
+        decode_mode = (
+            "host_copy_fallback"
+            if default_backend in {"ffmpeg_pinned", "opencv_cpu"}
+            else "gpu_zero_copy"
+        )
+        zero_copy_active = False
+
+    return {
+        "backend_selected": backends[0] if len(set(backends)) == 1 else "mixed",
+        "decode_mode": decode_mode,
+        "zero_copy_active": zero_copy_active,
+        "frames_decoded": frames_decoded,
+        "zero_copy_frames": zero_copy_frames,
+        "d2h_bytes_copied": d2h_bytes,
+        "h2d_bytes_copied": h2d_bytes,
+        "host_copies_count": host_copies,
+        "cameras": per_cam,
+    }
 
 
 def resolve_camera_source_for_inference(
@@ -202,6 +312,7 @@ async def load_camera_definitions(
                 source_type=camera.source_type,
                 zones=zones_by_profile.get(profile.id, []) if profile else [],
                 profile_config=(profile.config or {}) if profile else {},
+                decode_backend=str(getattr(camera, "decode_backend", "auto") or "auto"),
             )
         return definitions
 
@@ -225,6 +336,7 @@ class SharedInferenceRuntime:
         self._worker_id = f"inference-{os.getpid()}"
         self._worker_heartbeat_at = 0.0
         self.gpu_bus: GPURoiTensorBus | None = None
+        self._decode_caps: DecodeCapabilities = detect_decode_capabilities()
         self.voi_scheduler: VoIScheduler = get_default_voi_scheduler(0)
         self.nvml_governor: NVMLGovernor = get_default_nvml_governor(0)
         self._nvml_tick_at = 0.0
@@ -383,7 +495,12 @@ class SharedInferenceRuntime:
                 logger.warning("GPURoiTensorBus initialization deferred", exc_info=True)
             self.vram_ledger.reconcile_with_nvml()
             self.vram_ledger.publish(self._status_redis)
-            publish_status(self._status_redis, "running", gpu=self.gpu)
+            publish_status(
+                self._status_redis,
+                "running",
+                gpu=self.gpu,
+                decode_telemetry=self.collect_decode_telemetry(),
+            )
             return True
         return False
 
@@ -548,6 +665,7 @@ class SharedInferenceRuntime:
                 source_changed = (
                     runtime.definition.source_uri != definition.source_uri
                     or runtime.definition.source_type != definition.source_type
+                    or runtime.definition.decode_backend != definition.decode_backend
                 )
                 runtime.definition = definition
                 runtime.pipeline.zones = definition.zones
@@ -559,6 +677,7 @@ class SharedInferenceRuntime:
         if definitions:
             self._ensure_model()
         for runtime in self.cameras.values():
+            runtime.pipeline.gpu_bus = self.gpu_bus
             runtime.pipeline.face_stage = self.face_stage
             runtime.pipeline.pattern_stage = self.pattern_stage
             runtime.pipeline.gop_forensics = self.gop_forensics
@@ -574,8 +693,19 @@ class SharedInferenceRuntime:
         import gc
         gc.collect()
 
+    def collect_decode_telemetry(self) -> dict:
+        return aggregate_decode_telemetry(
+            self.cameras, self.config, caps=self._decode_caps
+        )
+
     def _start_reader(self, definition: CameraDefinition) -> CaptureReader:
         self.live_demand.register(definition.camera_id)
+        zero_copy_source = build_zero_copy_source_for_camera(
+            definition,
+            self.config,
+            vram_ledger=self.vram_ledger,
+            caps=self._decode_caps,
+        )
         reader = CaptureReader(
             definition.camera_id,
             definition.source_uri,
@@ -584,6 +714,8 @@ class SharedInferenceRuntime:
             demand=self.live_demand,
             budget=self.encode_budget,
             publisher=self.live_publisher,
+            zero_copy_source=zero_copy_source,
+            gpu_bus=self.gpu_bus,
         )
         if self._throttle_level == "pause":
             reader.pause()
@@ -664,7 +796,12 @@ class SharedInferenceRuntime:
                         logger.debug("VRAM lease renewal skipped", exc_info=True)
                 if now - self._status_at >= 10:
                     self._status_at = now
-                    publish_status(self._status_redis, "running", gpu=self.gpu)
+                    publish_status(
+                        self._status_redis,
+                        "running",
+                        gpu=self.gpu,
+                        decode_telemetry=self.collect_decode_telemetry(),
+                    )
                     if self.face_stage is not None:
                         self.face_stage.publish_status(self._status_redis)
                 if self.pattern_stage is not None and now - self._pattern_status_at >= 5:
@@ -831,8 +968,37 @@ class SharedInferenceRuntime:
                 for offset in range(0, len(frames), batch_size):
                     chunk = frames[offset : offset + batch_size]
                     started = time.perf_counter()
+                    use_gpu_batch = (
+                        self.gpu_bus is not None
+                        and str(getattr(self.config.inference, "decode_backend", "auto")).strip().lower()
+                        not in {"cpu", "opencv_cpu"}
+                        and all(getattr(cap, "gpu_rgb_chw", None) is not None for _cid, cap in chunk)
+                    )
+                    if use_gpu_batch and self.gpu_bus is not None:
+                        try:
+                            for cid, cap in chunk:
+                                if (
+                                    self.gpu_bus.get_frame_rgb_gpu(cid, expected_seq=cap.seq)
+                                    is None
+                                ):
+                                    self.gpu_bus.ingest_dlpack(
+                                        cid,
+                                        cap.gpu_rgb_chw,
+                                        pix_fmt="rgb",
+                                        seq=cap.seq,
+                                    )
+                            model_input = self.gpu_bus.prepare_yolo_batch(
+                                [cid for cid, _cap in chunk],
+                                imgsz=self.config.inference.input_size,
+                                fp16=self.use_half,
+                            )
+                        except Exception:
+                            logger.debug("GPU zero-copy YOLO batch prep failed; falling back to host frames", exc_info=True)
+                            model_input = [captured.frame for _camera_id, captured in chunk]
+                    else:
+                        model_input = [captured.frame for _camera_id, captured in chunk]
                     results = self.model(
-                        [captured.frame for _camera_id, captured in chunk],
+                        model_input,
                         verbose=False,
                         conf=det_conf,
                         imgsz=self.config.inference.input_size,
@@ -853,12 +1019,18 @@ class SharedInferenceRuntime:
                         if self.gpu_bus is not None:
                             try:
                                 if getattr(captured, "gpu_rgb_chw", None) is not None:
-                                    self.gpu_bus.ingest_dlpack(
-                                        camera_id,
-                                        captured.gpu_rgb_chw,
-                                        pix_fmt="rgb",
-                                        seq=captured.seq,
-                                    )
+                                    if (
+                                        self.gpu_bus.get_frame_rgb_gpu(
+                                            camera_id, expected_seq=captured.seq
+                                        )
+                                        is None
+                                    ):
+                                        self.gpu_bus.ingest_dlpack(
+                                            camera_id,
+                                            captured.gpu_rgb_chw,
+                                            pix_fmt="rgb",
+                                            seq=captured.seq,
+                                        )
                                 else:
                                     self.gpu_bus.upload_frame_bgr(
                                         camera_id, captured.frame, seq=captured.seq
@@ -929,12 +1101,16 @@ class SharedInferenceRuntime:
                                         qp_hint=getattr(_cap, "qp_hint", 26.0),
                                     )
                             _rt.pipeline.process_result(
-                                _cap.frame,
+                                getattr(_cap, "_cpu_bgr", None)
+                                if hasattr(_cap, "_cpu_bgr")
+                                else _cap.frame,
                                 _res,
                                 infer_ms=_ims,
                                 device=_dev,
                                 seq=_cap.seq,
                                 capture_ts=_cap.ts,
+                                gpu_rgb_chw=getattr(_cap, "gpu_rgb_chw", None),
+                                captured=_cap,
                             )
                             _rt.pipeline.trace.gpu_bus(
                                 voi_lambda=_lam,

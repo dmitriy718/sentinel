@@ -219,6 +219,7 @@ class InferenceConfig(BaseModel):
         "gstreamer_nvmm_dlpack",
         "nvjpeg",
         "ffmpeg_pinned",
+        "opencv_cpu",
     ] = "auto"
     nvdec_max_surfaces: int = Field(default=3, ge=1, le=8)
 

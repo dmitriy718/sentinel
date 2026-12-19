@@ -423,9 +423,25 @@ class CaptureReader(threading.Thread):
     def stop(self) -> None:
         self._stop_event.set()
 
+    def decode_telemetry(self) -> dict[str, Any]:
+        """Return honest decode transfer telemetry for this reader."""
+        if self._zero_copy_source is not None and hasattr(self._zero_copy_source, "stats"):
+            return self._zero_copy_source.stats.to_dict()
+        return {
+            "frames_decoded": self._seq,
+            "d2h_bytes_copied": 0,
+            "h2d_bytes_copied": 0,
+            "host_copies_count": 0,
+            "zero_copy_frames": 0,
+            "decode_mode": "host_copy_fallback",
+            "backend_selected": "opencv_cpu",
+            "zero_copy_active": False,
+            "status_detail": "explicit_cpu_decode",
+        }
+
     def stats(self) -> dict[str, Any]:
         age = None if self.last_frame_at is None else max(0.0, self._clock() - self.last_frame_at)
-        return {
+        out = {
             "connected": self.connected,
             "reader_fps": round(self.source_fps, 2),
             "reader_drops": self.reader_drops,
@@ -434,6 +450,9 @@ class CaptureReader(threading.Thread):
             "publish_failures": self.publish_failures,
             "last_frame_age_s": None if age is None else round(age, 2),
         }
+        if self._zero_copy_source is not None and hasattr(self._zero_copy_source, "stats"):
+            out["decode_telemetry"] = self._zero_copy_source.stats.to_dict()
+        return out
 
     # ── reader loop ───────────────────────────────────────────────────────
     def _release(self) -> None:

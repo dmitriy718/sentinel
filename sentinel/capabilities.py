@@ -375,6 +375,47 @@ def _probe_ota_capability() -> tuple[bool, bool, str | None]:
     )
 
 
+def _probe_zero_copy_decode_capability(
+    config: SentinelConfig,
+) -> tuple[bool, bool, str | None]:
+    """Truthfully probe host GPU zero-copy decode capabilities via detect_decode_capabilities()."""
+    from sentinel.inference.zero_copy_decode import (  # noqa: PLC0415
+        detect_decode_capabilities,
+        select_decode_backend,
+    )
+
+    requested = getattr(config.inference, "decode_backend", "auto")
+    if requested in {"opencv_cpu", "cpu"}:
+        return (
+            True,
+            False,
+            "Zero-copy GPU decode is disabled in configuration (inference.decode_backend=opencv_cpu)",
+        )
+    caps = detect_decode_capabilities()
+    selected = select_decode_backend("rtsp", requested, caps=caps)
+    has_hw_zero_copy = bool(
+        caps.has_pynvvideocodec
+        or (caps.is_jetson and caps.has_gstreamer_nvmm_dlpack)
+        or caps.has_nvjpeg
+    )
+    if not has_hw_zero_copy or selected in {"ffmpeg_pinned", "opencv_cpu"}:
+        return (
+            True,
+            False,
+            f"No GPU zero-copy video decoder available on host (selected fallback: {selected}; "
+            f"pynvvideocodec={caps.has_pynvvideocodec}, "
+            f"gstreamer_nvmm_dlpack={caps.has_gstreamer_nvmm_dlpack}, "
+            f"nvjpeg={caps.has_nvjpeg}, cuda={caps.has_cuda})",
+        )
+    if selected == "gstreamer_nvmm_dlpack" and not caps.has_gstreamer_nvmm_dlpack:
+        return (
+            True,
+            False,
+            "Jetson NVMM EGL/DLPack zero-copy bindings are unavailable on host (falling back to ffmpeg_pinned)",
+        )
+    return (True, True, None)
+
+
 def capability_manifest(config: SentinelConfig) -> dict:
     model_ready = model_is_provisioned(config)
     model_caps = model_capabilities(config)
@@ -388,6 +429,7 @@ def capability_manifest(config: SentinelConfig) -> dict:
     pad_available, pad_ready, pad_reason = _probe_face_pad_capability(config)
     pg_available, pg_ready, pg_reason = _probe_postgres_ha_capability(config)
     ota_available, ota_ready, ota_reason = _probe_ota_capability()
+    zc_available, zc_ready, zc_reason = _probe_zero_copy_decode_capability(config)
 
     if not config.faces.enabled:
         face_cap_ready = False
@@ -451,6 +493,13 @@ def capability_manifest(config: SentinelConfig) -> dict:
             whep_reason,
         ),
         (
+            "zero_copy_decode",
+            zc_available,
+            zc_ready,
+            "Zero-copy GPU video decode",
+            zc_reason,
+        ),
+        (
             "optical_tamper",
             tamper_available,
             tamper_ready,
@@ -512,8 +561,10 @@ def capability_manifest(config: SentinelConfig) -> dict:
         for key, available, ready, label, reason in definitions
     ]
     from sentinel.inference.deepstream import probe_deepstream_capabilities
+    from sentinel.inference.zero_copy_decode import detect_decode_capabilities
 
     hw_profile = probe_deepstream_capabilities()
+    decode_caps = detect_decode_capabilities()
     return {
         "architecture": platform.machine().lower(),
         "model": config.inference.model_name,
@@ -527,6 +578,8 @@ def capability_manifest(config: SentinelConfig) -> dict:
             "backend": config.inference.hardware_acceleration,
             "recommended_backend": hw_profile.recommended_backend,
             "description": hw_profile.description,
+            "decode_backend": config.inference.decode_backend,
+            "decode_capabilities": asdict(decode_caps),
         },
         "capabilities": [asdict(capability) for capability in capabilities],
         "profile_templates": sorted(

@@ -151,6 +151,8 @@ class DetectionPipeline:
         self._frame_ts: float = 0.0
         self._last_infer_at: float | None = None
         self._ai_fps = 0.0
+        # Shared GPU tensor bus (optional, attached by runtime or caller)
+        self.gpu_bus = None
         # Shared GPU face stage, attached by the inference runtime (None = off).
         self.face_stage = None
         # Shared GPU Early Warning pattern stage, attached by the runtime (None = off).
@@ -342,8 +344,9 @@ class DetectionPipeline:
                     self._interruptible_wait(0.005)
                     continue
                 last_seq = captured.seq
+                det_input = self.build_detector_input(captured, seq=captured.seq)
                 results = self._model(
-                    captured.frame,
+                    det_input,
                     verbose=False,
                     conf=self._detector_conf(),
                     imgsz=self.config.inference.input_size,
@@ -353,10 +356,14 @@ class DetectionPipeline:
 
                 if results:
                     self.process_result(
-                        captured.frame,
+                        getattr(captured, "_cpu_bgr", None)
+                        if hasattr(captured, "_cpu_bgr")
+                        else captured.frame,
                         results[0],
                         seq=captured.seq,
                         capture_ts=captured.ts,
+                        gpu_rgb_chw=getattr(captured, "gpu_rgb_chw", None),
+                        captured=captured,
                     )
 
         except Exception:
@@ -382,21 +389,118 @@ class DetectionPipeline:
     def stop(self):
         self.running = False
 
+    def _gpu_decode_enabled(self) -> bool:
+        backend = str(getattr(self.config.inference, "decode_backend", "auto")).strip().lower()
+        return backend not in {"cpu", "opencv_cpu"}
+
+    def prepare_gpu_tensor(
+        self,
+        captured_or_tensor,
+        *,
+        gpu_rgb_chw=None,
+        seq: int | None = None,
+    ):
+        """Ingest a GPU RGB CHW surface through privacy masks & ``gpu_bus`` with zero D2H copies."""
+        tensor = (
+            gpu_rgb_chw
+            if gpu_rgb_chw is not None
+            else getattr(captured_or_tensor, "gpu_rgb_chw", captured_or_tensor)
+        )
+        if tensor is None or not self._gpu_decode_enabled():
+            return None
+        if self.gpu_bus is None:
+            return tensor
+        existing = self.gpu_bus.get_frame_rgb_gpu(self.camera_id, expected_seq=seq)
+        if existing is not None:
+            return existing
+        return self.gpu_bus.ingest_dlpack(
+            self.camera_id,
+            tensor,
+            pix_fmt="rgb",
+            seq=seq,
+        )
+
+    def build_detector_input(
+        self,
+        captured_or_frame,
+        *,
+        gpu_rgb_chw=None,
+        seq: int | None = None,
+    ):
+        """Return a GPU tensor batch when GPU decode is active, else lazily materialize CPU BGR."""
+        tensor = (
+            gpu_rgb_chw
+            if gpu_rgb_chw is not None
+            else getattr(captured_or_frame, "gpu_rgb_chw", None)
+        )
+        if tensor is not None and self._gpu_decode_enabled():
+            masked = self.prepare_gpu_tensor(
+                captured_or_frame, gpu_rgb_chw=tensor, seq=seq
+            )
+            if self.gpu_bus is not None and hasattr(self.gpu_bus, "prepare_yolo_batch"):
+                return self.gpu_bus.prepare_yolo_batch(
+                    [self.camera_id],
+                    imgsz=self.config.inference.input_size,
+                    fp16=bool(getattr(self, "_use_half", False)),
+                )
+            # Keep tensor strictly on its current device (no D2H copy).
+            import torch
+            import torch.nn.functional as f_nn
+
+            size = int(self.config.inference.input_size)
+            _, h, w = masked.shape
+            scale = min(size / max(1, int(h)), size / max(1, int(w)))
+            nh = max(1, int(round(h * scale)))
+            nw = max(1, int(round(w * scale)))
+            resized = f_nn.interpolate(
+                masked.unsqueeze(0).to(dtype=torch.float32),
+                size=(nh, nw),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0)
+            canvas = torch.full(
+                (3, size, size), 114.0, dtype=torch.float32, device=masked.device
+            )
+            pad_y = (size - nh) // 2
+            pad_x = (size - nw) // 2
+            canvas[:, pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
+            dtype = torch.float16 if getattr(self, "_use_half", False) else torch.float32
+            return (canvas / 255.0).to(dtype=dtype).unsqueeze(0).contiguous()
+        if hasattr(captured_or_frame, "ensure_cpu_bgr"):
+            return captured_or_frame.ensure_cpu_bgr()
+        if hasattr(captured_or_frame, "frame"):
+            return captured_or_frame.frame
+        return captured_or_frame
+
     def process_result(
         self,
-        frame: np.ndarray,
+        frame: np.ndarray | None,
         result,
         *,
         infer_ms: float | None = None,
         device: str = "GPU",
         seq: int | None = None,
         capture_ts: float | None = None,
+        gpu_rgb_chw=None,
+        captured=None,
     ) -> None:
         """Process one externally or locally inferred frame for this camera.
 
         ``seq``/``capture_ts`` identify the captured frame so live perception
-        packets reference exactly the video frame they describe.
+        packets reference exactly the video frame they describe. When
+        ``gpu_rgb_chw`` (or a ``CapturedGPUFrame``) is supplied and
+        ``decode_backend != "opencv_cpu"``, frames stay on GPU through the
+        privacy mask and tensor bus and only materialize host BGR lazily if a
+        CPU-only consumer requires it.
         """
+        if captured is None and hasattr(frame, "gpu_rgb_chw") and hasattr(frame, "ensure_cpu_bgr"):
+            captured = frame
+            if gpu_rgb_chw is None:
+                gpu_rgb_chw = captured.gpu_rgb_chw
+            frame = getattr(captured, "_cpu_bgr", None)
+        elif gpu_rgb_chw is None and captured is not None:
+            gpu_rgb_chw = getattr(captured, "gpu_rgb_chw", None)
+
         if seq is None:
             self._local_seq += 1
             seq = self._local_seq
@@ -409,8 +513,36 @@ class DetectionPipeline:
                 instant = 1.0 / interval
                 self._ai_fps = instant if self._ai_fps == 0 else self._ai_fps * 0.8 + instant * 0.2
         self._last_infer_at = now
+
+        gpu_tensor = (
+            self.prepare_gpu_tensor(captured, gpu_rgb_chw=gpu_rgb_chw, seq=self._frame_seq)
+            if gpu_rgb_chw is not None and self._gpu_decode_enabled()
+            else None
+        )
+
+        cpu_frame_box = [frame]
+
+        def _get_cpu_frame():
+            if cpu_frame_box[0] is not None:
+                return cpu_frame_box[0]
+            if captured is not None and hasattr(captured, "ensure_cpu_bgr"):
+                cpu_frame_box[0] = captured.ensure_cpu_bgr()
+                return cpu_frame_box[0]
+            if gpu_tensor is not None:
+                bgr = gpu_tensor[[2, 1, 0]].permute(1, 2, 0).contiguous().detach().to("cpu").numpy()
+                cpu_frame_box[0] = bgr
+                return bgr
+            return None
+
+        if gpu_tensor is not None and hasattr(gpu_tensor, "shape") and len(gpu_tensor.shape) == 3:
+            h, w = int(gpu_tensor.shape[1]), int(gpu_tensor.shape[2])
+        else:
+            cpu_f = _get_cpu_frame()
+            h, w = cpu_f.shape[:2]
+
         if self.tamper_stage is not None:
-            t_res = self.tamper_stage.analyze(self.camera_id, frame)
+            tamper_input = gpu_tensor if gpu_tensor is not None else _get_cpu_frame()
+            t_res = self.tamper_stage.analyze(self.camera_id, tamper_input)
             if t_res.emit_alert and t_res.tamper_type != "none":
                 self.trace.emit_throttled(
                     f"tamper:{t_res.tamper_type}",
@@ -419,23 +551,33 @@ class DetectionPipeline:
                     f"optical tamper confirmed: {t_res.tamper_type} (ssim={t_res.ssim_ref:.2f})",
                 )
                 self._trigger_alert(
-                    frame=frame,
+                    frame=cpu_frame_box[0],
                     alert_type=f"tamper_{t_res.tamper_type}",
                     class_name="tamper",
                     confidence=1.0,
-                    bbox={"x1": 0.0, "y1": 0.0, "x2": float(frame.shape[1]), "y2": float(frame.shape[0])},
+                    bbox={"x1": 0.0, "y1": 0.0, "x2": float(w), "y2": float(h)},
                     zone_id=None,
+                    frame_getter=_get_cpu_frame,
                 )
         self._trace_detections(result, infer_ms=infer_ms, device=device)
         frame_started = time.monotonic()
-        self.recorder.feed_frame(frame)
-        h, w = frame.shape[:2]
+        has_annexb = bool(getattr(captured, "annexb_packets", None))
+        if cpu_frame_box[0] is not None:
+            self.recorder.feed_frame(cpu_frame_box[0])
+        elif self.save_clips and not has_annexb:
+            self.recorder.feed_frame(_get_cpu_frame())
         self._update_screen_boxes(result, w, h)
-        self._track_and_count(frame, result)
-        self._process_detections(frame, result)
+        self._track_and_count(cpu_frame_box[0], result, frame_hw=(h, w))
+        self._process_detections(
+            cpu_frame_box[0], result, frame_hw=(h, w), frame_getter=_get_cpu_frame
+        )
         if self.face_stage is not None:
-            self._run_face_stage(frame, frame_started)
-        pt_layer = self._run_pattern_stage(frame, result) if self.pattern_stage is not None else None
+            self._run_face_stage(_get_cpu_frame(), frame_started)
+        pt_layer = (
+            self._run_pattern_stage(_get_cpu_frame(), result)
+            if self.pattern_stage is not None
+            else None
+        )
         self._publish_perception(w, h, infer_ms, pt=pt_layer)
         self._publish_people_count()
         self._heartbeat()
@@ -583,7 +725,14 @@ class DetectionPipeline:
         except Exception:
             pass
 
-    def _process_detections(self, frame: np.ndarray, result) -> None:
+    def _process_detections(
+        self,
+        frame: np.ndarray | None,
+        result,
+        *,
+        frame_hw: tuple[int, int] | None = None,
+        frame_getter=None,
+    ) -> None:
         if result.boxes is None or len(result.boxes) == 0:
             return
 
@@ -607,7 +756,7 @@ class DetectionPipeline:
         except Exception:
             pass
 
-        h, w = frame.shape[:2]
+        h, w = frame_hw if frame_hw is not None else frame.shape[:2]
 
         # Separate alert zones (polygons) from counting zones (entry lines)
         # Entry lines are for people counting, not for triggering alerts
@@ -677,6 +826,7 @@ class DetectionPipeline:
                         confidence=conf,
                         bbox=bbox,
                         zone_id=zone.get("id") if zone else None,
+                        frame_getter=frame_getter,
                     )
 
             # 1. Zone intrusions (only real polygon zones, not counting lines)
@@ -690,6 +840,7 @@ class DetectionPipeline:
                             confidence=conf,
                             bbox=bbox,
                             zone_id=zone.get("id"),
+                            frame_getter=frame_getter,
                         )
 
             # 2. Weapon detection (always, regardless of zones)
@@ -709,6 +860,7 @@ class DetectionPipeline:
                         confidence=conf,
                         bbox=bbox,
                         zone_id=zone.get("id") if zone else None,
+                        frame_getter=frame_getter,
                     )
 
             # 3. Detect-all mode: alert on any person/vehicle when no alert zones
@@ -720,9 +872,16 @@ class DetectionPipeline:
                     confidence=conf,
                     bbox=bbox,
                     zone_id=None,
+                    frame_getter=frame_getter,
                 )
 
-    def _track_and_count(self, frame: np.ndarray, result) -> None:
+    def _track_and_count(
+        self,
+        frame: np.ndarray | None,
+        result,
+        *,
+        frame_hw: tuple[int, int] | None = None,
+    ) -> None:
         """Feed detections into tracker and count people by appearance.
 
         Uses a hybrid approach:
@@ -746,7 +905,7 @@ class DetectionPipeline:
                     self._exited_count += 1
             return
 
-        h, w = frame.shape[:2]
+        h, w = frame_hw if frame_hw is not None else frame.shape[:2]
 
         detections = []
         min_track_conf = self._detector_conf()
@@ -870,12 +1029,14 @@ class DetectionPipeline:
 
     def _trigger_alert(
         self,
-        frame: np.ndarray,
+        frame: np.ndarray | None,
         alert_type: str,
         class_name: str,
         confidence: float,
         bbox: dict,
         zone_id: int | None,
+        *,
+        frame_getter=None,
     ) -> None:
         zone_label = f" in zone {zone_id}" if zone_id is not None else ""
         if self.alert_engine.should_suppress(self.camera_id, alert_type, zone_id):
@@ -896,8 +1057,9 @@ class DetectionPipeline:
         source_event_id = uuid.uuid4().hex
         clip_path, thumb_path = None, None
         if self.save_clips:
+            clip_frame = frame if frame is not None else (frame_getter() if frame_getter is not None else None)
             clip_path, thumb_path = self.recorder.trigger_recording(
-                frame,
+                clip_frame,
                 source_event_id,
             )
 
