@@ -6,6 +6,19 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [4.3.0] - 2026-12-19
+
+### Summary
+
+Sentinel **4.3.0** completes Milestone 3 (Ranks 17–24) of the 40-subsystem production hardening progression: atomic footage dual-owner outbox state machine (closing F-12 & F-03 end-to-end), standardized stream ticket claim binding & WHEP DB revalidation, fail-closed pinned PAD policy & IR abstention blocking (Migration `026`, F-04), atomic fail-closed camera credential Migration `007`/`027` & `/api/ready` `503` readiness gate (F-05), retained-frame local HTTP Incident VLM triage with no-cache-on-failure (F-10), Prometheus 0.0.4 label-escaped NVML/outbox/migration observability, live OpenAPI-driven typed Python/TS/Go SDKs with ASGI contract tests, and frontend `/api/stream/config` + first-decoded-frame-gated RFC 9725 WHEP playback.
+
+### Added & Hardened
+
+- **Destructive Action Custody, Stream Tickets, PAD & Credential Gate (Ranks 17–20):** Atomic `EXECUTED_PENDING_FINALIZATION -> EXECUTED` outbox state machine requiring verified idempotent Merkle block + all cleanup items (`202 Accepted` on partial completion, stuck-`EXECUTING` detection); full claim binding (`audience`, `session_exp`, `exp`, `role`, `sid`) across all 4 ticket purposes + symmetric prod Redis `503` policy + fail-closed WHEP/preview DB revalidation; dedicated `PAD_MODELS` registry, Migration `026` (`pad_policy="required"`, `pad_ir_policy="abstain_block"`), startup `health_check()`, fail-closed IR abstention, and `docs/FACE_PAD_EVALUATION.md` (F-04); atomic fail-closed Migration `007`, legacy-catch Migration `027`, `/api/ready` `503` gate, camera quarantine in `run_all_pipelines.py`, and `sentinelctl cameras verify-credentials [--repair]` (F-05).
+- **VLM Triage, Observability, OpenAPI SDKs & Frontend WHEP (Ranks 21–24):** `VLMConfig`, shared tenant-scoped `sentinel/services/incident_frames.py`, real loopback HTTP VLM dispatch deleting synthetic stub, exact `frames_evaluated`, coordinator `suspend_for_exclusive`, and no-cache-on-failure (F-10); Prometheus 0.0.4 label escaping & PII stripping + real NVML/Redis GPU, VRAM ownership/drift, capability, outbox, migration, and `health_thresholds` metrics; live `app.openapi()`-driven Python/TS/Go SDKs + ASGI contract tests + strict `tsc --noEmit`; frontend `useStreamConfig()` wired across all 3 `AIVisionPlayer` call sites with RFC 9725 trickle ICE, first-decoded-frame gate, automatic WS fallback, and rebuilt static bundle.
+
+---
+
 ## [4.2.0] - 2026-12-19
 
 ### Summary
