@@ -60,7 +60,7 @@ async def test_migration_010_requires_legacy_system_admin_rotation(tmp_path):
 
         assert await run_migrations(engine) == [
             "010", "011", "012", "013", "014", "015", "016",
-            "017", "018", "019", "020", "021", "022",
+            "017", "018", "019", "020", "021", "022", "023",
         ]
 
         async with engine.connect() as connection:

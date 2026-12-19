@@ -105,6 +105,38 @@ class CameraFaceContext:
     gate: GateDecision
     auto_enroll: bool
     auto_enroll_reason: str
+    recognized_threshold: float | None = None
+    auto_enroll_min_iod: float | None = None
+    auto_enroll_max_yaw: float | None = None
+    auto_enroll_min_score: float | None = None
+
+
+def _opt_float(value: float | None) -> float | None:
+    return float(value) if value is not None else None
+
+
+def _context_for(
+    camera: Camera,
+    settings: FaceSettings | None,
+    site: Site | None,
+    *,
+    faces_enabled: bool,
+) -> CameraFaceContext:
+    if site is not None and site.tenant_id != camera.tenant_id:
+        site = None
+    gate = evaluate_camera_gate(gate_input_for(camera, settings, site, faces_enabled=faces_enabled))
+    allowed, reason = auto_enroll_decision(camera, settings, site, gate)
+    return CameraFaceContext(
+        camera.id,
+        camera.tenant_id,
+        gate,
+        allowed,
+        reason,
+        recognized_threshold=_opt_float(settings.recognized_threshold) if settings is not None else None,
+        auto_enroll_min_iod=_opt_float(settings.auto_enroll_min_iod) if settings is not None else None,
+        auto_enroll_max_yaw=_opt_float(settings.auto_enroll_max_yaw) if settings is not None else None,
+        auto_enroll_min_score=_opt_float(settings.auto_enroll_min_score) if settings is not None else None,
+    )
 
 
 def auto_enroll_decision(
@@ -144,8 +176,38 @@ async def load_camera_context(
         return None
     settings = await session.get(FaceSettings, camera.tenant_id)
     site = await session.get(Site, camera.site_id) if camera.site_id else None
-    if site is not None and site.tenant_id != camera.tenant_id:
-        site = None
-    gate = evaluate_camera_gate(gate_input_for(camera, settings, site, faces_enabled=faces_enabled))
-    allowed, reason = auto_enroll_decision(camera, settings, site, gate)
-    return CameraFaceContext(camera.id, camera.tenant_id, gate, allowed, reason)
+    return _context_for(camera, settings, site, faces_enabled=faces_enabled)
+
+
+async def load_camera_contexts(
+    session: AsyncSession,
+    *,
+    faces_enabled: bool,
+    camera_ids: set[int] | None = None,
+) -> dict[int, CameraFaceContext]:
+    query = select(Camera).where(Camera.deleted_at.is_(None))
+    if camera_ids is not None:
+        query = query.where(Camera.id.in_(camera_ids))
+    cameras = list((await session.execute(query)).scalars())
+    if not cameras:
+        return {}
+    tenant_ids = {c.tenant_id for c in cameras}
+    settings = {
+        s.tenant_id: s
+        for s in (
+            await session.execute(select(FaceSettings).where(FaceSettings.tenant_id.in_(tenant_ids)))
+        ).scalars()
+    }
+    site_ids = {c.site_id for c in cameras if c.site_id}
+    sites = {}
+    if site_ids:
+        sites = {s.id: s for s in (await session.execute(select(Site).where(Site.id.in_(site_ids)))).scalars()}
+    return {
+        camera.id: _context_for(
+            camera,
+            settings.get(camera.tenant_id),
+            sites.get(camera.site_id) if camera.site_id else None,
+            faces_enabled=faces_enabled,
+        )
+        for camera in cameras
+    }

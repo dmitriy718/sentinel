@@ -193,6 +193,10 @@ class FaceSettings(Base):
     auto_enroll_enabled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     auto_enroll_daily_cap: Mapped[int] = mapped_column(Integer, default=50)
     auto_enroll_paused_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Nullable auto-enrollment quality overrides (None = built-in defaults in sentinel.faces.matching).
+    auto_enroll_min_iod: Mapped[float | None] = mapped_column(Float, nullable=True)
+    auto_enroll_max_yaw: Mapped[float | None] = mapped_column(Float, nullable=True)
+    auto_enroll_min_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     # Shown on the People page: a recently erased person may reappear as provisional.
     last_erasure_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     contact_email: Mapped[str | None] = mapped_column(String(255), nullable=True)

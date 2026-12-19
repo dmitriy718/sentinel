@@ -65,7 +65,7 @@ async def test_migration_012_is_additive_blanks_embeddings_and_marks_legacy(tmp_
 
         assert await run_migrations(engine) == [
             "012", "013", "014", "015", "016",
-            "017", "018", "019", "020", "021", "022",
+            "017", "018", "019", "020", "021", "022", "023",
         ]
 
         async with engine.connect() as c:
@@ -120,7 +120,7 @@ async def test_migration_012_on_fresh_database_creates_face_tables(tmp_path):
             )
         assert await run_migrations(engine) == [
             "012", "013", "014", "015", "016",
-            "017", "018", "019", "020", "021", "022",
+            "017", "018", "019", "020", "021", "022", "023",
         ]
         async with engine.connect() as c:
             cols = {r[1] for r in (await c.exec_driver_sql("PRAGMA table_info(known_faces)"))}

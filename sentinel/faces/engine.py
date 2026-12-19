@@ -595,20 +595,55 @@ def _gate(
     return reasons
 
 
-def assess_quality(face: Face, aligned: np.ndarray, *, pixel_scale: float = 1.0) -> QualityReport:
+def _clamped_live_floor(value: float | None, floor: float) -> float:
+    if value is None:
+        return floor
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return floor
+    return max(floor, parsed) if math.isfinite(parsed) else floor
+
+
+def _clamped_live_ceiling(value: float | None, ceiling: float) -> float:
+    if value is None:
+        return ceiling
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return ceiling
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return ceiling
+    return min(ceiling, parsed)
+
+
+def assess_quality(
+    face: Face,
+    aligned: np.ndarray,
+    *,
+    pixel_scale: float = 1.0,
+    live_min_score: float | None = None,
+    live_min_iod: float | None = None,
+    live_max_yaw: float | None = None,
+) -> QualityReport:
     """Evaluate the live and enrollment gates.
 
     ``face`` landmarks are in transmitted-crop pixels; ``pixel_scale`` converts
     them to source pixels for the IOD check (1.0 = crop is at source scale).
+    Optional ``live_min_*`` overrides may tighten the live gate but never loosen
+    it past the built-in ``LIVE_*`` floors.
     """
     iod, yaw, roll, pitch = pose_from_landmarks(face.landmarks)
     iod *= float(pixel_scale)
     sharp = laplacian_sharpness(aligned)
     score = float(face.score)
+    eff_live_score = _clamped_live_floor(live_min_score, LIVE_MIN_SCORE)
+    eff_live_iod = _clamped_live_floor(live_min_iod, LIVE_MIN_IOD_PX)
+    eff_live_yaw = _clamped_live_ceiling(live_max_yaw, LIVE_MAX_YAW_DEG)
     live = _gate(
         "live", score, iod, sharp, yaw, roll, pitch,
-        min_score=LIVE_MIN_SCORE, min_iod=LIVE_MIN_IOD_PX, min_sharp=LIVE_MIN_SHARPNESS,
-        max_yaw=LIVE_MAX_YAW_DEG, max_roll=LIVE_MAX_ROLL_DEG, pitch_range=LIVE_PITCH_RANGE,
+        min_score=eff_live_score, min_iod=eff_live_iod, min_sharp=LIVE_MIN_SHARPNESS,
+        max_yaw=eff_live_yaw, max_roll=LIVE_MAX_ROLL_DEG, pitch_range=LIVE_PITCH_RANGE,
     )
     enroll = _gate(
         "enrollment", score, iod, sharp, yaw, roll, pitch,

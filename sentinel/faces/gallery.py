@@ -127,12 +127,20 @@ async def load_gallery(session: AsyncSession, tenant_id: int, *, now: datetime |
             templates_by_model.setdefault(row.embedding_model, []).append(tmpl)
         except crypto.FaceCryptoError:
             continue
+    settings = await session.get(FaceSettings, tenant_id)
+    version = int(settings.gallery_version) if settings else 0
+    rec_thresh = (
+        float(settings.recognized_threshold)
+        if settings is not None and settings.recognized_threshold is not None
+        else None
+    )
     return Gallery(
         list(identities.values()),
         templates,
-        await gallery_version(session, tenant_id),
+        version,
         model_name=EMBEDDING_MODEL,
         suppression_by_model=templates_by_model,
+        recognized_threshold=rec_thresh,
     )
 
 

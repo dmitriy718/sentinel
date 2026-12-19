@@ -231,7 +231,7 @@ async def test_migration_011_rebuilds_legacy_chain_and_installs_triggers(tmp_pat
 
         assert await run_migrations(engine) == [
             "011", "012", "013", "014", "015", "016",
-            "017", "018", "019", "020", "021", "022",
+            "017", "018", "019", "020", "021", "022", "023",
         ]
 
         async for session in get_session(engine):

@@ -444,6 +444,7 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             ("020", _migrate_020_multimodal_sensors_and_doa),
             ("021", _migrate_021_c2pa_pq_e2ee_dp_federated),
             ("022", _migrate_022_fleet_redactor_and_sync),
+            ("023", _migrate_023_auto_enroll_thresholds),
         ):
             if version not in applied:
                 await fn(connection)
@@ -810,3 +811,8 @@ async def _migrate_022_fleet_redactor_and_sync(connection) -> None:
     await connection.run_sync(lambda sync: Base.metadata.create_all(sync, checkfirst=True))
     for model in (FleetOTABundle, DisclosurePack):
         await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+
+
+async def _migrate_023_auto_enroll_thresholds(connection) -> None:
+    """Add nullable FaceSettings auto-enrollment quality threshold override columns."""
+    await _add_missing_columns(connection, FaceSettings)

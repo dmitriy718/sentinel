@@ -71,7 +71,7 @@ async def test_migrations_017_to_022_upgrade_from_016_and_widen_pq_columns(tmp_p
             )
 
         applied = await run_migrations(engine)
-        assert applied == ["017", "018", "019", "020", "021", "022"]
+        assert applied == ["017", "018", "019", "020", "021", "022", "023"]
         # Idempotent second run
         assert await run_migrations(engine) == []
 

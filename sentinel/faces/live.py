@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 FACE_STATUS_KEY = "sentinel:faces:live:status"
 FACE_STATUS_TTL_SECONDS = 30
+LIVE_FUNNEL_KEY_PREFIX = "sentinel:faces:funnel:"
+LIVE_FUNNEL_TTL_SECONDS = 120
 GATE_REMINDER_SECONDS = 60.0
 NO_FACE_REPEAT_SECONDS = 8.0
 QUALITY_LINE_REPEAT_SECONDS = 3.0
@@ -109,6 +111,8 @@ class LiveFaceStage:
         self._max_people = max(1, max_people)
         self._clock = clock
         self._gates: dict[int, GateDecision] = {}
+        self._camera_overrides: dict[int, tuple[float | None, float | None, float | None]] = {}
+        self._funnel: dict[int, dict[str, int]] = {}
         self._gate_announced: dict[int, tuple[float, str]] = {}
         self._last_run: dict[int, float] = {}
         self._no_face: dict[tuple[int, int | None], float] = {}
@@ -163,8 +167,12 @@ class LiveFaceStage:
     def available(self) -> bool:
         return self.detector is not None
 
+    def _bump_funnel(self, camera_id: int, field: str, delta: int = 1) -> None:
+        counts = self._funnel.setdefault(int(camera_id), {})
+        counts[field] = counts.get(field, 0) + delta
+
     def publish_status(self, redis_client) -> None:
-        """Best-effort liveness for the trace API and readiness (expires if inference dies)."""
+        """Best-effort liveness and per-camera funnel flush to main Redis."""
         import json  # noqa: PLC0415
 
         with self._lock:
@@ -176,21 +184,62 @@ class LiveFaceStage:
                 "crops_sent": self.sent_crops,
                 "crops_dropped": self.dropped_crops,
             }
+            funnel_snapshot = {cam_id: dict(counts) for cam_id, counts in self._funnel.items() if counts}
         try:
             redis_client.set(FACE_STATUS_KEY, json.dumps(payload), ex=FACE_STATUS_TTL_SECONDS)
         except Exception:
             logger.debug("Could not publish face stage status", exc_info=True)
+        for cam_id, counts in funnel_snapshot.items():
+            try:
+                key = live_funnel_key(cam_id)
+                redis_client.hset(key, mapping={k: str(v) for k, v in counts.items()})
+                redis_client.expire(key, LIVE_FUNNEL_TTL_SECONDS)
+            except Exception:
+                logger.debug("Could not publish live face funnel for camera %s", cam_id, exc_info=True)
 
     # ── gate ────────────────────────────────────────────────────────────
 
-    def set_gate(self, camera_id: int, decision: GateDecision, trace) -> None:
+    def set_gate(
+        self,
+        camera_id: int,
+        decision: GateDecision,
+        trace,
+        *,
+        context=None,
+        live_min_iod: float | None = None,
+        live_max_yaw: float | None = None,
+        live_min_score: float | None = None,
+    ) -> None:
         with self._lock:
             self._gates[camera_id] = decision
+            use_ctx_overrides = context is not None and bool(getattr(context, "auto_enroll", False))
+            eff_score = (
+                live_min_score
+                if live_min_score is not None
+                else (getattr(context, "auto_enroll_min_score", None) if use_ctx_overrides else None)
+            )
+            eff_iod = (
+                live_min_iod
+                if live_min_iod is not None
+                else (getattr(context, "auto_enroll_min_iod", None) if use_ctx_overrides else None)
+            )
+            eff_yaw = (
+                live_max_yaw
+                if live_max_yaw is not None
+                else (getattr(context, "auto_enroll_max_yaw", None) if use_ctx_overrides else None)
+            )
+            if eff_score is None and eff_iod is None and eff_yaw is None:
+                self._camera_overrides.pop(camera_id, None)
+            else:
+                self._camera_overrides[camera_id] = (eff_score, eff_iod, eff_yaw)
             self._announce(camera_id, trace, force=False)
 
     def forget(self, camera_id: int) -> None:
         with self._lock:
             self._gates.pop(camera_id, None)
+            self._camera_overrides.pop(camera_id, None)
+            self._funnel.pop(camera_id, None)
+            self._camera_crops.pop(camera_id, None)
             self._gate_announced.pop(camera_id, None)
             self._last_run.pop(camera_id, None)
 
@@ -254,17 +303,21 @@ class LiveFaceStage:
         if now - self._last_run.get(camera_id, float("-inf")) < self._interval:
             return
         self._last_run[camera_id] = now
+        self._bump_funnel(camera_id, "frames_evaluated")
 
         import numpy as np  # noqa: PLC0415
 
         from sentinel.faces.engine import align_face, assess_quality  # noqa: PLC0415
 
+        ov_score, ov_iod, ov_yaw = self._camera_overrides.get(camera_id, (None, None, None))
         height, width = frame.shape[:2]
         ranked = sorted(people, key=lambda p: p.area, reverse=True)[: self._max_people]
         for person in ranked:
+            self._bump_funnel(camera_id, "people_checked")
             who = f"track #{person.track_id}" if person.track_id is not None else "person"
             region = head_region(person, width, height)
             if region is None:
+                self._bump_funnel(camera_id, "skip_small_head")
                 continue
             overlapping = any(
                 other is not person and box_iou(person, other) > OVERLAP_IOU for other in people
@@ -276,6 +329,7 @@ class LiveFaceStage:
                 and not jumped
                 and self._is_resolved(camera_id, person.track_id)
             ):
+                self._bump_funnel(camera_id, "skip_resolved")
                 continue  # identity already known for this track; re-verified by the faces service
             x1, y1, x2, y2 = region
             crop = np.ascontiguousarray(frame[y1:y2, x1:x2])
@@ -293,6 +347,7 @@ class LiveFaceStage:
             try:
                 faces = self.detector.detect(crop)
             except Exception as exc:
+                self._bump_funnel(camera_id, "skip_detector_error")
                 trace.emit_throttled("face-error", 30.0, "face", f"face: detector error: {exc}"[:300])
                 continue
             finally:
@@ -305,6 +360,12 @@ class LiveFaceStage:
             ms = (time.perf_counter() - started) * 1000
             best, why = pick_face_for_person(faces, person, region, height)
             if best is None:
+                if "ambiguous" in why:
+                    self._bump_funnel(camera_id, "skip_ambiguous_face")
+                elif "belongs to someone else" in why:
+                    self._bump_funnel(camera_id, "skip_other_person_face")
+                else:
+                    self._bump_funnel(camera_id, "skip_no_face")
                 key = (camera_id, person.track_id)
                 if now - self._no_face.get(key, float("-inf")) >= NO_FACE_REPEAT_SECONDS:
                     self._no_face[key] = now
@@ -312,29 +373,55 @@ class LiveFaceStage:
                         self._no_face.clear()
                     trace.emit("face", f"face: {who}: {why} · {ms:.1f} ms GPU", track=person.track_id)
                 continue
+            self._bump_funnel(camera_id, "faces_detected")
             try:
                 aligned = align_face(crop, best.landmarks)
             except ValueError:
+                self._bump_funnel(camera_id, "skip_align_error")
                 continue
-            q = assess_quality(best, aligned)
+            q = assess_quality(
+                best,
+                aligned,
+                live_min_score=ov_score,
+                live_min_iod=ov_iod,
+                live_max_yaw=ov_yaw,
+            )
             pad_ok = True
-            if q.passed_live and self.pad_gate is not None:
-                pad_res = self.pad_gate.check_liveness(camera_id, aligned)
-                if not pad_res.is_live:
-                    pad_ok = False
-                    trace.emit_throttled(
-                        f"face-pad:{camera_id}:{person.track_id}",
-                        10.0,
-                        "face",
-                        f"face: {who}: {pad_res.reason}",
-                        track=person.track_id,
-                    )
+            if q.passed_live:
+                self._bump_funnel(camera_id, "quality_passed")
+                if self.pad_gate is not None:
+                    pad_res = self.pad_gate.check_liveness(camera_id, aligned)
+                    if not pad_res.is_live:
+                        pad_ok = False
+                        self._bump_funnel(camera_id, "skip_pad")
+                        trace.emit_throttled(
+                            f"face-pad:{camera_id}:{person.track_id}",
+                            10.0,
+                            "face",
+                            f"face: {who}: {pad_res.reason}",
+                            track=person.track_id,
+                        )
+            else:
+                self._bump_funnel(camera_id, "quality_failed")
+                for reason in q.reasons:
+                    if reason.startswith("live:"):
+                        token = reason.split(":", 1)[1].split("<", 1)[0].split(">", 1)[0]
+                        if token:
+                            self._bump_funnel(camera_id, f"skip_live_{token}")
             sent = False
-            if pad_ok and q.passed_live and person.track_id is not None and self._crop_allowed(camera_id, person.track_id, now):
-                sent = self._send_crop(
-                    camera_id, person, region, best, aligned, crop, q,
-                    overlapping=overlapping, jumped=jumped, seq=seq, capture_ts=capture_ts,
-                )
+            if pad_ok and q.passed_live:
+                if person.track_id is None:
+                    self._bump_funnel(camera_id, "skip_no_track")
+                elif self._transient is None:
+                    self._bump_funnel(camera_id, "skip_no_transport")
+                elif self._crop_allowed(camera_id, person.track_id, now):
+                    sent = self._send_crop(
+                        camera_id, person, region, best, aligned, crop, q,
+                        overlapping=overlapping, jumped=jumped, seq=seq, capture_ts=capture_ts,
+                    )
+                    self._bump_funnel(camera_id, "crops_sent" if sent else "crops_dropped")
+                else:
+                    self._bump_funnel(camera_id, "skip_rate_limited")
             if q.passed_live:
                 verdict = (
                     "passes the live quality gate → sent for identity matching"
@@ -516,3 +603,7 @@ def pick_face_for_person(
 
 def resolved_key(camera_id: int, track_id: int) -> str:
     return f"sentinel:faces:resolved:{int(camera_id)}:{int(track_id)}"
+
+
+def live_funnel_key(camera_id: int) -> str:
+    return f"{LIVE_FUNNEL_KEY_PREFIX}{int(camera_id)}"

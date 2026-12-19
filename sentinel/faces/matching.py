@@ -76,10 +76,21 @@ def l2n(vec: np.ndarray) -> np.ndarray:
     return l2_normalize_vec(vec)
 
 
-def band_for(similarity: float) -> str:
-    if similarity >= STRONG_ABOVE:
+def _finite_threshold(value: float | None, default: float) -> float:
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def band_for(similarity: float, *, recognized_threshold: float | None = None) -> str:
+    rec = _finite_threshold(recognized_threshold, RECOGNIZED)
+    if similarity >= max(STRONG_ABOVE, rec):
         return "strong"
-    if similarity >= RECOGNIZED:
+    if similarity >= rec:
         return "possible"
     return "weak"
 
@@ -116,8 +127,10 @@ class Gallery:
         *,
         model_name: str = "sface-2021dec",
         suppression_by_model: dict[str, list[np.ndarray]] | None = None,
+        recognized_threshold: float | None = None,
     ) -> None:
         self.model_name = model_name
+        self.recognized_threshold = _finite_threshold(recognized_threshold, RECOGNIZED)
         self.identities = {i.identity_id: i for i in identities}
         # Partition identities by model_name so 128-d legacy and 512-d clean embeddings never mix
         self._by_model: dict[str, list[Identity]] = {}
@@ -180,7 +193,13 @@ class Gallery:
         for m, lst in self.suppression_by_model.items():
             _index_supp(m, lst)
 
-    def match(self, emb: np.ndarray, *, model_name: str | None = None) -> MatchResult:
+    def match(
+        self,
+        emb: np.ndarray,
+        *,
+        model_name: str | None = None,
+        recognized_threshold: float | None = None,
+    ) -> MatchResult:
         emb = l2n(emb)
         dim = int(emb.shape[0]) if emb.ndim == 1 else 0
         target_model = model_name or self.model_name
@@ -202,7 +221,8 @@ class Gallery:
         scores.sort(reverse=True)
         top1, best = scores[0] if scores else (-1.0, None)
         top2 = scores[1][0] if len(scores) > 1 else -1.0
-        if top1 >= RECOGNIZED and top1 - top2 >= MARGIN:
+        eff_recognized = _finite_threshold(recognized_threshold, self.recognized_threshold)
+        if top1 >= eff_recognized and top1 - top2 >= MARGIN:
             return MatchResult(best, top1, top2, "candidate")
         if top1 >= UNCERTAIN_FLOOR:
             return MatchResult(None, top1, top2, "uncertain")
@@ -257,6 +277,16 @@ def _finite_float(quality: dict, key: str, default: float) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _parse_finite_override(val: float | None, default: float) -> float | None:
+    if val is None:
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 def auto_enroll_tier(
     quality: dict,
     *,
@@ -267,7 +297,8 @@ def auto_enroll_tier(
     """Classify a live crop quality dict as ``"tier_a"``, ``"tier_b"``, or ``None``.
 
     Optional ``min_iod``, ``max_yaw``, and ``min_score`` overrides apply to Tier B
-    and also tighten Tier A whenever stricter than Tier A defaults.
+    and also tighten Tier A whenever stricter than Tier A defaults. Non-finite
+    override values fail closed (return ``None``).
     """
     if not isinstance(quality, dict):
         return None
@@ -282,9 +313,12 @@ def auto_enroll_tier(
     assert score is not None and iod_px is not None and sharpness is not None
     assert yaw is not None and roll is not None and pitch is not None
 
-    eff_min_iod = AUTO_ENROLL_MIN_IOD if min_iod is None else float(min_iod)
-    eff_max_yaw = AUTO_ENROLL_MAX_YAW if max_yaw is None else float(max_yaw)
-    eff_min_score = AUTO_ENROLL_MIN_SCORE if min_score is None else float(min_score)
+    eff_min_iod = _parse_finite_override(min_iod, AUTO_ENROLL_MIN_IOD)
+    eff_max_yaw = _parse_finite_override(max_yaw, AUTO_ENROLL_MAX_YAW)
+    eff_min_score = _parse_finite_override(min_score, AUTO_ENROLL_MIN_SCORE)
+    if None in (eff_min_iod, eff_max_yaw, eff_min_score):
+        return None
+    assert eff_min_iod is not None and eff_max_yaw is not None and eff_min_score is not None
 
     if (
         score >= max(TIER_A_MIN_SCORE, eff_min_score)
@@ -305,6 +339,45 @@ def auto_enroll_tier(
     ):
         return "tier_b"
     return None
+
+
+def auto_enroll_skip_reason(
+    quality: dict,
+    *,
+    min_iod: float | None = None,
+    max_yaw: float | None = None,
+    min_score: float | None = None,
+) -> str:
+    """Return a concise privacy-safe primary skip reason when ``auto_enroll_tier`` rejects."""
+    if not isinstance(quality, dict):
+        return "invalid_quality"
+    score = _finite_float(quality, "score", 0.0)
+    iod_px = _finite_float(quality, "iod_px", 0.0)
+    sharpness = _finite_float(quality, "sharpness", 0.0)
+    yaw = _finite_float(quality, "yaw", 90.0)
+    roll = _finite_float(quality, "roll", 0.0)
+    pitch = _finite_float(quality, "pitch", 0.50)
+    eff_min_iod = _parse_finite_override(min_iod, AUTO_ENROLL_MIN_IOD)
+    eff_max_yaw = _parse_finite_override(max_yaw, AUTO_ENROLL_MAX_YAW)
+    eff_min_score = _parse_finite_override(min_score, AUTO_ENROLL_MIN_SCORE)
+    if None in (score, iod_px, sharpness, yaw, roll, pitch, eff_min_iod, eff_max_yaw, eff_min_score):
+        return "invalid_quality"
+    assert score is not None and iod_px is not None and sharpness is not None
+    assert yaw is not None and roll is not None and pitch is not None
+    assert eff_min_iod is not None and eff_max_yaw is not None and eff_min_score is not None
+    if score < eff_min_score:
+        return "low_score"
+    if iod_px < eff_min_iod:
+        return "low_iod"
+    if abs(yaw) > eff_max_yaw:
+        return "high_yaw"
+    if abs(roll) > AUTO_ENROLL_MAX_ROLL:
+        return "high_roll"
+    if not (AUTO_ENROLL_PITCH_RANGE[0] <= pitch <= AUTO_ENROLL_PITCH_RANGE[1]):
+        return "bad_pitch"
+    if sharpness < AUTO_ENROLL_MIN_SHARPNESS:
+        return "low_sharpness"
+    return "invalid_quality"
 
 
 def passes_auto_enroll_gate(

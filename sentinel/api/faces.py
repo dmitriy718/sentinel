@@ -48,7 +48,14 @@ from sentinel.faces.gates import (
     auto_enroll_decision,
     gate_input_for,
 )
-from sentinel.faces.matching import MAX_SAMPLES_PER_IDENTITY, RECOGNIZED, l2n
+from sentinel.faces.matching import (
+    AUTO_ENROLL_MAX_YAW,
+    AUTO_ENROLL_MIN_IOD,
+    AUTO_ENROLL_MIN_SCORE,
+    MAX_SAMPLES_PER_IDENTITY,
+    RECOGNIZED,
+    l2n,
+)
 from sentinel.faces.media import FaceMediaError, delete_media, read_media
 from sentinel.faces.persist import erase_identity, linked_expiry, utcnow
 from sentinel.footage.changes import (
@@ -78,6 +85,12 @@ from sentinel.utils.audit import log_audit
 router = APIRouter(prefix="/api/faces", tags=["faces"])
 
 WATCHLIST_THRESHOLD = 0.50
+AUTO_ENROLL_MIN_IOD_FLOOR = 24.0
+AUTO_ENROLL_MIN_IOD_CEIL = 80.0
+AUTO_ENROLL_MAX_YAW_FLOOR = 10.0
+AUTO_ENROLL_MAX_YAW_CEIL = 25.0
+AUTO_ENROLL_MIN_SCORE_FLOOR = 0.80
+AUTO_ENROLL_MIN_SCORE_CEIL = 0.98
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 FACE_ACTIONS = tuple(a for a in ACTIONS if a.startswith("faces."))
 
@@ -164,9 +177,22 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
     except Exception:
         beat = None
     finally:
-        await client.aclose()
+        try:
+            await client.aclose()
+        except Exception:
+            pass
     settings = await _settings(session, user.tenant_id)
     models_ready = face_models_provisioned(config)
+    recognized_threshold = (
+        float(settings.recognized_threshold)
+        if settings is not None and settings.recognized_threshold is not None
+        else RECOGNIZED
+    )
+    watchlist_threshold = (
+        float(settings.watchlist_threshold)
+        if settings is not None and settings.watchlist_threshold is not None
+        else WATCHLIST_THRESHOLD
+    )
     return {
         "enabled": config.faces.enabled,
         "models_ready": models_ready,
@@ -175,8 +201,23 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
         "embedding_model": EMBEDDING_MODEL,
         "embedding_dim": EMBEDDING_DIM,
         "thresholds": {
-            "recognized": RECOGNIZED,
-            "watchlist": WATCHLIST_THRESHOLD,
+            "recognized": recognized_threshold,
+            "watchlist": watchlist_threshold,
+            "auto_enroll_min_iod": (
+                float(settings.auto_enroll_min_iod)
+                if settings is not None and settings.auto_enroll_min_iod is not None
+                else AUTO_ENROLL_MIN_IOD
+            ),
+            "auto_enroll_max_yaw": (
+                float(settings.auto_enroll_max_yaw)
+                if settings is not None and settings.auto_enroll_max_yaw is not None
+                else AUTO_ENROLL_MAX_YAW
+            ),
+            "auto_enroll_min_score": (
+                float(settings.auto_enroll_min_score)
+                if settings is not None and settings.auto_enroll_min_score is not None
+                else AUTO_ENROLL_MIN_SCORE
+            ),
             "source": "unmeasured",
             "note": "Similarity is not a probability.",
         },
@@ -398,6 +439,277 @@ async def disable_auto_enroll(user: User = Depends(get_current_user),
     await _chain(session, user.tenant_id, "faces.auto_enroll_disabled", user.id)
     await session.commit()
     return {"auto_enroll_consented": False}
+
+
+def _decode_int_hash(raw: dict | None) -> dict[str, int]:
+    if not raw:
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        key = k.decode() if isinstance(k, (bytes, bytearray)) else str(k)
+        val_raw = v.decode() if isinstance(v, (bytes, bytearray)) else str(v)
+        try:
+            out[key] = int(val_raw)
+        except ValueError:
+            continue
+    return out
+
+
+def _collect_skip_reasons(live_funnel: dict[str, int], service_funnel: dict[str, int]) -> list[dict[str, object]]:
+    combined: dict[str, int] = {}
+    for k, v in live_funnel.items():
+        if k.startswith("skip_") and v > 0:
+            name = k[len("skip_"):]
+            combined[name] = combined.get(name, 0) + v
+    for k, v in service_funnel.items():
+        if k.startswith("drop_") and v > 0:
+            name = k[len("drop_"):]
+            combined[name] = combined.get(name, 0) + v
+    return [
+        {"reason": reason, "count": count}
+        for reason, count in sorted(combined.items(), key=lambda item: (-item[1], item[0]))
+    ]
+
+
+@router.get("/auto-enroll/diagnostics")
+async def auto_enroll_diagnostics(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Tenant-scoped auto-enrollment diagnostics and main-Redis per-camera funnel telemetry."""
+    _owner_or_admin(user)
+
+    import redis.asyncio as redis_async  # noqa: PLC0415
+
+    from sentinel.faces.live import live_funnel_key  # noqa: PLC0415
+    from sentinel.faces.service import HEARTBEAT_KEY, read_heartbeat, service_funnel_key  # noqa: PLC0415
+
+    config = load_config()
+    settings = await _settings(session, user.tenant_id)
+    sites = {
+        s.id: s
+        for s in (
+            await session.execute(select(Site).where(Site.tenant_id == user.tenant_id))
+        ).scalars().all()
+    }
+    cameras = (
+        await session.execute(
+            select(Camera)
+            .where(Camera.tenant_id == user.tenant_id, Camera.deleted_at.is_(None))
+            .order_by(Camera.id)
+        )
+    ).scalars().all()
+
+    service_state = "not_reporting"
+    live_funnels: dict[int, dict[str, int]] = {}
+    service_funnels: dict[int, dict[str, int]] = {}
+    client = redis_async.Redis.from_url(config.redis.url, socket_timeout=2, socket_connect_timeout=2)
+    try:
+        try:
+            beat = read_heartbeat(await client.get(HEARTBEAT_KEY))
+            if beat:
+                service_state = str(beat.get("state", "not_reporting"))
+        except Exception:
+            pass
+        # Strictly query ONLY this tenant's camera keys — never global METRICS_KEY or other tenants.
+        for camera in cameras:
+            try:
+                live_funnels[camera.id] = _decode_int_hash(await client.hgetall(live_funnel_key(camera.id)))
+            except Exception:
+                live_funnels[camera.id] = {}
+            try:
+                service_funnels[camera.id] = _decode_int_hash(await client.hgetall(service_funnel_key(camera.id)))
+            except Exception:
+                service_funnels[camera.id] = {}
+    finally:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    camera_rows = []
+    tenant_skip_totals: dict[str, int] = {}
+    totals = {
+        "active_clusters": 0,
+        "crops_sent": 0,
+        "crops_consumed": 0,
+        "recognized": 0,
+        "uncertain": 0,
+        "novel": 0,
+        "enroll_proposed": 0,
+        "tier_a_enrolled": 0,
+        "tier_b_enrolled": 0,
+        "cluster_enrolled": 0,
+    }
+    for camera in cameras:
+        cam_site = sites.get(camera.site_id) if camera.site_id else None
+        gate = evaluate_camera_gate(gate_input_for(camera, settings, cam_site, faces_enabled=config.faces.enabled))
+        allowed, reason = auto_enroll_decision(camera, settings, cam_site, gate)
+        lf = live_funnels.get(camera.id, {})
+        sf = service_funnels.get(camera.id, {})
+        active_clusters = int(sf.get("active_clusters", 0))
+        top_skips = _collect_skip_reasons(lf, sf)
+        for item in top_skips:
+            rname = str(item["reason"])
+            tenant_skip_totals[rname] = tenant_skip_totals.get(rname, 0) + int(item["count"])
+        totals["active_clusters"] += active_clusters
+        totals["crops_sent"] += int(lf.get("crops_sent", 0))
+        for field in (
+            "crops_consumed",
+            "recognized",
+            "uncertain",
+            "novel",
+            "enroll_proposed",
+            "tier_a_enrolled",
+            "tier_b_enrolled",
+            "cluster_enrolled",
+        ):
+            totals[field] += int(sf.get(field, 0))
+        camera_rows.append({
+            "camera_id": camera.id,
+            "name": camera.name,
+            "audience": camera.audience,
+            "face_recognition_enabled": bool(camera.face_recognition_enabled),
+            "gate": {
+                "open": gate.open,
+                "reason_code": gate.reason_code,
+                "reason": gate.reason_text,
+                "hint": gate.unlock_hint,
+            },
+            "auto_enroll": {"active": allowed, "reason": reason},
+            "active_clusters": active_clusters,
+            "live_funnel": lf,
+            "service_funnel": sf,
+            "top_skip_reasons": top_skips,
+        })
+
+    eff_rec = (
+        float(settings.recognized_threshold)
+        if settings is not None and settings.recognized_threshold is not None
+        else RECOGNIZED
+    )
+    eff_iod = (
+        float(settings.auto_enroll_min_iod)
+        if settings is not None and settings.auto_enroll_min_iod is not None
+        else AUTO_ENROLL_MIN_IOD
+    )
+    eff_yaw = (
+        float(settings.auto_enroll_max_yaw)
+        if settings is not None and settings.auto_enroll_max_yaw is not None
+        else AUTO_ENROLL_MAX_YAW
+    )
+    eff_score = (
+        float(settings.auto_enroll_min_score)
+        if settings is not None and settings.auto_enroll_min_score is not None
+        else AUTO_ENROLL_MIN_SCORE
+    )
+    return {
+        "service": service_state,
+        "auto_enroll_enabled": bool(settings and settings.auto_enroll_consented),
+        "thresholds": {
+            "recognized": eff_rec,
+            "auto_enroll_min_iod": eff_iod,
+            "auto_enroll_max_yaw": eff_yaw,
+            "auto_enroll_min_score": eff_score,
+            "overrides": {
+                "min_iod": settings.auto_enroll_min_iod if settings else None,
+                "max_yaw": settings.auto_enroll_max_yaw if settings else None,
+                "min_score": settings.auto_enroll_min_score if settings else None,
+            },
+            "defaults": {
+                "recognized": RECOGNIZED,
+                "min_iod": AUTO_ENROLL_MIN_IOD,
+                "max_yaw": AUTO_ENROLL_MAX_YAW,
+                "min_score": AUTO_ENROLL_MIN_SCORE,
+            },
+            "floors": {
+                "min_iod": AUTO_ENROLL_MIN_IOD_FLOOR,
+                "max_yaw": AUTO_ENROLL_MAX_YAW_CEIL,
+                "min_score": AUTO_ENROLL_MIN_SCORE_FLOOR,
+            },
+        },
+        "summary": {
+            "camera_count": len(camera_rows),
+            **totals,
+            "top_skip_reasons": [
+                {"reason": r, "count": c}
+                for r, c in sorted(tenant_skip_totals.items(), key=lambda item: (-item[1], item[0]))
+            ],
+        },
+        "cameras": camera_rows,
+    }
+
+
+class AutoEnrollSettingsBody(BaseModel):
+    min_iod: float | None = Field(
+        default=None, ge=AUTO_ENROLL_MIN_IOD_FLOOR, le=AUTO_ENROLL_MIN_IOD_CEIL, allow_inf_nan=False
+    )
+    max_yaw: float | None = Field(
+        default=None, ge=AUTO_ENROLL_MAX_YAW_FLOOR, le=AUTO_ENROLL_MAX_YAW_CEIL, allow_inf_nan=False
+    )
+    min_score: float | None = Field(
+        default=None, ge=AUTO_ENROLL_MIN_SCORE_FLOOR, le=AUTO_ENROLL_MIN_SCORE_CEIL, allow_inf_nan=False
+    )
+
+
+@router.patch("/settings/auto-enroll")
+async def update_auto_enroll_settings(
+    body: AutoEnrollSettingsBody,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Owner-only tuning of nullable auto-enrollment quality thresholds (aligned >= LIVE_* floors)."""
+    _owner(user)
+    settings = await _settings(session, user.tenant_id, create=True)
+    changed: dict[str, float | None] = {}
+    if "min_iod" in body.model_fields_set:
+        settings.auto_enroll_min_iod = body.min_iod
+        changed["min_iod"] = body.min_iod
+    if "max_yaw" in body.model_fields_set:
+        settings.auto_enroll_max_yaw = body.max_yaw
+        changed["max_yaw"] = body.max_yaw
+    if "min_score" in body.model_fields_set:
+        settings.auto_enroll_min_score = body.min_score
+        changed["min_score"] = body.min_score
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        "faces.auto_enroll_thresholds_updated",
+        "face_settings",
+        str(user.tenant_id),
+        changed,
+    )
+    await _chain(
+        session,
+        user.tenant_id,
+        "faces.auto_enroll_thresholds_updated",
+        user.id,
+        **changed,
+    )
+    await session.commit()
+    return {
+        "min_iod": settings.auto_enroll_min_iod,
+        "max_yaw": settings.auto_enroll_max_yaw,
+        "min_score": settings.auto_enroll_min_score,
+        "effective": {
+            "min_iod": (
+                float(settings.auto_enroll_min_iod)
+                if settings.auto_enroll_min_iod is not None
+                else AUTO_ENROLL_MIN_IOD
+            ),
+            "max_yaw": (
+                float(settings.auto_enroll_max_yaw)
+                if settings.auto_enroll_max_yaw is not None
+                else AUTO_ENROLL_MAX_YAW
+            ),
+            "min_score": (
+                float(settings.auto_enroll_min_score)
+                if settings.auto_enroll_min_score is not None
+                else AUTO_ENROLL_MIN_SCORE
+            ),
+        },
+    }
 
 
 # ── release roster ──────────────────────────────────────────────────────

@@ -366,31 +366,31 @@ class SharedInferenceRuntime:
     def _refresh_face_gates(self) -> None:
         if self.face_stage is None or not self.cameras:
             return
-        from sentinel.faces.gates import load_camera_gates
+        from sentinel.faces.gates import load_camera_contexts
 
         async def load():
             async with async_sessionmaker(self._db_engine, expire_on_commit=False)() as session:
-                return await load_camera_gates(
+                return await load_camera_contexts(
                     session,
                     faces_enabled=self.config.faces.enabled,
                     camera_ids=set(self.cameras),
                 )
 
         try:
-            decisions = self._db_loop.run_until_complete(load())
+            contexts = self._db_loop.run_until_complete(load())
         except Exception:
             logger.exception("Could not evaluate face compliance gates; face stage stays closed")
-            decisions = {}
+            contexts = {}
         for camera_id, runtime in self.cameras.items():
-            decision = decisions.get(camera_id)
+            ctx = contexts.get(camera_id)
             p2_stream = self.gpu_bus.p2_stream if self.gpu_bus is not None else None
-            if decision is None:
+            if ctx is None:
                 self.face_stage.forget(camera_id)
                 self.vram_ledger.on_face_gate_decision(camera_id, False, p2_stream=p2_stream)
                 continue
-            self.face_stage.set_gate(camera_id, decision, runtime.pipeline.trace)
+            self.face_stage.set_gate(camera_id, ctx.gate, runtime.pipeline.trace, context=ctx)
             self.vram_ledger.on_face_gate_decision(
-                camera_id, bool(decision.open), p2_stream=p2_stream
+                camera_id, bool(ctx.gate.open), p2_stream=p2_stream
             )
 
     def _reconcile(self) -> None:
