@@ -29,7 +29,9 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np  # noqa: E402
 
 from sentinel.faces import messages
+from sentinel.faces.gallery import EMBEDDING_MODEL, embedding_to_bytes
 from sentinel.faces.live import CROPS_STREAM, resolved_key
+from sentinel.faces.model_manifest import get_embedding_model_spec
 from sentinel.utils.transient_redis import live_meta_channel
 from sentinel.faces.matching import (
     AUTO_ENROLL_MIN_IOD,
@@ -126,6 +128,24 @@ class FacesService:
         self.last_crop_at: float | None = None
         self.running = True
         self.consumer = f"faces-{os.getpid()}"
+
+    @property
+    def embedding_model(self) -> str:
+        return str(getattr(self.embedder, "model_id", EMBEDDING_MODEL) or EMBEDDING_MODEL)
+
+    @property
+    def embedding_dim(self) -> int:
+        configured = getattr(self.embedder, "embedding_dim", None)
+        if configured is not None:
+            return int(configured)
+        return get_embedding_model_spec(self.embedding_model).dim
+
+    @property
+    def encryption_version(self) -> str:
+        configured = getattr(self.embedder, "encryption_version", None)
+        if configured:
+            return str(configured)
+        return get_embedding_model_spec(self.embedding_model).encryption_version
 
     # ── plumbing ───────────────────────────────────────────────────────
 
@@ -313,6 +333,12 @@ class FacesService:
         thumb = base64.b64decode(payload["thumb"])
         quality = payload.get("quality") or {}
         emb = l2n(self.embedder.embed(aligned))
+        model_id = self.embedding_model
+        model_dim = self.embedding_dim
+        if emb.shape != (model_dim,):
+            self.metrics["crops_rejected"] += 1
+            self._bump_camera_funnel(camera_id, "drop_rejected")
+            return
         gallery = self.gallery(ctx.tenant_id)
         state = self._track(camera_id, track_id)
         trace = self._trace(camera_id)
@@ -322,7 +348,7 @@ class FacesService:
         ctx_min_iod = getattr(ctx, "auto_enroll_min_iod", None)
         ctx_max_yaw = getattr(ctx, "auto_enroll_max_yaw", None)
         ctx_min_score = getattr(ctx, "auto_enroll_min_score", None)
-        result = gallery.match(emb, recognized_threshold=eff_recognized)
+        result = gallery.match(emb, model_name=model_id, recognized_threshold=eff_recognized)
         packet = {"t": "f", "seq": payload.get("seq"), "ts": capture_ts, "id": track_id,
                   "fb": payload.get("fb"), "q": quality.get("score"), "identity_id": None,
                   "provisional": False, "band": None}
@@ -333,7 +359,7 @@ class FacesService:
         if result.kind == "candidate":
             agreed = state.record(result.identity_id)
             agree_n = sum(1 for d in state.decisions if d == result.identity_id)
-            ident = gallery.identities[result.identity_id]
+            ident = gallery.identity_for(result.identity_id, model_id) or gallery.identities[result.identity_id]
             band = band_for(result.top1, recognized_threshold=eff_recognized)
             packet.update(identity_id=result.identity_id, provisional=ident.provisional,
                           band=band, n=f"{agree_n}/{len(state.decisions)}")
@@ -367,19 +393,31 @@ class FacesService:
                     "identity_id": agreed, "track": track_id, "similarity": round(result.top1, 4),
                     "margin": round(result.margin, 4), "band": band,
                     "agree": f"{agree_n}/{len(state.decisions)}", "quality": quality,
+                    "embedding_model": model_id,
+                    "embedding_dim": model_dim,
                     "thumb": messages.seal_blob(camera_id, mid, ts, "recognized", thumb),
                 })
-            if gallery.growth_allowed(agreed, result.top1, result.margin, float(quality.get("yaw", 0))) and \
+            if gallery.growth_allowed(
+                agreed,
+                result.top1,
+                result.margin,
+                float(quality.get("yaw", 0)),
+                model_name=model_id,
+            ) and \
                     passes_auto_enroll_gate(
                         quality,
                         min_iod=ctx_min_iod,
                         max_yaw=ctx_max_yaw,
                         min_score=ctx_min_score,
                     ) and not payload.get("overlapping"):
-                vec = emb.astype("<f4").tobytes()
+                vec = embedding_to_bytes(emb, model=model_id, expected_dim=model_dim)
+                enc_ver = self.encryption_version
                 self._emit("grow_sample", camera_id, lambda mid, ts: {
                     "identity_id": agreed, "track": track_id, "similarity": round(result.top1, 4),
                     "quality": quality,
+                    "embedding_model": model_id,
+                    "embedding_dim": model_dim,
+                    "encryption_version": enc_ver,
                     "embedding": messages.seal_blob(camera_id, mid, ts, "grow_sample", vec),
                 })
             return
@@ -428,7 +466,7 @@ class FacesService:
 
         self.metrics["novel"] += 1
         self._bump_camera_funnel(camera_id, "novel")
-        if gallery.is_suppressed(emb):
+        if gallery.is_suppressed(emb, model_name=model_id):
             self._bump_camera_funnel(camera_id, "drop_suppressed")
             packet["st"] = "none"
             self._publish(camera_id, packet)
@@ -596,11 +634,23 @@ class FacesService:
         enroll_key = f"{camera_id}:{track_id}:{first_ts:.3f}"
         best_thumb = max(samples, key=lambda s: float(s.quality.get("sharpness", 0))).thumb
         mean = quality_weighted_mean(samples)
+        model_id = self.embedding_model
+        model_dim = self.embedding_dim
+        enc_ver = self.encryption_version
         self._emit("enroll_new", camera_id, lambda mid, ts: {
             "enroll_key": enroll_key, "track": track_id, "first_ts": first_ts,
+            "embedding_model": model_id,
+            "embedding_dim": model_dim,
+            "encryption_version": enc_ver,
             "samples": [
                 {"quality": s.quality,
-                 "embedding": messages.seal_blob(camera_id, mid, ts, f"enroll_new:{i}", s.embedding.astype("<f4").tobytes())}
+                 "embedding_model": model_id,
+                 "embedding_dim": model_dim,
+                 "encryption_version": enc_ver,
+                 "embedding": messages.seal_blob(
+                     camera_id, mid, ts, f"enroll_new:{i}",
+                     embedding_to_bytes(s.embedding, model=model_id, expected_dim=model_dim),
+                 )}
                 for i, s in enumerate(samples)
             ],
             "thumb": messages.seal_blob(camera_id, mid, ts, "enroll_new:thumb", best_thumb),
@@ -651,6 +701,8 @@ class FacesService:
             "device_id": self.device_id,
             "state": "ready" if self.models_verified else "degraded",
             "models_verified": self.models_verified,
+            "embedding_model": self.embedding_model,
+            "embedding_dim": self.embedding_dim,
             "loop_tick_at": self._wall(),
             "last_crop_received_at": self.last_crop_at,
             "gallery_versions": {str(t): g.version for t, g in self._galleries.items()},

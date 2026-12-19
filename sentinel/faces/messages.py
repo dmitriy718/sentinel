@@ -18,6 +18,12 @@ from __future__ import annotations
 import base64
 
 from sentinel.faces import crypto
+from sentinel.faces.model_manifest import (
+    EMBEDDER_MODEL,
+    SUPPORTED_ENCRYPTION_VERSIONS,
+    FaceModelError,
+    get_embedding_model_spec,
+)
 from sentinel.utils.envelope import (
     FRESHNESS_SECONDS,
     REPLAY_TTL_SECONDS,
@@ -70,6 +76,46 @@ def open_blob(camera_id: int, msg_id: str, ts: float, kind: str, sealed: str) ->
         raise MessageRejected(f"event blob failed authentication: {exc}") from exc
 
 
+def extract_embedding_metadata(
+    payload: dict,
+    *,
+    default_model: str = EMBEDDER_MODEL,
+) -> tuple[str, int, str]:
+    """Validate ``embedding_model``, ``embedding_dim``, and ``encryption_version`` in a signed payload.
+
+    Returns ``(model_id, embedding_dim, encryption_version)`` or raises
+    :class:`MessageRejected` if the model is unregistered, the dimension does
+    not match the registered spec, or the encryption version is unsupported.
+    """
+    raw_model = payload.get("embedding_model")
+    model_id = default_model if raw_model is None else str(raw_model)
+    try:
+        spec = get_embedding_model_spec(model_id)
+    except (FaceModelError, ValueError) as exc:
+        raise MessageRejected(f"unregistered embedding model: {exc}") from exc
+
+    raw_dim = payload.get("embedding_dim")
+    if raw_dim is not None:
+        if isinstance(raw_dim, bool):
+            raise MessageRejected("invalid embedding_dim: boolean not allowed")
+        try:
+            parsed_dim = int(raw_dim)
+        except (TypeError, ValueError) as exc:
+            raise MessageRejected(f"invalid embedding_dim: {raw_dim!r}") from exc
+        if parsed_dim != spec.dim:
+            raise MessageRejected(
+                f"embedding_dim mismatch for model {spec.model_id!r}: "
+                f"expected {spec.dim}, got {parsed_dim}"
+            )
+
+    raw_ver = payload.get("encryption_version")
+    enc_ver = spec.encryption_version if raw_ver is None else str(raw_ver)
+    if enc_ver not in SUPPORTED_ENCRYPTION_VERSIONS:
+        raise MessageRejected(f"unsupported encryption_version: {enc_ver!r}")
+
+    return spec.model_id, spec.dim, enc_ver
+
+
 __all__ = [
     "CROP_PURPOSE",
     "EVENT_PURPOSE",
@@ -80,6 +126,7 @@ __all__ = [
     "MessageRejected",
     "REPLAY_TTL_SECONDS",
     "build_envelope",
+    "extract_embedding_metadata",
     "new_msg_id",
     "open_blob",
     "open_crop",

@@ -29,6 +29,10 @@ class FaceModelError(RuntimeError):
     """A face model artifact is missing or fails verification."""
 
 
+class UnknownEmbeddingModelError(FaceModelError, ValueError):
+    """Raised when an embedding model id is not registered in EMBEDDING_MODELS."""
+
+
 @dataclass(frozen=True)
 class FaceModelSpec:
     name: str
@@ -39,6 +43,29 @@ class FaceModelSpec:
     spdx: str
     source: str
     purpose: str
+
+
+SUPPORTED_ENCRYPTION_VERSIONS: frozenset[str] = frozenset({"v1", "v2"})
+DEFAULT_ENCRYPTION_VERSION = "v1"
+
+
+@dataclass(frozen=True)
+class EmbeddingModelSpec:
+    """Canonical specification for a registered face embedding model.
+
+    Every persisted embedding and wire payload MUST reference a registered
+    :class:`EmbeddingModelSpec` so model IDs, vector dimensions, input sizes, and
+    encryption AAD versions are never guessed or silently mismatched.
+    """
+
+    model_id: str
+    dim: int
+    input_size: tuple[int, int] = (112, 112)
+    encryption_version: str = DEFAULT_ENCRYPTION_VERSION
+    norm: str = "l2"
+    sha256: str = ""
+    size_bytes: int = 0
+    commercial_clean: bool = True
 
 
 FACE_MODELS: dict[str, FaceModelSpec] = {
@@ -82,7 +109,103 @@ EMBEDDER_MODEL = "sface-2021dec"
 #: Models the runtime needs. ``yunet-2023mar`` is optional (parity/fallback).
 REQUIRED_FACE_MODELS: tuple[str, ...] = (DETECTOR_MODEL, EMBEDDER_MODEL)
 
+_MAX_MODEL_ID_LEN = 32
+_MIN_EMBEDDING_DIM = 16
+_MAX_EMBEDDING_DIM = 4096
+
+EMBEDDING_MODELS: dict[str, EmbeddingModelSpec] = {
+    EMBEDDER_MODEL: EmbeddingModelSpec(
+        model_id=EMBEDDER_MODEL,
+        dim=128,
+        input_size=(112, 112),
+        encryption_version=DEFAULT_ENCRYPTION_VERSION,
+        norm="l2",
+        sha256=FACE_MODELS[EMBEDDER_MODEL].sha256,
+        size_bytes=FACE_MODELS[EMBEDDER_MODEL].size_bytes,
+        commercial_clean=True,
+    ),
+}
+
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def validate_embedding_model_spec(spec: EmbeddingModelSpec) -> None:
+    """Validate an :class:`EmbeddingModelSpec` before registration."""
+    if not isinstance(spec, EmbeddingModelSpec):
+        raise ValueError("spec must be an EmbeddingModelSpec")
+    model_id = spec.model_id
+    if (
+        not isinstance(model_id, str)
+        or not model_id
+        or model_id != model_id.strip()
+        or len(model_id) > _MAX_MODEL_ID_LEN
+        or "|" in model_id
+        or ":" in model_id
+    ):
+        raise ValueError(
+            f"Invalid embedding model_id {model_id!r}: must be 1..{_MAX_MODEL_ID_LEN} "
+            "trimmed chars without '|' or ':'"
+        )
+    if (
+        isinstance(spec.dim, bool)
+        or not isinstance(spec.dim, int)
+        or not (_MIN_EMBEDDING_DIM <= spec.dim <= _MAX_EMBEDDING_DIM)
+    ):
+        raise ValueError(
+            f"Invalid embedding dim {spec.dim!r} for {model_id!r}: "
+            f"must be an integer in [{_MIN_EMBEDDING_DIM}, {_MAX_EMBEDDING_DIM}]"
+        )
+    if (
+        not isinstance(spec.input_size, tuple)
+        or len(spec.input_size) != 2
+        or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in spec.input_size)
+    ):
+        raise ValueError(f"Invalid input_size {spec.input_size!r} for {model_id!r}")
+    if spec.encryption_version not in SUPPORTED_ENCRYPTION_VERSIONS:
+        raise ValueError(
+            f"Unsupported encryption_version {spec.encryption_version!r} for {model_id!r}"
+        )
+    if spec.norm not in {"l2", "none"}:
+        raise ValueError(f"Unsupported norm {spec.norm!r} for {model_id!r}")
+    if spec.sha256 and not _SHA_RE.fullmatch(spec.sha256):
+        raise ValueError(f"Malformed sha256 for {model_id!r}")
+    if isinstance(spec.size_bytes, bool) or not isinstance(spec.size_bytes, int) or spec.size_bytes < 0:
+        raise ValueError(f"Invalid size_bytes {spec.size_bytes!r} for {model_id!r}")
+
+
+def get_embedding_model_spec(model_id: str) -> EmbeddingModelSpec:
+    """Return the registered :class:`EmbeddingModelSpec` or fail closed."""
+    if not isinstance(model_id, str) or not model_id:
+        raise UnknownEmbeddingModelError(f"Unknown or empty embedding model: {model_id!r}")
+    spec = EMBEDDING_MODELS.get(model_id)
+    if spec is None:
+        raise UnknownEmbeddingModelError(f"Unregistered embedding model: {model_id!r}")
+    return spec
+
+
+def register_embedding_model_spec(
+    spec: EmbeddingModelSpec,
+    *,
+    overwrite: bool = False,
+) -> EmbeddingModelSpec:
+    """Validate and register an embedding model spec (e.g. a 512-D or custom model)."""
+    validate_embedding_model_spec(spec)
+    existing = EMBEDDING_MODELS.get(spec.model_id)
+    if existing is not None and not overwrite:
+        if existing == spec:
+            return existing
+        raise ValueError(
+            f"Embedding model {spec.model_id!r} is already registered with a different specification"
+        )
+    EMBEDDING_MODELS[spec.model_id] = spec
+    return spec
+
+
+def unregister_embedding_model_spec(model_id: str) -> EmbeddingModelSpec | None:
+    """Remove a non-default registered embedding model (primarily for tests)."""
+    if model_id == EMBEDDER_MODEL:
+        raise ValueError(f"Cannot unregister built-in embedding model {EMBEDDER_MODEL!r}")
+    return EMBEDDING_MODELS.pop(model_id, None)
 
 
 def sha256_file(path: Path) -> str:

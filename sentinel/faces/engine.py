@@ -36,6 +36,7 @@ import numpy as np
 from sentinel.faces.model_manifest import (
     DETECTOR_MODEL,
     EMBEDDER_MODEL,
+    get_embedding_model_spec,
     resolve_face_models,
 )
 from sentinel.inference.ort_cuda import (
@@ -431,17 +432,23 @@ EMBEDDING_DIM = 128
 
 
 class FaceEmbedder:
-    """SFace embedder over a CUDA ORT session. Not thread-safe; one per thread."""
+    """Face embedder over a CUDA ORT session. Not thread-safe; one per thread."""
 
     def __init__(
         self,
         model_path: Path | str,
         *,
+        model_id: str = EMBEDDER_MODEL,
         device_id: int = 0,
         gpu_mem_limit_mb: int = 192,
         vram_ledger: Any | None = None,
         session_factory: SessionFactory | None = None,
     ) -> None:
+        spec = get_embedding_model_spec(model_id)
+        self.model_id: str = spec.model_id
+        self.embedding_dim: int = spec.dim
+        self.input_size: tuple[int, int] = spec.input_size
+        self.encryption_version: str = spec.encryption_version
         reserve_tag = "face_embedder" if (vram_ledger is not None and session_factory is None) else None
         self.provider_options = face_ort_provider_options(
             device_id=device_id,
@@ -461,12 +468,16 @@ class FaceEmbedder:
             self._session = ensure_gpu_session(raw_session, model_path)
             inputs = self._session.get_inputs()
             if len(inputs) != 1:
-                raise ValueError("SFace model must have exactly one input")
+                raise ValueError("Embedder model must have exactly one input")
             self._input_name = inputs[0].name
             shape = list(inputs[0].shape)
-            fixed = [d for d in shape[2:4] if isinstance(d, int)]
-            if len(shape) != 4 or any(d != ALIGNED_SIZE for d in fixed):
-                raise ValueError(f"Unexpected SFace input shape {shape}")
+            expected_h, expected_w = self.input_size[1], self.input_size[0]
+            if len(shape) != 4:
+                raise ValueError(f"Unexpected embedder input shape {shape}")
+            if isinstance(shape[2], int) and shape[2] != expected_h:
+                raise ValueError(f"Unexpected embedder input height {shape} (expected {expected_h})")
+            if isinstance(shape[3], int) and shape[3] != expected_w:
+                raise ValueError(f"Unexpected embedder input width {shape} (expected {expected_w})")
             self._output_name = self._session.get_outputs()[0].name
         except Exception:
             if vram_ledger is not None and reserve_tag is not None:
@@ -476,14 +487,20 @@ class FaceEmbedder:
             raise
 
     def embed(self, aligned_bgr: np.ndarray) -> np.ndarray:
-        if aligned_bgr.shape != (ALIGNED_SIZE, ALIGNED_SIZE, 3):
-            raise ValueError("Expected a 112x112x3 aligned BGR crop")
+        expected_shape = (self.input_size[1], self.input_size[0], 3)
+        if aligned_bgr.shape != expected_shape:
+            raise ValueError(
+                f"Expected a {self.input_size[0]}x{self.input_size[1]}x3 aligned BGR crop "
+                f"for {self.model_id}, got {aligned_bgr.shape}"
+            )
         rgb = aligned_bgr[:, :, ::-1].astype(np.float32)
         blob = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
         (out,) = self._session.run([self._output_name], {self._input_name: blob})
         vec = np.asarray(out, dtype=np.float32).reshape(-1)
-        if vec.size != EMBEDDING_DIM:
-            raise ValueError(f"Expected a {EMBEDDING_DIM}-d embedding, got {vec.size}")
+        if vec.size != self.embedding_dim:
+            raise ValueError(
+                f"Expected a {self.embedding_dim}-d embedding for {self.model_id}, got {vec.size}"
+            )
         return l2_normalize(vec)
 
 

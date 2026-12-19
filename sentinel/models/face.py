@@ -115,6 +115,8 @@ class KnownFaceSample(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     encrypted_embedding: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     embedding_model: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    embedding_dim: Mapped[int] = mapped_column(Integer, nullable=False, default=128)
+    encryption_version: Mapped[str] = mapped_column(String(16), nullable=False, default="v1")
     quality: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -200,6 +202,9 @@ class FaceSettings(Base):
     # Shown on the People page: a recently erased person may reappear as provisional.
     last_erasure_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     contact_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Active embedding model & explicit reversible gallery migration state (Migration 025).
+    active_embedding_model: Mapped[str] = mapped_column(String(32), nullable=False, default="sface-2021dec")
+    migration_state: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 
@@ -291,5 +296,7 @@ class FaceSuppressionTemplate(Base):
     )
     encrypted_embedding: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     embedding_model: Mapped[str] = mapped_column(String(32), nullable=False)
+    embedding_dim: Mapped[int] = mapped_column(Integer, nullable=False, default=128)
+    encryption_version: Mapped[str] = mapped_column(String(16), nullable=False, default="v1")
     retain_until: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

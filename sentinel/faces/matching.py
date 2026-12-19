@@ -149,11 +149,19 @@ class Gallery:
     ) -> None:
         self.model_name = model_name
         self.recognized_threshold = validated_recognized_threshold(recognized_threshold, RECOGNIZED)
-        self.identities = {i.identity_id: i for i in identities}
         # Partition identities by model_name so 128-d legacy and 512-d clean embeddings never mix
         self._by_model: dict[str, list[Identity]] = {}
+        self.identities_by_model: dict[str, dict[int, Identity]] = {}
+        self._all_identities: list[Identity] = list(identities)
         for ident in identities:
             self._by_model.setdefault(ident.model_name, []).append(ident)
+            self.identities_by_model.setdefault(ident.model_name, {})[ident.identity_id] = ident
+        # Backward-compatible flat map: prefer active model partition when an identity exists in multiple models
+        flat: dict[int, Identity] = {}
+        for ident in identities:
+            if ident.identity_id not in flat or ident.model_name == self.model_name:
+                flat[ident.identity_id] = ident
+        self.identities = flat
         self.suppression = [l2n(t) for t in suppression]
         self.suppression_by_model: dict[str, list[np.ndarray]] = {
             m: [l2n(t) for t in lst]
@@ -163,6 +171,23 @@ class Gallery:
         self._match_indices: dict[tuple[str | None, int], tuple[list[int], VectorMatrixIndex]] = {}
         self._supp_indices: dict[tuple[str | None, int], VectorMatrixIndex] = {}
         self._build_vector_indices()
+
+    def identity_for(self, identity_id: int, model_name: str | None = None) -> Identity | None:
+        target = model_name or self.model_name
+        by_m = self.identities_by_model.get(target)
+        if by_m is not None and identity_id in by_m:
+            return by_m[identity_id]
+        if model_name is None:
+            return self.identities.get(identity_id)
+        return None
+
+    def identities_for_model(self, model_name: str | None = None) -> dict[int, Identity]:
+        target = model_name or self.model_name
+        if target in self.identities_by_model:
+            return self.identities_by_model[target]
+        if model_name is None:
+            return self.identities
+        return {}
 
     def _build_bucket_index(
         self, candidates: list[Identity]
@@ -229,11 +254,12 @@ class Gallery:
             id_list, vec_idx = indexed
             g_scores = vec_idx.group_max_scores(emb, len(id_list))
             scores = []
+            model_map = self.identities_by_model.get(bucket_key, self.identities) if bucket_key is not None else self.identities
             for i in range(len(id_list)):
                 if g_scores[i] <= -1.5:
                     continue
                 ident_id = id_list[i]
-                ident = self.identities.get(ident_id)
+                ident = model_map.get(ident_id)
                 if ident is not None and ident.is_expired(eff_now):
                     continue
                 scores.append((float(g_scores[i]), ident_id))
@@ -268,7 +294,11 @@ class Gallery:
         emb = l2n(emb)
         dim = int(emb.shape[0]) if emb.ndim == 1 else 0
         target_model = model_name or self.model_name
-        key_model: str | None = target_model if target_model in self.suppression_by_model else None
+        key_model: str | None = (
+            target_model
+            if target_model in self.suppression_by_model
+            else (None if model_name is None else target_model)
+        )
         idx = self._supp_indices.get((key_model, dim))
         if idx is not None:
             sc = idx.scores(emb)
@@ -294,9 +324,10 @@ class Gallery:
         margin: float,
         yaw: float,
         *,
+        model_name: str | None = None,
         now_ts: float | None = None,
     ) -> bool:
-        ident = self.identities.get(identity_id)
+        ident = self.identity_for(identity_id, model_name)
         if ident is None or ident.is_expired(now_ts) or len(ident.samples) >= MAX_SAMPLES_PER_IDENTITY:
             return False
         if similarity < GROWTH_MIN or margin < MARGIN:
@@ -1070,6 +1101,7 @@ def worker_enroll_decision(
     embeddings: list[np.ndarray],
     *,
     qualities: Sequence[dict] | None = None,
+    model_name: str | None = None,
     now_ts: float | None = None,
 ) -> tuple[str, int | None, float]:
     """Server-side dedup at persist time (panel round 2, binding).
@@ -1083,10 +1115,12 @@ def worker_enroll_decision(
         )
     else:
         mean = l2n(np.mean([l2n(e) for e in embeddings], axis=0))
-    if any(gallery.is_suppressed(e) for e in embeddings) or gallery.is_suppressed(mean):
+    if any(gallery.is_suppressed(e, model_name=model_name) for e in embeddings) or gallery.is_suppressed(
+        mean, model_name=model_name
+    ):
         return "suppressed", None, 0.0
     scores = []
-    for ident in gallery.identities.values():
+    for ident in gallery.identities_for_model(model_name).values():
         if ident.is_expired(eff_now):
             continue
         compatible = [s for s in ident.samples if s.shape == mean.shape]

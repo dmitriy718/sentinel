@@ -41,7 +41,6 @@ from sentinel.compliance.policy import BIOMETRIC_POLICY_TEXT, BIOMETRIC_POLICY_V
 from sentinel.config import load_config
 from sentinel.faces import crypto
 from sentinel.faces.gallery import (
-    EMBEDDING_DIM,
     EMBEDDING_MODEL,
     bump_gallery_version,
     decrypt_embedding,
@@ -64,6 +63,12 @@ from sentinel.faces.matching import (
     l2n,
 )
 from sentinel.faces.media import FaceMediaError, read_media
+from sentinel.faces.migration import GalleryMigrationError, GalleryModelMigration
+from sentinel.faces.model_manifest import (
+    DEFAULT_ENCRYPTION_VERSION,
+    FaceModelError,
+    get_embedding_model_spec,
+)
 from sentinel.faces.persist import erase_identity, linked_expiry, utcnow
 from sentinel.storage.cleanup_outbox import (
     enqueue_cleanup_items,
@@ -281,13 +286,15 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
     watchlist_threshold = _finite_or_default(
         settings.watchlist_threshold if settings is not None else None, WATCHLIST_THRESHOLD
     )
+    migration_status = await GalleryModelMigration.get_status(session, user.tenant_id)
     return {
         "enabled": config.faces.enabled,
         "models_ready": models_ready,
         "service": (beat or {}).get("state", "not_reporting"),
         "ready": bool(config.faces.enabled and models_ready and beat and beat.get("state") == "ready"),
-        "embedding_model": EMBEDDING_MODEL,
-        "embedding_dim": EMBEDDING_DIM,
+        "embedding_model": migration_status.active_model,
+        "embedding_dim": migration_status.active_dim,
+        "model_migration": migration_status.to_public_summary(),
         "rules_version": RULES_VERSION,
         "thresholds": {
             "recognized": recognized_threshold,
@@ -316,6 +323,27 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
             for cam, _cam_site, gate in evaluated_cameras
         ],
     }
+
+
+@router.get("/model-migration/status")
+async def get_model_migration_status(
+    target_model: str | None = Query(None, max_length=32),
+    min_coverage: float = Query(1.0, gt=0.0, le=1.0),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Owner/admin tenant-scoped face embedding model migration readiness status."""
+    _owner_or_admin(user)
+    try:
+        status_obj = await GalleryModelMigration.get_status(
+            session,
+            user.tenant_id,
+            target_model=target_model,
+            min_coverage=min_coverage,
+        )
+    except (GalleryMigrationError, FaceModelError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return status_obj.to_dict()
 
 
 @router.get("/jurisdictions")
@@ -1165,14 +1193,19 @@ async def merge_identities(body: MergeBody, user: User = Depends(get_current_use
         raise HTTPException(status_code=422, detail="Choose two different identities")
     keep = await _tenant_face(session, user, body.keep_id)
     other = await _tenant_face(session, user, body.merge_id)
-    keep_count = (
+    keep_counts_by_model: dict[str, int] = {}
+    for row_model, cnt in (
         await session.execute(
-            select(func.count(KnownFaceSample.id)).where(
+            select(KnownFaceSample.embedding_model, func.count(KnownFaceSample.id))
+            .where(
                 KnownFaceSample.known_face_id == keep.id,
                 KnownFaceSample.tenant_id == user.tenant_id,
             )
+            .group_by(KnownFaceSample.embedding_model)
         )
-    ).scalar_one()
+    ).all():
+        key = row_model or EMBEDDING_MODEL
+        keep_counts_by_model[key] = keep_counts_by_model.get(key, 0) + int(cnt)
     moved = 0
     for sample in (
         await session.execute(
@@ -1183,13 +1216,34 @@ async def merge_identities(body: MergeBody, user: User = Depends(get_current_use
             )
         )
     ).scalars().all():
-        if keep_count + moved >= MAX_SAMPLES_PER_IDENTITY or sample.encrypted_embedding is None:
+        mname = sample.embedding_model or EMBEDDING_MODEL
+        if keep_counts_by_model.get(mname, 0) >= MAX_SAMPLES_PER_IDENTITY or sample.encrypted_embedding is None:
             await session.delete(sample)
             continue
-        vec = decrypt_embedding(user.tenant_id, other.id, sample.id, sample.encrypted_embedding,
-                                sample.embedding_model or EMBEDDING_MODEL)
+        edim = getattr(sample, "embedding_dim", None)
+        ever = getattr(sample, "encryption_version", None) or DEFAULT_ENCRYPTION_VERSION
+        vec = decrypt_embedding(
+            user.tenant_id,
+            other.id,
+            sample.id,
+            sample.encrypted_embedding,
+            mname,
+            expected_dim=edim,
+            encryption_version=ever,
+        )
         sample.known_face_id = keep.id
-        sample.encrypted_embedding = encrypt_embedding(user.tenant_id, keep.id, sample.id, vec)  # re-bind AAD
+        sample.embedding_model = mname
+        sample.embedding_dim = int(vec.shape[0])
+        sample.encryption_version = ever
+        sample.encrypted_embedding = encrypt_embedding(
+            user.tenant_id,
+            keep.id,
+            sample.id,
+            vec,
+            model=mname,
+            encryption_version=ever,
+        )  # re-bind AAD
+        keep_counts_by_model[mname] = keep_counts_by_model.get(mname, 0) + 1
         moved += 1
     logs = (
         await session.execute(
@@ -1245,6 +1299,7 @@ async def erase_identity_endpoint(
     _owner_or_admin(user)
     face = await _tenant_face(session, user, face_id)
     template_kept = False
+    templates_created = 0
     if suppress_release_id is not None:
         release = await get_tenant_entity(session, FaceRelease, suppress_release_id, user.tenant_id)
         now = utcnow()
@@ -1255,34 +1310,60 @@ async def erase_identity_endpoint(
             or _naive(release.term_end) <= now
         ):
             raise HTTPException(status_code=409, detail="A do-not-re-enroll template needs a written release for it")
-        vectors = [
-            decrypt_embedding(user.tenant_id, face.id, s.id, s.encrypted_embedding,
-                              s.embedding_model or EMBEDDING_MODEL)
-            for s in (
-                await session.execute(
-                    tenant_select(
-                        KnownFaceSample,
-                        user.tenant_id,
-                        KnownFaceSample.known_face_id == face.id,
-                        KnownFaceSample.encrypted_embedding.is_not(None),
-                    )
+        samples_for_suppression = (
+            await session.execute(
+                tenant_select(
+                    KnownFaceSample,
+                    user.tenant_id,
+                    KnownFaceSample.known_face_id == face.id,
+                    KnownFaceSample.encrypted_embedding.is_not(None),
                 )
-            ).scalars().all()
-        ]
-        if vectors:
+            )
+        ).scalars().all()
+        grouped_vectors: dict[tuple[str, int, str], list] = {}
+        for sample in samples_for_suppression:
+            mname = sample.embedding_model or EMBEDDING_MODEL
+            edim = getattr(sample, "embedding_dim", None)
+            ever = getattr(sample, "encryption_version", None) or DEFAULT_ENCRYPTION_VERSION
+            try:
+                spec = get_embedding_model_spec(mname)
+                vec = decrypt_embedding(
+                    user.tenant_id,
+                    face.id,
+                    sample.id,
+                    sample.encrypted_embedding,
+                    mname,
+                    expected_dim=edim,
+                    encryption_version=ever,
+                )
+            except (crypto.FaceCryptoError, FaceModelError, ValueError):
+                continue
+            grouped_vectors.setdefault((spec.model_id, spec.dim, ever), []).append(vec)
+        if grouped_vectors:
             import numpy as np  # noqa: PLC0415
 
-            template = FaceSuppressionTemplate(
-                tenant_id=user.tenant_id, release_id=release.id, encrypted_embedding=b"",
-                embedding_model=EMBEDDING_MODEL,
-                retain_until=min(_naive(release.term_end), now + timedelta(days=3 * 365)),
-            )
-            session.add(template)
-            await session.flush()
-            template.encrypted_embedding = encrypt_suppression(
-                user.tenant_id, template.id, l2n(np.mean(vectors, axis=0))
-            )
-            template_kept = True
+            retain_until = min(_naive(release.term_end), now + timedelta(days=3 * 365))
+            for (mname, dim, ever), vecs in sorted(grouped_vectors.items()):
+                template = FaceSuppressionTemplate(
+                    tenant_id=user.tenant_id,
+                    release_id=release.id,
+                    encrypted_embedding=b"",
+                    embedding_model=mname,
+                    embedding_dim=dim,
+                    encryption_version=ever,
+                    retain_until=retain_until,
+                )
+                session.add(template)
+                await session.flush()
+                template.encrypted_embedding = encrypt_suppression(
+                    user.tenant_id,
+                    template.id,
+                    l2n(np.mean(vecs, axis=0)),
+                    model=mname,
+                    encryption_version=ever,
+                )
+                templates_created += 1
+            template_kept = templates_created > 0
     config = load_config()
     outbox_item_ids = await erase_identity(
         session,

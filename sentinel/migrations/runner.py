@@ -54,7 +54,7 @@ from sentinel.utils.camera_source import (
 
 logger = logging.getLogger("sentinel.migrations")
 
-MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 25))
+MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 26))
 MIGRATION_006_TASK_NAME = "incident_alerts_backfill"
 MIGRATION_006_BATCH_SIZE = 200
 MIGRATION_006_MAX_TRACKED_MALFORMED = 500
@@ -884,6 +884,7 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             ("022", _migrate_022_fleet_redactor_and_sync),
             ("023", _migrate_023_auto_enroll_thresholds),
             ("024", _migrate_024_outbox_and_checkpoints),
+            ("025", _migrate_025_face_embedding_metadata),
         ):
             if version not in applied:
                 await fn(connection)
@@ -1323,4 +1324,33 @@ async def _migrate_024_outbox_and_checkpoints(connection) -> None:
             cols_csv,
             backup_suffix="legacy_024",
             child_models=(FootageChangeApproval, FleetOTABundle),
+        )
+
+
+async def _migrate_025_face_embedding_metadata(connection) -> None:
+    """Version face embedding dimension, encryption AAD metadata, and active model state."""
+    for model in (KnownFaceSample, FaceSuppressionTemplate, FaceSettings):
+        await _add_missing_columns(connection, model)
+
+    tables = await _table_names(connection)
+    if "known_face_samples" in tables:
+        await connection.exec_driver_sql(
+            "UPDATE known_face_samples SET embedding_dim = 128 WHERE embedding_dim IS NULL"
+        )
+        await connection.exec_driver_sql(
+            "UPDATE known_face_samples SET encryption_version = 'v1' "
+            "WHERE encryption_version IS NULL OR encryption_version = ''"
+        )
+    if "face_suppression_templates" in tables:
+        await connection.exec_driver_sql(
+            "UPDATE face_suppression_templates SET embedding_dim = 128 WHERE embedding_dim IS NULL"
+        )
+        await connection.exec_driver_sql(
+            "UPDATE face_suppression_templates SET encryption_version = 'v1' "
+            "WHERE encryption_version IS NULL OR encryption_version = ''"
+        )
+    if "face_settings" in tables:
+        await connection.exec_driver_sql(
+            "UPDATE face_settings SET active_embedding_model = 'sface-2021dec' "
+            "WHERE active_embedding_model IS NULL OR active_embedding_model = ''"
         )

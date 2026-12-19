@@ -84,7 +84,7 @@ def test_operation_result_and_durable_job_contracts():
 @pytest.mark.asyncio
 async def test_migration_024_creates_outbox_tables_widens_status_and_preserves_children(tmp_path):
     assert MIGRATION_VERSIONS[0] == "002"
-    assert MIGRATION_VERSIONS[-1] == "024"
+    assert "024" in MIGRATION_VERSIONS
     assert FootageChangeRequest.__table__.c.status.type.length == 40
 
     db_path = tmp_path / "pre_024.db"
@@ -181,7 +181,7 @@ async def test_migration_024_creates_outbox_tables_widens_status_and_preserves_c
             )
 
         applied = await run_migrations(engine)
-        assert applied == ["024"]
+        assert applied == list(MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("024"):])
         # Strictly idempotent on re-run
         assert await run_migrations(engine) == []
 

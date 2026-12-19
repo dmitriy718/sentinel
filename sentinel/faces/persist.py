@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.faces import crypto, messages
@@ -26,6 +26,7 @@ from sentinel.faces.gallery import (
     encrypt_embedding,
     load_gallery,
 )
+from sentinel.faces.model_manifest import get_embedding_model_spec
 from sentinel.faces.gates import load_camera_context
 from sentinel.faces.matching import (
     ENROLL_SAMPLES,
@@ -216,14 +217,31 @@ class FaceEventPersister:
         )
         return PersistOutcome("persisted", "sighting logged" if logged else "sighting deduplicated")
 
-    async def _add_samples(self, session, tenant_id: int, face: KnownFace, items) -> int:
+    async def _add_samples(
+        self,
+        session,
+        tenant_id: int,
+        face: KnownFace,
+        items,
+        *,
+        model: str = EMBEDDING_MODEL,
+        encryption_version: str | None = None,
+    ) -> int:
         assert_tenant_match(face, tenant_id, resource="known_face")
+        spec = get_embedding_model_spec(model)
+        eff_enc_ver = encryption_version or spec.encryption_version
+        model_filter = (
+            or_(KnownFaceSample.embedding_model == spec.model_id, KnownFaceSample.embedding_model.is_(None))
+            if spec.model_id == EMBEDDING_MODEL
+            else (KnownFaceSample.embedding_model == spec.model_id)
+        )
         existing = (
             await session.execute(
                 select(func.count(KnownFaceSample.id)).where(
                     KnownFaceSample.tenant_id == tenant_id,
                     KnownFaceSample.known_face_id == face.id,
                     KnownFaceSample.status == "ready",
+                    model_filter,
                 )
             )
         ).scalar_one()
@@ -232,12 +250,24 @@ class FaceEventPersister:
             if existing + added >= MAX_SAMPLES_PER_IDENTITY:
                 break
             sample = KnownFaceSample(
-                known_face_id=face.id, tenant_id=tenant_id, status="pending",
-                embedding_model=EMBEDDING_MODEL, quality=quality,
+                known_face_id=face.id,
+                tenant_id=tenant_id,
+                status="pending",
+                embedding_model=spec.model_id,
+                embedding_dim=spec.dim,
+                encryption_version=eff_enc_ver,
+                quality=quality,
             )
             session.add(sample)
             await session.flush()
-            sample.encrypted_embedding = encrypt_embedding(tenant_id, face.id, sample.id, vec)
+            sample.encrypted_embedding = encrypt_embedding(
+                tenant_id,
+                face.id,
+                sample.id,
+                vec,
+                model=spec.model_id,
+                encryption_version=eff_enc_ver,
+            )
             sample.status = "ready"
             sample.processed_at = utcnow()
             added += 1
@@ -247,10 +277,20 @@ class FaceEventPersister:
         face = await self._active_face(session, tenant_id, env.payload.get("identity_id"))
         if face is None:
             return PersistOutcome("rejected", "identity is not active")
-        vec = embedding_from_bytes(
-            messages.open_blob(env.camera_id, env.msg_id, env.ts, "grow_sample", env.payload["embedding"])
+        try:
+            model_id, dim, enc_ver = messages.extract_embedding_metadata(env.payload)
+            raw = messages.open_blob(env.camera_id, env.msg_id, env.ts, "grow_sample", env.payload["embedding"])
+            vec = embedding_from_bytes(raw, model=model_id, expected_dim=dim)
+        except (messages.MessageRejected, KeyError, ValueError) as exc:
+            return PersistOutcome("rejected", str(exc))
+        added = await self._add_samples(
+            session,
+            tenant_id,
+            face,
+            [(vec, env.payload.get("quality") or {})],
+            model=model_id,
+            encryption_version=enc_ver,
         )
-        added = await self._add_samples(session, tenant_id, face, [(vec, env.payload.get("quality") or {})])
         return PersistOutcome("persisted" if added else "skipped", "sample added" if added else "sample cap reached",
                               gallery_changed=bool(added))
 
@@ -317,10 +357,26 @@ class FaceEventPersister:
         if len(samples) < ENROLL_SAMPLES_FAST:
             await self._notify_enroll_discarded(enroll_key, "not_enough_samples")
             return PersistOutcome("rejected", "not enough samples")
+        try:
+            model_id, dim, enc_ver = messages.extract_embedding_metadata(payload)
+        except messages.MessageRejected as exc:
+            await self._notify_enroll_discarded(enroll_key, "invalid_model_metadata")
+            return PersistOutcome("rejected", str(exc))
         vectors = []
         for i, item in enumerate(samples[:MAX_SAMPLES_PER_IDENTITY]):
-            raw = messages.open_blob(env.camera_id, env.msg_id, env.ts, f"enroll_new:{i}", item["embedding"])
-            vectors.append((embedding_from_bytes(raw), item.get("quality") or {}))
+            try:
+                if "embedding_model" in item or "embedding_dim" in item or "encryption_version" in item:
+                    item_model, item_dim, item_ver = messages.extract_embedding_metadata(
+                        item, default_model=model_id
+                    )
+                    if (item_model, item_dim, item_ver) != (model_id, dim, enc_ver):
+                        raise ValueError("mixed embedding model metadata within enrollment bundle")
+                raw = messages.open_blob(env.camera_id, env.msg_id, env.ts, f"enroll_new:{i}", item["embedding"])
+                vec = embedding_from_bytes(raw, model=model_id, expected_dim=dim)
+            except (messages.MessageRejected, KeyError, ValueError) as exc:
+                await self._notify_enroll_discarded(enroll_key, "invalid_sample")
+                return PersistOutcome("rejected", str(exc))
+            vectors.append((vec, item.get("quality") or {}))
         min_iod = settings.auto_enroll_min_iod if settings is not None else None
         max_yaw = settings.auto_enroll_max_yaw if settings is not None else None
         min_score = settings.auto_enroll_min_score if settings is not None else None
@@ -330,11 +386,12 @@ class FaceEventPersister:
         ):
             await self._notify_enroll_discarded(enroll_key, "tier_a_required")
             return PersistOutcome("rejected", "two-sample enrollment requires all samples to pass tier_a")
-        gallery = await load_gallery(session, tenant_id)
+        gallery = await load_gallery(session, tenant_id, model=model_id)
         decision, identity_id, top1 = worker_enroll_decision(
             gallery,
             [v for v, _ in vectors],
             qualities=[q for _, q in vectors],
+            model_name=model_id,
         )
         track = payload.get("track")
         if decision == "suppressed":
@@ -349,7 +406,14 @@ class FaceEventPersister:
             if face is None:
                 await self._notify_enroll_discarded(enroll_key, "attach_inactive")
                 return PersistOutcome("skipped", "attach target inactive")
-            added = await self._add_samples(session, tenant_id, face, vectors)
+            added = await self._add_samples(
+                session,
+                tenant_id,
+                face,
+                vectors,
+                model=model_id,
+                encryption_version=enc_ver,
+            )
             return PersistOutcome("persisted", f"attached {added} sample(s) to identity {face.id}",
                                   gallery_changed=bool(added))
         number = await self._next_visitor_number(session, tenant_id)
@@ -359,11 +423,19 @@ class FaceEventPersister:
             consent_recorded_at=now, enrollment_status="ready", is_active=True,
             first_enrolled_at=now, last_seen_at=now, sighting_count=0, expires_at=now + PROVISIONAL_TTL,
             review_due_at=now + PROVISIONAL_TTL, enroll_key=enroll_key, source_camera_id=env.camera_id,
+            embedding_model=model_id,
             created_at=now,
         )
         session.add(face)
         await session.flush()
-        await self._add_samples(session, tenant_id, face, vectors[:MAX_SAMPLES_PER_IDENTITY])
+        await self._add_samples(
+            session,
+            tenant_id,
+            face,
+            vectors[:MAX_SAMPLES_PER_IDENTITY],
+            model=model_id,
+            encryption_version=enc_ver,
+        )
         if payload.get("thumb"):
             jpeg = messages.open_blob(env.camera_id, env.msg_id, env.ts, "enroll_new:thumb", payload["thumb"])
             ref = f"enroll:{face.id}:thumb"
