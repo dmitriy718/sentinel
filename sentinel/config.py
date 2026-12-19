@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -308,6 +308,29 @@ class PatternsConfig(BaseModel):
     employee_notice_states: list[str] = Field(default_factory=lambda: ["CT", "NY", "DE", "CA"])
 
 
+class VLMConfig(BaseModel):
+    """Post-incident local Edge VLM forensic triage settings (zero-cloud)."""
+
+    enabled: bool = False
+    local_endpoint: str | None = None
+    model_id: str = "local-vlm"
+    max_frames: int = Field(default=4, ge=1, le=8)
+    timeout_s: float = Field(default=30.0, gt=0.0, le=300.0)
+    vram_budget_mb: int = Field(default=2048, ge=256, le=32768)
+
+    @field_validator("local_endpoint")
+    @classmethod
+    def _validate_local_endpoint(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        from sentinel.services.edge_vlm import validate_local_vlm_endpoint  # noqa: PLC0415
+
+        return validate_local_vlm_endpoint(cleaned)
+
+
 class SentinelConfig(BaseSettings):
     """Root configuration.
 
@@ -325,6 +348,7 @@ class SentinelConfig(BaseSettings):
     remote: RemoteConfig = Field(default_factory=RemoteConfig)
     faces: FacesConfig = Field(default_factory=FacesConfig)
     patterns: PatternsConfig = Field(default_factory=PatternsConfig)
+    vlm: VLMConfig = Field(default_factory=VLMConfig)
     environment: Literal["development", "production", "test", "staging", "demo", "e2e"] = Field(
         default="development",
         validation_alias=AliasChoices(
@@ -432,6 +456,7 @@ def _apply_legacy_env(data: dict[str, Any]) -> None:
         ("remote", RemoteConfig),
         ("faces", FacesConfig),
         ("patterns", PatternsConfig),
+        ("vlm", VLMConfig),
     ):
         for field_name in section_type.model_fields:
             env_name = f"SENTINEL_{section_name}_{field_name}".upper()

@@ -319,12 +319,17 @@ def _probe_optical_tamper_capability(config: SentinelConfig) -> tuple[bool, bool
 
 
 def _probe_vlm_triage_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
-    vlm_cfg = getattr(config, "vlm", None)
-    endpoint = None
-    if vlm_cfg is not None and getattr(vlm_cfg, "enabled", False):
-        endpoint = getattr(vlm_cfg, "local_endpoint", None)
+    if not config.vlm.enabled:
+        return (True, False, "Disabled in configuration (vlm.enabled=false)")
+    endpoint = (config.vlm.local_endpoint or "").strip()
     if not endpoint:
         return (True, False, "No local VLM sidecar endpoint is configured")
+    from sentinel.services.edge_vlm import validate_local_vlm_endpoint  # noqa: PLC0415
+
+    try:
+        validate_local_vlm_endpoint(endpoint)
+    except ValueError as exc:
+        return (True, False, str(exc))
     return (True, True, None)
 
 

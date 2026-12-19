@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Sequence
+import contextlib
+import inspect
 import ipaddress
 import re
 from typing import Any
 from urllib.parse import urlparse
 
+import cv2
+import httpx
 import numpy as np
 
 from sentinel.gpu_runtime.vram_ledger import VRAMAllocationError, VRAMLedger
@@ -16,22 +21,37 @@ from sentinel.patterns import catalog
 _BANNED_PATTERN = re.compile(r"\b(" + "|".join(catalog.BANNED_WORDS) + r")\b", re.IGNORECASE)
 
 _LOCAL_VLM_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "vlm-worker"})
+_VALID_SEVERITIES = ("info", "low", "medium", "high", "critical")
+_SEVERITY_RANK = {name: idx for idx, name in enumerate(_VALID_SEVERITIES)}
+_BATCH_PARAM_NAMES = frozenset({"frames", "images", "batch", "frames_bgr"})
 
 
 def validate_local_vlm_endpoint(endpoint_url: str) -> str:
     """Enforce zero-cloud invariant: VLM inference runs strictly locally or on internal Docker service."""
-    parsed = urlparse(endpoint_url.strip())
+    cleaned = str(endpoint_url or "").strip()
+    parsed = urlparse(cleaned)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Invalid local VLM endpoint URL: {endpoint_url!r}")
     host = parsed.hostname.lower()
     if host in _LOCAL_VLM_HOSTS:
-        return endpoint_url
+        return cleaned
     try:
         addr = ipaddress.ip_address(host)
-        if addr.is_loopback or addr in ipaddress.ip_network("172.16.0.0/12") or addr in ipaddress.ip_network("10.0.0.0/8"):
-            return endpoint_url
-    except ValueError:
-        pass
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if addr.is_unspecified or addr.is_link_local or addr.is_multicast:
+            raise ValueError(
+                f"Cloud or external VLM endpoint blocked (local-only): {endpoint_url!r}"
+            )
+        if (
+            addr.is_loopback
+            or addr in ipaddress.ip_network("172.16.0.0/12")
+            or addr in ipaddress.ip_network("10.0.0.0/8")
+        ):
+            return cleaned
+    except ValueError as exc:
+        if "blocked (local-only)" in str(exc):
+            raise
     raise ValueError(f"Cloud or external VLM endpoint blocked (local-only): {endpoint_url!r}")
 
 
@@ -62,6 +82,56 @@ def mask_face_boxes(
     return out
 
 
+def _normalize_severity(raw: Any) -> str:
+    cleaned = str(raw or "medium").strip().lower()
+    return cleaned if cleaned in _SEVERITY_RANK else "medium"
+
+
+def _extract_response_summary(data: dict[str, Any]) -> str | None:
+    direct = data.get("summary")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            msg = first.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str) and msg["content"].strip():
+                return msg["content"].strip()
+    message = data.get("message")
+    if isinstance(message, dict) and isinstance(message.get("content"), str) and message["content"].strip():
+        return message["content"].strip()
+    response_text = data.get("response")
+    if isinstance(response_text, str) and response_text.strip():
+        return response_text.strip()
+    return None
+
+
+def _is_batch_inference_fn(fn: Callable[..., dict[str, Any]]) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if not params:
+        return False
+    first = params[0]
+    if first.name.lower() in _BATCH_PARAM_NAMES:
+        return True
+    ann = str(first.annotation) if first.annotation is not inspect.Parameter.empty else ""
+    return "Sequence" in ann or "list[" in ann.lower()
+
+
+def _encode_frames_jpeg_b64(frames: Sequence[np.ndarray]) -> list[str]:
+    encoded: list[str] = []
+    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 85]
+    for frame in frames:
+        ok, buf = cv2.imencode(".jpg", frame, encode_params)
+        if not ok or buf is None or buf.size == 0:
+            continue
+        encoded.append(base64.b64encode(buf.tobytes()).decode("ascii"))
+    return encoded
+
+
 class EdgeVLMTriageService:
     """Co-resident-safe offline VLM triage for recorded incidents (never runs in live loop)."""
 
@@ -69,61 +139,276 @@ class EdgeVLMTriageService:
         self,
         *,
         vram_ledger: VRAMLedger | None = None,
+        gpu_coordinator: Any | None = None,
         vram_budget_mb: int = 2048,
         local_endpoint: str | None = None,
-        inference_fn: Callable[[np.ndarray, str], dict[str, Any]] | None = None,
+        model_id: str = "local-vlm",
+        max_frames: int = 4,
+        timeout_s: float = 30.0,
+        inference_fn: Callable[..., dict[str, Any]] | None = None,
+        http_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.vram_ledger = vram_ledger
+        self.gpu_coordinator = gpu_coordinator
         self.vram_budget_mb = max(256, int(vram_budget_mb))
-        self.local_endpoint = validate_local_vlm_endpoint(local_endpoint) if local_endpoint else None
-        self._inference_fn = inference_fn
+        self.local_endpoint = (
+            validate_local_vlm_endpoint(local_endpoint) if local_endpoint else None
+        )
+        self.model_id = str(model_id or "local-vlm").strip() or "local-vlm"
+        self.max_frames = max(1, min(8, int(max_frames)))
+        self.timeout_s = max(0.5, float(timeout_s))
+        self.inference_fn = inference_fn
+        self._http_transport = http_transport
+
+    @property
+    def _inference_fn(self) -> Callable[..., dict[str, Any]] | None:
+        return self.inference_fn
+
+    @_inference_fn.setter
+    def _inference_fn(self, value: Callable[..., dict[str, Any]] | None) -> None:
+        self.inference_fn = value
+
+    def _prepare_masked_frames(
+        self,
+        frames: Sequence[Any],
+        *,
+        face_boxes: Sequence[tuple[int, int, int, int]] | None = None,
+        per_frame_face_boxes: Sequence[Sequence[tuple[int, int, int, int]] | None] | None = None,
+    ) -> tuple[list[np.ndarray], bool]:
+        masked: list[np.ndarray] = []
+        any_masked = False
+        global_boxes = list(face_boxes or ())
+        for idx, item in enumerate(frames):
+            if len(masked) >= self.max_frames:
+                break
+            item_boxes: list[tuple[int, int, int, int]] = []
+            if hasattr(item, "frame_bgr"):
+                arr = item.frame_bgr
+                raw_item_boxes = getattr(item, "face_boxes", None)
+                if raw_item_boxes:
+                    item_boxes.extend(raw_item_boxes)
+            else:
+                arr = item
+            if not isinstance(arr, np.ndarray) or arr.ndim < 2 or arr.size == 0:
+                continue
+            if per_frame_face_boxes and idx < len(per_frame_face_boxes) and per_frame_face_boxes[idx]:
+                item_boxes.extend(per_frame_face_boxes[idx] or ())
+            if global_boxes:
+                item_boxes.extend(global_boxes)
+            masked.append(mask_face_boxes(arr, item_boxes or None))
+            any_masked = any_masked or bool(item_boxes)
+        return masked, any_masked
+
+    def _run_callable_inference(
+        self,
+        masked_frames: Sequence[np.ndarray],
+        prompt: str,
+    ) -> tuple[str, str, int, str]:
+        assert self.inference_fn is not None
+        if _is_batch_inference_fn(self.inference_fn):
+            raw = dict(self.inference_fn(list(masked_frames), prompt))
+            summary = _extract_response_summary(raw) or ""
+            severity = _normalize_severity(raw.get("severity_hint"))
+            model_id = str(raw.get("model_id") or raw.get("model") or self.model_id)
+            return summary, severity, len(masked_frames), model_id
+
+        summaries: list[str] = []
+        best_severity = "info"
+        model_id = self.model_id
+        evaluated = 0
+        for frame in masked_frames:
+            raw = dict(self.inference_fn(frame, prompt))
+            evaluated += 1
+            text = _extract_response_summary(raw) or ""
+            if text and text not in summaries:
+                summaries.append(text)
+            sev = _normalize_severity(raw.get("severity_hint"))
+            if _SEVERITY_RANK[sev] > _SEVERITY_RANK[best_severity]:
+                best_severity = sev
+            if raw.get("model_id") or raw.get("model"):
+                model_id = str(raw.get("model_id") or raw.get("model"))
+        if evaluated == 0:
+            best_severity = "medium"
+        return " ".join(summaries), best_severity, evaluated, model_id
+
+    def _dispatch_local_http(
+        self,
+        incident_id: int,
+        endpoint: str,
+        masked_frames: Sequence[np.ndarray],
+        prompt: str,
+    ) -> tuple[dict[str, Any] | None, str | None, int]:
+        encoded_images = _encode_frames_jpeg_b64(masked_frames)
+        if not encoded_images:
+            return None, "frame_encoding_failed", 0
+
+        payload = {
+            "incident_id": int(incident_id),
+            "model": self.model_id,
+            "prompt": prompt,
+            "images_b64": encoded_images,
+            "frame_count": len(encoded_images),
+        }
+        client_kwargs: dict[str, Any] = {
+            "trust_env": False,
+            "follow_redirects": False,
+            "timeout": self.timeout_s,
+        }
+        if self._http_transport is not None:
+            client_kwargs["transport"] = self._http_transport
+
+        try:
+            with httpx.Client(**client_kwargs) as client:
+                response = client.post(endpoint, json=payload)
+        except httpx.TimeoutException:
+            return None, "local_vlm_timeout", 0
+        except (httpx.HTTPError, OSError) as exc:
+            return None, f"local_vlm_http_error:{type(exc).__name__}", 0
+
+        if response.status_code < 200 or response.status_code >= 300:
+            return None, f"local_vlm_http_{response.status_code}", 0
+
+        try:
+            data = response.json()
+        except ValueError:
+            return None, "malformed_local_vlm_response", 0
+
+        if not isinstance(data, dict):
+            return None, "malformed_local_vlm_response", 0
+
+        summary = _extract_response_summary(data)
+        if not summary:
+            return None, "missing_summary_in_vlm_response", 0
+
+        return (
+            {
+                "summary": summary,
+                "severity_hint": _normalize_severity(data.get("severity_hint")),
+                "model_id": str(data.get("model_id") or data.get("model") or self.model_id),
+            },
+            None,
+            len(encoded_images),
+        )
 
     def triage_incident(
         self,
         incident_id: int,
         *,
-        frames: Sequence[np.ndarray],
+        frames: Sequence[Any],
         prompt: str = "Summarize observable physical objects and spatial movement neutrally.",
         face_boxes: Sequence[tuple[int, int, int, int]] | None = None,
+        per_frame_face_boxes: Sequence[Sequence[tuple[int, int, int, int]] | None] | None = None,
         suspend_mode: bool = False,
+        pause_deadline_s: float = 5.0,
     ) -> dict[str, Any]:
         """Run isolated post-incident VLM triage if VRAM policy allows."""
-        if not frames:
-            return {"status": "unavailable", "reason": "no_frames", "incident_id": int(incident_id)}
+        masked_frames, any_masked = self._prepare_masked_frames(
+            frames,
+            face_boxes=face_boxes,
+            per_frame_face_boxes=per_frame_face_boxes,
+        )
+        if not masked_frames:
+            return {
+                "status": "unavailable",
+                "reason": "no_frames",
+                "incident_id": int(incident_id),
+                "frames_evaluated": 0,
+                "model_id": self.model_id,
+                "vram_exclusive": bool(suspend_mode),
+            }
 
-        if self._inference_fn is None and self.local_endpoint is None:
+        if self.inference_fn is None and self.local_endpoint is None:
             return {
                 "status": "unavailable",
                 "reason": "no_local_vlm_runner_configured",
                 "incident_id": int(incident_id),
+                "frames_evaluated": 0,
+                "model_id": self.model_id,
+                "vram_exclusive": bool(suspend_mode),
             }
 
-        reserved = False
-        if self.vram_ledger is not None:
-            try:
-                self.vram_ledger.allocate_vlm("edge_vlm", self.vram_budget_mb, suspend_mode=suspend_mode)
-                reserved = True
-            except VRAMAllocationError as exc:
+        validated_endpoint: str | None = None
+        if self.inference_fn is None:
+            assert self.local_endpoint is not None
+            validated_endpoint = validate_local_vlm_endpoint(self.local_endpoint)
+
+        with contextlib.ExitStack() as stack:
+            if self.vram_ledger is not None:
+                try:
+                    if suspend_mode and self.gpu_coordinator is not None:
+                        stack.enter_context(
+                            self.vram_ledger.suspend_for_exclusive(
+                                self.gpu_coordinator,
+                                requester=f"edge-vlm-incident-{int(incident_id)}",
+                                reason=f"incident_{int(incident_id)}_vlm_triage",
+                                deadline_s=pause_deadline_s,
+                            )
+                        )
+                    self.vram_ledger.allocate_vlm(
+                        "edge_vlm",
+                        self.vram_budget_mb,
+                        suspend_mode=suspend_mode,
+                    )
+                    stack.callback(self.vram_ledger.release_vlm, "edge_vlm")
+                except VRAMAllocationError as exc:
+                    return {
+                        "status": "skipped_vram_exclusive",
+                        "reason": str(exc),
+                        "incident_id": int(incident_id),
+                        "frames_evaluated": 0,
+                        "model_id": self.model_id,
+                        "vram_exclusive": bool(suspend_mode),
+                    }
+
+            if self.inference_fn is not None:
+                try:
+                    raw_summary, severity_hint, evaluated_count, model_id = (
+                        self._run_callable_inference(masked_frames, prompt)
+                    )
+                except Exception as exc:
+                    return {
+                        "status": "failed",
+                        "reason": f"inference_fn_error:{type(exc).__name__}",
+                        "incident_id": int(incident_id),
+                        "frames_evaluated": 0,
+                        "model_id": self.model_id,
+                        "vram_exclusive": bool(suspend_mode),
+                    }
                 return {
-                    "status": "skipped_vram_exclusive",
-                    "reason": str(exc),
+                    "status": "completed",
                     "incident_id": int(incident_id),
+                    "summary": redact_banned_words(raw_summary),
+                    "severity_hint": severity_hint,
+                    "frames_evaluated": int(evaluated_count),
+                    "model_id": model_id,
+                    "vram_exclusive": bool(suspend_mode),
+                    "anonymized_faces": any_masked,
                 }
 
-        try:
-            anonymized = mask_face_boxes(frames[0], face_boxes)
-            if self._inference_fn is not None:
-                raw = dict(self._inference_fn(anonymized, prompt))
-            else:
-                raw = {"summary": "Local VLM sidecar dispatch ready", "severity_hint": "medium"}
-            summary = redact_banned_words(str(raw.get("summary", "")))
+            assert validated_endpoint is not None
+            parsed, error_reason, evaluated_count = self._dispatch_local_http(
+                incident_id,
+                validated_endpoint,
+                masked_frames,
+                prompt,
+            )
+            if error_reason is not None or parsed is None:
+                return {
+                    "status": "failed",
+                    "reason": error_reason or "local_vlm_dispatch_failed",
+                    "incident_id": int(incident_id),
+                    "frames_evaluated": 0,
+                    "model_id": self.model_id,
+                    "vram_exclusive": bool(suspend_mode),
+                }
+
             return {
                 "status": "completed",
                 "incident_id": int(incident_id),
-                "summary": summary,
-                "severity_hint": str(raw.get("severity_hint", "medium")),
-                "anonymized_faces": bool(face_boxes),
+                "summary": redact_banned_words(parsed["summary"]),
+                "severity_hint": parsed["severity_hint"],
+                "frames_evaluated": int(evaluated_count),
+                "model_id": parsed["model_id"],
+                "vram_exclusive": bool(suspend_mode),
+                "anonymized_faces": any_masked,
             }
-        finally:
-            if reserved and self.vram_ledger is not None:
-                self.vram_ledger.release_vlm("edge_vlm")

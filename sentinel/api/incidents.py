@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
@@ -14,13 +15,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.config import load_config
 from sentinel.footage.changes import change_request_response, create_change_request
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.api.alerts import _media_url
+from sentinel.gpu_runtime.vram_ledger import get_default_vram_ledger
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.models.user import User
+from sentinel.services.edge_vlm import EdgeVLMTriageService
+from sentinel.services.incident_frames import load_incident_retained_frames
 from sentinel.utils.export import csv_safe
 from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 
@@ -391,6 +396,25 @@ async def delete_incident(
     return await change_request_response(session, request)
 
 
+def get_vlm_triage_service() -> EdgeVLMTriageService | None:
+    """Optional dependency hook allowing tests or runtimes to inject a VLM service."""
+    return None
+
+
+def _parse_vlm_summary(raw: Any) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
 @router.post("/{incident_id}/vlm-triage")
 async def triage_incident_vlm(
     incident_id: int,
@@ -398,23 +422,55 @@ async def triage_incident_vlm(
     suspend_mode: bool = False,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
+    vlm_service: EdgeVLMTriageService | None = Depends(get_vlm_triage_service),
 ):
     """Run or fetch post-incident Edge VLM forensic triage (co-residency gated)."""
-    import json
-    from sentinel.services.edge_vlm import EdgeVLMTriageService
-
     require_write_access(user)
     incident = await _get_incident(incident_id, user.tenant_id, session)
-    if incident.vlm_summary_json and not force:
-        try:
-            return {"incident_id": incident.id, "triage": json.loads(incident.vlm_summary_json), "cached": True}
-        except json.JSONDecodeError:
-            pass
 
-    svc = EdgeVLMTriageService()
-    result = svc.triage_incident(incident.id, frames=[], suspend_mode=suspend_mode)
-    incident.vlm_summary_json = json.dumps(result)
-    await session.commit()
+    cached_triage = _parse_vlm_summary(incident.vlm_summary_json)
+    if (
+        not force
+        and cached_triage is not None
+        and cached_triage.get("status") == "completed"
+    ):
+        return {"incident_id": incident.id, "triage": cached_triage, "cached": True}
+
+    config = load_config()
+    retained_frames = await load_incident_retained_frames(
+        session,
+        incident,
+        tenant_id=user.tenant_id,
+        max_frames=config.vlm.max_frames,
+        config=config,
+    )
+
+    svc = vlm_service
+    if svc is None:
+        try:
+            svc = EdgeVLMTriageService(
+                vram_ledger=get_default_vram_ledger(),
+                vram_budget_mb=config.vlm.vram_budget_mb,
+                local_endpoint=config.vlm.local_endpoint if config.vlm.enabled else None,
+                model_id=config.vlm.model_id,
+                max_frames=config.vlm.max_frames,
+                timeout_s=config.vlm.timeout_s,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    result = await asyncio.to_thread(
+        svc.triage_incident,
+        incident.id,
+        frames=retained_frames,
+        suspend_mode=suspend_mode,
+    )
+    if (
+        result.get("status") == "completed"
+        and int(result.get("frames_evaluated") or 0) > 0
+    ):
+        incident.vlm_summary_json = json.dumps(result)
+        await session.commit()
     return {"incident_id": incident.id, "triage": result, "cached": False}
 
 
@@ -503,9 +559,5 @@ def _to_response(
         "created_at": incident.created_at.isoformat() if incident.created_at else "",
         "updated_at": incident.updated_at.isoformat() if incident.updated_at else "",
         "closed_at": incident.closed_at.isoformat() if incident.closed_at else None,
-        "vlm_summary": (
-            json.loads(incident.vlm_summary_json)
-            if getattr(incident, "vlm_summary_json", None)
-            else None
-        ),
+        "vlm_summary": _parse_vlm_summary(getattr(incident, "vlm_summary_json", None)),
     }
