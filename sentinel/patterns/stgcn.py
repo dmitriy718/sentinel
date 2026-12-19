@@ -523,25 +523,32 @@ class CausalSTGCNForecaster:
         vram_ledger: VRAMLedger | None = None,
         vram_budget_mb: int = 32,
         require_cuda: bool = True,
-        allow_untrained: bool | None = None,
+        allow_untrained: bool = False,
         require_verified: bool = False,
+        signing_public_key_pem: bytes | str | None = None,
+        require_signature: bool = False,
         coalescer: QuietCoalescer | None = None,
         session_factory: Callable[[Path], Any] | None = None,
     ) -> None:
-        effective_allow_untrained = (
-            (checkpoint_path is None and not require_verified)
-            if allow_untrained is None
-            else bool(allow_untrained)
-        )
         if require_verified and checkpoint_path is None:
             raise STGCNManifestError("Verified ST-GCN checkpoint_path is required when require_verified=True")
-        if checkpoint_path is None and not effective_allow_untrained:
-            raise STGCNManifestError("Untrained ST-GCN weights are disallowed without checkpoint_path")
+        if checkpoint_path is None and not allow_untrained:
+            raise STGCNManifestError(
+                "Untrained ST-GCN weights are disallowed without checkpoint_path; "
+                "pass allow_untrained=True explicitly only for architecture-only tests"
+            )
 
         self.checkpoint_path: Path | None = Path(checkpoint_path) if checkpoint_path is not None else None
         self.manifest: STGCNManifest | None = None
+        self.signature_verified: bool = False
         if self.checkpoint_path is not None:
-            self.manifest = verify_stgcn_artifact(self.checkpoint_path, manifest)
+            self.manifest = verify_stgcn_artifact(
+                self.checkpoint_path,
+                manifest,
+                signing_public_key_pem=signing_public_key_pem,
+                require_signature=require_signature,
+            )
+            self.signature_verified = signing_public_key_pem is not None
 
         self.backend: str = (
             "onnx"

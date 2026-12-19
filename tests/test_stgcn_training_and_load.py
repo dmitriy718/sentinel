@@ -616,6 +616,7 @@ def test_forecaster_concurrent_forecast_and_close_thread_safety():
         vram_ledger=ledger,
         vram_budget_mb=32,
         require_cuda=False,
+        allow_untrained=True,
     )
     rng = np.random.default_rng(77)
     skel = rng.normal(0.0, 0.4, size=(2, STGCN_TEMPORAL_WINDOW, 17, 3)).astype(np.float32)

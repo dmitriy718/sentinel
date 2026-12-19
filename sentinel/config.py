@@ -341,6 +341,12 @@ class PatternsConfig(BaseModel):
     # US states whose employee-monitoring notice rules gate employee-only cameras
     # (verify with counsel; see docs/EARLY_WARNING.md for cites and scope).
     employee_notice_states: list[str] = Field(default_factory=lambda: ["CT", "NY", "DE", "CA"])
+    # Run provisioned ST-GCN in shadow mode (record forecasts & telemetry without tilting live alert E-processes).
+    stgcn_shadow_mode: bool = False
+    # Optional path to a pinned Ed25519 public key PEM for cryptographic ST-GCN manifest verification.
+    stgcn_signing_public_key_path: str | None = None
+    # Require a valid Ed25519 signature on the ST-GCN manifest (fail closed when missing or invalid).
+    stgcn_require_signature: bool = False
 
 
 class VLMConfig(BaseModel):

@@ -15,16 +15,30 @@ status endpoint reports ``provenance: pending_signoff``.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import math
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_private_key,
+    load_pem_public_key,
+)
 
 from sentinel.patterns.catalog import MODEL_ID
 
@@ -38,6 +52,12 @@ STGCN_REQUIRED_PROVENANCE = "clean_commercial"
 STGCN_ALLOWED_OPSETS: tuple[int, ...] = (17, 18)
 STGCN_TEMPORAL_WINDOW = 24
 PAIR_FEATURE_DIM = 8
+STGCNDatasetKind = Literal["synthetic_clean_room", "consented_field", "hybrid_clean_room"]
+STGCN_DATASET_KINDS: tuple[str, ...] = (
+    "synthetic_clean_room",
+    "consented_field",
+    "hybrid_clean_room",
+)
 
 SINGLE_PERSON_STGCN_CLASSES: tuple[str, ...] = (
     "rapid_arm_raise",
@@ -63,6 +83,9 @@ class PoseModelError(RuntimeError):
 
 class STGCNManifestError(RuntimeError):
     """The ST-GCN precursor artifact or manifest is missing, tampered, or non-compliant."""
+
+
+STGCNArtifactError = STGCNManifestError
 
 
 @dataclass(frozen=True)
@@ -206,9 +229,61 @@ def select_pose_manifest(models_dir: Path | str) -> PoseModelSpec:
 # ── ST-GCN precursor artifact manifest & verification ────────────────────────
 
 
+def _validate_eval_metrics(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise STGCNManifestError("ST-GCN manifest eval_metrics must be a JSON object")
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k:
+            raise STGCNManifestError("ST-GCN manifest eval_metrics keys must be non-empty strings")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise STGCNManifestError(f"ST-GCN manifest eval_metrics[{k!r}] must be finite")
+        out[k] = v
+    try:
+        json.dumps(out, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise STGCNManifestError(f"ST-GCN manifest eval_metrics is not valid JSON: {exc}") from exc
+    return out
+
+
+def _load_ed25519_private_key(private_key_pem: bytes | str | Ed25519PrivateKey) -> Ed25519PrivateKey:
+    if isinstance(private_key_pem, Ed25519PrivateKey):
+        return private_key_pem
+    pem_bytes = private_key_pem.encode("utf-8") if isinstance(private_key_pem, str) else bytes(private_key_pem)
+    try:
+        loaded = load_pem_private_key(pem_bytes, password=None)
+    except Exception as exc:
+        raise STGCNManifestError(f"Could not load Ed25519 private key: {exc}") from exc
+    if not isinstance(loaded, Ed25519PrivateKey):
+        raise STGCNManifestError(f"Expected Ed25519 private key, got {type(loaded).__name__}")
+    return loaded
+
+
+def _load_ed25519_public_key(public_key_pem: bytes | str | Ed25519PublicKey) -> Ed25519PublicKey:
+    if isinstance(public_key_pem, Ed25519PublicKey):
+        return public_key_pem
+    pem_bytes = public_key_pem.encode("utf-8") if isinstance(public_key_pem, str) else bytes(public_key_pem)
+    try:
+        loaded = load_pem_public_key(pem_bytes)
+    except Exception as exc:
+        raise STGCNManifestError(f"Could not load Ed25519 public key: {exc}") from exc
+    if not isinstance(loaded, Ed25519PublicKey):
+        raise STGCNManifestError(f"Expected Ed25519 public key, got {type(loaded).__name__}")
+    return loaded
+
+
+def ed25519_public_key_fingerprint(public_key_pem: bytes | str | Ed25519PublicKey) -> str:
+    """Return canonical SHA-256 hex fingerprint of an Ed25519 public key SPKI PEM."""
+    pub = _load_ed25519_public_key(public_key_pem)
+    canonical_pem = pub.public_bytes(encoding=Encoding.PEM, format=PublicFormat.SubjectPublicKeyInfo)
+    return hashlib.sha256(canonical_pem).hexdigest()
+
+
 @dataclass(frozen=True)
 class STGCNManifest:
-    """Pinned integrity & provenance manifest for ST-GCN precursor artifacts."""
+    """Pinned integrity, provenance, evaluation & signature manifest for ST-GCN precursor artifacts."""
 
     name: str
     filename: str
@@ -226,6 +301,11 @@ class STGCNManifest:
     pair_temperature: float = 1.0
     opset_version: int | None = None
     created_at: str = ""
+    dataset_version: str = ""
+    dataset_kind: STGCNDatasetKind = "synthetic_clean_room"
+    eval_metrics: dict[str, Any] = field(default_factory=dict)
+    signature_b64: str | None = None
+    signer_fingerprint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -243,10 +323,17 @@ class STGCNManifest:
             "pair_hidden_channels": int(self.pair_hidden_channels),
             "solo_temperature": float(self.solo_temperature),
             "pair_temperature": float(self.pair_temperature),
+            "dataset_version": self.dataset_version,
+            "dataset_kind": self.dataset_kind,
+            "eval_metrics": dict(self.eval_metrics),
             "created_at": self.created_at,
         }
         if self.opset_version is not None:
             payload["opset_version"] = int(self.opset_version)
+        if self.signature_b64 is not None:
+            payload["signature_b64"] = self.signature_b64
+        if self.signer_fingerprint is not None:
+            payload["signer_fingerprint"] = self.signer_fingerprint
         return payload
 
     @classmethod
@@ -271,8 +358,16 @@ class STGCNManifest:
             raw_opset = raw.get("opset_version")
             opset_version = int(raw_opset) if raw_opset is not None else None
             created_at = str(raw.get("created_at", ""))
+            dataset_version = str(raw.get("dataset_version", "")).strip()
+            dataset_kind = str(raw.get("dataset_kind", "synthetic_clean_room")).strip()
+            raw_sig = raw.get("signature_b64")
+            signature_b64 = str(raw_sig).strip() if raw_sig is not None and str(raw_sig).strip() else None
+            raw_fp = raw.get("signer_fingerprint")
+            signer_fingerprint = str(raw_fp).strip().lower() if raw_fp is not None and str(raw_fp).strip() else None
         except (KeyError, TypeError, ValueError) as exc:
             raise STGCNManifestError(f"Malformed ST-GCN manifest fields: {exc}") from exc
+
+        eval_metrics = _validate_eval_metrics(raw.get("eval_metrics"))
 
         if fmt not in {"onnx", "pt"}:
             raise STGCNManifestError(f"Unsupported ST-GCN artifact format: {fmt!r}")
@@ -300,6 +395,12 @@ class STGCNManifest:
             raise STGCNManifestError(
                 f"ST-GCN ONNX opset_version must be in {STGCN_ALLOWED_OPSETS}, got {opset_version!r}"
             )
+        if dataset_kind not in STGCN_DATASET_KINDS:
+            raise STGCNManifestError(
+                f"ST-GCN dataset_kind must be in {STGCN_DATASET_KINDS}, got {dataset_kind!r}"
+            )
+        if signer_fingerprint is not None and not _SHA_RE.fullmatch(signer_fingerprint):
+            raise STGCNManifestError("ST-GCN manifest signer_fingerprint must be 64 lowercase hex characters")
         return cls(
             name=name,
             filename=filename,
@@ -317,7 +418,78 @@ class STGCNManifest:
             pair_temperature=pair_temperature,
             opset_version=opset_version,
             created_at=created_at,
+            dataset_version=dataset_version,
+            dataset_kind=dataset_kind,  # type: ignore[arg-type]
+            eval_metrics=eval_metrics,
+            signature_b64=signature_b64,
+            signer_fingerprint=signer_fingerprint,
         )
+
+
+def stgcn_manifest_signing_payload(manifest_dict: Mapping[str, Any] | STGCNManifest) -> bytes:
+    """Return canonical UTF-8 sorted compact JSON preimage excluding signature fields."""
+    raw = manifest_dict.to_dict() if isinstance(manifest_dict, STGCNManifest) else manifest_dict
+    if not isinstance(raw, Mapping):
+        raise STGCNManifestError("ST-GCN manifest signing payload must be a mapping")
+    stripped = {
+        k: v
+        for k, v in raw.items()
+        if k not in {"signature_b64", "signer_fingerprint"}
+    }
+    try:
+        return json.dumps(stripped, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise STGCNManifestError(f"Could not canonicalize ST-GCN manifest for signing: {exc}") from exc
+
+
+def sign_stgcn_manifest(
+    manifest_dict: Mapping[str, Any] | STGCNManifest,
+    private_key_pem: bytes | str | Ed25519PrivateKey,
+) -> dict[str, Any]:
+    """Sign a manifest dict with Ed25519 and return a copy with ``signature_b64`` & ``signer_fingerprint``."""
+    raw = manifest_dict.to_dict() if isinstance(manifest_dict, STGCNManifest) else dict(manifest_dict)
+    key = _load_ed25519_private_key(private_key_pem)
+    preimage = stgcn_manifest_signing_payload(raw)
+    sig_bytes = key.sign(preimage)
+    out = dict(raw)
+    out["signature_b64"] = base64.b64encode(sig_bytes).decode("ascii")
+    out["signer_fingerprint"] = ed25519_public_key_fingerprint(key.public_key())
+    return out
+
+
+def verify_stgcn_manifest_signature(
+    manifest_dict: Mapping[str, Any] | STGCNManifest,
+    public_key_pem: bytes | str | Ed25519PublicKey,
+) -> bool:
+    """Verify Ed25519 signature over a manifest dict; fail closed on missing, malformed, or tampered input."""
+    raw = manifest_dict.to_dict() if isinstance(manifest_dict, STGCNManifest) else manifest_dict
+    if not isinstance(raw, Mapping):
+        raise STGCNManifestError("ST-GCN manifest must be a mapping for signature verification")
+    sig_b64 = raw.get("signature_b64")
+    if not isinstance(sig_b64, str) or not sig_b64.strip():
+        raise STGCNManifestError("ST-GCN manifest is missing Ed25519 signature_b64")
+    try:
+        sig_bytes = base64.b64decode(sig_b64.strip(), validate=True)
+    except Exception as exc:
+        raise STGCNManifestError(f"ST-GCN manifest signature_b64 is malformed: {exc}") from exc
+    if len(sig_bytes) != 64:
+        raise STGCNManifestError(
+            f"ST-GCN manifest Ed25519 signature must be 64 bytes (got {len(sig_bytes)})"
+        )
+    pub = _load_ed25519_public_key(public_key_pem)
+    expected_fp = ed25519_public_key_fingerprint(pub)
+    claimed_fp = raw.get("signer_fingerprint")
+    if claimed_fp is not None and str(claimed_fp).strip():
+        if not hmac.compare_digest(str(claimed_fp).strip().lower(), expected_fp):
+            raise STGCNManifestError("ST-GCN manifest signer_fingerprint does not match pinned public key")
+    preimage = stgcn_manifest_signing_payload(raw)
+    try:
+        pub.verify(sig_bytes, preimage)
+    except InvalidSignature as exc:
+        raise STGCNManifestError("ST-GCN manifest Ed25519 signature verification failed") from exc
+    except Exception as exc:
+        raise STGCNManifestError(f"ST-GCN manifest signature verification error: {exc}") from exc
+    return True
 
 
 def stgcn_manifest_path_for(artifact_path: Path | str) -> Path:
@@ -346,9 +518,13 @@ def write_stgcn_manifest(
     solo_temperature: float = 1.0,
     pair_temperature: float = 1.0,
     opset_version: int | None = None,
+    dataset_version: str = "",
+    dataset_kind: STGCNDatasetKind = "synthetic_clean_room",
+    eval_metrics: Mapping[str, Any] | None = None,
+    signing_private_key_pem: bytes | str | Ed25519PrivateKey | None = None,
     manifest_out: Path | str | None = None,
 ) -> STGCNManifest:
-    """Hash *artifact_path* in 1 MB chunks and atomically write its manifest."""
+    """Hash *artifact_path* in 1 MB chunks, optionally Ed25519-sign, and atomically write its manifest."""
     path = Path(artifact_path)
     if not path.is_file():
         raise STGCNManifestError(f"Cannot write manifest for missing ST-GCN artifact: {path.name}")
@@ -377,18 +553,24 @@ def write_stgcn_manifest(
         pair_temperature=float(pair_temperature),
         opset_version=opset_version,
         created_at=datetime.now(timezone.utc).isoformat(),
+        dataset_version=str(dataset_version).strip(),
+        dataset_kind=dataset_kind,
+        eval_metrics=_validate_eval_metrics(eval_metrics),
     )
+    payload = manifest.to_dict()
+    if signing_private_key_pem is not None:
+        payload = sign_stgcn_manifest(payload, signing_private_key_pem)
     # Validate structural invariants before persisting.
-    STGCNManifest.from_dict(manifest.to_dict())
+    manifest = STGCNManifest.from_dict(payload)
     target = Path(manifest_out) if manifest_out is not None else stgcn_manifest_path_for(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, target)
     return manifest
 
 
-def load_stgcn_manifest(manifest_path: Path | str) -> STGCNManifest:
+def _load_stgcn_manifest_raw(manifest_path: Path | str) -> tuple[STGCNManifest, dict[str, Any]]:
     path = Path(manifest_path)
     if not path.is_file():
         raise STGCNManifestError(f"ST-GCN manifest missing: {path.name}")
@@ -396,7 +578,14 @@ def load_stgcn_manifest(manifest_path: Path | str) -> STGCNManifest:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise STGCNManifestError(f"Could not parse ST-GCN manifest {path.name}: {exc}") from exc
-    return STGCNManifest.from_dict(raw)
+    if not isinstance(raw, dict):
+        raise STGCNManifestError("ST-GCN manifest must be a JSON object")
+    return STGCNManifest.from_dict(raw), raw
+
+
+def load_stgcn_manifest(manifest_path: Path | str) -> STGCNManifest:
+    manifest, _raw = _load_stgcn_manifest_raw(manifest_path)
+    return manifest
 
 
 def verify_stgcn_artifact(
@@ -405,8 +594,10 @@ def verify_stgcn_artifact(
     *,
     max_bytes: int = STGCN_MAX_CHECKPOINT_BYTES,
     required_provenance: str = STGCN_REQUIRED_PROVENANCE,
+    signing_public_key_pem: bytes | str | Ed25519PublicKey | None = None,
+    require_signature: bool = False,
 ) -> STGCNManifest:
-    """Verify ST-GCN artifact bounds (<= 16 MB), clean provenance, and chunked SHA-256."""
+    """Verify ST-GCN artifact bounds (<= 16 MB), provenance, SHA-256, and optional Ed25519 signature."""
     path = Path(artifact_path)
     if not path.is_file():
         raise STGCNManifestError(f"ST-GCN artifact is missing: {path.name}")
@@ -415,7 +606,17 @@ def verify_stgcn_artifact(
         raise STGCNManifestError(
             f"ST-GCN artifact {path.name} size {actual_size} bytes exceeds limit ({int(max_bytes)} bytes)"
         )
-    resolved = manifest if manifest is not None else load_stgcn_manifest(_resolve_stgcn_manifest_path(path))
+    if manifest is None:
+        resolved, raw_dict = _load_stgcn_manifest_raw(_resolve_stgcn_manifest_path(path))
+    else:
+        resolved = manifest
+        raw_dict = manifest.to_dict()
+    if signing_public_key_pem is not None or require_signature:
+        if signing_public_key_pem is None:
+            raise STGCNManifestError(
+                "Ed25519 signing_public_key_pem is required when require_signature=True"
+            )
+        verify_stgcn_manifest_signature(raw_dict, signing_public_key_pem)
     if manifest is None and resolved.filename != path.name:
         raise STGCNManifestError(
             f"ST-GCN sidecar manifest filename mismatch: expected {resolved.filename!r}, got {path.name!r}"
@@ -439,13 +640,22 @@ def verify_stgcn_artifact(
     return resolved
 
 
-def resolve_stgcn_model(models_dir: Path | str) -> tuple[Path, STGCNManifest] | None:
+def resolve_stgcn_model(
+    models_dir: Path | str,
+    *,
+    signing_public_key_pem: bytes | str | Ed25519PublicKey | None = None,
+    require_signature: bool = False,
+) -> tuple[Path, STGCNManifest] | None:
     """Prefer verified ONNX over verified PyTorch ST-GCN checkpoint in *models_dir*."""
     base = Path(models_dir)
     for filename in (STGCN_ONNX_FILENAME, STGCN_PT_FILENAME):
         candidate = base / filename
         if candidate.is_file():
-            return candidate, verify_stgcn_artifact(candidate)
+            return candidate, verify_stgcn_artifact(
+                candidate,
+                signing_public_key_pem=signing_public_key_pem,
+                require_signature=require_signature,
+            )
     return None
 
 

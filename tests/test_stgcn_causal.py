@@ -83,6 +83,7 @@ def test_forecaster_reserves_vram_ledger_and_emits_calm_output():
         vram_ledger=ledger,
         vram_budget_mb=32,
         require_cuda=False,
+        allow_untrained=True,
     )
     assert ledger.slot(SLOT_YOLO_PYTORCH).allocated_mb == 32
     assert ledger.slot(SLOT_RISK_FORENSIC_ORT).allocated_mb == 0
@@ -116,7 +117,12 @@ def test_forecaster_cuda_if_available():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for GPU ST-GCN test")
     ledger = VRAMLedger(total_memory_mb=8192, device_index=0)
-    forecaster = CausalSTGCNForecaster(device="cuda:0", vram_ledger=ledger, vram_budget_mb=32)
+    forecaster = CausalSTGCNForecaster(
+        device="cuda:0",
+        vram_ledger=ledger,
+        vram_budget_mb=32,
+        allow_untrained=True,
+    )
     kp = np.random.default_rng(1).normal(size=(2, 12, 17, 3)).astype(np.float32)
     pf = np.random.default_rng(2).normal(size=(1, 12, 8)).astype(np.float32)
     out = forecaster.forecast(camera_id=2, keypoints_sequence=kp, pair_features=pf, ts=200.0)

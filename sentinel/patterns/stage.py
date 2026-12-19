@@ -384,6 +384,8 @@ class PatternStage:
         transient_redis_client=None,
         enet_session=None,
         stgcn_forecaster=None,
+        stgcn_shadow_mode: bool | None = None,
+        stgcn_inactive_reason: str | None = None,
         chain_tracker: PrecursorChainTracker | None = None,
         spool_dir: Path | str | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -403,6 +405,18 @@ class PatternStage:
         self._transient_error_at = -math.inf
         self._enet_session = enet_session
         self.stgcn_forecaster = stgcn_forecaster
+        self.stgcn_shadow_mode: bool = (
+            bool(getattr(self.config, "stgcn_shadow_mode", False))
+            if stgcn_shadow_mode is None
+            else bool(stgcn_shadow_mode)
+        )
+        self._stgcn_inactive_reason: str | None = (
+            None
+            if stgcn_forecaster is not None
+            else (stgcn_inactive_reason or ("disabled" if not enabled else "not_provisioned"))
+        )
+        self._stgcn_shadow_forecasts: int = 0
+        self._stgcn_shadow_confirmed: int = 0
         self.chain_tracker = chain_tracker if chain_tracker is not None else PrecursorChainTracker()
         self.scheduler = BurstScheduler(
             budget_per_s=self.config.pose_budget_per_s,
@@ -456,6 +470,7 @@ class PatternStage:
         if not patterns.enabled:
             return cls(
                 unavailable_reason="early warning kill switch is engaged (patterns.enabled=false)",
+                stgcn_inactive_reason="disabled",
                 enabled=False,
                 **common,
             )
@@ -475,23 +490,50 @@ class PatternStage:
             enet_sess = None
         common["enet_session"] = enet_sess
         stgcn_forecaster = None
+        stgcn_inactive_reason: str | None = "not_provisioned"
         try:
-            from sentinel.patterns.manifest import stgcn_model_provisioned  # noqa: PLC0415
+            from sentinel.patterns.manifest import STGCNManifestError, stgcn_model_provisioned  # noqa: PLC0415
             from sentinel.patterns.stgcn import CausalSTGCNForecaster  # noqa: PLC0415
 
             stgcn_path = stgcn_model_provisioned(config)
             if stgcn_path is not None:
+                pubkey_pem: bytes | None = None
+                pubkey_path_raw = getattr(patterns, "stgcn_signing_public_key_path", None)
+                require_sig = bool(getattr(patterns, "stgcn_require_signature", False))
+                if pubkey_path_raw:
+                    try:
+                        pubkey_pem = Path(str(pubkey_path_raw)).read_bytes()
+                    except OSError as key_exc:
+                        raise STGCNManifestError(
+                            f"ST-GCN signing public key unreadable: {key_exc}"
+                        ) from key_exc
+                    require_sig = True
                 stgcn_forecaster = CausalSTGCNForecaster(
                     checkpoint_path=stgcn_path,
                     device_id=device_id,
                     vram_ledger=vram_ledger,
                     require_cuda=True,
                     require_verified=True,
+                    signing_public_key_pem=pubkey_pem,
+                    require_signature=require_sig,
                 )
+                stgcn_inactive_reason = None
         except Exception as exc:
+            msg_low = str(exc).lower()
+            exc_name = exc.__class__.__name__
+            if exc_name == "GPUUnavailableError" or ("cuda" in msg_low and "unavailable" in msg_low):
+                stgcn_inactive_reason = "cuda_unavailable"
+            elif exc_name == "STGCNManifestError":
+                if any(tok in msg_low for tok in ("signature", "signing", "fingerprint", "public key")):
+                    stgcn_inactive_reason = "signature_verification_failed"
+                else:
+                    stgcn_inactive_reason = "manifest_verification_failed"
+            else:
+                stgcn_inactive_reason = "load_failed"
             logger.info("Optional ST-GCN forecaster not loaded (%s); skipping precursor head", redact(str(exc)))
             stgcn_forecaster = None
         common["stgcn_forecaster"] = stgcn_forecaster
+        common["stgcn_inactive_reason"] = stgcn_inactive_reason
         try:
             from sentinel.patterns.manifest import pose_models_dir, resolve_pose_model  # noqa: PLC0415
             from sentinel.patterns.pose import PoseEngine, PoseWorker  # noqa: PLC0415
@@ -514,6 +556,8 @@ class PatternStage:
                     except Exception:
                         logger.debug("Cleanup of optional risk resource failed", exc_info=True)
             common["enet_session"] = None
+            if stgcn_forecaster is not None:
+                common["stgcn_inactive_reason"] = "pose_unavailable"
             common["stgcn_forecaster"] = None
             reason = redact(str(exc)) or exc.__class__.__name__
             logger.warning("Early Warning pattern stage not running: %s", reason)
@@ -541,6 +585,8 @@ class PatternStage:
                     close_fn()
                 except Exception:
                     logger.debug("Optional risk resource close failed", exc_info=True)
+        if self.stgcn_forecaster is not None and self._stgcn_inactive_reason is None:
+            self._stgcn_inactive_reason = "stopped"
         self.baseline.maybe_flush(force=True)
 
     # ── settings / controls ─────────────────────────────────────────────
@@ -728,8 +774,27 @@ class PatternStage:
                         cam.last_stgcn_ts = stgcn_ts
                         cam.last_stgcn_ms = stgcn_ms
                         sg = self._stgcn_summary(forecast)
-                        if sg is not None:
-                            confirmed = getattr(forecast, "confirmed_precursor", None) is not None
+                        confirmed = getattr(forecast, "confirmed_precursor", None) is not None
+                        if self.stgcn_shadow_mode:
+                            self._stgcn_shadow_forecasts += 1
+                            if confirmed:
+                                self._stgcn_shadow_confirmed += 1
+                            if trace is not None and sg is not None:
+                                trace.emit_throttled(
+                                    f"stgcn-shadow:{camera_id}",
+                                    5.0,
+                                    "pattern",
+                                    f"pattern: stgcn shadow forecast {sg['top_precursor']} "
+                                    f"ttc={sg['ttc_s']:.2f}s conf={sg['conf']:.2f}",
+                                    stgcn_shadow=True,
+                                    stgcn_precursor=sg["top_precursor"],
+                                    stgcn_ttc_s=sg["ttc_s"],
+                                    stgcn_conf=sg["conf"],
+                                    stgcn_confirmed=confirmed,
+                                )
+                            if out.pt is not None:
+                                out.pt.pop("sg", None)
+                        elif sg is not None:
                             if out.pt is not None:
                                 if "risk" in out.pt or cam.gate_open or confirmed:
                                     out.pt["sg"] = sg
@@ -873,6 +938,7 @@ class PatternStage:
         frame_best_thresh = cam.last_threshold_log_e
         frame_risk_ms = 0.0
         fresh_stgcn = self._fresh_stgcn_forecast(cam, ts)
+        live_stgcn = None if self.stgcn_shadow_mode else fresh_stgcn
         for pattern in PATTERNS:
             if not settings.pattern_on(pattern):
                 continue
@@ -911,7 +977,7 @@ class PatternStage:
                         calibration=cal_p,
                         observation=obs_unc,
                         regime=regime,
-                        stgcn_forecast=fresh_stgcn,
+                        stgcn_forecast=live_stgcn,
                     )
                 else:
                     decision_fire = cam.events.observe(
@@ -1792,14 +1858,15 @@ class PatternStage:
                     "cp": round(float(min(1.0, max(0.0, cam.last_conformal_p))), 3),
                     "es": round(float(min(9.99, max(0.0, cam.last_epistemic_sd))), 2),
                 }
-        fresh_stgcn = self._fresh_stgcn_forecast(cam, ts)
-        sg = self._stgcn_summary(fresh_stgcn)
-        if sg is not None and (
-            "risk" in pt
-            or (gate is not None and gate.open)
-            or getattr(fresh_stgcn, "confirmed_precursor", None) is not None
-        ):
-            pt["sg"] = sg
+        if not self.stgcn_shadow_mode:
+            fresh_stgcn = self._fresh_stgcn_forecast(cam, ts)
+            sg = self._stgcn_summary(fresh_stgcn)
+            if sg is not None and (
+                "risk" in pt
+                or (gate is not None and gate.open)
+                or getattr(fresh_stgcn, "confirmed_precursor", None) is not None
+            ):
+                pt["sg"] = sg
         pt["inactive"] = sorted(p for p in cam.inactive if settings.pattern_on(p))
         if settings.shadow:
             pt["sh"] = True
@@ -1861,6 +1928,55 @@ class PatternStage:
             out["crops_dropped_stale"] = counters.dropped["stale"]
         return out
 
+    @staticmethod
+    def _stgcn_backend_label(forecaster: Any | None) -> str | None:
+        if forecaster is None:
+            return None
+        backend = str(getattr(forecaster, "backend", "") or "").strip().lower()
+        device = str(getattr(forecaster, "device", "") or "").strip().lower()
+        is_cuda = device.startswith("cuda")
+        if backend == "onnx":
+            return "onnxruntime_cuda" if is_cuda else "onnxruntime_cpu"
+        if backend == "pytorch":
+            return "pytorch_cuda" if is_cuda else "pytorch_cpu"
+        return backend or None
+
+    def _stgcn_status(self) -> dict[str, Any]:
+        forecaster = self.stgcn_forecaster
+        active = forecaster is not None and not bool(getattr(forecaster, "_closed", False))
+        manifest = getattr(forecaster, "manifest", None) if active else None
+        eval_metrics = (
+            dict(manifest.eval_metrics)
+            if manifest is not None and isinstance(getattr(manifest, "eval_metrics", None), dict)
+            else {}
+        )
+        return {
+            "active": active,
+            "shadow_mode": bool(self.stgcn_shadow_mode),
+            "backend": self._stgcn_backend_label(forecaster) if active else None,
+            "model_name": getattr(manifest, "name", None) if manifest is not None else None,
+            "sha256": getattr(manifest, "sha256", None) if manifest is not None else None,
+            "provenance": getattr(manifest, "provenance", None) if manifest is not None else None,
+            "dataset_version": (getattr(manifest, "dataset_version", "") or None) if manifest is not None else None,
+            "dataset_kind": getattr(manifest, "dataset_kind", None) if manifest is not None else None,
+            "signature_verified": bool(getattr(forecaster, "signature_verified", False)) if active else False,
+            "signer_fingerprint": getattr(manifest, "signer_fingerprint", None) if manifest is not None else None,
+            "eval_metrics": eval_metrics,
+            "solo_temperature": (
+                float(manifest.solo_temperature)
+                if manifest is not None and getattr(manifest, "solo_temperature", None) is not None
+                else None
+            ),
+            "pair_temperature": (
+                float(manifest.pair_temperature)
+                if manifest is not None and getattr(manifest, "pair_temperature", None) is not None
+                else None
+            ),
+            "inactive_reason": None if active else (self._stgcn_inactive_reason or "not_provisioned"),
+            "shadow_forecasts_total": int(self._stgcn_shadow_forecasts),
+            "shadow_confirmed_total": int(self._stgcn_shadow_confirmed),
+        }
+
     def status(self) -> dict[str, Any]:
         engine = getattr(self.worker, "engine", None)
         breaker = self.worker.breaker.snapshot() if self.worker is not None else {
@@ -1896,6 +2012,7 @@ class PatternStage:
             "last_error": redact(self.worker.breaker.last_error) if self.worker is not None else None,
             "throttle": self._throttle,
             "shed": self.scheduler.shed,
+            "stgcn": self._stgcn_status(),
             "cameras": cameras,
             "metrics": self.metrics(),
         }

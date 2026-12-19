@@ -49,11 +49,13 @@ from sentinel.patterns.manifest import (  # noqa: E402
     PAIR_SCENE_PRECURSOR_CLASSES,
     SINGLE_PERSON_STGCN_CLASSES,
     STGCN_ALLOWED_OPSETS,
+    STGCN_DATASET_KINDS,
     STGCN_MAX_CHECKPOINT_BYTES,
     STGCN_ONNX_FILENAME,
     STGCN_PT_FILENAME,
     STGCN_REQUIRED_PROVENANCE,
     STGCN_TEMPORAL_WINDOW,
+    STGCNDatasetKind,
     STGCNManifestError,
     write_stgcn_manifest,
 )
@@ -111,9 +113,115 @@ def _fit_temperature(
     return round(final_t if math.isfinite(final_t) else 1.0, 4)
 
 
+def _average_precision_binary(y_true: np.ndarray, y_score: np.ndarray) -> float | None:
+    y_t = (np.asarray(y_true, dtype=np.float64) > 0.5).astype(np.float64)
+    n_pos = int(y_t.sum())
+    if n_pos <= 0:
+        return None
+    order = np.argsort(-np.asarray(y_score, dtype=np.float64), kind="mergesort")
+    y_sorted = y_t[order]
+    tp = np.cumsum(y_sorted)
+    ranks = np.arange(1, len(y_sorted) + 1, dtype=np.float64)
+    precisions = tp / ranks
+    return float((precisions * y_sorted).sum() / float(n_pos))
+
+
+def _expected_calibration_error(probs: np.ndarray, targets: np.ndarray, n_bins: int = 10) -> float:
+    p = np.clip(np.asarray(probs, dtype=np.float64).reshape(-1), 0.0, 1.0)
+    y = (np.asarray(targets, dtype=np.float64).reshape(-1) > 0.5).astype(np.float64)
+    if p.size == 0:
+        return 0.0
+    edges = np.linspace(0.0, 1.0, int(n_bins) + 1)
+    ece = 0.0
+    n_total = float(p.size)
+    for b in range(int(n_bins)):
+        lo, hi = edges[b], edges[b + 1]
+        mask = (p >= lo) & (p <= hi if b == int(n_bins) - 1 else p < hi)
+        cnt = int(mask.sum())
+        if cnt > 0:
+            ece += (cnt / n_total) * abs(float(y[mask].mean()) - float(p[mask].mean()))
+    return float(ece)
+
+
+def _compute_validation_eval_metrics(
+    model: CausalSTGCNNet,
+    x_skel_val: torch.Tensor,
+    x_pair_val: torch.Tensor,
+    y_solo_val: torch.Tensor,
+    y_pair_val: torch.Tensor,
+    *,
+    alert_threshold: float = 0.68,
+    lead_threshold: float = 0.50,
+    nominal_fps: float = 10.0,
+) -> dict[str, Any]:
+    """Compute held-out calibrated validation PR-AUC, ECE, shadow FPR, and causal lead time."""
+    model.eval()
+    with torch.no_grad():
+        solo_seq_logits = model.forward_solo_sequence(x_skel_val)  # (V, T, 5)
+        pair_seq_logits = model.forward_pair_sequence(x_pair_val)  # (V, T, 3)
+        solo_seq_probs = torch.sigmoid(solo_seq_logits).detach().cpu().numpy()
+        pair_seq_probs = torch.sigmoid(pair_seq_logits).detach().cpu().numpy()
+
+    seq_probs = np.concatenate([solo_seq_probs, pair_seq_probs], axis=-1)  # (V, T, 8)
+    final_probs = seq_probs[:, -1, :]  # (V, 8)
+    targets = np.concatenate(
+        [
+            y_solo_val.detach().cpu().numpy(),
+            y_pair_val.detach().cpu().numpy(),
+        ],
+        axis=-1,
+    )  # (V, 8)
+
+    ap_values: list[float] = []
+    for c in range(targets.shape[1]):
+        ap = _average_precision_binary(targets[:, c], final_probs[:, c])
+        if ap is not None:
+            ap_values.append(ap)
+    val_pr_auc = float(np.mean(ap_values)) if ap_values else 0.0
+    val_ece = _expected_calibration_error(final_probs, targets, n_bins=10)
+
+    # Shadow FPR at operational threshold (0.68): false alarm rate over negative validation samples.
+    neg_sample_mask = targets.sum(axis=1) < 0.5
+    if np.any(neg_sample_mask):
+        neg_max_scores = final_probs[neg_sample_mask].max(axis=1)
+        shadow_fpr = float(np.mean(neg_max_scores >= float(alert_threshold)))
+    else:
+        neg_cells = targets < 0.5
+        shadow_fpr = (
+            float(np.mean(final_probs[neg_cells] >= float(alert_threshold)))
+            if np.any(neg_cells)
+            else 0.0
+        )
+
+    # Causal lead time: on positive validation samples, time before final window frame
+    # when the active positive class first crosses lead_threshold.
+    t_len = seq_probs.shape[1]
+    lead_times: list[float] = []
+    for i in range(targets.shape[0]):
+        pos_classes = np.where(targets[i] > 0.5)[0]
+        if pos_classes.size == 0:
+            continue
+        pos_trace = seq_probs[i, :, pos_classes].max(axis=0)  # (T,)
+        hits = np.where(pos_trace >= float(lead_threshold))[0]
+        if hits.size > 0:
+            lead_frames = int((t_len - 1) - int(hits[0]))
+            lead_times.append(max(0.0, float(lead_frames) / max(1.0, float(nominal_fps))))
+        else:
+            lead_times.append(0.0)
+    lead_time_s = float(np.mean(lead_times)) if lead_times else 0.0
+
+    return {
+        "val_pr_auc": round(val_pr_auc, 4),
+        "val_ece": round(val_ece, 4),
+        "shadow_fpr": round(shadow_fpr, 4),
+        "lead_time_s": round(lead_time_s, 3),
+        "val_samples": int(targets.shape[0]),
+    }
+
+
 def _load_corpus(
     corpus_path_or_cfg: Path | str | BehavioralCorpusConfig | Mapping[str, np.ndarray],
-) -> tuple[dict[str, np.ndarray], str]:
+) -> tuple[dict[str, np.ndarray], str, str, STGCNDatasetKind]:
     if isinstance(corpus_path_or_cfg, BehavioralCorpusConfig):
         if corpus_path_or_cfg.provenance != STGCN_REQUIRED_PROVENANCE:
             raise STGCNManifestError(
@@ -121,7 +229,8 @@ def _load_corpus(
                 f"expected {STGCN_REQUIRED_PROVENANCE!r}"
             )
         arrays, _records = generate_clean_behavioral_corpus(corpus_path_or_cfg)
-        return arrays, PROVENANCE_CLEAN
+        ds_ver = f"clean-room-synth-v1-seed{corpus_path_or_cfg.seed}-n{corpus_path_or_cfg.samples_per_class}"
+        return arrays, PROVENANCE_CLEAN, ds_ver, "synthetic_clean_room"
 
     if isinstance(corpus_path_or_cfg, Mapping):
         raw_prov = corpus_path_or_cfg.get("provenance")
@@ -134,8 +243,23 @@ def _load_corpus(
                 f"Refusing non-commercial or unverified corpus provenance {prov!r}; "
                 f"expected {STGCN_REQUIRED_PROVENANCE!r}"
             )
-        arrays = {k: np.asarray(v) for k, v in corpus_path_or_cfg.items() if k != "provenance"}
-        return arrays, prov
+        raw_ver = corpus_path_or_cfg.get("dataset_version")
+        ds_ver = (
+            str(raw_ver.item()).strip()
+            if isinstance(raw_ver, np.ndarray) and raw_ver.ndim == 0
+            else str(raw_ver or "mapping-v1").strip()
+        )
+        raw_kind = corpus_path_or_cfg.get("dataset_kind")
+        ds_kind = (
+            str(raw_kind.item()).strip()
+            if isinstance(raw_kind, np.ndarray) and raw_kind.ndim == 0
+            else str(raw_kind or "synthetic_clean_room").strip()
+        )
+        if ds_kind not in STGCN_DATASET_KINDS:
+            raise STGCNManifestError(f"Unsupported dataset_kind {ds_kind!r}; expected one of {STGCN_DATASET_KINDS}")
+        meta_keys = {"provenance", "dataset_version", "dataset_kind"}
+        arrays = {k: np.asarray(v) for k, v in corpus_path_or_cfg.items() if k not in meta_keys}
+        return arrays, prov, ds_ver, ds_kind  # type: ignore[return-value]
 
     p = Path(corpus_path_or_cfg)
     if p.is_dir():
@@ -150,6 +274,8 @@ def _load_corpus(
     if meta_path.is_file():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         provenance = str(meta.get("provenance", ""))
+        ds_ver = str(meta.get("dataset_version") or meta.get("version") or f"corpus-{npz_path.stem}").strip()
+        ds_kind = str(meta.get("dataset_kind") or "synthetic_clean_room").strip()
     else:
         raise STGCNManifestError(f"Corpus metadata.json missing next to {npz_path.name}; provenance unverified")
     if provenance != STGCN_REQUIRED_PROVENANCE:
@@ -157,9 +283,11 @@ def _load_corpus(
             f"Refusing corpus {npz_path.name} with provenance={provenance!r}; "
             f"production ST-GCN requires {STGCN_REQUIRED_PROVENANCE!r}"
         )
+    if ds_kind not in STGCN_DATASET_KINDS:
+        raise STGCNManifestError(f"Unsupported dataset_kind {ds_kind!r}; expected one of {STGCN_DATASET_KINDS}")
     with np.load(npz_path, allow_pickle=False) as loaded:
         arrays = {k: np.asarray(loaded[k]) for k in loaded.files}
-    return arrays, provenance
+    return arrays, provenance, ds_ver, ds_kind  # type: ignore[return-value]
 
 
 def _export_stgcn_onnx(
@@ -225,9 +353,22 @@ def _train_stgcn_on_device(
     seed: int = 42,
     hidden_channels: int = 24,
     pair_hidden_channels: int = 24,
+    dataset_version: str | None = None,
+    dataset_kind: STGCNDatasetKind | None = None,
+    signing_private_key_pem: bytes | str | None = None,
 ) -> dict[str, Any]:
     """Internal training & export routine parameterized by validated ``device``."""
-    arrays, provenance = _load_corpus(corpus_path_or_cfg)
+    arrays, provenance, inferred_version, inferred_kind = _load_corpus(corpus_path_or_cfg)
+    resolved_dataset_version = (
+        str(dataset_version).strip() if dataset_version is not None and str(dataset_version).strip() else inferred_version
+    )
+    resolved_dataset_kind: STGCNDatasetKind = (
+        dataset_kind if dataset_kind is not None else inferred_kind
+    )
+    if resolved_dataset_kind not in STGCN_DATASET_KINDS:
+        raise STGCNManifestError(
+            f"Unsupported dataset_kind {resolved_dataset_kind!r}; expected one of {STGCN_DATASET_KINDS}"
+        )
     required_keys = ("primary_skeletons", "pair_features", "solo_labels", "pair_labels", "is_hard_negative")
     missing = [k for k in required_keys if k not in arrays]
     if missing:
@@ -337,6 +478,14 @@ def _train_stgcn_on_device(
         model.solo_temperature.fill_(solo_temp)
         model.pair_temperature.fill_(pair_temp)
 
+    eval_metrics = _compute_validation_eval_metrics(
+        model,
+        x_skel[val_t],
+        x_pair[val_t],
+        y_solo[val_t],
+        y_pair[val_t],
+    )
+
     if device.type == "cuda":
         torch.cuda.synchronize(device)
 
@@ -367,6 +516,10 @@ def _train_stgcn_on_device(
         pair_hidden_channels=int(pair_hidden_channels),
         solo_temperature=solo_temp,
         pair_temperature=pair_temp,
+        dataset_version=resolved_dataset_version,
+        dataset_kind=resolved_dataset_kind,
+        eval_metrics=eval_metrics,
+        signing_private_key_pem=signing_private_key_pem,
     )
 
     onnx_manifest_dict: dict[str, Any] | None = None
@@ -386,6 +539,10 @@ def _train_stgcn_on_device(
             solo_temperature=solo_temp,
             pair_temperature=pair_temp,
             opset_version=int(opset_version),
+            dataset_version=resolved_dataset_version,
+            dataset_kind=resolved_dataset_kind,
+            eval_metrics=eval_metrics,
+            signing_private_key_pem=signing_private_key_pem,
         )
         onnx_manifest_dict = onnx_manifest.to_dict()
         onnx_path_str = str(onnx_path)
@@ -393,6 +550,10 @@ def _train_stgcn_on_device(
     return {
         "device": str(device),
         "provenance": provenance,
+        "dataset_version": resolved_dataset_version,
+        "dataset_kind": resolved_dataset_kind,
+        "eval_metrics": eval_metrics,
+        "signed": signing_private_key_pem is not None,
         "epochs": int(epochs),
         "num_samples": int(n_samples),
         "final_loss": round(float(final_loss), 6),
@@ -420,6 +581,9 @@ def train_stgcn_gpu(
     seed: int = 42,
     hidden_channels: int = 24,
     pair_hidden_channels: int = 24,
+    dataset_version: str | None = None,
+    dataset_kind: STGCNDatasetKind | None = None,
+    signing_private_key_pem: bytes | str | None = None,
 ) -> dict[str, Any]:
     """Train multi-head Causal ST-GCN strictly on CUDA GPU and export verified artifacts."""
     gpu = require_gpu(int(device_index))
@@ -438,6 +602,9 @@ def train_stgcn_gpu(
         seed=seed,
         hidden_channels=hidden_channels,
         pair_hidden_channels=pair_hidden_channels,
+        dataset_version=dataset_version,
+        dataset_kind=dataset_kind,
+        signing_private_key_pem=signing_private_key_pem,
     )
 
 
@@ -453,7 +620,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--opset", type=int, default=18, choices=list(STGCN_ALLOWED_OPSETS))
     parser.add_argument("--no-onnx", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--dataset-version", type=str, default=None, help="Override dataset_version in manifest")
+    parser.add_argument(
+        "--dataset-kind",
+        type=str,
+        default=None,
+        choices=list(STGCN_DATASET_KINDS),
+        help="Override dataset_kind in manifest",
+    )
+    parser.add_argument(
+        "--signing-key",
+        type=Path,
+        default=None,
+        help="Optional path to Ed25519 private key PEM used to sign exported ST-GCN manifests",
+    )
     args = parser.parse_args(argv)
+
+    signing_pem: bytes | None = None
+    if args.signing_key is not None:
+        signing_pem = Path(args.signing_key).read_bytes()
 
     source: Path | BehavioralCorpusConfig = (
         args.corpus
@@ -470,6 +655,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         export_onnx=not args.no_onnx,
         opset_version=args.opset,
         seed=args.seed,
+        dataset_version=args.dataset_version,
+        dataset_kind=args.dataset_kind,
+        signing_private_key_pem=signing_pem,
     )
     print(json.dumps(summary, indent=2))
     return 0

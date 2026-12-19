@@ -234,6 +234,33 @@ def _inference_block(raw: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _stgcn_block(raw: dict[str, Any] | None, config: Any) -> dict[str, Any]:
+    ts = (raw.get("updated_at") if "updated_at" in raw else raw.get("ts")) if raw else None
+    fresh = raw is not None and (not isinstance(ts, (int, float)) or time.time() - float(ts) <= STATUS_MAX_AGE_S)
+    if fresh and isinstance(raw.get("stgcn"), dict):
+        sg = dict(raw["stgcn"])
+        sg["inactive_reason"] = _redact(sg.get("inactive_reason"))
+        return sg
+    return {
+        "active": False,
+        "shadow_mode": bool(getattr(config.patterns, "stgcn_shadow_mode", False)),
+        "backend": None,
+        "model_name": None,
+        "sha256": None,
+        "provenance": None,
+        "dataset_version": None,
+        "dataset_kind": None,
+        "signature_verified": False,
+        "signer_fingerprint": None,
+        "eval_metrics": {},
+        "solo_temperature": None,
+        "pair_temperature": None,
+        "inactive_reason": "disabled" if not config.patterns.enabled else "not_provisioned",
+        "shadow_forecasts_total": 0,
+        "shadow_confirmed_total": 0,
+    }
+
+
 def _calibration_dict(row: PatternCalibration) -> dict[str, Any]:
     return {
         "id": row.id, "site_id": row.site_id, "pattern": row.pattern, "label": catalog.display_label(row.pattern),
@@ -308,6 +335,7 @@ async def pattern_status(user: User = Depends(get_current_user), session: AsyncS
     return {
         "kill_switch": not config.patterns.enabled,
         "inference": inference,
+        "stgcn": _stgcn_block(raw, config),
         "provenance": provenance if provenance in {"signed_off", PROVENANCE_PENDING} else PROVENANCE_PENDING,
         "model_id": catalog.MODEL_ID,
         "scorer_version": catalog.SCORER_VERSION,
