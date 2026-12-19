@@ -25,6 +25,7 @@ from sentinel.config import load_config
 from sentinel.profiles.templates import PROFILE_TEMPLATES
 from sentinel.utils.audit import log_audit
 from sentinel.utils.json_data import validate_json_data
+from sentinel.utils.tenant_scope import assert_tenant_match, tenant_select
 
 COVERAGE_OPS.setdefault(
     "zone.create",
@@ -363,6 +364,7 @@ async def create_zone(
     if profile_row is None:
         raise HTTPException(status_code=404, detail="Profile not found")
     profile, camera = profile_row
+    assert_tenant_match(camera, user.tenant_id, resource="camera")
     if body.camera_id is not None and body.camera_id != profile.camera_id:
         raise HTTPException(
             status_code=409,
@@ -451,12 +453,9 @@ async def list_zones(
 ):
     # Get non-deleted cameras for this tenant
     cam_result = await session.execute(
-        select(Camera.id).where(
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+        tenant_select(Camera, user.tenant_id, Camera.deleted_at.is_(None))
     )
-    cam_ids = [row[0] for row in cam_result.all()]
+    cam_ids = [cam.id for cam in cam_result.scalars().all()]
     if not cam_ids:
         return []
 
@@ -480,12 +479,9 @@ async def update_zone(
     require_write_access(user)
     # Verify zone belongs to user's tenant on a non-deleted camera
     cam_result = await session.execute(
-        select(Camera.id).where(
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+        tenant_select(Camera, user.tenant_id, Camera.deleted_at.is_(None))
     )
-    cam_ids = [row[0] for row in cam_result.all()]
+    cam_ids = [cam.id for cam in cam_result.scalars().all()]
     if not cam_ids:
         raise HTTPException(status_code=404, detail="Zone not found")
 
@@ -575,12 +571,9 @@ async def delete_zone(
 ):
     require_write_access(user)
     cam_result = await session.execute(
-        select(Camera.id).where(
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+        tenant_select(Camera, user.tenant_id, Camera.deleted_at.is_(None))
     )
-    cam_ids = [row[0] for row in cam_result.all()]
+    cam_ids = [cam.id for cam in cam_result.scalars().all()]
     if not cam_ids:
         raise HTTPException(status_code=404, detail="Zone not found")
 

@@ -31,6 +31,7 @@ from sentinel.security.merkle_audit import (
     global_merkle_engine,
 )
 from sentinel.security.sei_watermark import global_sei_watermarker
+from sentinel.utils.tenant_scope import tenant_select
 
 router = APIRouter(prefix="/api/audit/chain", tags=["audit_chain"])
 
@@ -57,8 +58,7 @@ async def verify_audit_chain(
 ) -> dict[str, Any]:
     """Verify contiguous cryptographic hash links across all audit blocks."""
     res = await db.execute(
-        select(MerkleAuditBlock)
-        .where(MerkleAuditBlock.tenant_id == current_user.tenant_id)
+        tenant_select(MerkleAuditBlock, current_user.tenant_id)
         .order_by(MerkleAuditBlock.sequence_number.asc())
     )
     blocks = list(res.scalars().all())
@@ -96,8 +96,7 @@ async def list_audit_blocks(
     )
 
     res = await db.execute(
-        select(MerkleAuditBlock)
-        .where(MerkleAuditBlock.tenant_id == current_user.tenant_id)
+        tenant_select(MerkleAuditBlock, current_user.tenant_id)
         .order_by(MerkleAuditBlock.sequence_number.desc())
         .offset(offset)
         .limit(limit)
@@ -165,8 +164,9 @@ async def get_inclusion_proof(
 ) -> dict[str, Any]:
     """Generate bounded epoch Merkle proof path for a given audit sequence number."""
     block_res = await db.execute(
-        select(MerkleAuditBlock).where(
-            MerkleAuditBlock.tenant_id == current_user.tenant_id,
+        tenant_select(
+            MerkleAuditBlock,
+            current_user.tenant_id,
             MerkleAuditBlock.sequence_number == sequence_number,
         )
     )
@@ -178,9 +178,9 @@ async def get_inclusion_proof(
         )
 
     seal = await db.scalar(
-        select(MerkleEpochSeal)
-        .where(
-            MerkleEpochSeal.tenant_id == current_user.tenant_id,
+        tenant_select(
+            MerkleEpochSeal,
+            current_user.tenant_id,
             MerkleEpochSeal.start_sequence <= sequence_number,
             MerkleEpochSeal.end_sequence >= sequence_number,
         )
@@ -195,9 +195,9 @@ async def get_inclusion_proof(
         range_end = range_start + _UNSEALED_PROOF_WINDOW - 1
 
     range_blocks_res = await db.execute(
-        select(MerkleAuditBlock)
-        .where(
-            MerkleAuditBlock.tenant_id == current_user.tenant_id,
+        tenant_select(
+            MerkleAuditBlock,
+            current_user.tenant_id,
             MerkleAuditBlock.sequence_number >= range_start,
             MerkleAuditBlock.sequence_number <= range_end,
         )
@@ -277,12 +277,13 @@ async def verify_video_watermark(
             referenced_cameras.add(int(wm_cam))
     if referenced_cameras:
         owned_rows = await db.execute(
-            select(Camera.id).where(
-                Camera.tenant_id == current_user.tenant_id,
+            tenant_select(
+                Camera,
+                current_user.tenant_id,
                 Camera.id.in_(referenced_cameras),
             )
         )
-        owned_ids = {int(cid) for cid in owned_rows.scalars().all()}
+        owned_ids = {int(cam.id) for cam in owned_rows.scalars().all()}
         if not referenced_cameras.issubset(owned_ids):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

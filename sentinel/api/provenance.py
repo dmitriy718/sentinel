@@ -49,6 +49,7 @@ from sentinel.security.hardware_rot import global_hardware_rot
 from sentinel.security.merkle_audit import global_merkle_engine
 from sentinel.security.sei_watermark import global_sei_watermarker
 from sentinel.utils.audit import log_audit
+from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 
 router = APIRouter(prefix="/provenance", tags=["provenance"])
 
@@ -303,19 +304,14 @@ async def get_provenance_receipt(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     await ensure_provenance_tables(db)
-    alert = await db.scalar(
-        select(Alert).where(
-            Alert.id == alert_id,
-            Alert.tenant_id == current_user.tenant_id,
-        )
-    )
+    alert = await get_tenant_entity(db, Alert, alert_id, current_user.tenant_id)
     if alert is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
 
     receipt = await db.scalar(
-        select(ProvenanceReceipt)
-        .where(
-            ProvenanceReceipt.tenant_id == current_user.tenant_id,
+        tenant_select(
+            ProvenanceReceipt,
+            current_user.tenant_id,
             ProvenanceReceipt.alert_id == alert_id,
         )
         .order_by(ProvenanceReceipt.id.desc())
@@ -325,9 +321,9 @@ async def get_provenance_receipt(
         clip = await db.scalar(select(AlertClip).where(AlertClip.alert_id == alert_id))
         if clip is not None and clip.sha256:
             receipt = await db.scalar(
-                select(ProvenanceReceipt)
-                .where(
-                    ProvenanceReceipt.tenant_id == current_user.tenant_id,
+                tenant_select(
+                    ProvenanceReceipt,
+                    current_user.tenant_id,
                     ProvenanceReceipt.clip_sha256 == clip.sha256,
                 )
                 .order_by(ProvenanceReceipt.id.desc())
@@ -417,12 +413,9 @@ async def verify_clip_provenance(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     cam_rows = await db.execute(
-        select(Camera.id).where(
-            Camera.tenant_id == current_user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+        tenant_select(Camera, current_user.tenant_id, Camera.deleted_at.is_(None))
     )
-    owned_camera_ids = {int(cid) for cid in cam_rows.scalars().all()}
+    owned_camera_ids = {int(cam.id) for cam in cam_rows.scalars().all()}
     if payload.expected_camera_id is not None and payload.expected_camera_id not in owned_camera_ids:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -565,8 +558,9 @@ async def _require_existing_key_authorization(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Existing owner approval key signature required for key lifecycle changes",
         )
-    stmt = select(OwnerApprovalKey).where(
-        OwnerApprovalKey.tenant_id == tenant_id,
+    stmt = tenant_select(
+        OwnerApprovalKey,
+        tenant_id,
         OwnerApprovalKey.user_id == user_id,
         OwnerApprovalKey.is_active.is_(True),
     )
@@ -690,9 +684,10 @@ async def delete_owner_approval_key(
     await ensure_provenance_tables(db)
 
     row = await db.scalar(
-        select(OwnerApprovalKey).where(
+        tenant_select(
+            OwnerApprovalKey,
+            current_user.tenant_id,
             OwnerApprovalKey.key_id == key_id,
-            OwnerApprovalKey.tenant_id == current_user.tenant_id,
             OwnerApprovalKey.user_id == current_user.id,
             OwnerApprovalKey.is_active.is_(True),
         )
@@ -749,11 +744,8 @@ async def create_provenance_ws_ticket(
     scope = payload.scope if payload is not None else "provenance_stream"
     alert_id = payload.alert_id if payload is not None else None
     if alert_id is not None:
-        owned_alert = await db.scalar(
-            select(Alert.id).where(
-                Alert.id == alert_id,
-                Alert.tenant_id == current_user.tenant_id,
-            )
+        owned_alert = await get_tenant_entity(
+            db, Alert, alert_id, current_user.tenant_id
         )
         if owned_alert is None:
             raise HTTPException(

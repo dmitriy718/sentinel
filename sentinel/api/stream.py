@@ -33,7 +33,6 @@ import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from sentinel.api.deps import get_current_user, get_db_session
@@ -42,6 +41,7 @@ from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.services import session_revocation
+from sentinel.utils.tenant_scope import get_tenant_entity
 from sentinel.utils.transient_redis import (
     get_transient_redis_async,
     legacy_frame_demand_key,
@@ -228,14 +228,10 @@ async def create_stream_ticket(
     version, session and access-token expiry so the live socket can be
     re-validated and closed when any of them change.
     """
-    camera_result = await session.execute(
-        select(Camera.id).where(
-            Camera.id == body.camera_id,
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+    camera = await get_tenant_entity(
+        session, Camera, body.camera_id, user.tenant_id, not_deleted=True
     )
-    if camera_result.scalar_one_or_none() is None:
+    if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
 
     claims = getattr(request.state, "token_payload", None) or {}
@@ -298,7 +294,10 @@ _ALLOWED_INTERNAL_PUBLISH_NETS: tuple[Any, ...] | None = None
 
 
 @internal_router.post("/auth")
-async def mediamtx_http_auth(body: MediaMTXAuthRequest):
+async def mediamtx_http_auth(
+    body: MediaMTXAuthRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
     """Authorize internal RTSP publish and ticket-gated WHEP reader connections."""
     import ipaddress
     from urllib.parse import parse_qs
@@ -335,7 +334,8 @@ async def mediamtx_http_auth(body: MediaMTXAuthRequest):
     if not ticket:
         raise HTTPException(status_code=401, detail="Missing WHEP ticket")
 
-    _consume_ticket_payload(ticket, camera_id, "whep")
+    ticket_payload = _consume_ticket_payload(ticket, camera_id, "whep")
+    await _get_owned_camera(session, camera_id, int(ticket_payload["tenant_id"]))
     return {"authorized": True}
 
 
@@ -344,14 +344,9 @@ async def _get_owned_camera(
     camera_id: int,
     tenant_id: int,
 ) -> Camera:
-    result = await session.execute(
-        select(Camera).where(
-            Camera.id == camera_id,
-            Camera.tenant_id == tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+    camera = await get_tenant_entity(
+        session, Camera, camera_id, tenant_id, not_deleted=True
     )
-    camera = result.scalar_one_or_none()
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
     return camera
@@ -407,31 +402,25 @@ async def _stream_still_authorized(
 ) -> bool:
     if db_bind is None:
         return True
+    if not ticket_payload or ticket_payload.get("tenant_id") is None:
+        return False
     try:
+        ticket_tenant_id = int(ticket_payload["tenant_id"])
         maker = async_sessionmaker(bind=db_bind, expire_on_commit=False)
         async with maker() as db:
-            cam_query = select(Camera.id).where(
-                Camera.id == camera_id,
-                Camera.deleted_at.is_(None),
+            cam_row = await get_tenant_entity(
+                db, Camera, camera_id, ticket_tenant_id, not_deleted=True
             )
-            if ticket_payload and ticket_payload.get("tenant_id") is not None:
-                cam_query = cam_query.where(
-                    Camera.tenant_id == int(ticket_payload["tenant_id"])
-                )
-            cam_exists = await db.scalar(cam_query)
-            if cam_exists is None:
+            if cam_row is None:
                 return False
-            if ticket_payload and ticket_payload.get("user_id") is not None:
-                user_row = await db.get(User, int(ticket_payload["user_id"]))
+            if ticket_payload.get("user_id") is not None:
+                user_row = await get_tenant_entity(
+                    db, User, int(ticket_payload["user_id"]), ticket_tenant_id
+                )
                 if (
                     user_row is None
                     or not user_row.is_active
                     or user_row.password_change_required
-                ):
-                    return False
-                if (
-                    ticket_payload.get("tenant_id") is not None
-                    and user_row.tenant_id != int(ticket_payload["tenant_id"])
                 ):
                     return False
                 if (

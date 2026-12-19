@@ -270,12 +270,19 @@ async def test_strict_owner_and_cross_tenant_idor_matrix(drill2_env):
             )
         ).status_code == 403
 
-    async with drill2_env["make_client"]("o1") as c_o1, drill2_env["make_client"]("v1") as c_v1, drill2_env["make_client"](None) as anon:
-        # /metrics & grafana-dashboard require owner/admin
+    async with (
+        drill2_env["make_client"]("o1") as c_o1,
+        drill2_env["make_client"]("v1") as c_v1,
+        drill2_env["make_client"]("plat") as c_plat_metrics,
+        drill2_env["make_client"](None) as anon,
+    ):
+        # Global /metrics requires platform admin; grafana-dashboard requires owner/admin
         assert (await anon.get("/metrics")).status_code == 401
         assert (await c_v1.get("/metrics")).status_code == 403
+        assert (await c_o1.get("/metrics")).status_code == 403
+        assert (await c_plat_metrics.get("/metrics")).status_code == 200
         assert (await c_v1.get("/api/metrics/grafana-dashboard")).status_code == 403
-        assert (await c_o1.get("/metrics")).status_code == 200
+        assert (await c_o1.get("/api/metrics/grafana-dashboard")).status_code == 200
 
         # Physical camera cannot host simulator
         sim_block = await c_o1.post(

@@ -90,6 +90,21 @@ async def _seed_viewer(engine, tenant_id: int):
         return user
 
 
+async def _seed_platform_admin(engine, tenant_id: int):
+    """Seed a platform administrator user. Returns the User."""
+    async for session in get_session(engine):
+        user = User(
+            tenant_id=tenant_id,
+            email="platform-admin@test.com",
+            password_hash=hash_password("password123"),
+            role="admin",
+            is_platform_admin=True,
+        )
+        session.add(user)
+        await session.commit()
+        return user
+
+
 async def _seed_profile(engine, camera_id: int):
     """Seed a camera profile. Returns the CameraProfile."""
     async for session in get_session(engine):
@@ -199,6 +214,30 @@ async def viewer_client():
 
     await viewer.aclose()
     await owner_client.aclose()
+    from sentinel.main import app
+    app.dependency_overrides.clear()
+    await engine.dispose()
+
+
+@pytest.fixture
+async def platform_admin_clients():
+    """Tenant + owner + viewer + platform admin sharing a single DB engine.
+
+    Yields ``(platform_admin_client, owner_client, viewer_client)``.
+    """
+    engine = await _setup_db()
+    tenant, _user, _camera = await _seed_base(engine)
+    await _seed_viewer(engine, tenant.id)
+    await _seed_platform_admin(engine, tenant.id)
+
+    plat_client = await _make_client(engine, email="platform-admin@test.com")
+    owner_client = await _make_client(engine, email="test@test.com")
+    viewer = await _make_client(engine, email="viewer@test.com")
+    yield plat_client, owner_client, viewer
+
+    await plat_client.aclose()
+    await owner_client.aclose()
+    await viewer.aclose()
     from sentinel.main import app
     app.dependency_overrides.clear()
     await engine.dispose()

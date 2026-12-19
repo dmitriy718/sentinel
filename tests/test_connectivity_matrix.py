@@ -8,7 +8,8 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_full_connectivity_matrix(authed_client):
+async def test_full_connectivity_matrix(platform_admin_clients):
+    plat_client, authed_client, _viewer = platform_admin_clients
     # Setup prerequisite camera
     cam_resp = await authed_client.post(
         "/api/cameras",
@@ -115,11 +116,13 @@ async def test_full_connectivity_matrix(authed_client):
     r = await authed_client.get("/api/simulator/scenarios")
     assert r.status_code == 200
 
-    # --- Feature 20: Prometheus & OpenTelemetry Metrics ---
-    r = await authed_client.get("/metrics")
+    # --- Feature 20: Prometheus & OpenTelemetry Metrics (platform-admin gated) ---
+    assert (await authed_client.get("/metrics")).status_code == 403
+    assert (await authed_client.get("/api/metrics/summary")).status_code == 403
+    r = await plat_client.get("/metrics")
     assert r.status_code == 200
     assert "sentinel_alerts_triggered_total" in r.text
-    r_sum = await authed_client.get("/api/metrics/summary")
+    r_sum = await plat_client.get("/api/metrics/summary")
     assert r_sum.status_code == 200
 
     # --- Feature 21: Low-Bandwidth Cellular Mode ---

@@ -617,8 +617,10 @@ def test_gpu_bus_trace_copy_has_zero_banned_words_and_reconcile_has_zero_empty_c
 
 
 @pytest.mark.asyncio
-async def test_gpu_runtime_api_endpoints_and_owner_gate(authed_client, viewer_client, monkeypatch):
+async def test_gpu_runtime_api_endpoints_and_owner_gate(platform_admin_clients, monkeypatch):
     from sentinel.api import gpu_runtime as gpu_api
+
+    plat_client, owner_client, viewer = platform_admin_clients
 
     async def _no_redis(_key: str):
         return None
@@ -647,21 +649,24 @@ async def test_gpu_runtime_api_endpoints_and_owner_gate(authed_client, viewer_cl
     reset_default_nvml_governor(gov)
 
     try:
-        res_ledger = await authed_client.get("/api/system/gpu/ledger")
+        res_ledger = await owner_client.get("/api/system/gpu/ledger")
         assert res_ledger.status_code == 200
         body_ledger = res_ledger.json()
         assert body_ledger["total_memory_mb"] == 8192
         assert body_ledger["p2_face_kernels_total"] == 0
 
-        res_voi = await authed_client.get("/api/system/gpu/voi-schedule")
+        res_voi = await owner_client.get("/api/system/gpu/voi-schedule")
         assert res_voi.status_code == 200
         assert res_voi.json()["actions"]["1"] == ACTION_DETECT_POSE_BURST
 
-        res_nvml = await authed_client.get("/api/system/gpu/nvml")
+        # Host-level NVML endpoint is restricted to platform administrators
+        assert (await owner_client.get("/api/system/gpu/nvml")).status_code == 403
+        assert (await viewer.get("/api/system/gpu/nvml")).status_code == 403
+        res_nvml = await plat_client.get("/api/system/gpu/nvml")
         assert res_nvml.status_code == 200
         assert res_nvml.json()["temp_c"] == pytest.approx(76.5)
 
-        res_export = await authed_client.get("/api/system/gpu/export-voi-trajectories")
+        res_export = await owner_client.get("/api/system/gpu/export-voi-trajectories")
         assert res_export.status_code == 200
         exp = res_export.json()
         assert exp["biometric_fields_present"] is False
@@ -670,7 +675,6 @@ async def test_gpu_runtime_api_endpoints_and_owner_gate(authed_client, viewer_cl
         assert set(exp["trajectories"][0].keys()) == set(TRAJECTORY_FIELDS)
 
         # Viewer role can read non-sensitive operational status, but cannot export training tuples
-        viewer, _owner = viewer_client
         viewer_export = await viewer.get("/api/system/gpu/export-voi-trajectories")
         assert viewer_export.status_code == 403
     finally:

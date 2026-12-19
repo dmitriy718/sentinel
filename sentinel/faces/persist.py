@@ -38,6 +38,11 @@ from sentinel.faces.matching import (
 )
 from sentinel.faces.media import write_media
 from sentinel.models.face import FaceRecognitionLog, FaceRelease, FaceSettings, KnownFace, KnownFaceSample
+from sentinel.utils.tenant_scope import (
+    assert_tenant_match,
+    get_tenant_entity,
+    tenant_select,
+)
 
 logger = logging.getLogger("sentinel.faces.persist")
 
@@ -147,23 +152,28 @@ class FaceEventPersister:
             return None
         return (
             await session.execute(
-                select(KnownFace).where(
-                    KnownFace.id == face_id, KnownFace.tenant_id == tenant_id, *active_identity_filter(utcnow())
+                tenant_select(
+                    KnownFace,
+                    tenant_id,
+                    KnownFace.id == face_id,
+                    *active_identity_filter(utcnow()),
                 )
             )
         ).scalar_one_or_none()
 
     async def _log_sighting(self, session, env, tenant_id: int, face: KnownFace, similarity: float, band: str | None,
                             thumb_sealed: str | None, blob_kind: str) -> bool:
+        assert_tenant_match(face, tenant_id, resource="known_face")
         now = utcnow()
         face.last_seen_at = now
         if not face.provisional and face.release_id:
-            release = await session.get(FaceRelease, face.release_id)
+            release = await get_tenant_entity(session, FaceRelease, face.release_id, tenant_id)
             face.expires_at = linked_expiry(face, release, now)
         recent = (
             await session.execute(
-                select(FaceRecognitionLog.id).where(
-                    FaceRecognitionLog.tenant_id == tenant_id,
+                tenant_select(
+                    FaceRecognitionLog,
+                    tenant_id,
                     FaceRecognitionLog.known_face_id == face.id,
                     FaceRecognitionLog.camera_id == env.camera_id,
                     FaceRecognitionLog.created_at >= now - SIGHTING_DEDUP,
@@ -199,10 +209,13 @@ class FaceEventPersister:
         return PersistOutcome("persisted", "sighting logged" if logged else "sighting deduplicated")
 
     async def _add_samples(self, session, tenant_id: int, face: KnownFace, items) -> int:
+        assert_tenant_match(face, tenant_id, resource="known_face")
         existing = (
             await session.execute(
                 select(func.count(KnownFaceSample.id)).where(
-                    KnownFaceSample.known_face_id == face.id, KnownFaceSample.status == "ready"
+                    KnownFaceSample.tenant_id == tenant_id,
+                    KnownFaceSample.known_face_id == face.id,
+                    KnownFaceSample.status == "ready",
                 )
             )
         ).scalar_one()
@@ -266,12 +279,12 @@ class FaceEventPersister:
             return PersistOutcome("rejected", "missing enrollment key")
         duplicate = (
             await session.execute(
-                select(KnownFace.id).where(KnownFace.tenant_id == tenant_id, KnownFace.enroll_key == enroll_key)
+                tenant_select(KnownFace, tenant_id, KnownFace.enroll_key == enroll_key)
             )
         ).scalar_one_or_none()
         if duplicate is not None:
             return PersistOutcome("skipped", "already enrolled (idempotent)")
-        settings = await session.get(FaceSettings, tenant_id)
+        settings = await get_tenant_entity(session, FaceSettings, tenant_id, tenant_id)
         now = utcnow()
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         today = (
@@ -403,33 +416,54 @@ async def apply_face_retention(session: AsyncSession, faces_dir: str, *, now: da
     return {"identities": removed_faces, "sightings": len(old_logs), "suppression_templates": len(old_templates)}
 
 
-async def erase_identity(session: AsyncSession, faces_dir: str, face: KnownFace, *, reason: str) -> None:
+async def erase_identity(
+    session: AsyncSession,
+    faces_dir: str,
+    face: KnownFace,
+    *,
+    reason: str,
+    tenant_id: int | None = None,
+) -> None:
     """Delete an identity, its samples, sightings and images (not legal-hold evidence)."""
     from sentinel.faces.media import delete_media  # noqa: PLC0415
     from sentinel.security.merkle_audit import global_merkle_engine  # noqa: PLC0415
 
-    tenant_id = face.tenant_id
+    if tenant_id is not None:
+        assert_tenant_match(face, tenant_id, resource="known_face")
+    resolved_tenant_id = face.tenant_id
     logs = (
-        await session.execute(select(FaceRecognitionLog).where(FaceRecognitionLog.known_face_id == face.id))
+        await session.execute(
+            tenant_select(
+                FaceRecognitionLog,
+                resolved_tenant_id,
+                FaceRecognitionLog.known_face_id == face.id,
+            )
+        )
     ).scalars().all()
     for log in logs:
         if log.legal_hold:
             log.known_face_id = None  # evidence keeps its crop; the identity link goes
             continue
         if log.thumbnail_path and log.thumbnail_path.startswith("log:"):
-            delete_media(faces_dir, tenant_id, "log", log.thumbnail_path)
+            delete_media(faces_dir, resolved_tenant_id, "log", log.thumbnail_path)
         await session.delete(log)
     samples = (
-        await session.execute(select(KnownFaceSample).where(KnownFaceSample.known_face_id == face.id))
+        await session.execute(
+            tenant_select(
+                KnownFaceSample,
+                resolved_tenant_id,
+                KnownFaceSample.known_face_id == face.id,
+            )
+        )
     ).scalars().all()
     for sample in samples:
         await session.delete(sample)
     if face.thumbnail_path and face.thumbnail_path.startswith("enroll:"):
-        delete_media(faces_dir, tenant_id, "enroll", face.thumbnail_path)
+        delete_media(faces_dir, resolved_tenant_id, "enroll", face.thumbnail_path)
     await global_merkle_engine.append_block(
-        session, tenant_id=tenant_id, action="face.erased",
-        payload={"subject_ref": crypto.subject_ref(tenant_id, face.id), "reason": reason},
+        session, tenant_id=resolved_tenant_id, action="face.erased",
+        payload={"subject_ref": crypto.subject_ref(resolved_tenant_id, face.id), "reason": reason},
         actor_id=None, commit=False,
     )
     await session.delete(face)
-    await bump_gallery_version(session, tenant_id)
+    await bump_gallery_version(session, resolved_tenant_id)

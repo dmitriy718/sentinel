@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sentinel.api.deps import (
     get_current_user,
     get_db_session,
+    require_platform_admin,
     require_strict_owner,
 )
 from sentinel.config import load_config
@@ -49,6 +50,7 @@ from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.security.merkle_audit import global_merkle_engine
 from sentinel.utils.audit import log_audit
+from sentinel.utils.tenant_scope import TenantContext, tenant_select
 
 logger = logging.getLogger("sentinel.api.gpu_runtime")
 
@@ -69,24 +71,23 @@ async def _visible_tenant_camera_ids(
     user: User,
 ) -> tuple[set[int], set[int]]:
     """Return ``(all_active_tenant_cam_ids, role_visible_cam_ids)``."""
+    ctx = TenantContext.from_user(user)
     cam_rows = await db.execute(
-        select(Camera.id).where(
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+        tenant_select(Camera, ctx.tenant_id, Camera.deleted_at.is_(None))
     )
-    all_cam_ids = {int(cid) for cid in cam_rows.scalars().all()}
-    if not all_cam_ids or user.role != "viewer":
+    all_cam_ids = {int(cam.id) for cam in cam_rows.scalars().all()}
+    if not all_cam_ids or ctx.role != "viewer":
         return all_cam_ids, set(all_cam_ids)
 
     shadow_rows = await db.execute(
-        select(PatternCameraSettings.camera_id).where(
-            PatternCameraSettings.tenant_id == user.tenant_id,
+        tenant_select(
+            PatternCameraSettings,
+            ctx.tenant_id,
             PatternCameraSettings.camera_id.in_(all_cam_ids),
             PatternCameraSettings.shadow.is_(True),
         )
     )
-    shadow_ids = {int(cid) for cid in shadow_rows.scalars().all()}
+    shadow_ids = {int(row.camera_id) for row in shadow_rows.scalars().all()}
     return all_cam_ids, (all_cam_ids - shadow_ids)
 
 
@@ -228,7 +229,8 @@ async def get_gpu_voi_schedule(
 async def get_gpu_nvml_pid(
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Return 1 Hz NVML GPU thermal/power probe and anti-windup PID budget (read-only)."""
+    """Return 1 Hz NVML GPU thermal/power probe and anti-windup PID budget (platform admin only)."""
+    require_platform_admin(user)
     cached = await _read_redis_json(NVML_PID_REDIS_KEY)
     if isinstance(cached, dict):
         return {"source": "redis", **cached}

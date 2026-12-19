@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Response
 
-from sentinel.api.deps import get_current_user, require_owner_or_admin
+from sentinel.api.deps import get_current_user, require_owner_or_admin, require_platform_admin
 from sentinel.metrics.exporter import global_metrics_registry
 from sentinel.models.user import User
 from sentinel.services.live_metrics import sample_live_metrics
@@ -24,8 +24,12 @@ router = APIRouter(tags=["metrics"])
 async def get_prometheus_metrics(
     current_user: User = Depends(get_current_user),
 ) -> Response:
-    """Standard Prometheus scrape endpoint formatted in Prometheus text format (version 0.0.4)."""
-    require_owner_or_admin(current_user)
+    """Standard Prometheus scrape endpoint formatted in Prometheus text format (version 0.0.4).
+
+    Restricted to platform administrators because the Prometheus registry holds
+    process-wide cross-tenant counters and gauges.
+    """
+    require_platform_admin(current_user)
     await sample_live_metrics()
     text_metrics = global_metrics_registry.generate_prometheus_text()
     return Response(content=text_metrics, media_type="text/plain; version=0.0.4; charset=utf-8")
@@ -38,8 +42,8 @@ async def get_prometheus_metrics(
 async def get_metrics_summary(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Retrieve full in-memory metrics registry as JSON (owner/admin only)."""
-    require_owner_or_admin(current_user)
+    """Retrieve full in-memory metrics registry as JSON (platform administrator only)."""
+    require_platform_admin(current_user)
     return global_metrics_registry.get_summary_dict()
 
 

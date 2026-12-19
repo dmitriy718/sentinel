@@ -26,6 +26,7 @@ from sentinel.models.user import User
 from sentinel.models.zone import Zone
 from sentinel.utils.audit import log_audit
 from sentinel.utils.export import csv_safe
+from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 
 router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 _EXPORT_LIMIT = 5_000
@@ -86,7 +87,7 @@ async def list_alerts(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    query = select(Alert).where(Alert.tenant_id == user.tenant_id)
+    query = tenant_select(Alert, user.tenant_id)
     if camera_id is not None:
         query = query.where(Alert.camera_id == camera_id)
     if severity is not None:
@@ -137,7 +138,7 @@ async def export_alerts(
                 status_code=400,
                 detail="Export date range cannot exceed 366 days",
             )
-    query = select(Alert).where(Alert.tenant_id == user.tenant_id)
+    query = tenant_select(Alert, user.tenant_id)
     if start is not None:
         query = query.where(Alert.created_at >= start)
     if end is not None:
@@ -161,14 +162,16 @@ async def export_alerts(
     camera_names: dict[int, str] = {}
     if camera_ids:
         cam_result = await session.execute(
-            select(Camera).where(Camera.id.in_(camera_ids))
+            tenant_select(Camera, user.tenant_id, Camera.id.in_(camera_ids))
         )
         camera_names = {c.id: c.name for c in cam_result.scalars().all()}
 
     zone_names: dict[int, str] = {}
     if zone_ids:
         zone_result = await session.execute(
-            select(Zone).where(Zone.id.in_(zone_ids))
+            select(Zone)
+            .join(Camera, Camera.id == Zone.camera_id)
+            .where(Camera.tenant_id == user.tenant_id, Zone.id.in_(zone_ids))
         )
         zone_names = {z.id: z.name for z in zone_result.scalars().all()}
 
@@ -294,10 +297,7 @@ async def get_alert(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    result = await session.execute(
-        select(Alert).where(Alert.id == alert_id, Alert.tenant_id == user.tenant_id)
-    )
-    alert = result.scalar_one_or_none()
+    alert = await get_tenant_entity(session, Alert, alert_id, user.tenant_id)
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
 
@@ -322,10 +322,7 @@ async def update_alert_status(
     session: AsyncSession = Depends(get_db_session),
 ):
     require_write_access(user)
-    result = await session.execute(
-        select(Alert).where(Alert.id == alert_id, Alert.tenant_id == user.tenant_id)
-    )
-    alert = result.scalar_one_or_none()
+    alert = await get_tenant_entity(session, Alert, alert_id, user.tenant_id)
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
 
@@ -382,10 +379,7 @@ async def submit_alert_feedback(
 ):
     """Record operator verification or false-positive feedback for active learning."""
     require_write_access(user)
-    result = await session.execute(
-        select(Alert).where(Alert.id == alert_id, Alert.tenant_id == user.tenant_id)
-    )
-    alert = result.scalar_one_or_none()
+    alert = await get_tenant_entity(session, Alert, alert_id, user.tenant_id)
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
 

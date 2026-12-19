@@ -40,6 +40,7 @@ from sentinel.utils.camera_source import (
     reveal_camera_uri,
 )
 from sentinel.utils.network import UnsafeURL, redact_url_credentials, validate_rtsp_url
+from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 from sentinel.utils.transient_redis import (
     get_transient_redis_async,
     legacy_frame_key,
@@ -281,15 +282,12 @@ async def detect_devices(
     require_write_access(user)
     # Find which devices are already configured
     result = await session.execute(
-        select(Camera.source_uri).where(
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+        tenant_select(Camera, user.tenant_id, Camera.deleted_at.is_(None))
     )
     configured_uris = set()
-    for row in result.all():
+    for cam in result.scalars().all():
         try:
-            configured_uris.add(reveal_camera_uri(row[0]))
+            configured_uris.add(reveal_camera_uri(cam.source_uri))
         except Exception:
             logger.error("A configured camera URI could not be decrypted")
 
@@ -329,8 +327,9 @@ async def create_camera(
         )
     fingerprint = camera_source_fingerprint(body.source_uri, body.source_type)
     duplicate_result = await session.execute(
-        select(Camera).where(
-            Camera.tenant_id == user.tenant_id,
+        tenant_select(
+            Camera,
+            user.tenant_id,
             Camera.source_type == body.source_type,
             Camera.source_fingerprint == fingerprint,
             Camera.deleted_at.is_(None),
@@ -378,7 +377,7 @@ async def list_cameras(
 ):
     if include_deleted:
         require_owner_or_admin(user)
-    query = select(Camera).where(Camera.tenant_id == user.tenant_id)
+    query = tenant_select(Camera, user.tenant_id)
     if not include_deleted:
         query = query.where(Camera.deleted_at.is_(None))
     result = await session.execute(query)
@@ -420,14 +419,9 @@ async def get_camera(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    result = await session.execute(
-        select(Camera).where(
-            Camera.id == camera_id,
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+    camera = await get_tenant_entity(
+        session, Camera, camera_id, user.tenant_id, not_deleted=True
     )
-    camera = result.scalar_one_or_none()
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
     return camera
@@ -440,14 +434,9 @@ async def commission_camera(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Explain whether a configured camera is ready without grabbing its feed."""
-    result = await session.execute(
-        select(Camera).where(
-            Camera.id == camera_id,
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+    camera = await get_tenant_entity(
+        session, Camera, camera_id, user.tenant_id, not_deleted=True
     )
-    camera = result.scalar_one_or_none()
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
     config = load_config()
@@ -525,14 +514,9 @@ async def delete_camera(
 ):
     """Soft-delete a camera by setting deleted_at timestamp."""
     require_write_access(user)
-    result = await session.execute(
-        select(Camera).where(
-            Camera.id == camera_id,
-            Camera.tenant_id == user.tenant_id,
-            Camera.deleted_at.is_(None),
-        )
+    camera = await get_tenant_entity(
+        session, Camera, camera_id, user.tenant_id, not_deleted=True
     )
-    camera = result.scalar_one_or_none()
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
 

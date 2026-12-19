@@ -9,7 +9,6 @@ from urllib.parse import urlsplit
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import (
@@ -33,6 +32,7 @@ from sentinel.utils.network import (
     validate_webhook_url_syntax,
 )
 from sentinel.utils.security import decrypt_value, encrypt_value, get_device_key
+from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 
 COVERAGE_OPS.setdefault(
     "s3.update_config",
@@ -297,8 +297,7 @@ async def list_archived_clips(
 ) -> dict[str, Any]:
     """List historical video clips with local/cloud tiering state."""
     res = await db.execute(
-        select(ArchivedClipMetadata)
-        .where(ArchivedClipMetadata.tenant_id == current_user.tenant_id)
+        tenant_select(ArchivedClipMetadata, current_user.tenant_id)
         .order_by(ArchivedClipMetadata.id.desc())
         .limit(limit)
     )
@@ -323,13 +322,9 @@ async def get_clip_presigned_url(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Generate temporary presigned URL to stream clip directly from S3."""
-    res = await db.execute(
-        select(ArchivedClipMetadata).where(
-            ArchivedClipMetadata.tenant_id == current_user.tenant_id,
-            ArchivedClipMetadata.id == clip_id,
-        )
+    clip = await get_tenant_entity(
+        db, ArchivedClipMetadata, clip_id, current_user.tenant_id
     )
-    clip = res.scalar_one_or_none()
     if not clip:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Archived clip not found")
 

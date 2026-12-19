@@ -749,15 +749,22 @@ async def test_gpu_runtime_cross_tenant_and_viewer_shadow_filtering_and_non_muta
             assert list(voi_v["actions"].keys()) == [str(ids["cam_a1"])]
             assert voi_v["pinned_cameras"] == [ids["cam_a1"]]
 
-            # GET /nvml must NOT mutate PID governor integral/prev_error state
-            gov = get_default_nvml_governor()
-            before_integral = gov._integral
-            nvml_res = await c_viewer.get("/api/system/gpu/nvml")
-            assert nvml_res.status_code == 200
-            assert gov._integral == before_integral
+            # Host-level GET /nvml is platform-admin only (non-platform-admin rejected with 403)
+            assert (await c_viewer.get("/api/system/gpu/nvml")).status_code == 403
 
             # Viewer and Admin cannot export VoI trajectories (strict owner only!)
             assert (await c_viewer.get("/api/system/gpu/export-voi-trajectories")).status_code == 403
+
+        async with multi_tenant_env["make_client"]("owner1") as c_owner_nvml:
+            assert (await c_owner_nvml.get("/api/system/gpu/nvml")).status_code == 403
+
+        # Platform admin reads /nvml and it must NOT mutate PID governor integral/prev_error state
+        async with multi_tenant_env["make_client"]("plat_admin") as c_plat:
+            gov = get_default_nvml_governor()
+            before_integral = gov._integral
+            nvml_res = await c_plat.get("/api/system/gpu/nvml")
+            assert nvml_res.status_code == 200
+            assert gov._integral == before_integral
 
         async with multi_tenant_env["make_client"]("admin1") as c_admin:
             assert (await c_admin.get("/api/system/gpu/export-voi-trajectories")).status_code == 403

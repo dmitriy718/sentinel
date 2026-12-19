@@ -19,6 +19,11 @@ from sentinel.compliance.gate import (
 from sentinel.compliance.policy import current_policy_hash
 from sentinel.models.camera import Camera
 from sentinel.models.face import FaceSettings, Site
+from sentinel.utils.tenant_scope import (
+    assert_tenant_match,
+    get_tenant_entity,
+    tenant_select,
+)
 
 
 def _attestations(settings: FaceSettings | None) -> frozenset[str]:
@@ -57,8 +62,12 @@ async def load_camera_gates(
     *,
     faces_enabled: bool,
     camera_ids: set[int] | None = None,
+    tenant_id: int | None = None,
 ) -> dict[int, GateDecision]:
-    query = select(Camera).where(Camera.deleted_at.is_(None))
+    if tenant_id is not None:
+        query = tenant_select(Camera, tenant_id, Camera.deleted_at.is_(None))
+    else:
+        query = select(Camera).where(Camera.deleted_at.is_(None))
     if camera_ids is not None:
         query = query.where(Camera.id.in_(camera_ids))
     cameras = list((await session.execute(query)).scalars())
@@ -74,12 +83,22 @@ async def load_camera_gates(
     site_ids = {c.site_id for c in cameras if c.site_id}
     sites = {}
     if site_ids:
-        sites = {s.id: s for s in (await session.execute(select(Site).where(Site.id.in_(site_ids)))).scalars()}
+        sites = {
+            s.id: s
+            for s in (
+                await session.execute(
+                    select(Site).where(Site.id.in_(site_ids), Site.tenant_id.in_(tenant_ids))
+                )
+            ).scalars()
+        }
     decisions = {}
     for camera in cameras:
         site = sites.get(camera.site_id) if camera.site_id else None
-        if site is not None and site.tenant_id != camera.tenant_id:
-            site = None  # never evaluate a camera against another tenant's site
+        if site is not None:
+            try:
+                assert_tenant_match(site, camera.tenant_id, resource="site")
+            except (PermissionError, ValueError):
+                site = None  # never evaluate a camera against another tenant's site
         decisions[camera.id] = evaluate_camera_gate(
             gate_input_for(camera, settings.get(camera.tenant_id), site, faces_enabled=faces_enabled)
         )
@@ -129,8 +148,11 @@ def _context_for(
     *,
     faces_enabled: bool,
 ) -> CameraFaceContext:
-    if site is not None and site.tenant_id != camera.tenant_id:
-        site = None
+    if site is not None:
+        try:
+            assert_tenant_match(site, camera.tenant_id, resource="site")
+        except (PermissionError, ValueError):
+            site = None
     gate = evaluate_camera_gate(gate_input_for(camera, settings, site, faces_enabled=faces_enabled))
     allowed, reason = auto_enroll_decision(camera, settings, site, gate)
     return CameraFaceContext(
@@ -174,15 +196,30 @@ def auto_enroll_decision(
 
 
 async def load_camera_context(
-    session: AsyncSession, camera_id: int, *, faces_enabled: bool
+    session: AsyncSession,
+    camera_id: int,
+    *,
+    faces_enabled: bool,
+    tenant_id: int | None = None,
 ) -> CameraFaceContext | None:
-    camera = (
-        await session.execute(select(Camera).where(Camera.id == camera_id, Camera.deleted_at.is_(None)))
-    ).scalar_one_or_none()
+    if tenant_id is not None:
+        camera = await get_tenant_entity(
+            session, Camera, camera_id, tenant_id, not_deleted=True
+        )
+    else:
+        camera = (
+            await session.execute(
+                select(Camera).where(Camera.id == camera_id, Camera.deleted_at.is_(None))
+            )
+        ).scalar_one_or_none()
     if camera is None:
         return None
-    settings = await session.get(FaceSettings, camera.tenant_id)
-    site = await session.get(Site, camera.site_id) if camera.site_id else None
+    settings = await get_tenant_entity(session, FaceSettings, camera.tenant_id, camera.tenant_id)
+    site = (
+        await get_tenant_entity(session, Site, camera.site_id, camera.tenant_id)
+        if camera.site_id
+        else None
+    )
     return _context_for(camera, settings, site, faces_enabled=faces_enabled)
 
 
@@ -191,8 +228,12 @@ async def load_camera_contexts(
     *,
     faces_enabled: bool,
     camera_ids: set[int] | None = None,
+    tenant_id: int | None = None,
 ) -> dict[int, CameraFaceContext]:
-    query = select(Camera).where(Camera.deleted_at.is_(None))
+    if tenant_id is not None:
+        query = tenant_select(Camera, tenant_id, Camera.deleted_at.is_(None))
+    else:
+        query = select(Camera).where(Camera.deleted_at.is_(None))
     if camera_ids is not None:
         query = query.where(Camera.id.in_(camera_ids))
     cameras = list((await session.execute(query)).scalars())
@@ -208,7 +249,14 @@ async def load_camera_contexts(
     site_ids = {c.site_id for c in cameras if c.site_id}
     sites = {}
     if site_ids:
-        sites = {s.id: s for s in (await session.execute(select(Site).where(Site.id.in_(site_ids)))).scalars()}
+        sites = {
+            s.id: s
+            for s in (
+                await session.execute(
+                    select(Site).where(Site.id.in_(site_ids), Site.tenant_id.in_(tenant_ids))
+                )
+            ).scalars()
+        }
     return {
         camera.id: _context_for(
             camera,

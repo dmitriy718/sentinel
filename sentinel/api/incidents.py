@@ -22,6 +22,7 @@ from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.models.user import User
 from sentinel.utils.export import csv_safe
+from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 
 router = APIRouter(prefix="/api/incidents", tags=["incidents"])
 _EXPORT_LIMIT = 5_000
@@ -101,10 +102,7 @@ async def create_incident(
 
     if requested_ids:
         result = await session.execute(
-            select(Alert).where(
-                Alert.id.in_(requested_ids),
-                Alert.tenant_id == user.tenant_id,
-            )
+            tenant_select(Alert, user.tenant_id, Alert.id.in_(requested_ids))
         )
         alerts = result.scalars().all()
         if len(alerts) != len(requested_ids):
@@ -143,7 +141,7 @@ async def list_incidents(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    base_filter = select(Incident).where(Incident.tenant_id == user.tenant_id)
+    base_filter = tenant_select(Incident, user.tenant_id)
     if status_filter:
         base_filter = base_filter.where(Incident.status == status_filter)
 
@@ -182,7 +180,7 @@ async def export_incidents(
                 status_code=400,
                 detail="Export date range cannot exceed 366 days",
             )
-    query = select(Incident).where(Incident.tenant_id == user.tenant_id)
+    query = tenant_select(Incident, user.tenant_id)
     if start is not None:
         query = query.where(Incident.created_at >= start)
     if end is not None:
@@ -208,18 +206,18 @@ async def export_incidents(
         for alert_id in alert_ids
     }
 
-    # Build camera name lookup from alerts
+    # Build camera name lookup from alerts (strictly tenant-scoped)
     camera_names: dict[int, str] = {}
     if all_alert_ids:
         alert_result = await session.execute(
-            select(Alert).where(Alert.id.in_(all_alert_ids))
+            tenant_select(Alert, user.tenant_id, Alert.id.in_(all_alert_ids))
         )
         cam_ids = {
             a.camera_id for a in alert_result.scalars().all() if a.camera_id is not None
         }
         if cam_ids:
             cam_result = await session.execute(
-                select(Camera).where(Camera.id.in_(cam_ids))
+                tenant_select(Camera, user.tenant_id, Camera.id.in_(cam_ids))
             )
             camera_names = {c.id: c.name for c in cam_result.scalars().all()}
 
@@ -267,10 +265,7 @@ async def get_incident(
     incident_alert_ids = membership.get(incident.id, [])
     if incident_alert_ids:
         result = await session.execute(
-            select(Alert).where(
-                Alert.id.in_(incident_alert_ids),
-                Alert.tenant_id == user.tenant_id,
-            )
+            tenant_select(Alert, user.tenant_id, Alert.id.in_(incident_alert_ids))
         )
         fetched_alerts = result.scalars().all()
 
@@ -350,10 +345,7 @@ async def add_alerts_to_incident(
 
     # Validate new alerts
     result = await session.execute(
-        select(Alert).where(
-            Alert.id.in_(requested_ids),
-            Alert.tenant_id == user.tenant_id,
-        )
+        tenant_select(Alert, user.tenant_id, Alert.id.in_(requested_ids))
     )
     alerts = result.scalars().all()
     if len(alerts) != len(requested_ids):
@@ -440,8 +432,7 @@ async def get_incident_replay_timeline(
     if alert_ids:
         rows = (
             await session.execute(
-                select(Alert)
-                .where(Alert.tenant_id == user.tenant_id, Alert.id.in_(alert_ids))
+                tenant_select(Alert, user.tenant_id, Alert.id.in_(alert_ids))
                 .order_by(Alert.created_at.asc())
             )
         ).scalars().all()
@@ -471,13 +462,7 @@ async def get_incident_replay_timeline(
 async def _get_incident(
     incident_id: int, tenant_id: int, session: AsyncSession
 ) -> Incident:
-    result = await session.execute(
-        select(Incident).where(
-            Incident.id == incident_id,
-            Incident.tenant_id == tenant_id,
-        )
-    )
-    incident = result.scalar_one_or_none()
+    incident = await get_tenant_entity(session, Incident, incident_id, tenant_id)
     if incident is None:
         raise HTTPException(status_code=404, detail="Incident not found")
     return incident

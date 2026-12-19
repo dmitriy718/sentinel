@@ -20,6 +20,7 @@ from sentinel.utils.network import (
     validate_webhook_url_syntax,
 )
 from sentinel.utils.security import encrypt_value, get_device_key
+from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 from sentinel.notifications.webhook import (
     deliver_webhook_attempt,
     sign_payload as sign_payload,
@@ -74,8 +75,7 @@ async def list_webhooks(
 ):
     """List all webhooks for the current tenant."""
     result = await session.execute(
-        select(Webhook)
-        .where(Webhook.tenant_id == user.tenant_id)
+        tenant_select(Webhook, user.tenant_id)
         .order_by(Webhook.created_at.desc())
     )
     return [_to_response(wh) for wh in result.scalars().all()]
@@ -142,13 +142,7 @@ async def delete_webhook(
     """Delete a webhook."""
     require_write_access(user)
 
-    result = await session.execute(
-        select(Webhook).where(
-            Webhook.id == webhook_id,
-            Webhook.tenant_id == user.tenant_id,
-        )
-    )
-    webhook = result.scalar_one_or_none()
+    webhook = await get_tenant_entity(session, Webhook, webhook_id, user.tenant_id)
     if webhook is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
 
@@ -165,13 +159,7 @@ async def test_webhook(
     """Send a test payload to a webhook endpoint."""
     require_write_access(user)
 
-    result = await session.execute(
-        select(Webhook).where(
-            Webhook.id == webhook_id,
-            Webhook.tenant_id == user.tenant_id,
-        )
-    )
-    webhook = result.scalar_one_or_none()
+    webhook = await get_tenant_entity(session, Webhook, webhook_id, user.tenant_id)
     if webhook is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
 
@@ -206,10 +194,7 @@ async def deliver_webhook(
     Called from the alert/incident processing pipeline.
     """
     result = await session.execute(
-        select(Webhook).where(
-            Webhook.tenant_id == tenant_id,
-            Webhook.active == True,  # noqa: E712
-        )
+        tenant_select(Webhook, tenant_id, Webhook.active.is_(True))
     )
     webhooks = result.scalars().all()
 

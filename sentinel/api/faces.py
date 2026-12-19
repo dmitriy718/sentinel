@@ -82,6 +82,12 @@ from sentinel.models.footage_change import FootageChangeRequest
 from sentinel.models.user import User
 from sentinel.security.merkle_audit import global_merkle_engine
 from sentinel.utils.audit import log_audit
+from sentinel.utils.tenant_scope import (
+    TenantContext,
+    assert_tenant_match,
+    get_tenant_entity,
+    tenant_select,
+)
 
 router = APIRouter(prefix="/api/faces", tags=["faces"])
 
@@ -149,7 +155,7 @@ async def _settings(session: AsyncSession, tenant_id: int, *, create: bool = Fal
 
 async def _tenant_site(session: AsyncSession, tenant_id: int) -> Site | None:
     return (
-        await session.execute(select(Site).where(Site.tenant_id == tenant_id).order_by(Site.id))
+        await session.execute(tenant_select(Site, tenant_id).order_by(Site.id))
     ).scalars().first()
 
 
@@ -255,7 +261,7 @@ async def get_onboarding(user: User = Depends(get_current_user), session: AsyncS
     site = await _tenant_site(session, user.tenant_id)
     cameras = (
         await session.execute(
-            select(Camera).where(Camera.tenant_id == user.tenant_id, Camera.deleted_at.is_(None)).order_by(Camera.id)
+            tenant_select(Camera, user.tenant_id, Camera.deleted_at.is_(None)).order_by(Camera.id)
         )
     ).scalars().all()
     camera_rows = []
@@ -273,8 +279,9 @@ async def get_onboarding(user: User = Depends(get_current_user), session: AsyncS
         })
     pending = (
         await session.execute(
-            select(FootageChangeRequest).where(
-                FootageChangeRequest.tenant_id == user.tenant_id,
+            tenant_select(
+                FootageChangeRequest,
+                user.tenant_id,
                 FootageChangeRequest.action.in_(FACE_ACTIONS),
                 FootageChangeRequest.status.in_(OPEN_STATUSES),
             )
@@ -322,7 +329,7 @@ async def set_site(body: SiteBody, user: User = Depends(get_current_user),
     site.site_type = body.site_type
     await session.flush()
     cameras = (
-        await session.execute(select(Camera).where(Camera.tenant_id == user.tenant_id, Camera.deleted_at.is_(None)))
+        await session.execute(tenant_select(Camera, user.tenant_id, Camera.deleted_at.is_(None)))
     ).scalars().all()
     for camera in cameras:
         camera.site_id = site.id
@@ -372,12 +379,7 @@ async def update_camera_faces(camera_id: int, body: CameraFaceBody, user: User =
                               session: AsyncSession = Depends(get_db_session)):
     """Restricting changes apply now; widening ones become dual-control requests."""
     _owner(user)
-    camera = (
-        await session.execute(
-            select(Camera).where(Camera.id == camera_id, Camera.tenant_id == user.tenant_id,
-                                 Camera.deleted_at.is_(None))
-        )
-    ).scalar_one_or_none()
+    camera = await get_tenant_entity(session, Camera, camera_id, user.tenant_id, not_deleted=True)
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
     requests = []
@@ -495,13 +497,12 @@ async def auto_enroll_diagnostics(
     sites = {
         s.id: s
         for s in (
-            await session.execute(select(Site).where(Site.tenant_id == user.tenant_id))
+            await session.execute(tenant_select(Site, user.tenant_id))
         ).scalars().all()
     }
     cameras = (
         await session.execute(
-            select(Camera)
-            .where(Camera.tenant_id == user.tenant_id, Camera.deleted_at.is_(None))
+            tenant_select(Camera, user.tenant_id, Camera.deleted_at.is_(None))
             .order_by(Camera.id)
         )
     ).scalars().all()
@@ -761,8 +762,7 @@ async def list_releases(
     _owner_or_admin(user)
     rows = (
         await session.execute(
-            select(FaceRelease)
-            .where(FaceRelease.tenant_id == user.tenant_id)
+            tenant_select(FaceRelease, user.tenant_id)
             .order_by(FaceRelease.id)
             .limit(limit)
         )
@@ -775,24 +775,28 @@ async def revoke_release(release_id: int, user: User = Depends(get_current_user)
                          session: AsyncSession = Depends(get_db_session)):
     """Consent withdrawal: immediate. Linked identities and their data are erased."""
     _owner_or_admin(user)
-    release = (
-        await session.execute(
-            select(FaceRelease).where(FaceRelease.id == release_id, FaceRelease.tenant_id == user.tenant_id)
-        )
-    ).scalar_one_or_none()
+    ctx = TenantContext.from_user(user)
+    release = await get_tenant_entity(session, FaceRelease, release_id, ctx.tenant_id)
     if release is None:
         raise HTTPException(status_code=404, detail="Release not found")
     release.revoked_at = utcnow()
     faces = (
         await session.execute(
-            select(KnownFace).where(KnownFace.tenant_id == user.tenant_id, KnownFace.release_id == release.id)
+            tenant_select(KnownFace, ctx.tenant_id, KnownFace.release_id == release.id)
         )
     ).scalars().all()
     faces_dir = load_config().storage.faces_dir
     for face in faces:
-        await erase_identity(session, faces_dir, face, reason="consent_withdrawn")
+        assert_tenant_match(face, ctx.tenant_id, resource="known_face")
+        await erase_identity(session, faces_dir, face, reason="consent_withdrawn", tenant_id=ctx.tenant_id)
     templates = (
-        await session.execute(select(FaceSuppressionTemplate).where(FaceSuppressionTemplate.release_id == release.id))
+        await session.execute(
+            tenant_select(
+                FaceSuppressionTemplate,
+                ctx.tenant_id,
+                FaceSuppressionTemplate.release_id == release.id,
+            )
+        )
     ).scalars().all()
     for template in templates:
         await session.delete(template)
@@ -826,9 +830,7 @@ def _identity_out(face: KnownFace, *, owner: bool) -> dict:
 
 
 async def _tenant_face(session: AsyncSession, user: User, face_id: int) -> KnownFace:
-    face = (
-        await session.execute(select(KnownFace).where(KnownFace.id == face_id, KnownFace.tenant_id == user.tenant_id))
-    ).scalar_one_or_none()
+    face = await get_tenant_entity(session, KnownFace, face_id, user.tenant_id)
     if face is None:
         raise HTTPException(status_code=404, detail="Identity not found")
     return face
@@ -842,7 +844,7 @@ async def list_identities(
     session: AsyncSession = Depends(get_db_session),
 ):
     _owner_or_admin(user)
-    query = select(KnownFace).where(KnownFace.tenant_id == user.tenant_id, KnownFace.legacy_unverified.is_(False))
+    query = tenant_select(KnownFace, user.tenant_id, KnownFace.legacy_unverified.is_(False))
     if status_filter == "provisional":
         query = query.where(KnownFace.provisional.is_(True))
     elif status_filter == "linked":
@@ -883,11 +885,7 @@ async def link_identity(face_id: int, body: LinkBody, user: User = Depends(get_c
                         session: AsyncSession = Depends(get_db_session)):
     _owner_or_admin(user)
     face = await _tenant_face(session, user, face_id)
-    release = (
-        await session.execute(
-            select(FaceRelease).where(FaceRelease.id == body.release_id, FaceRelease.tenant_id == user.tenant_id)
-        )
-    ).scalar_one_or_none()
+    release = await get_tenant_entity(session, FaceRelease, body.release_id, user.tenant_id)
     now = utcnow()
     if release is None or release.revoked_at is not None or _naive(release.term_end) <= now:
         raise HTTPException(status_code=409, detail="Link to a current, unrevoked signed release")
@@ -942,12 +940,21 @@ async def merge_identities(body: MergeBody, user: User = Depends(get_current_use
     other = await _tenant_face(session, user, body.merge_id)
     keep_count = (
         await session.execute(
-            select(func.count(KnownFaceSample.id)).where(KnownFaceSample.known_face_id == keep.id)
+            select(func.count(KnownFaceSample.id)).where(
+                KnownFaceSample.known_face_id == keep.id,
+                KnownFaceSample.tenant_id == user.tenant_id,
+            )
         )
     ).scalar_one()
     moved = 0
     for sample in (
-        await session.execute(select(KnownFaceSample).where(KnownFaceSample.known_face_id == other.id))
+        await session.execute(
+            tenant_select(
+                KnownFaceSample,
+                user.tenant_id,
+                KnownFaceSample.known_face_id == other.id,
+            )
+        )
     ).scalars().all():
         if keep_count + moved >= MAX_SAMPLES_PER_IDENTITY or sample.encrypted_embedding is None:
             await session.delete(sample)
@@ -958,7 +965,13 @@ async def merge_identities(body: MergeBody, user: User = Depends(get_current_use
         sample.encrypted_embedding = encrypt_embedding(user.tenant_id, keep.id, sample.id, vec)  # re-bind AAD
         moved += 1
     logs = (
-        await session.execute(select(FaceRecognitionLog).where(FaceRecognitionLog.known_face_id == other.id))
+        await session.execute(
+            tenant_select(
+                FaceRecognitionLog,
+                user.tenant_id,
+                FaceRecognitionLog.known_face_id == other.id,
+            )
+        )
     ).scalars().all()
     for log in logs:
         log.known_face_id = keep.id
@@ -985,12 +998,7 @@ async def erase_identity_endpoint(
     face = await _tenant_face(session, user, face_id)
     template_kept = False
     if suppress_release_id is not None:
-        release = (
-            await session.execute(
-                select(FaceRelease).where(FaceRelease.id == suppress_release_id,
-                                          FaceRelease.tenant_id == user.tenant_id)
-            )
-        ).scalar_one_or_none()
+        release = await get_tenant_entity(session, FaceRelease, suppress_release_id, user.tenant_id)
         now = utcnow()
         if (
             release is None
@@ -1004,8 +1012,12 @@ async def erase_identity_endpoint(
                               s.embedding_model or EMBEDDING_MODEL)
             for s in (
                 await session.execute(
-                    select(KnownFaceSample).where(KnownFaceSample.known_face_id == face.id,
-                                                  KnownFaceSample.encrypted_embedding.is_not(None))
+                    tenant_select(
+                        KnownFaceSample,
+                        user.tenant_id,
+                        KnownFaceSample.known_face_id == face.id,
+                        KnownFaceSample.encrypted_embedding.is_not(None),
+                    )
                 )
             ).scalars().all()
         ]
@@ -1023,7 +1035,13 @@ async def erase_identity_endpoint(
                 user.tenant_id, template.id, l2n(np.mean(vectors, axis=0))
             )
             template_kept = True
-    await erase_identity(session, load_config().storage.faces_dir, face, reason="erased_by_user")
+    await erase_identity(
+        session,
+        load_config().storage.faces_dir,
+        face,
+        reason="erased_by_user",
+        tenant_id=user.tenant_id,
+    )
     settings = await _settings(session, user.tenant_id, create=True)
     settings.last_erasure_at = utcnow()
     await _sync_gallery(session, user.tenant_id)
@@ -1045,7 +1063,10 @@ async def list_sightings(
     query = (
         select(FaceRecognitionLog, KnownFace.provisional)
         .join(KnownFace, KnownFace.id == FaceRecognitionLog.known_face_id)
-        .where(FaceRecognitionLog.tenant_id == user.tenant_id)
+        .where(
+            FaceRecognitionLog.tenant_id == user.tenant_id,
+            KnownFace.tenant_id == user.tenant_id,
+        )
     )
     if identity_id is not None:
         query = query.where(FaceRecognitionLog.known_face_id == identity_id)
@@ -1069,12 +1090,7 @@ async def list_sightings(
 async def sighting_thumbnail(log_id: int, user: User = Depends(get_current_user),
                              session: AsyncSession = Depends(get_db_session)):
     _owner(user)
-    log = (
-        await session.execute(
-            select(FaceRecognitionLog).where(FaceRecognitionLog.id == log_id,
-                                             FaceRecognitionLog.tenant_id == user.tenant_id)
-        )
-    ).scalar_one_or_none()
+    log = await get_tenant_entity(session, FaceRecognitionLog, log_id, user.tenant_id)
     if log is None or not log.thumbnail_path:
         raise HTTPException(status_code=404, detail="No image for this sighting")
     kind = "log" if log.thumbnail_path.startswith("log:") else "enroll"

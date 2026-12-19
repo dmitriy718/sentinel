@@ -49,6 +49,7 @@ from sentinel.models.zone import Zone
 from sentinel.storage.s3_archiver import global_s3_archiver
 from sentinel.utils.audit import log_audit
 from sentinel.utils.runtime_flags import set_runtime_flag
+from sentinel.utils.tenant_scope import get_tenant_entity
 
 Handler = Callable[[AsyncSession, FootageChangeRequest, SentinelConfig], Awaitable[dict[str, Any]]]
 
@@ -92,12 +93,7 @@ async def _delete_incident(
     session: AsyncSession, request: FootageChangeRequest, _config: SentinelConfig
 ) -> dict[str, Any]:
     incident_id = int(request.params["incident_id"])
-    result = await session.execute(
-        select(Incident).where(
-            Incident.id == incident_id, Incident.tenant_id == request.tenant_id
-        )
-    )
-    incident = result.scalar_one_or_none()
+    incident = await get_tenant_entity(session, Incident, incident_id, request.tenant_id)
     if incident is None:
         return {"incident_id": incident_id, "deleted": False, "reason": "not found"}
     await log_audit(
@@ -196,6 +192,7 @@ async def _purge_cameras(
         for ref in (
             await session.execute(
                 select(FaceRecognitionLog.thumbnail_path).where(
+                    FaceRecognitionLog.tenant_id == request.tenant_id,
                     FaceRecognitionLog.camera_id.in_(cam_id_subq),
                     FaceRecognitionLog.legal_hold.is_(False),
                     FaceRecognitionLog.thumbnail_path.isnot(None),
@@ -206,6 +203,7 @@ async def _purge_cameras(
     ]
     await session.execute(
         delete(FaceRecognitionLog).where(
+            FaceRecognitionLog.tenant_id == request.tenant_id,
             FaceRecognitionLog.camera_id.in_(cam_id_subq),
             FaceRecognitionLog.legal_hold.is_(False),
         )
@@ -312,8 +310,10 @@ async def _reclaim_archived(
 async def _promote_owner(
     session: AsyncSession, request: FootageChangeRequest, _config: SentinelConfig
 ) -> dict[str, Any]:
-    user = await session.get(User, int(request.params["user_id"]))
-    if user is None or user.tenant_id != request.tenant_id or not user.is_active:
+    user = await get_tenant_entity(
+        session, User, int(request.params["user_id"]), request.tenant_id
+    )
+    if user is None or not user.is_active:
         raise HTTPException(status_code=404, detail="User not found")
     if user.is_platform_admin:
         raise HTTPException(status_code=409, detail="Platform administrators cannot be owners")
@@ -331,8 +331,10 @@ async def _promote_owner(
 async def _remove_owner(
     session: AsyncSession, request: FootageChangeRequest, _config: SentinelConfig
 ) -> dict[str, Any]:
-    user = await session.get(User, int(request.params["user_id"]))
-    if user is None or user.tenant_id != request.tenant_id or user.role != "owner":
+    user = await get_tenant_entity(
+        session, User, int(request.params["user_id"]), request.tenant_id
+    )
+    if user is None or user.role != "owner":
         raise HTTPException(status_code=404, detail="Owner not found")
     remaining = await active_owner_ids(session, request.tenant_id)
     remaining.discard(user.id)
@@ -395,15 +397,9 @@ async def _enable_auto_enroll(
 
 
 async def _tenant_camera(session: AsyncSession, request: FootageChangeRequest) -> Camera:
-    camera = (
-        await session.execute(
-            select(Camera).where(
-                Camera.id == request.params["camera_id"],
-                Camera.tenant_id == request.tenant_id,
-                Camera.deleted_at.is_(None),
-            )
-        )
-    ).scalar_one_or_none()
+    camera = await get_tenant_entity(
+        session, Camera, int(request.params["camera_id"]), request.tenant_id, not_deleted=True
+    )
     if camera is None:
         raise HTTPException(status_code=404, detail="Camera not found")
     return camera
