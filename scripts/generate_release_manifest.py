@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from sentinel.version import __version__
+from sentinel.version import __version__  # noqa: E402
 
 PYTHON_LOCKFILES: tuple[str, ...] = (
     "requirements-core.lock",

@@ -155,11 +155,13 @@ def test_check_release_fails_on_capability_matrix_drift(tmp_path: Path):
 
 
 def test_claude_md_synced_and_has_no_stale_claims():
+    from sentinel.migrations.runner import MIGRATION_VERSIONS
+
     text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
     assert "Sentinel 3.0" not in text
     assert "through migration 013" not in text
     assert "002 through 013" not in text
-    assert "023" in text
+    assert MIGRATION_VERSIONS[-1] in text
     assert "capability_contract.py" in text
     assert "startup_validation.py" in text
     assert "rotate_secrets.py" in text

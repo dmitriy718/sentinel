@@ -34,7 +34,7 @@ WORKDIR /opt/sentinel
 COPY --chown=sentinel:sentinel sentinel/ ./sentinel/
 COPY --chown=sentinel:sentinel scripts/ ./scripts/
 
-ARG SENTINEL_VERSION=4.4.0
+ARG SENTINEL_VERSION=4.5.0
 LABEL org.opencontainers.image.title="sentinel-inference-jetson" \
       org.opencontainers.image.description="Sentinel by Horizon Jetson Orin (JetPack 6.1) GPU inference runtime" \
       org.opencontainers.image.version="${SENTINEL_VERSION}" \

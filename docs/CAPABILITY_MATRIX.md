@@ -1,4 +1,4 @@
-# Sentinel 4.4.0 Capability Matrix
+# Sentinel 4.5.0 Capability Matrix
 
 Every capability listed below is bound to `sentinel/capability_contract.py` and verified automatically by `python scripts/check_release.py`. "Supported" means a tested code path and operational procedure exist; it does not guarantee a camera count, frame rate, or detection probability on unmeasured site footage. Commission every site against its exact hardware and workload.
 
@@ -11,7 +11,7 @@ Every capability listed below is bound to `sentinel/capability_contract.py` and 
 
 ## Capability contract table
 
-| Capability | Sentinel 4.4.0 | Capability ID | Maturity Tier | Verification Gate | Dependency, runtime, or compliance condition |
+| Capability | Sentinel 4.5.0 | Capability ID | Maturity Tier | Verification Gate | Dependency, runtime, or compliance condition |
 |---|---|---|---|---|---|
 | Authenticated dashboard, SPA & REST API | Yes (`amd64` + `arm64`) | `control_plane_api` | `production_ready` | `tests/test_auth_adversarial_integration.py` | Control plane (`Dockerfile`) is torch-free; strict tenant scoping, session revocation, and SQLite WAL (`secure_delete=ON`) or PostgreSQL |
 | Camera scan, First-Run Wizard & Bridge | Yes | `camera_onboarding_bridge` | `production_ready` | `tests/test_gpu_and_camera_bridge.py` | ONVIF/RTSP, USB/V4L2, `scripts/camera_bridge.py`, or `virtual://` simulator |

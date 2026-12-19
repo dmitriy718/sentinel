@@ -37,17 +37,17 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from sentinel.patterns import features as pf
-from sentinel.patterns.catalog import FEATURE_ALLOWLIST, PATTERNS
-from sentinel.patterns.history import CONF_MIN, BoxHistory, PoseSample
-from sentinel.patterns.smoothing import OneEuroFilter
-from sentinel.patterns.stgcn import (
+from sentinel.patterns import features as pf  # noqa: E402
+from sentinel.patterns.catalog import FEATURE_ALLOWLIST, PATTERNS  # noqa: E402
+from sentinel.patterns.history import CONF_MIN, BoxHistory, PoseSample  # noqa: E402
+from sentinel.patterns.smoothing import OneEuroFilter  # noqa: E402
+from sentinel.patterns.stgcn import (  # noqa: E402
     STGCN_TEMPORAL_WINDOW,
     causal_normalize_skeleton_sequence,
 )
-from sentinel.risk.conformal import validate_allowlisted_features
-from sentinel.risk.eprocess import standardize_allowlist_window
-from sentinel.risk.manifest import ENET_WINDOW_T
+from sentinel.risk.conformal import validate_allowlisted_features  # noqa: E402
+from sentinel.risk.eprocess import standardize_allowlist_window  # noqa: E402
+from sentinel.risk.manifest import ENET_WINDOW_T  # noqa: E402
 
 PROVENANCE_CLEAN = "clean_commercial"
 PROVENANCE_BYOD = "research_byod"

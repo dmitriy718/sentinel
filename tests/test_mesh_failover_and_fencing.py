@@ -617,7 +617,7 @@ async def test_api_failover_uses_orch_peers_and_rejects_stale_heartbeat(authed_c
         # Find which node owns cam_id and force handoff_rpc to reject.
         leases_res = await authed_client.get("/api/mesh/leases")
         owner_node = next(
-            l["assigned_node_id"] for l in leases_res.json()["leases"] if l["camera_id"] == cam_id
+            lease["assigned_node_id"] for lease in leases_res.json()["leases"] if lease["camera_id"] == cam_id
         )
         orch.handoff_rpc = lambda _target, _cid, _tok: False
         fo_reject = await authed_client.post(

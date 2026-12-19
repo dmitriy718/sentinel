@@ -217,7 +217,8 @@ def test_live_face_stage_threads_tenant_and_model_telemetry_and_prometheus():
     stage.set_gate(11, gate, trace_11, context=ctx_101)
     stage.set_gate(22, gate, trace_22, context=ctx_202)
 
-    person = lambda tid: PersonBox(track_id=tid, x1=200, y1=40, x2=360, y2=460, confidence=0.95)
+    def person(tid):
+        return PersonBox(track_id=tid, x1=200, y1=40, x2=360, y2=460, confidence=0.95)
 
     # Tenant 101: live_pass, spoof_reject, ir_abstain, error_blocked
     stage.process(11, trace_11, _rgb_frame(1), [person(1)])

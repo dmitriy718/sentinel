@@ -6,6 +6,22 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [4.5.0] - 2026-12-19
+
+### Summary
+
+Sentinel **4.5.0** completes Milestone 5 (Ranks 33–40) AND the full 10-item Behavioral Pattern & Fast Face Cataloging upgrade, concluding the 40-subsystem production hardening arc (`v4.0.0 → v4.1.0 → v4.2.0 → v4.3.0 → v4.4.0 → v4.5.0`) and closing all 22 audit findings (`F-01`–`F-22`): transactional site-signed DP-FedAvg (Migration `028`), quorum-fenced mesh leader lease & two-phase stream handoff replacing Raft claims (Migration `029`), signed streaming OTA with durable anti-rollback & Merkle-audited rollback (Migration `030`), signed ONNX subprocess plugin sandbox & honest `metadata_only` mode, TPM2/external-KEK `KeyVault` wrap custody & live rewrap rotation, truthful `sentinelctl` & dry-run/idempotent audited admin workflows, 11-dependency `/api/ready` & watchdog `ProcessMonitor` integration, and consolidated hardware test abstractions + 6-axis `integration_hardening` failure-path CI suite.
+
+### Added & Hardened
+
+- **Behavioral Pattern & Fast Face Cataloging Core (Items 1–10):**
+  - Clean-room biomechanical skeleton & feature corpus (`scripts/datasets_patterns.py`), 3 new observable patterns (`concealment_egress`, `tailgating_bypass`, `evasive_shielding`) + 7 new allowlisted features (`25` total, `10` patterns), dual-stream 8-class causal ST-GCN (`solo` + `pair_scene`) with CUDA trainer (`scripts/train_stgcn_precursors.py`), 25-feature FP16 E-Net v2 + tilt-centered ST-GCN fusion, multi-cue `PrecursorChainTracker`, and `export_false_positives.py --format training-json`.
+  - Tiered face auto-enrollment gate (Tier A 2-sample fast / Tier B 3-sample desk-distance) + quality-weighted mean, pairwise-verified cross-track `NovelFaceClusterQueue`, sliding-window `uncertain` hysteresis without duplicate visitors, seated head geometry (`upper=0.58`, `head_y=0.22*ph`), 8-sample multi-angle growth, `ProvisionalMap` multi-sample sync (`0.5s` polling), Migration `023` DB thresholds, main-Redis per-camera funnel telemetry, and tenant-isolated diagnostics/tuning API (`GET /api/faces/auto-enroll/diagnostics`, `PATCH /api/faces/settings/auto-enroll`).
+- **Federated Privacy, Quorum Mesh, Signed OTA & Sandboxed Plugins (Ranks 33–36):** Transactional `DPPrivacyAccountant` & `FederatedSiteKey` (Migration `028`, F-14) with Ed25519 site-signed quorum & cross-engine concurrency exhaustion tests; honest `quorum_fenced_lease` mesh replacing Raft claims (Migration `029`, F-20) with total-cluster quorum, monotonic fencing, fixed `mesh.py:301`, two-phase ACKed handoff, and 3/5-node partition tests; canonical `manifest_sha256` + release-authority Ed25519 + streaming `O_NOFOLLOW` artifact verification + `OTAAntiRollbackState` (Migration `030`, F-21) + health-gated activation & rollback; deleted `GenericVisionDetector` stub (F-19) in favor of honest `metadata_only` (`501`, `0 MB` VRAM) and Ed25519 + TOCTOU-verified ONNX `multiprocessing("spawn")` sandbox with `RLIMIT` & timeout kill.
+- **KeyVault Custody, Audited CLI/Admin, Dependency Readiness & Failure-Path Suite (Ranks 37–40):** `VaultWrapProvider` (`TPM2WrapProvider`, `ExternalSecretWrapProvider`, `HostBoundSoftwareWrapProvider`, F-13) + atomic `rewrap_sealed_state` & `verify_recovery`; truthful `sentinelctl` (`version`, real TCP/RTSP `camera probe`, honest `benchmark`, live `doctor`) + `--dry-run`, `Idempotency-Key`, postconditions & audit links on `config/push`, `DELETE /users`, and `restore_backup.py`; fixed missing-mount masking in `watchdog/health.py`, wired `ProcessMonitor` `safe_mode` in `watchdog/runner.py`, and upgraded `/api/ready` (`200`/`503`) & `/api/system/readiness` across all 11 real dependencies; consolidated `tests/fixtures/hardware_abstractions.py` & 6-axis `@pytest.mark.integration_hardening` CI suite (`1,730` backend + `176` frontend tests green).
+
+---
+
 ## [4.4.0] - 2026-12-19
 
 ### Summary

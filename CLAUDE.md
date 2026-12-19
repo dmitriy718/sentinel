@@ -1,6 +1,6 @@
-# CLAUDE.md — Sentinel 4.4 Engineering & Agent Reference
+# CLAUDE.md — Sentinel 4.5 Engineering & Agent Reference
 
-Sentinel 4.4 is a local-first AI camera operations, physical-event early warning, and consented face recognition platform running on Python 3.12 and Node.js 22 across Linux x86-64 NVIDIA GPU servers, ARM64 NVIDIA Jetson Orin edge appliances (JetPack 6.1), and CUDA development workstations.
+Sentinel 4.5 is a local-first AI camera operations, physical-event early warning, and consented face recognition platform running on Python 3.12 and Node.js 22 across Linux x86-64 NVIDIA GPU servers, ARM64 NVIDIA Jetson Orin edge appliances (JetPack 6.1), and CUDA development workstations.
 
 ## Non-negotiable architectural invariants
 
@@ -13,7 +13,7 @@ Sentinel 4.4 is a local-first AI camera operations, physical-event early warning
 7. **Offline-only startup, startup validation & pinned model manifests:** Services never download weights or packages at startup. All models (`ModelManager`, `sentinel/faces/model_manifest.py`, `sentinel/patterns/manifest.py`) are provisioned explicitly via `scripts/download_models.py` and verified against code-pinned sizes and SHA-256 digests before loading. `sentinel/startup_validation.py` runs in API lifespan, fails closed on fatal production misconfigurations, and surfaces structured findings in `/api/ready` and `/api/system/capabilities`.
 8. **Truthful capability contract & release gates:** Runtime capability probes live in `sentinel/capabilities.py`. Every documented capability row in `docs/CAPABILITY_MATRIX.md` is bound to a maturity tier (`production_ready`, `hardware_gated`, `experimental`, `contract_only`) and an executable test gate in `sentinel/capability_contract.py`, enforced automatically by `scripts/check_release.py`. Never advertise an un-wired or un-provisioned capability as ready.
 9. **Secrets & credential hygiene:** Never pass passwords, tokens, RTSP credentials, or Redis/PostgreSQL URLs with injected passwords on CLI arguments, logs, tracebacks, or support bundles. `RedisConfig` and `DatabaseConfig` inject passwords from secret files (`SENTINEL_REDIS__PASSWORD_FILE`, `SENTINEL_REDIS__TRANSIENT_PASSWORD_FILE`, `SENTINEL_DATABASE__PASSWORD_FILE`), fail loudly in production if a configured secret file is missing/unreadable, and redact `__repr__`. Use `scripts/rotate_secrets.py` for atomic secret and evidence-volume rotation.
-10. **Monotonic, additive database migrations:** Schema changes live in `sentinel/migrations/runner.py` (currently monotonic through migration `023`, spanning SQLite WAL with `secure_delete=ON` and PostgreSQL 17 HA). Never rewrite or renumber existing migrations; append new schema versions monotonically. Operations that cannot run inside a transaction (such as post-`012` `VACUUM`) use `maintenance_flags` and execute in `sentinel/maintenance.py`.
+10. **Monotonic, additive database migrations:** Schema changes live in `sentinel/migrations/runner.py` (currently monotonic through migration `030`, spanning SQLite WAL with `secure_delete=ON` and PostgreSQL 17 HA). Never rewrite or renumber existing migrations; append new schema versions monotonically. Operations that cannot run inside a transaction (such as post-`012` `VACUUM`) use `maintenance_flags` and execute in `sentinel/maintenance.py`.
 11. **Core vs. inference dependency split:** `Dockerfile` (`requirements-core.lock`) must remain lightweight and portable across `linux/amd64` and `linux/arm64` with zero GPU/PyTorch/OpenCV packages. GPU packages live only in `Dockerfile.inference` (`requirements-inference-amd64.lock`, CUDA 13.0 wheel index) and `Dockerfile.jetson` (`requirements-jetson.lock` layered over NVIDIA's `24.12-py3-igpu` base image without replacing vendor Torch/CUDA/TensorRT/NumPy/OpenCV).
 
 ## Codebase directory map
@@ -55,7 +55,7 @@ sentinel/
   security/               Per-tenant append-only Merkle audit chain (merkle_audit.py), SEI watermarking, hardware RoT
   services/               Cross-worker session revocation (session_revocation.py), edge VLM triage, NL search, ReID
   utils/                  Tenant scoping (tenant_scope.py), camera URI encryption (camera_source.py), envelope crypto
-  migrations/             Monotonic additive migration runner (002 through 023 in runner.py)
+  migrations/             Monotonic additive migration runner (002 through 030 in runner.py)
   models/                 SQLAlchemy 2.0 async ORM models (camera, alert, face, pattern, footage_change, audit_chain, ...)
   notifications/          Email, Telegram, SMS, WhatsApp, Slack, and HMAC webhook dispatchers
   watchdog/               Process/health monitor, GPU thermal throttle (sentinel:control:throttle), nightly online backups

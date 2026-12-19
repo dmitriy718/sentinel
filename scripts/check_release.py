@@ -12,8 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from sentinel.capability_contract import verify_capability_contract
-from sentinel.version import API_VERSION, __version__
+from sentinel.capability_contract import verify_capability_contract  # noqa: E402
+from sentinel.version import API_VERSION, __version__  # noqa: E402
 
 
 def _package_version(root: Path, path: str) -> str:
