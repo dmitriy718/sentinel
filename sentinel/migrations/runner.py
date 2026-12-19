@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -31,7 +32,14 @@ from sentinel.models.face import (
     KnownFaceSample,
     Site,
 )
-from sentinel.models.fleet import DPFederatedRound, E2EEKeyEnvelope, FleetOTABundle
+from sentinel.models.fleet import (
+    DPFederatedRound,
+    DPFederatedRoundParticipant,
+    DPPrivacyAccountant,
+    E2EEKeyEnvelope,
+    FederatedSiteKey,
+    FleetOTABundle,
+)
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.incident import Incident, IncidentAlert
@@ -57,7 +65,7 @@ from sentinel.utils.camera_source import (
 
 logger = logging.getLogger("sentinel.migrations")
 
-MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 28))
+MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 29))
 MIGRATION_006_TASK_NAME = "incident_alerts_backfill"
 MIGRATION_006_BATCH_SIZE = 200
 MIGRATION_006_MAX_TRACKED_MALFORMED = 500
@@ -1400,6 +1408,19 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             applied_now.append("027")
             applied.add("027")
 
+    if "028" not in applied:
+        async with engine.begin() as connection:
+            await _migrate_028_federated_dp_accountant(connection)
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "028", "applied_at": _migration_timestamp()},
+            )
+        applied_now.append("028")
+        applied.add("028")
+
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
     return applied_now
@@ -1872,3 +1893,64 @@ async def _migrate_026_face_pad_policy(connection) -> None:
             "UPDATE face_settings SET pad_ir_policy = 'abstain_block' "
             "WHERE pad_ir_policy IS NULL OR pad_ir_policy = ''"
         )
+
+
+async def _migrate_028_federated_dp_accountant(connection) -> None:
+    """Create durable DP privacy accountant, site key, and participant tables and backfill spent epsilon."""
+    for model in (
+        DPFederatedRound,
+        DPPrivacyAccountant,
+        FederatedSiteKey,
+        DPFederatedRoundParticipant,
+    ):
+        await connection.run_sync(lambda sync, m=model: m.__table__.create(sync, checkfirst=True))
+
+    tables = await _table_names(connection)
+    if "dp_federated_rounds" not in tables:
+        return
+
+    rows = (
+        await connection.execute(
+            text(
+                "SELECT tenant_id, COALESCE(SUM(epsilon_spent), 0.0) AS spent_eps, "
+                "COUNT(*) AS round_count, COALESCE(MIN(delta_target), 1e-5) AS delta_target "
+                "FROM dp_federated_rounds GROUP BY tenant_id"
+            )
+        )
+    ).fetchall()
+
+    now = _checkpoint_timestamp(connection.dialect.name)
+    for tenant_id, spent_eps, round_count, delta_target in rows:
+        params = {
+            "tenant_id": int(tenant_id),
+            "max_epsilon_budget": 10.0,
+            "cumulative_epsilon": float(spent_eps or 0.0),
+            "delta_target": float(delta_target or 1e-5),
+            "round_counter": int(round_count or 0),
+            "active_round_nonce": secrets.token_hex(16),
+            "used_nonces_json": "[]",
+            "updated_at": now,
+        }
+        if connection.dialect.name == "postgresql":
+            await connection.execute(
+                text(
+                    "INSERT INTO dp_privacy_accountants "
+                    "(tenant_id, max_epsilon_budget, cumulative_epsilon, delta_target, "
+                    "round_counter, active_round_nonce, used_nonces_json, updated_at) "
+                    "VALUES (:tenant_id, :max_epsilon_budget, :cumulative_epsilon, :delta_target, "
+                    ":round_counter, :active_round_nonce, :used_nonces_json, :updated_at) "
+                    "ON CONFLICT (tenant_id) DO NOTHING"
+                ),
+                params,
+            )
+        else:
+            await connection.execute(
+                text(
+                    "INSERT OR IGNORE INTO dp_privacy_accountants "
+                    "(tenant_id, max_epsilon_budget, cumulative_epsilon, delta_target, "
+                    "round_counter, active_round_nonce, used_nonces_json, updated_at) "
+                    "VALUES (:tenant_id, :max_epsilon_budget, :cumulative_epsilon, :delta_target, "
+                    ":round_counter, :active_round_nonce, :used_nonces_json, :updated_at)"
+                ),
+                params,
+            )

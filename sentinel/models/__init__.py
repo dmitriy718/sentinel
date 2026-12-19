@@ -22,7 +22,14 @@ from sentinel.models.face import (
     KnownFaceSample,
     Site,
 )
-from sentinel.models.fleet import DPFederatedRound, E2EEKeyEnvelope, FleetOTABundle
+from sentinel.models.fleet import (
+    DPFederatedRound,
+    DPFederatedRoundParticipant,
+    DPPrivacyAccountant,
+    E2EEKeyEnvelope,
+    FederatedSiteKey,
+    FleetOTABundle,
+)
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.frame_embedding import FrameEmbedding
@@ -93,6 +100,8 @@ __all__ = [
     "CellularModeConfig",
     "CleanupOutboxItem",
     "DPFederatedRound",
+    "DPFederatedRoundParticipant",
+    "DPPrivacyAccountant",
     "DeferredClipRequest",
     "DetachedApprovalSignature",
     "DigitalTwinAsset",
@@ -105,6 +114,7 @@ __all__ = [
     "FaceSuppressionTemplate",
     "FaceSettings",
     "FaceSubjectRequest",
+    "FederatedSiteKey",
     "FleetOTABundle",
     "KnownFaceSample",
     "Site",

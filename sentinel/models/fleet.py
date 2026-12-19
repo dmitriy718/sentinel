@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import secrets
 from typing import Any
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -13,6 +24,10 @@ from sentinel.models.base import Base
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _default_round_nonce() -> str:
+    return secrets.token_hex(16)
 
 
 class FleetOTABundle(Base):
@@ -54,6 +69,80 @@ class DPFederatedRound(Base):
     epsilon_spent: Mapped[float] = mapped_column(Float, nullable=False)
     delta_target: Mapped[float] = mapped_column(Float, nullable=False)
     aggregated_payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class DPPrivacyAccountant(Base):
+    """Durable per-tenant differential-privacy budget ledger & round nonce state."""
+
+    __tablename__ = "dp_privacy_accountants"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("tenants.id"), nullable=False, unique=True, index=True
+    )
+    max_epsilon_budget: Mapped[float] = mapped_column(Float, nullable=False, default=10.0)
+    cumulative_epsilon: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    delta_target: Mapped[float] = mapped_column(Float, nullable=False, default=1e-5)
+    round_counter: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    active_round_nonce: Mapped[str] = mapped_column(
+        String(64), nullable=False, default=_default_round_nonce
+    )
+    used_nonces_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class FederatedSiteKey(Base):
+    """Tenant-enrolled Ed25519 public key authenticating a participating federated site."""
+
+    __tablename__ = "federated_site_keys"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "site_id", name="uq_federated_site_keys_tenant_site"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("tenants.id"), nullable=False, index=True
+    )
+    site_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    public_key_pem: Mapped[str] = mapped_column(Text, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    enrolled_by_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class DPFederatedRoundParticipant(Base):
+    """Per-round cryptographic participant receipt preventing duplicate sites in a quorum."""
+
+    __tablename__ = "dp_federated_round_participants"
+    __table_args__ = (
+        UniqueConstraint(
+            "round_id", "site_id", name="uq_dp_federated_round_participants_round_site"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    round_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("dp_federated_rounds.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    tenant_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("tenants.id"), nullable=False, index=True
+    )
+    site_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    signature_b64: Mapped[str] = mapped_column(Text, nullable=False)
+    round_nonce: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )
