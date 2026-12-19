@@ -376,6 +376,19 @@ export const handlers = [
   }),
 
   // Stream
+  http.get('/api/stream/config', () => {
+    return HttpResponse.json({
+      live_transport: 'websocket',
+      live_path: '/ws/live/{camera_id}',
+      whep_enabled: false,
+      whep_path: null,
+      whep_ice_servers: [],
+      max_viewers_per_camera: 4,
+      max_sockets_per_user: 6,
+      max_fps: 15,
+      session_max_hours: 12,
+    })
+  }),
   http.post('/api/stream/ticket', () => {
     return HttpResponse.json({ ticket: 'mock-ticket', expires_in: 300 })
   }),

@@ -95,7 +95,7 @@ export const monitorKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'Live View streams source-rate camera video over an authenticated WebSocket (/ws/live/{camera_id}) backed by per-camera CaptureReader threads and an isolated, in-memory redis-transient broker. The legacy non-functional WebRTC WHEP stub was removed in Sentinel 3.0. Each binary JPEG frame carries a 16-byte capture header so the browser canvas draws video and matching JSON perception packets on the exact same frame. When no operator is watching a camera, live JPEG encoding drops to zero.',
+              'Live View streams source-rate camera video over an authenticated WebSocket (/ws/live/{camera_id}) backed by per-camera CaptureReader threads and an isolated, in-memory redis-transient broker. When WebRTC WHEP is enabled in /api/stream/config, the player negotiates a single-use WHEP session with ICE trickle support and gates video handoff on the first decoded frame, automatically falling back to WebSocket JPEG frames on ICE failure, HTTP error, or stall. Each binary JPEG frame carries a 16-byte capture header so the browser canvas draws video and matching JSON perception packets on the exact same frame. When no operator is watching a camera, live JPEG encoding drops to zero.',
           },
           {
             type: 'bullets',

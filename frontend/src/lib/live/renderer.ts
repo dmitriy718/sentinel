@@ -52,6 +52,11 @@ export interface OverlayOptions {
   now: number;
   width: number;
   height: number;
+  /** When true, skip drawing the WS JPEG base frame (used when WHEP `<video>` is active beneath). */
+  skipVideoFrame?: boolean;
+  /** Intrinsic video width/height when rendering transparent overlays over `<video>`. */
+  videoWidth?: number;
+  videoHeight?: number;
 }
 
 export interface OverlayState {
@@ -191,10 +196,10 @@ export function renderOverlay<I extends DrawableImage>(
   const animate = !options.reducedMotion && mode !== 'guard';
   ctx.clearRect(0, 0, width, height);
   const frame = snapshot.frame;
-  const srcW = frame?.width || snapshot.packetW;
-  const srcH = frame?.height || snapshot.packetH;
+  const srcW = (options.skipVideoFrame ? options.videoWidth : undefined) || frame?.width || snapshot.packetW;
+  const srcH = (options.skipVideoFrame ? options.videoHeight : undefined) || frame?.height || snapshot.packetH;
   const rect = containRect(srcW, srcH, width, height);
-  if (frame) {
+  if (frame && !options.skipVideoFrame) {
     ctx.drawImage(frame.image as unknown as CanvasImageSource, rect.x, rect.y, rect.w, rect.h);
   }
 

@@ -3,6 +3,7 @@ import type { HudStats } from '@/lib/live/engine';
 import { LIVE_COPY, MODE_DESCRIPTIONS, MODE_LABELS } from '@/lib/live/copy';
 import type { LiveModeName } from '@/lib/live/protocol';
 import type { OverlayToggles } from '@/lib/live/renderer';
+import type { LiveTransportMode } from '@/lib/live/whep';
 
 export type HudToggles = OverlayToggles & { hud: boolean };
 
@@ -37,6 +38,7 @@ export default function LiveHUD({
   stale,
   compact = false,
   gpuTelemetry,
+  transport = 'ws',
 }: {
   stats: HudStats;
   mode: LiveModeName;
@@ -49,6 +51,7 @@ export default function LiveHUD({
   stale: boolean;
   compact?: boolean;
   gpuTelemetry?: HudGpuTelemetry;
+  transport?: LiveTransportMode;
 }) {
   const aiFps = stats.aiFps ?? 0;
   const beat = live && !stale && aiFps > 0 && !reducedMotion
@@ -75,6 +78,22 @@ export default function LiveHUD({
             role="img"
           />
           <span className={live && !stale ? 'text-emerald-300' : 'text-slate-400'}>{LIVE_COPY.live}</span>
+          {transport === 'webrtc' && (
+            <span
+              data-testid="live-transport-badge"
+              className="rounded border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold tracking-wide text-emerald-200"
+            >
+              {LIVE_COPY.transportWebRtc}
+            </span>
+          )}
+          {transport === 'ws_fallback' && (
+            <span
+              data-testid="live-transport-badge"
+              className="rounded border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold tracking-wide text-amber-200"
+            >
+              {LIVE_COPY.transportWsFallback}
+            </span>
+          )}
         </span>
         {toggles.hud && (
           <>

@@ -30,6 +30,7 @@ import {
 import AIVisionPlayer from '@/components/live/AIVisionPlayer';
 import type { HudToggles } from '@/components/live/LiveHUD';
 import { useReducedMotion } from '@/hooks/useReducedMotion';
+import { useStreamConfig } from '@/hooks/useStreamConfig';
 import type { ConnectionStatus } from '@/lib/live/liveConnection';
 
 type ReadinessData = Awaited<ReturnType<typeof systemApi.readiness>>['data'];
@@ -315,6 +316,7 @@ function DashboardCameraPreview({
   onStatus: (status: ConnectionStatus) => void;
 }) {
   const reducedMotion = useReducedMotion();
+  const streamConfig = useStreamConfig();
   return (
     <AIVisionPlayer
       cameraId={camera.id}
@@ -328,6 +330,9 @@ function DashboardCameraPreview({
       compact
       className="h-full w-full"
       onStatusChange={onStatus}
+      whepEnabled={streamConfig.whep_enabled}
+      whepIceServers={streamConfig.whep_ice_servers}
+      whepPath={streamConfig.whep_path}
     />
   );
 }

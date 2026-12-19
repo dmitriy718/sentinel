@@ -11,6 +11,15 @@ import {
 } from '@/lib/live/liveConnection';
 import { frameJpeg, type LiveModeName, type PatternLayer } from '@/lib/live/protocol';
 import { effectiveMode, renderOverlay, type DrawnBox, type OverlayState } from '@/lib/live/renderer';
+import {
+  buildTrickleIceSdpFrag,
+  buildWhepUrl,
+  DEFAULT_ICE_GATHER_TIMEOUT_MS,
+  DEFAULT_WHEP_TIMEOUT_MS,
+  normalizeIceServers,
+  resolveWhepLocation,
+  type LiveTransportMode,
+} from '@/lib/live/whep';
 import { hitTest, type RibbonBucket } from '@/lib/live/overlayMath';
 import { BAND_LABELS, LIVE_COPY } from '@/lib/live/copy';
 import LiveHUD, { type HudGpuTelemetry, type HudToggles } from './LiveHUD';
@@ -20,6 +29,10 @@ import TimelineRibbon from './TimelineRibbon';
 import { useLiveLink, type WatchedTrack } from './liveLinkContext';
 
 type Decoded = (ImageBitmap | HTMLImageElement) & { close?: () => void };
+type VideoWithFrameCallback = HTMLVideoElement & {
+  requestVideoFrameCallback?: (callback: () => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
 
 const EMPTY_STATS: HudStats = {
   videoFps: 0, rxFps: 0, aiFps: null, gpuMs: null, gpuHistory: [], tracked: 0, jitterMs: 0,
@@ -86,6 +99,9 @@ export interface AIVisionPlayerProps {
   createSocket?: (url: string) => WebSocket;
   decode?: (blob: Blob) => Promise<Decoded>;
   whepEnabled?: boolean;
+  whepIceServers?: ReadonlyArray<string | RTCIceServer>;
+  whepPath?: string | null;
+  whepTimeoutMs?: number;
 }
 
 /**
@@ -111,8 +127,12 @@ export default function AIVisionPlayer({
   createSocket,
   decode = decodeJpeg,
   whepEnabled = false,
+  whepIceServers,
+  whepPath,
+  whepTimeoutMs = DEFAULT_WHEP_TIMEOUT_MS,
 }: AIVisionPlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null | undefined>(undefined);
   const engineRef = useRef(new LiveEngine<Decoded>());
@@ -121,12 +141,18 @@ export default function AIVisionPlayer({
   const sizeRef = useRef({ width: 0, height: 0, dpr: 1 });
   const overlayStateRef = useRef<OverlayState | null>(null);
   const inFlightRef = useRef(0);
+  const whepActiveRef = useRef(false);
   const link = useLiveLink();
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [stats, setStats] = useState<HudStats>(EMPTY_STATS);
   const [stale, setStale] = useState(false);
   const [relayDown, setRelayDown] = useState(false);
   const [hasVideo, setHasVideo] = useState(false);
+  const [whepSession, setWhepSession] = useState<{
+    cameraId: number;
+    active: boolean;
+    transport: LiveTransportMode;
+  }>({ cameraId, active: false, transport: 'ws' });
   const [banner, setBanner] = useState<{ text: string; severity: string; type?: string } | null>(null);
   const [patternLayer, setPatternLayer] = useState<PatternLayer | null>(null);
   const [ribbon, setRibbon] = useState<{ buckets: RibbonBucket[]; ticks: TimelineTick[]; now: number }>(() => ({
@@ -134,6 +160,10 @@ export default function AIVisionPlayer({
   }));
   const [hovered, setHovered] = useState<HoverCard | null>(null);
   const shownMode = effectiveMode(mode, reducedMotion);
+  const iceServersKey = JSON.stringify(normalizeIceServers(whepIceServers));
+  const whepActive = whepEnabled && whepSession.cameraId === cameraId && whepSession.active;
+  const transportMode: LiveTransportMode =
+    !whepEnabled || whepSession.cameraId !== cameraId ? 'ws' : whepSession.transport;
 
   const latest = useRef({ mode, reducedMotion, toggles, zones, highlight: link?.hoveredTrack ?? null });
   useEffect(() => {
@@ -145,13 +175,16 @@ export default function AIVisionPlayer({
     onStatusRef.current = onStatusChange;
   }, [onStatusChange]);
 
-  // Socket lifecycle.
+  // WebSocket lifecycle (video fallback + live AI perception/face/pattern packets).
   useEffect(() => {
     const engine = engineRef.current;
     const connection = new LiveConnection(
       cameraId,
       {
         onFrame: (header, data) => {
+          // Once WHEP video has confirmed a decoded frame, suppress WS JPEG decode
+          // while keeping JSON AI overlays active over the WebSocket.
+          if (whepActiveRef.current) return;
           if (inFlightRef.current >= MAX_DECODES_IN_FLIGHT) return;
           inFlightRef.current += 1;
           const arrival = performance.now();
@@ -178,35 +211,272 @@ export default function AIVisionPlayer({
     connectionRef.current = connection;
     connection.start();
 
-    let whepPc: RTCPeerConnection | null = null;
-    if (whepEnabled && typeof RTCPeerConnection !== 'undefined') {
-      void getTicket(cameraId, 'whep')
-        .then(async (whepTicket) => {
-          whepPc = new RTCPeerConnection();
-          whepPc.addTransceiver('video', { direction: 'recvonly' });
-          const offer = await whepPc.createOffer();
-          await whepPc.setLocalDescription(offer);
-          const res = await fetch(`/whep/cam_${cameraId}/whep?ticket=${encodeURIComponent(whepTicket)}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/sdp' },
-            body: offer.sdp ?? '',
-          });
-          if (!res.ok) throw new Error(`WHEP HTTP ${res.status}`);
-          await whepPc.setRemoteDescription({ type: 'answer', sdp: await res.text() });
-        })
-        .catch(() => {
-          whepPc?.close();
-          whepPc = null;
-        });
-    }
-
     return () => {
-      whepPc?.close();
       connection.stop();
       connectionRef.current = null;
       engine.reset();
     };
-  }, [cameraId, getTicket, createSocket, decode, whepEnabled]);
+  }, [cameraId, getTicket, createSocket, decode]);
+
+  // Optional WHEP (WebRTC) transport gated on first decoded video frame.
+  useEffect(() => {
+    whepActiveRef.current = false;
+    const video = videoRef.current as VideoWithFrameCallback | null;
+    if (!whepEnabled || typeof RTCPeerConnection === 'undefined') {
+      if (video && video.srcObject) video.srcObject = null;
+      return;
+    }
+
+    const iceServers = JSON.parse(iceServersKey) as RTCIceServer[];
+    let cancelled = false;
+    let fallenBack = false;
+    let offerPosted = false;
+    let deletedResource = false;
+    let pc: RTCPeerConnection | null = null;
+    let resourceUrl: string | null = null;
+    let etag: string | null = null;
+    let offerSdp = '';
+    let firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
+    let iceGatherTimer: ReturnType<typeof setTimeout> | null = null;
+    let resolveGather: (() => void) | null = null;
+    let rvfcHandle: number | null = null;
+    let onVideoReady: (() => void) | null = null;
+    let onVideoError: (() => void) | null = null;
+    const pendingTrickleCandidates: RTCIceCandidate[] = [];
+    const abortController = new AbortController();
+
+    const finishGather = () => {
+      if (iceGatherTimer) {
+        clearTimeout(iceGatherTimer);
+        iceGatherTimer = null;
+      }
+      if (resolveGather) {
+        const resolve = resolveGather;
+        resolveGather = null;
+        resolve();
+      }
+    };
+
+    const detachVideoListeners = () => {
+      if (!video) return;
+      if (rvfcHandle !== null && typeof video.cancelVideoFrameCallback === 'function') {
+        try {
+          video.cancelVideoFrameCallback(rvfcHandle);
+        } catch {
+          // Ignore video callback cancellation errors during teardown
+        }
+        rvfcHandle = null;
+      }
+      if (onVideoReady) {
+        video.removeEventListener('loadeddata', onVideoReady);
+        video.removeEventListener('playing', onVideoReady);
+        onVideoReady = null;
+      }
+      if (onVideoError) {
+        video.removeEventListener('error', onVideoError);
+        onVideoError = null;
+      }
+    };
+
+    const teardownWhep = (sendDelete: boolean) => {
+      finishGather();
+      if (firstFrameTimer) {
+        clearTimeout(firstFrameTimer);
+        firstFrameTimer = null;
+      }
+      abortController.abort();
+      detachVideoListeners();
+      if (video) {
+        video.srcObject = null;
+      }
+      if (pc) {
+        pc.ontrack = null;
+        pc.onicecandidate = null;
+        pc.onicegatheringstatechange = null;
+        pc.oniceconnectionstatechange = null;
+        pc.onconnectionstatechange = null;
+        try {
+          pc.close();
+        } catch {
+          // Ignore close errors on already-closed connections
+        }
+        pc = null;
+      }
+      if (sendDelete && resourceUrl && !deletedResource) {
+        deletedResource = true;
+        const target = resourceUrl;
+        void fetch(target, { method: 'DELETE', keepalive: true }).catch(() => undefined);
+      }
+    };
+
+    const fallbackToWs = () => {
+      if (cancelled || fallenBack) return;
+      fallenBack = true;
+      whepActiveRef.current = false;
+      teardownWhep(true);
+      setWhepSession({ cameraId, active: false, transport: 'ws_fallback' });
+    };
+
+    const confirmDecodedFrame = () => {
+      if (cancelled || fallenBack || whepActiveRef.current) return;
+      if (firstFrameTimer) {
+        clearTimeout(firstFrameTimer);
+        firstFrameTimer = null;
+      }
+      whepActiveRef.current = true;
+      setWhepSession({ cameraId, active: true, transport: 'webrtc' });
+      setHasVideo(true);
+    };
+
+    const sendTrickleCandidate = (candidate: RTCIceCandidate) => {
+      if (cancelled || fallenBack || !resourceUrl || !candidate.candidate) return;
+      const localSdp = pc?.localDescription?.sdp || offerSdp;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/trickle-ice-sdpfrag',
+      };
+      if (etag) headers['If-Match'] = etag;
+      void fetch(resourceUrl, {
+        method: 'PATCH',
+        headers,
+        body: buildTrickleIceSdpFrag(localSdp, candidate),
+      }).catch(() => undefined);
+    };
+
+    firstFrameTimer = setTimeout(() => {
+      fallbackToWs();
+    }, whepTimeoutMs);
+
+    void (async () => {
+      try {
+        const whepTicket = await getTicket(cameraId, 'whep');
+        if (cancelled || fallenBack) return;
+
+        pc = new RTCPeerConnection({ iceServers });
+        pc.addTransceiver('video', { direction: 'recvonly' });
+
+        const gatherPromise = new Promise<void>((resolve) => {
+          resolveGather = resolve;
+        });
+
+        pc.onicegatheringstatechange = () => {
+          if (pc?.iceGatheringState === 'complete') {
+            finishGather();
+          }
+        };
+
+        pc.onicecandidate = (event) => {
+          if (cancelled || fallenBack) return;
+          if (!event.candidate) {
+            finishGather();
+            return;
+          }
+          if (offerPosted) {
+            if (resourceUrl) {
+              sendTrickleCandidate(event.candidate);
+            } else {
+              pendingTrickleCandidates.push(event.candidate);
+            }
+          }
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          const state = pc?.iceConnectionState;
+          if (state === 'failed' || state === 'disconnected' || state === 'closed') {
+            fallbackToWs();
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          const state = pc?.connectionState;
+          if (state === 'failed' || state === 'closed') {
+            fallbackToWs();
+          }
+        };
+
+        pc.ontrack = (event) => {
+          if (cancelled || fallenBack || !video) return;
+          detachVideoListeners();
+          const streamObj =
+            event.streams?.[0] ??
+            (typeof MediaStream !== 'undefined' && event.track ? new MediaStream([event.track]) : null);
+          video.srcObject = streamObj;
+
+          onVideoError = () => fallbackToWs();
+          video.addEventListener('error', onVideoError);
+
+          if (typeof video.requestVideoFrameCallback === 'function') {
+            rvfcHandle = video.requestVideoFrameCallback(() => {
+              rvfcHandle = null;
+              confirmDecodedFrame();
+            });
+          } else {
+            onVideoReady = () => {
+              if (video.videoWidth > 0 && video.readyState >= 2) {
+                confirmDecodedFrame();
+              }
+            };
+            video.addEventListener('loadeddata', onVideoReady);
+            video.addEventListener('playing', onVideoReady);
+          }
+
+          void video.play?.().catch(() => undefined);
+        };
+
+        const offer = await pc.createOffer();
+        if (cancelled || fallenBack) return;
+        await pc.setLocalDescription(offer);
+        if (cancelled || fallenBack) return;
+
+        if (pc.iceGatheringState === 'complete') {
+          finishGather();
+        } else {
+          const gatherTimeoutMs = Math.min(
+            DEFAULT_ICE_GATHER_TIMEOUT_MS,
+            Math.max(50, Math.floor(whepTimeoutMs / 3)),
+          );
+          iceGatherTimer = setTimeout(finishGather, gatherTimeoutMs);
+          await gatherPromise;
+        }
+        if (cancelled || fallenBack || !pc) return;
+
+        offerSdp = pc.localDescription?.sdp ?? offer.sdp ?? '';
+        const postUrl = buildWhepUrl(cameraId, whepTicket, whepPath);
+        offerPosted = true;
+
+        const res = await fetch(postUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/sdp' },
+          body: offerSdp,
+          signal: abortController.signal,
+        });
+        if (cancelled || fallenBack || !pc) return;
+        if (!res.ok) throw new Error(`WHEP HTTP ${res.status}`);
+
+        const locationHeader = res.headers?.get?.('Location') ?? res.headers?.get?.('location') ?? null;
+        etag = res.headers?.get?.('ETag') ?? res.headers?.get?.('etag') ?? null;
+        resourceUrl = resolveWhepLocation(postUrl, locationHeader);
+
+        if (resourceUrl && pendingTrickleCandidates.length > 0) {
+          const queued = pendingTrickleCandidates.splice(0);
+          for (const candidate of queued) {
+            sendTrickleCandidate(candidate);
+          }
+        }
+
+        const answerSdp = await res.text();
+        if (cancelled || fallenBack || !pc) return;
+        await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+      } catch {
+        fallbackToWs();
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      whepActiveRef.current = false;
+      teardownWhep(true);
+    };
+  }, [cameraId, getTicket, iceServersKey, whepEnabled, whepPath, whepTimeoutMs]);
 
   useEffect(() => {
     connectionRef.current?.setMode(shownMode);
@@ -254,6 +524,8 @@ export default function AIVisionPlayer({
       if (ctx && width > 0 && height > 0 && overlayStateRef.current) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         const current = latest.current;
+        const video = videoRef.current;
+        const useWhepVideo = whepActiveRef.current;
         drawnRef.current = renderOverlay(
           ctx,
           snapshot,
@@ -266,6 +538,9 @@ export default function AIVisionPlayer({
             now,
             width,
             height,
+            skipVideoFrame: useWhepVideo,
+            videoWidth: useWhepVideo && video?.videoWidth ? video.videoWidth : undefined,
+            videoHeight: useWhepVideo && video?.videoHeight ? video.videoHeight : undefined,
           },
           overlayStateRef.current,
         );
@@ -275,7 +550,7 @@ export default function AIVisionPlayer({
         setStats(engine.stats());
         setStale(snapshot.stale);
         setRelayDown(snapshot.relayDown);
-        setHasVideo(snapshot.frame !== null);
+        setHasVideo(whepActiveRef.current || snapshot.frame !== null);
         const alert = snapshot.alerts[snapshot.alerts.length - 1];
         setBanner(alert ? { text: alert.text, severity: alert.severity, type: alert.type } : null);
         setPatternLayer(snapshot.pattern ?? null);
@@ -343,12 +618,30 @@ export default function AIVisionPlayer({
     [link],
   );
 
-  const statusText = status === 'live' ? (hasVideo ? null : LIVE_COPY.waitingVideo) : STATUS_TEXT[status] ?? null;
-  const live = status === 'live' && hasVideo;
+  const effectiveHasVideo = whepActive || hasVideo;
+  const statusText = whepActive
+    ? null
+    : status === 'live'
+      ? (effectiveHasVideo ? null : LIVE_COPY.waitingVideo)
+      : STATUS_TEXT[status] ?? null;
+  const live = (status === 'live' && effectiveHasVideo) || whepActive;
+  const showHud = toggles.hud || !compact;
 
   return (
     <div className={cn('flex flex-col', className)}>
       <div ref={containerRef} className="relative aspect-video w-full overflow-hidden bg-slate-900">
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          aria-hidden="true"
+          data-testid="whep-video"
+          className={cn(
+            'pointer-events-none absolute inset-0 h-full w-full object-contain',
+            whepActive ? 'opacity-100' : 'opacity-0',
+          )}
+        />
         <canvas
           ref={canvasRef}
           className="absolute inset-0 h-full w-full"
@@ -366,7 +659,7 @@ export default function AIVisionPlayer({
             <span>{statusText}</span>
           </div>
         )}
-        {(toggles.hud || !compact) && (
+        {showHud && (
           <LiveHUD
             stats={stats}
             mode={mode}
@@ -379,7 +672,21 @@ export default function AIVisionPlayer({
             stale={stale}
             compact={compact}
             gpuTelemetry={gpuTelemetry}
+            transport={transportMode}
           />
+        )}
+        {!showHud && transportMode !== 'ws' && (
+          <span
+            data-testid="live-transport-badge"
+            className={cn(
+              'pointer-events-none absolute left-2 top-2 z-10 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wide backdrop-blur-md',
+              transportMode === 'webrtc'
+                ? 'border-emerald-400/40 bg-slate-950/75 text-emerald-200'
+                : 'border-amber-400/40 bg-slate-950/75 text-amber-200',
+            )}
+          >
+            {transportMode === 'webrtc' ? LIVE_COPY.transportWebRtc : LIVE_COPY.transportWsFallback}
+          </span>
         )}
         {(toggles.patterns ?? true) && (
           <PatternOverlayHUD pattern={patternLayer} stale={stale} compact={compact} />

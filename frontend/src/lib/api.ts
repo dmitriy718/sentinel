@@ -541,13 +541,30 @@ export interface ModelRecommendationResponse {
   available_detectors: DetectorOption[];
 }
 
+export interface StreamConfig {
+  live_transport: 'websocket' | 'whep_with_ws_fallback';
+  live_path: string;
+  whep_enabled: boolean;
+  whep_path: string | null;
+  whep_ice_servers: string[];
+  max_viewers_per_camera: number;
+  max_sockets_per_user: number;
+  max_fps: number;
+  session_max_hours: number;
+}
+
 export const stream = {
+  getConfig: () => api.get<StreamConfig>('/stream/config'),
   getTicket: (cameraId: number, purpose: 'stream' | 'preview' | 'live' | 'whep' = 'stream') =>
     api.post<{ ticket: string; expires_in: number }>(
       '/stream/ticket',
       { camera_id: cameraId, purpose },
     ),
 };
+
+export function getStreamConfig() {
+  return stream.getConfig();
+}
 
 export interface PasswordValidation {
   valid: boolean;

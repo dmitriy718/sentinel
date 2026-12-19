@@ -15,6 +15,7 @@ import type { HudGpuTelemetry, HudToggles } from '@/components/live/LiveHUD';
 import type { ProvenanceSealInfo } from '@/components/live/ProvenanceSealBadge';
 import { useLivePreferences } from '@/hooks/useLivePreferences';
 import { useReducedMotion } from '@/hooks/useReducedMotion';
+import { useStreamConfig } from '@/hooks/useStreamConfig';
 import type { ConnectionStatus } from '@/lib/live/liveConnection';
 import type { LiveModeName } from '@/lib/live/protocol';
 
@@ -53,6 +54,7 @@ export default function LiveView() {
   );
   const prefs = useLivePreferences();
   const reducedMotion = useReducedMotion();
+  const streamConfig = useStreamConfig();
   const mode: LiveModeName = prefs.mode;
   const shownMode: LiveModeName = reducedMotion ? 'guard' : mode;
   const [provenanceSeal, setProvenanceSeal] = useState<ProvenanceSealInfo | null>(null);
@@ -328,6 +330,9 @@ export default function LiveView() {
                 onStatusChange={statusSetter(cam.id)}
                 provenance={provenanceSeal}
                 gpuTelemetry={gpuTelemetryFor(cam.id)}
+                whepEnabled={streamConfig.whep_enabled}
+                whepIceServers={streamConfig.whep_ice_servers}
+                whepPath={streamConfig.whep_path}
               />
             </div>
             {showTrace && (
@@ -409,6 +414,9 @@ export default function LiveView() {
                     onStatusChange={statusSetter(cam.id)}
                     provenance={provenanceSeal}
                     gpuTelemetry={gpuTelemetryFor(cam.id)}
+                    whepEnabled={streamConfig.whep_enabled}
+                    whepIceServers={streamConfig.whep_ice_servers}
+                    whepPath={streamConfig.whep_path}
                   />
                   {activeProf && (
                     <span className="absolute bottom-3 left-3 bg-blue-600 text-white text-xs px-2 py-0.5 rounded-full">

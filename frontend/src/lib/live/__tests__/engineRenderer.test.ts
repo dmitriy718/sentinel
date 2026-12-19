@@ -264,4 +264,19 @@ describe('renderOverlay', () => {
     expect(texts(ctxOff)).toEqual([])
     expect(ctxOff.calls.some((c) => c.name === 'arc')).toBe(false)
   })
+
+  it('skips drawing the WS JPEG base frame when skipVideoFrame is true (WHEP video active beneath) while still rendering AI overlays', () => {
+    const engine = sceneEngine()
+    const ctx = mockContext()
+    const drawn = renderOverlay(
+      ctx as unknown as CanvasRenderingContext2D,
+      engine.snapshot(200),
+      options({ skipVideoFrame: true, videoWidth: 1280, videoHeight: 720 }),
+      state(engine),
+    )
+    expect(ctx.calls.some((c) => c.name === 'clearRect')).toBe(true)
+    expect(ctx.calls.some((c) => c.name === 'drawImage')).toBe(false)
+    expect(drawn.map((d) => d.id)).toEqual([3])
+    expect(texts(ctx).some((t) => t.startsWith('PERSON #3'))).toBe(true)
+  })
 })

@@ -10,6 +10,8 @@ import type { FaceStatus, LiveModeName } from './protocol';
 export const LIVE_COPY = {
   hudTitle: 'AI VISION',
   live: 'LIVE',
+  transportWebRtc: 'WebRTC',
+  transportWsFallback: 'WS Fallback',
   aiPaused: 'AI PAUSED – video only',
   connecting: 'Connecting to live view…',
   waitingVideo: 'Waiting for video…',
