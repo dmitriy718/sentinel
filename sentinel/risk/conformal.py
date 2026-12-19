@@ -52,6 +52,9 @@ KEYPOINT_FEATURES: frozenset[str] = frozenset(
         "raised_arm",
         "object_wrist_distance",
         "facing_valid",
+        "pocket_tuck_ratio",
+        "wrist_torso_dwell_s",
+        "crouch_shield_ratio",
     }
 )
 

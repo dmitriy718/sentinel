@@ -87,8 +87,24 @@ EMPLOYEE_NOTICE_CITES: dict[str, str] = {
 
 ZONE_EXCLUSION = "pattern_exclusion"
 ZONE_DWELL = "pattern_dwell"
+ZONE_ENTRY_LINE = "entry_line"
+ZONE_EXIT = "exit_zone"
+ZONE_MERCHANDISE = "merchandise"
+ZONE_RESTRICTED = "restricted"
+#: Pattern-overlay zone types managed by ``sentinel/api/zones.py`` and ``profiles.py``.
 PATTERN_ZONE_TYPES = frozenset({ZONE_EXCLUSION, ZONE_DWELL})
-_ZONE_KIND = {ZONE_EXCLUSION: "pattern_exclusion", ZONE_DWELL: "dwell"}
+#: All zone types passed through to ``EffectivePatternSettings.zones`` for policy & gating.
+POLICY_ZONE_TYPES = frozenset(
+    {ZONE_EXCLUSION, ZONE_DWELL, ZONE_ENTRY_LINE, ZONE_EXIT, ZONE_MERCHANDISE, ZONE_RESTRICTED}
+)
+_ZONE_KIND = {
+    ZONE_EXCLUSION: "pattern_exclusion",
+    ZONE_DWELL: "dwell",
+    ZONE_ENTRY_LINE: "entry_line",
+    ZONE_EXIT: "exit_zone",
+    ZONE_MERCHANDISE: "merchandise",
+    ZONE_RESTRICTED: "restricted",
+}
 
 # ── reason codes ─────────────────────────────────────────────────────────
 
@@ -101,6 +117,7 @@ R_DPIA_REQUIRED = "dpia_required"
 R_NOTICE_REQUIRED = "employee_notice_required"
 R_VENUE_FLAG = "venue_flag_required"
 R_DWELL_ZONES = "dwell_zones_required"
+R_ENTRY_EXIT_ZONES = "entry_exit_zones_required"
 
 REASON_TEXT: dict[str, str] = {
     R_KILL_SWITCH: "Early Warning is turned off for this installation.",
@@ -115,6 +132,7 @@ REASON_TEXT: dict[str, str] = {
     R_NOTICE_REQUIRED: "Acknowledge the employee-monitoring notice for this camera first.",
     R_VENUE_FLAG: "Turn on the venue crowd option for this camera first.",
     R_DWELL_ZONES: "Draw at least one dwell zone on this camera first.",
+    R_ENTRY_EXIT_ZONES: "Draw at least one entry line or exit zone on this camera first.",
 }
 
 SENSITIVITY_RANK = {"low": 0, "standard": 1, "high": 2}
@@ -238,11 +256,14 @@ def _weapon_classes(row: PatternCameraSettings | None) -> tuple[frozenset[str], 
 def _zone_specs(zones: Iterable[Zone]) -> tuple[ZoneSpec, ...]:
     specs = []
     for zone in zones:
-        if zone.zone_type not in PATTERN_ZONE_TYPES or not zone.is_enabled:
+        if zone.zone_type not in POLICY_ZONE_TYPES or not zone.is_enabled:
             continue
         try:
             polygon = tuple((float(p[0]), float(p[1])) for p in zone.polygon)
         except (TypeError, ValueError, IndexError):
+            continue
+        min_pts = 2 if zone.zone_type == ZONE_ENTRY_LINE else 3
+        if len(polygon) < min_pts:
             continue
         config = zone.config or {}
         patterns = frozenset(p for p in (config.get("patterns") or ()) if p in catalog.PATTERNS)
@@ -345,6 +366,7 @@ def resolve_camera_policy(
         effective_patterns: dict[str, bool] = {}
         reasons: dict[str, str] = {}
         has_dwell_zone = any(z.kind == "dwell" for z in zone_specs)
+        has_entry_exit_zone = any(z.kind in {"entry_line", "exit_zone"} for z in zone_specs)
         for key, pp in policies.items():
             on = owner_patterns[key] and pp.enableable
             if not pp.enableable:
@@ -355,6 +377,9 @@ def resolve_camera_policy(
             elif key == "extended_dwell" and not has_dwell_zone:
                 on = False
                 reasons[key] = R_DWELL_ZONES
+            elif key == "tailgating_bypass" and not has_entry_exit_zone:
+                on = False
+                reasons[key] = R_ENTRY_EXIT_ZONES
             effective_patterns[key] = on
         effective = EffectivePatternSettings(
             camera_id=camera.id,
@@ -447,7 +472,7 @@ async def load_camera_policies(
     zone_rows = await session.execute(
         select(Zone, CameraProfile.is_active)
         .outerjoin(CameraProfile, CameraProfile.id == Zone.profile_id)
-        .where(Zone.camera_id.in_(ids), Zone.zone_type.in_(PATTERN_ZONE_TYPES))
+        .where(Zone.camera_id.in_(ids), Zone.zone_type.in_(POLICY_ZONE_TYPES))
     )
     for zone, profile_active in zone_rows.all():
         if zone.profile_id is not None and not profile_active:

@@ -24,8 +24,8 @@ import numpy as np
 from sentinel.patterns.catalog import PATTERNS
 from sentinel.patterns.smoothing import OneEuroFilter
 
-HISTORY_SECONDS = 1.5
-BOX_HISTORY_SECONDS = 2.5
+HISTORY_SECONDS = 4.0
+BOX_HISTORY_SECONDS = 5.0
 CONF_MIN = 0.3
 #: History hard-reset gap: the largest per-pattern max-gap of keypoint patterns.
 HARD_RESET_GAP_S = max(spec.max_gap_s for spec in PATTERNS.values() if spec.keypoint_based)

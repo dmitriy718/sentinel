@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-SCORER_VERSION = "priors-2026-12-15"
+SCORER_VERSION = "priors-2026-12-19"
 #: Running pose model id (name@sha256 prefix of end2end.onnx); calibrations go stale when it changes.
 MODEL_ID = "rtmpose-t-body7@a6c2f6a3"
 ENVELOPE_VERSION = 1
@@ -68,6 +68,13 @@ FEATURE_ALLOWLIST: frozenset[str] = frozenset(
         "dwell_s",
         "motion_zscore",
         "facing_valid",
+        "pocket_tuck_ratio",
+        "wrist_torso_dwell_s",
+        "egress_accel",
+        "follow_distance",
+        "tandem_speed_corr",
+        "pacing_reversals",
+        "crouch_shield_ratio",
     }
 )
 
@@ -91,6 +98,13 @@ SIGNAL_LABELS: dict[str, str] = {
     "dwell_s": "Time in zone",
     "motion_zscore": "Unusual motion for this hour",
     "facing_valid": "Facing direction usable",
+    "pocket_tuck_ratio": "Hand tucked close to torso or hip",
+    "wrist_torso_dwell_s": "Hand held near torso",
+    "egress_accel": "Sudden departure acceleration",
+    "follow_distance": "Close trailing distance",
+    "tandem_speed_corr": "Matched trailing speed",
+    "pacing_reversals": "Repeated direction reversals",
+    "crouch_shield_ratio": "Crouched or head-shielding posture",
 }
 
 SIGNAL_LEVELS = ("low", "medium", "high")
@@ -283,6 +297,53 @@ PATTERNS: dict[str, PatternSpec] = {
         opt_in=True,
         notifies=False,
     ),
+    "concealment_egress": PatternSpec(
+        key="concealment_egress",
+        label="Concealment and rapid departure",
+        stage=STAGE_ALERT,
+        min_fps=8,
+        default_on=True,
+        confrontation=False,
+        base_threshold=0.72,
+        bias=-2.6,
+        priors={
+            "pocket_tuck_ratio": Prior(2.0, 0.40, 0.25),
+            "wrist_torso_dwell_s": Prior(0.40, 0.80, 0.60),
+            "egress_accel": Prior(2.4, 1.00, 0.70),
+        },
+        persistence_ms=600,
+    ),
+    "tailgating_bypass": PatternSpec(
+        key="tailgating_bypass",
+        label="Close trailing passage through entry",
+        stage=STAGE_ALERT,
+        min_fps=6,
+        default_on=False,
+        confrontation=False,
+        base_threshold=0.72,
+        bias=-2.2,
+        priors={
+            "follow_distance": Prior(-1.8, 1.25, 0.55),
+            "tandem_speed_corr": Prior(1.7, 0.45, 0.30),
+        },
+        opt_in=True,
+        persistence_ms=800,
+    ),
+    "evasive_shielding": PatternSpec(
+        key="evasive_shielding",
+        label="Repeated pacing reversals and head shielding",
+        stage=STAGE_EARLY_WARNING,
+        min_fps=4,
+        default_on=True,
+        confrontation=False,
+        base_threshold=0.68,
+        bias=-2.4,
+        priors={
+            "pacing_reversals": Prior(1.5, 1.5, 1.0),
+            "crouch_shield_ratio": Prior(1.8, 0.35, 0.25),
+        },
+        persistence_ms=1200,
+    ),
 }
 
 #: Escalation order used for "escalation bypasses cooldown" and burst priority.
@@ -300,7 +361,10 @@ BURST_PRIORITY: dict[str, int] = {
     "multi_person_rapid_movement": 1,
     "weapon_near_hand": 1,
     "contact_impulse": 2,
+    "concealment_egress": 2,
+    "tailgating_bypass": 2,
     "rapid_approach": 3,
+    "evasive_shielding": 3,
     "crowd_convergence": 4,
     "extended_dwell": 5,
 }

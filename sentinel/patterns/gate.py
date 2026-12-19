@@ -22,11 +22,15 @@ uses tracker ids internally; they never leave the stage.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
 
+from sentinel.inference.zones import point_in_polygon
+from sentinel.patterns.features import box_kinematic_metrics
 from sentinel.patterns.history import BoxHistory
+from sentinel.patterns.settings import ZoneSpec
 
 PROXIMITY_RATIO = 1.2
 APPROACH_SPEED = 1.5
@@ -39,6 +43,8 @@ CROWD_MIN = 6
 EDGE_PX = 2.0
 WEAPON_FRAMES = 3
 WEAPON_MIN_SEEN = 2
+SOLO_EGRESS_ACCEL_H_S2 = 0.8
+SOLO_ZONE_KINDS = frozenset({"exit_zone", "merchandise", "restricted"})
 
 
 @dataclass(frozen=True)
@@ -192,6 +198,8 @@ class InteractionGate:
         frame_w: int,
         frame_h: int,
         crowd_enabled: bool = False,
+        zones: Sequence[ZoneSpec] = (),
+        solo_enabled: bool = True,
     ) -> GateResult:
         by_key = {p.key: p for p in persons}
         for p in persons:
@@ -228,9 +236,23 @@ class InteractionGate:
             else:
                 result.down.add(key)
 
+        solo_kinematic: set[int] = set()
+        if solo_enabled:
+            active_zones = [
+                z for z in zones if z.kind in SOLO_ZONE_KINDS and len(z.polygon) >= 3
+            ]
+            for p in persons:
+                if self._solo_kinematic_candidate(p, ts, frame_w, frame_h, active_zones):
+                    solo_kinematic.add(p.key)
+
         grouped: set[int] = set()
         for members in _components(keys, edges):
-            if len(members) < 2 and members[0] not in armed and members[0] not in result.down:
+            if (
+                len(members) < 2
+                and members[0] not in armed
+                and members[0] not in result.down
+                and members[0] not in solo_kinematic
+            ):
                 continue
             group = Group(members=members)
             for a, b in edges:
@@ -242,12 +264,34 @@ class InteractionGate:
                     group.weapons.extend(armed[k])
                 if k in result.down:
                     group.reasons.add("down")
+                if k in solo_kinematic:
+                    group.reasons.add("solo_kinematic")
             result.groups.append(group)
             grouped.update(members)
 
         if crowd_enabled and len(persons) >= CROWD_MIN:
             result.crowd = Group(members=tuple(keys), reasons={"crowd"})
         return result
+
+    def _solo_kinematic_candidate(
+        self,
+        p: PersonState,
+        ts: float,
+        frame_w: int,
+        frame_h: int,
+        zones: Sequence[ZoneSpec],
+    ) -> bool:
+        if zones:
+            fx = (p.box[0] + p.box[2]) / 2.0 / max(frame_w, 1)
+            fy = p.box[3] / max(frame_h, 1)
+            for zone in zones:
+                if point_in_polygon(fx, fy, [list(pt) for pt in zone.polygon]):
+                    return True
+        history = self.boxes.get(p.key)
+        if history is None:
+            return False
+        reversals, accel = box_kinematic_metrics(history, ts=ts, lookback=4.0, accel_lookback=1.5)
+        return reversals >= 1 or accel >= SOLO_EGRESS_ACCEL_H_S2
 
     def _down_candidate(self, p: PersonState, by_key: dict[int, PersonState], ts: float, w: int, h: int) -> bool:
         history = self.boxes.get(p.key)

@@ -157,6 +157,11 @@ CHURN_WINDOW_S = 5.0
 SPOOL_DIRNAME = "pattern-spool"
 INACTIVE_REASONS = ("not_running", "thermal", "load", "budget", "low_fps", "insufficient_tracks", "track_churn")
 _PAIR_PATTERNS = ("rapid_approach", "contact_impulse", "multi_person_rapid_movement")
+_SOLO_PATTERNS = ("concealment_egress", "evasive_shielding")
+_TAILGATE_ZONE_KINDS = frozenset({"entry_line", "exit_zone", "restricted"})
+SOLO_CONCEAL_WINDOW_S = 2.5
+SOLO_EVASIVE_WINDOW_S = 4.0
+TAILGATE_WINDOW_S = 2.5
 
 _REASON_TEXT = {
     "not_running": "pose model not running",
@@ -702,7 +707,17 @@ class PatternStage:
             ]
             valid_weapons = cam.weapons.update(raw)
         crowd_on = settings.pattern_on("crowd_convergence") and settings.venue_crowd
-        gate = cam.gate.update(persons, valid_weapons, ts=ts, frame_w=width, frame_h=height, crowd_enabled=crowd_on)
+        solo_on = settings.pattern_on("concealment_egress") or settings.pattern_on("evasive_shielding")
+        gate = cam.gate.update(
+            persons,
+            valid_weapons,
+            ts=ts,
+            frame_w=width,
+            frame_h=height,
+            crowd_enabled=crowd_on,
+            zones=settings.zones,
+            solo_enabled=solo_on,
+        )
         self._update_stillness(cam, persons, gate, ts)
         self._ingest(cam, camera_id, ts, by_key)
         self._trace_gate(cam, trace, gate, settings)
@@ -971,8 +986,12 @@ class PatternStage:
         for group in gate.groups:
             if len(group.members) >= 2 and group.reasons & {"proximity", "approach"}:
                 out.update(p for p in _PAIR_PATTERNS if settings.pattern_on(p))
+                if settings.pattern_on("tailgating_bypass"):
+                    out.add("tailgating_bypass")
             if "weapon" in group.reasons and settings.pattern_on("weapon_near_hand"):
                 out.add("weapon_near_hand")
+            if "solo_kinematic" in group.reasons:
+                out.update(p for p in _SOLO_PATTERNS if settings.pattern_on(p))
         if gate.down and settings.pattern_on("person_down"):
             out.add("person_down")
         return out
@@ -1052,13 +1071,21 @@ class PatternStage:
                 return True
         return False
 
-    def _windows(self, cam: _CamState, members, max_gap: float, ts: float) -> dict[int, list]:
+    def _windows(
+        self,
+        cam: _CamState,
+        members,
+        max_gap: float,
+        ts: float,
+        *,
+        duration: float = WINDOW_S,
+    ) -> dict[int, list]:
         out = {}
         for key in members:
             history = cam.kp.get(key)
             if history is None:
                 continue
-            seg = history.segment(max_gap, WINDOW_S, now=ts)
+            seg = history.segment(max_gap, duration, now=ts)
             if len(seg) >= 2 and seg[-1].ts - seg[0].ts >= feat.MIN_WINDOW_S:
                 out[key] = seg
         return out
@@ -1145,6 +1172,59 @@ class PatternStage:
                 f = feat.crowd_divergence(persons, churn=self._churn_ratio(cam, len(persons)), motion_z=motion_z)
                 if f is not None:
                     scored(gate.crowd.members, gate.crowd.union_box(by_key), f, spec.stage)
+        elif pattern == "concealment_egress":
+            for group in gate.groups:
+                if "solo_kinematic" not in group.reasons:
+                    continue
+                windows = self._windows(
+                    cam, group.members, spec.max_gap_s, ts, duration=SOLO_CONCEAL_WINDOW_S
+                )
+                if not windows:
+                    self._record_attempt(cam, pattern, True, now)
+                    continue
+                for key, window in windows.items():
+                    f = feat.concealment_egress_features(window, cam.gate.boxes.get(key))
+                    self._record_attempt(cam, pattern, f is None, now)
+                    if f is not None:
+                        scored((key,), by_key[key].box, f, spec.stage)
+        elif pattern == "evasive_shielding":
+            for group in gate.groups:
+                if "solo_kinematic" not in group.reasons:
+                    continue
+                windows = self._windows(
+                    cam, group.members, spec.max_gap_s, ts, duration=SOLO_EVASIVE_WINDOW_S
+                )
+                if not windows:
+                    self._record_attempt(cam, pattern, True, now)
+                    continue
+                for key, window in windows.items():
+                    f = feat.evasive_shielding_features(window, cam.gate.boxes.get(key), baseline=0.0)
+                    self._record_attempt(cam, pattern, f is None, now)
+                    if f is not None:
+                        scored((key,), by_key[key].box, f, spec.stage)
+        elif pattern == "tailgating_bypass":
+            tg_zones = [z for z in settings.zones if z.kind in _TAILGATE_ZONE_KINDS]
+            if tg_zones:
+                for group in gate.groups:
+                    if len(group.members) < 2 or not group.reasons & {"proximity", "approach"}:
+                        continue
+                    windows = self._windows(
+                        cam, group.members, spec.max_gap_s, ts, duration=TAILGATE_WINDOW_S
+                    )
+                    if len(windows) < 2:
+                        self._record_attempt(cam, pattern, True, now)
+                        continue
+                    best = None
+                    for a, b in feat._pairs(sorted(windows)):
+                        pairs = feat._align(windows[a], windows[b])
+                        if len(pairs) < 2:
+                            continue
+                        f = feat.tailgating_features(pairs, tg_zones, frame_w=width, frame_h=height)
+                        if f is not None and (best is None or f["follow_distance"] < best["follow_distance"]):
+                            best = f
+                    if best is not None:
+                        self._record_attempt(cam, pattern, False, now)
+                        scored(group.members, group.union_box(by_key), best, spec.stage)
         elif pattern == "extended_dwell":
             results.extend(self._dwell(cam, settings, by_key, ts, width, height, calibration, trace))
         return results
@@ -1282,8 +1362,13 @@ class PatternStage:
             parts = []
             for group in gate.groups:
                 reasons = sorted(group.reasons)
-                labels = {"proximity": "close together", "approach": "closing fast", "weapon": "knife-like object",
-                          "down": "possible fall"}
+                labels = {
+                    "proximity": "close together",
+                    "approach": "closing fast",
+                    "weapon": "knife-like object",
+                    "down": "possible fall",
+                    "solo_kinematic": "unusual movement or zone activity",
+                }
                 parts.append(f"{len(group.members)} people ({', '.join(labels.get(r, r) for r in reasons)})"
                              if len(group.members) > 1 else
                              f"1 person ({', '.join(labels.get(r, r) for r in reasons)})")
