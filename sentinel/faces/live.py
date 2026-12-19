@@ -484,19 +484,21 @@ def pick_face_for_person(
     """Attribute a detected face to this person, or explain why none is used.
 
     The face centre must lie inside the person box horizontally and in its
-    upper part: the top 40% for a full-body box, or the top 80% when the box is
-    cut off by the bottom of the frame (a close-up of head and shoulders). The
-    candidate closest to the expected head point wins. If two candidates score
-    within 0.1 of each other the crop is ambiguous and skipped.
+    upper part: the top 44% for a standing full-body box, the top 58% for a
+    seated/wide-aspect box (width/height >= 0.55), or the top 80% when the box
+    is cut off by the bottom of the frame (a close-up of head and shoulders).
+    The candidate closest to the expected head point wins. If two candidates
+    score within 0.1 of each other the crop is ambiguous and skipped.
     """
     if not faces:
         return None, "no face visible in the head region (turned away, covered, or too small)"
     rx1, ry1, _rx2, _ry2 = region
     ph = person.y2 - person.y1
     truncated = frame_height is not None and person.y2 >= frame_height - 2
-    upper = 0.80 if truncated else 0.40
+    seated = (person.x2 - person.x1) / max(ph, 1.0) >= 0.55
+    upper = 0.80 if truncated else (0.58 if seated else 0.44)
     head_x = (person.x1 + person.x2) / 2
-    head_y = person.y1 + (0.35 if truncated else 0.12) * ph
+    head_y = person.y1 + ((0.35 if truncated else (0.22 if seated else 0.12)) * ph)
     candidates = []
     for face in faces:
         fx, fy, fw, fh = face.box

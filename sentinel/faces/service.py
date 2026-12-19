@@ -60,6 +60,7 @@ CROP_MAX_AGE_S = 2.0
 RESOLVED_TTL_S = 5  # resolved tracks are re-verified every 5 s
 CONTEXT_TTL_S = 5.0
 GALLERY_POLL_S = 5.0
+PROVISIONAL_GALLERY_POLL_S = 0.5
 HEARTBEAT_EVERY_S = 10.0
 TRACK_IDLE_S = 60.0
 RECOGNIZED_REPEAT_S = 5.0
@@ -141,7 +142,8 @@ class FacesService:
     def gallery(self, tenant_id: int) -> Gallery:
         now = self._clock()
         current = self._galleries.get(tenant_id)
-        if current is None or now - self._gallery_checked.get(tenant_id, 0.0) >= GALLERY_POLL_S:
+        poll_interval = PROVISIONAL_GALLERY_POLL_S if self._provisional.has_pending(tenant_id) else GALLERY_POLL_S
+        if current is None or now - self._gallery_checked.get(tenant_id, 0.0) >= poll_interval:
             self._gallery_checked[tenant_id] = now
             version = self._redis_version(tenant_id)
             if version is None:
@@ -149,6 +151,7 @@ class FacesService:
             if current is None or version != current.version:
                 current = self._load_gallery(tenant_id)
                 self._galleries[tenant_id] = current
+            self._provisional.evict_below_version(tenant_id, current.version)
         return current
 
     def _redis_version(self, tenant_id: int) -> int | None:
@@ -413,7 +416,7 @@ class FacesService:
                 packet["st"] = "new"
                 self._publish(camera_id, packet)
                 return
-        while (provisional_key := self._provisional.matches(emb)) is not None:
+        while (provisional_key := self._provisional.matches(emb, tenant_id=ctx.tenant_id)) is not None:
             if not self._clear_discarded_provisional(provisional_key):
                 packet["st"] = "new"
                 self._publish(camera_id, packet)
@@ -460,6 +463,8 @@ class FacesService:
                 samples=samples,
                 first_ts=first_ts,
                 via_cluster=False,
+                tenant_id=ctx.tenant_id,
+                baseline_gallery_version=gallery.version,
             )
             return
 
@@ -484,6 +489,8 @@ class FacesService:
                 samples=cluster_samples,
                 first_ts=first_ts,
                 via_cluster=True,
+                tenant_id=ctx.tenant_id,
+                baseline_gallery_version=gallery.version,
             )
             return
         if cluster_status == "skipped_ambiguous":
@@ -510,6 +517,8 @@ class FacesService:
         samples: list[Sample],
         first_ts: float,
         via_cluster: bool,
+        tenant_id: int | None = None,
+        baseline_gallery_version: int | None = None,
     ) -> None:
         enroll_key = f"{camera_id}:{track_id}:{first_ts:.3f}"
         best_thumb = max(samples, key=lambda s: float(s.quality.get("sharpness", 0))).thumb
@@ -537,7 +546,12 @@ class FacesService:
                     for s in other_state.collected
                 ):
                     other_state.abort_collection()
-        self._provisional.add(enroll_key, mean)
+        self._provisional.add_bundle(
+            enroll_key,
+            [*(s.embedding for s in samples), mean],
+            baseline_gallery_version=baseline_gallery_version,
+            tenant_id=tenant_id,
+        )
         self.metrics["enroll_proposed"] += 1
         if via_cluster:
             self.metrics["cluster_enrolled"] += 1

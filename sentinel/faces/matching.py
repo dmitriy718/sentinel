@@ -36,9 +36,9 @@ UNCERTAIN_FLOOR = 0.30
 UNCERTAIN_HARD_ABORT = 0.36
 UNCERTAIN_WINDOW_SIZE = 5
 UNCERTAIN_WINDOW_ABORT_COUNT = 2
-GROWTH_MIN = 0.55
-GROWTH_POSE_DELTA_DEG = 10.0
-MAX_SAMPLES_PER_IDENTITY = 5
+GROWTH_MIN = 0.50
+GROWTH_POSE_DELTA_DEG = 8.0
+MAX_SAMPLES_PER_IDENTITY = 8
 SUPPRESSION_MATCH = 0.42
 PAIRWISE_MIN = 0.50
 PAIRWISE_MIN_TIER_B = 0.52
@@ -432,34 +432,112 @@ class TrackState:
         return len(self.collected) >= self.target_samples
 
 
+@dataclass
+class _ProvisionalEntry:
+    vectors: list[np.ndarray]
+    added_at: float
+    baseline_gallery_version: int | None = None
+    tenant_id: int | None = None
+
+
 class ProvisionalMap:
     """Identities announced for enrollment but not yet in the reloaded gallery."""
 
     def __init__(self, cap: int = PROVISIONAL_CAP, ttl: float = PROVISIONAL_TTL_S, clock=time.monotonic) -> None:
-        self._items: dict[str, tuple[np.ndarray, float]] = {}
+        self._items: dict[str, _ProvisionalEntry] = {}
         self._cap, self._ttl, self._clock = cap, ttl, clock
 
     def _prune(self) -> None:
         now = self._clock()
-        for key in [k for k, (_, t) in self._items.items() if now - t > self._ttl]:
+        for key in [k for k, entry in self._items.items() if now - entry.added_at > self._ttl]:
             del self._items[key]
         while len(self._items) > self._cap:
-            del self._items[min(self._items, key=lambda k: self._items[k][1])]
+            del self._items[min(self._items, key=lambda k: self._items[k].added_at)]
 
-    def add(self, key: str, emb: np.ndarray) -> None:
-        self._items[key] = (l2n(emb), self._clock())
+    def add(
+        self,
+        key: str,
+        emb: np.ndarray,
+        *,
+        baseline_gallery_version: int | None = None,
+        tenant_id: int | None = None,
+    ) -> None:
+        self.add_bundle(
+            key,
+            [emb],
+            baseline_gallery_version=baseline_gallery_version,
+            tenant_id=tenant_id,
+        )
+
+    def add_bundle(
+        self,
+        key: str,
+        embeddings: Sequence[np.ndarray],
+        *,
+        baseline_gallery_version: int | None = None,
+        tenant_id: int | None = None,
+    ) -> None:
+        vecs = [v for e in embeddings if (v := l2n(e)).ndim == 1 and v.shape[0] > 0]
+        if not vecs:
+            self._prune()
+            return
+        self._items[key] = _ProvisionalEntry(
+            vectors=vecs,
+            added_at=self._clock(),
+            baseline_gallery_version=baseline_gallery_version,
+            tenant_id=tenant_id,
+        )
         self._prune()
 
     def remove(self, key: str) -> bool:
         return self._items.pop(key, None) is not None
 
-    def matches(self, emb: np.ndarray, threshold: float = RECOGNIZED) -> str | None:
+    def evict_below_version(self, tenant_id: int | None, version: int) -> int:
+        self._prune()
+        to_remove = [
+            key
+            for key, entry in self._items.items()
+            if entry.baseline_gallery_version is not None
+            and version > entry.baseline_gallery_version
+            and (tenant_id is None or entry.tenant_id is None or entry.tenant_id == tenant_id)
+        ]
+        for key in to_remove:
+            del self._items[key]
+        return len(to_remove)
+
+    def has_pending(self, tenant_id: int | None = None) -> bool:
+        self._prune()
+        if tenant_id is None:
+            return bool(self._items)
+        return any(
+            entry.tenant_id is None or entry.tenant_id == tenant_id
+            for entry in self._items.values()
+        )
+
+    def matches(
+        self,
+        emb: np.ndarray,
+        threshold: float = UNCERTAIN_FLOOR,
+        *,
+        tenant_id: int | None = None,
+    ) -> str | None:
         self._prune()
         emb = l2n(emb)
-        for key, (vec, _) in self._items.items():
-            if float(np.dot(emb, vec)) >= threshold:
-                return key
-        return None
+        if emb.ndim != 1 or emb.shape[0] == 0:
+            return None
+        best_key: str | None = None
+        best_score = -math.inf
+        for key, entry in self._items.items():
+            if tenant_id is not None and entry.tenant_id is not None and entry.tenant_id != tenant_id:
+                continue
+            compatible = [v for v in entry.vectors if v.shape == emb.shape]
+            if not compatible:
+                continue
+            score = max(float(np.dot(emb, v)) for v in compatible)
+            if score >= threshold and score > best_score:
+                best_score = score
+                best_key = key
+        return best_key
 
     def __len__(self) -> int:
         self._prune()
