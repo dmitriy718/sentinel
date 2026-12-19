@@ -202,12 +202,15 @@ async def get_gpu_vram_ledger(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    """Return deterministic 8 GB VRAM partition & tenant-filtered P2 zeroization state."""
+    """Return deterministic 8 GB VRAM partition, NVML reconciliation & tenant-filtered P2 state."""
     _all_cams, visible_cams = await _visible_tenant_camera_ids(db, user)
     cached = await _read_redis_json(LEDGER_REDIS_KEY)
     if isinstance(cached, dict):
         return {"source": "redis", **_filter_ledger_snapshot(cached, visible_cams)}
-    local_snap = get_default_vram_ledger().snapshot()
+    ledger = get_default_vram_ledger()
+    if ledger._last_nvml_reconciliation is None:
+        ledger.reconcile_with_nvml()
+    local_snap = ledger.snapshot()
     return {"source": "local_ledger", **_filter_ledger_snapshot(local_snap, visible_cams)}
 
 

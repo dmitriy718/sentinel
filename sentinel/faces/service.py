@@ -100,6 +100,9 @@ class FacesService:
         models_verified: bool = True,
         clock=time.monotonic,
         wall=time.time,
+        gpu_coordinator=None,
+        vram_ledger=None,
+        worker_id: str | None = None,
     ) -> None:
         self.embedder = embedder
         self.transient = transient
@@ -128,6 +131,9 @@ class FacesService:
         self.last_crop_at: float | None = None
         self.running = True
         self.consumer = f"faces-{os.getpid()}"
+        self.gpu_coordinator = gpu_coordinator
+        self.vram_ledger = vram_ledger
+        self.worker_id = str(worker_id or self.consumer)
 
     @property
     def embedding_model(self) -> str:
@@ -266,7 +272,34 @@ class FacesService:
 
     # ── main loop ──────────────────────────────────────────────────────
 
+    def _drain_gpu_for_pause(self) -> None:
+        try:
+            import torch  # noqa: PLC0415
+
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        except Exception:
+            logger.debug("Faces GPU pause CUDA sync skipped", exc_info=True)
+
+    def check_gpu_pause(self) -> bool:
+        """Poll coordinator for an active GPU pause request; graceful no-op if unavailable."""
+        if self.gpu_coordinator is None:
+            return False
+        try:
+            return bool(
+                self.gpu_coordinator.ack_pause_if_requested(
+                    self.worker_id,
+                    drain_fn=self._drain_gpu_for_pause,
+                )
+            )
+        except Exception:
+            logger.debug("Faces GPU pause coordinator poll skipped", exc_info=True)
+            return False
+
     def poll_once(self, block_ms: int = 1000) -> int:
+        if self.check_gpu_pause():
+            time.sleep(min(0.05, max(0.01, float(block_ms) / 1000.0)))
+            return 0
         try:
             batch = self.transient.xreadgroup(GROUP, self.consumer, {CROPS_STREAM: ">"}, count=16, block=block_ms)
         except Exception as exc:
@@ -721,6 +754,20 @@ class FacesService:
             self.main.expire(METRICS_KEY, 120)
         except Exception:
             logger.debug("Heartbeat write failed", exc_info=True)
+        if self.gpu_coordinator is not None:
+            try:
+                self.gpu_coordinator.heartbeat_worker(
+                    self.worker_id,
+                    role="faces",
+                    pid=os.getpid(),
+                )
+            except Exception:
+                logger.debug("Faces GPU worker heartbeat failed", exc_info=True)
+        if self.vram_ledger is not None:
+            try:
+                self.vram_ledger.renew_own_redis_leases(self.main)
+            except Exception:
+                logger.debug("Faces VRAM lease renewal failed", exc_info=True)
         for cam_id in set(self._camera_funnel) | set(clusters_by_cam):
             counts = dict(self._camera_funnel.get(cam_id, {}))
             for base_field in (
@@ -843,6 +890,13 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
         socket_timeout=5,
     )
     transient = get_transient_redis(config, socket_timeout=5)
+    from sentinel.gpu_runtime.coordinator import GPUWorkerCoordinator  # noqa: PLC0415
+
+    gpu_coordinator = GPUWorkerCoordinator(
+        main_redis,
+        gpu_uuid=f"gpu-{gpu.device_index}",
+        device_index=gpu.device_index,
+    )
     service = FacesService(
         embedder=embedder,
         transient=transient,
@@ -852,7 +906,13 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
         load_version=lambda tid: run_db(lambda s: gallery_version(s, tid)),
         trace_factory=lambda cam: InferenceTrace(main_redis, cam),
         device_id=os.getenv("SENTINEL_DEVICE_ID", ""),
+        gpu_coordinator=gpu_coordinator,
+        vram_ledger=vram_ledger,
     )
+    try:
+        gpu_coordinator.register_worker(service.worker_id, role="faces", pid=os.getpid())
+    except Exception:
+        logger.debug("Faces GPU worker registration skipped (Redis unavailable)", exc_info=True)
 
     def stop(*_):
         _request_stop()
@@ -877,6 +937,10 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
                 logger.warning("Faces service Redis error (%s); retrying in 2 s", exc)
                 _idle_sleep(2.0)
     finally:
+        try:
+            gpu_coordinator.unregister_worker(service.worker_id)
+        except Exception:
+            logger.debug("Faces GPU worker unregister skipped", exc_info=True)
         for sock in (main_redis, transient):
             try:
                 sock.close()

@@ -26,17 +26,25 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import threading
 import time
+import uuid
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
+
+from sentinel.gpu_runtime.nvml_governor import probe_nvidia_gpu
 
 logger = logging.getLogger("sentinel.gpu_runtime.vram_ledger")
 
 LEDGER_REDIS_KEY = "sentinel:gpu_runtime:ledger"
 LEDGER_REDIS_TTL_S = 15
 SENTINEL_GPU_RESERVATION_KEY = "sentinel:gpu:ledger:{gpu_uuid}"
+SENTINEL_GPU_RESERVATION_EXP_KEY = "sentinel:gpu:ledger:{gpu_uuid}:exp"
+SENTINEL_GPU_RESERVATION_OWNERS_KEY = "sentinel:gpu:ledger:{gpu_uuid}:owners"
 SENTINEL_GPU_LEASE_TTL_S = 60
 
 NOMINAL_TOTAL_VRAM_MB = 8192
@@ -205,12 +213,18 @@ class VRAMLedger:
         is_jetson: bool = False,
         apply_hardware_caps: bool = False,
         clock: Callable[[], float] = time.time,
+        owner_id: str | None = None,
     ) -> None:
         self.total_memory_mb = int(total_memory_mb)
         self.device_index = int(device_index)
         self.is_jetson = bool(is_jetson)
         self._clock = clock
         self._lock = threading.RLock()
+        self.owner_id = (
+            str(owner_id).strip()
+            if owner_id and str(owner_id).strip()
+            else f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        )
 
         caps, guard_mb = _compute_partition_caps(
             self.total_memory_mb,
@@ -223,6 +237,8 @@ class VRAMLedger:
         }
         self._vlm_allocations: dict[str, int] = {}
         self.pytorch_memory_fraction: float | None = None
+        self._last_nvml_reconciliation: dict[str, Any] | None = None
+        self._exclusive_suspend_active = False
 
         # P2 biometric gate & buffer tracking (fail-closed by default).
         self._p2_gates: dict[int, bool] = {}
@@ -361,6 +377,162 @@ class VRAMLedger:
             target = self.slot(slot)
             return int(target.allocations.pop(tag, 0))
 
+    def _redis_lease_keys(self, gpu_uuid: str | None = None) -> tuple[str, str, str]:
+        uid = gpu_uuid or f"gpu-{self.device_index}"
+        return (
+            SENTINEL_GPU_RESERVATION_KEY.format(gpu_uuid=uid),
+            SENTINEL_GPU_RESERVATION_EXP_KEY.format(gpu_uuid=uid),
+            SENTINEL_GPU_RESERVATION_OWNERS_KEY.format(gpu_uuid=uid),
+        )
+
+    @staticmethod
+    def _decode_redis_str(raw: Any) -> str:
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", errors="replace")
+        return str(raw)
+
+    def prune_expired_redis_leases(
+        self,
+        redis_client: Any,
+        *,
+        gpu_uuid: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Atomically prune only expired cross-process leases, leaving live leases untouched."""
+        if redis_client is None:
+            return 0
+        key, exp_key, owners_key = self._redis_lease_keys(gpu_uuid)
+        current = float(self._clock() if now is None else now)
+
+        with self._lock:
+            for _attempt in range(8):
+                try:
+                    with redis_client.pipeline() as pipe:
+                        pipe.watch(key, exp_key, owners_key)
+                        expired_raw = pipe.zrangebyscore(exp_key, "-inf", current) or []
+                        if not expired_raw:
+                            pipe.unwatch()
+                            return 0
+                        expired_fields = [self._decode_redis_str(f) for f in expired_raw]
+                        expired_owners_raw = pipe.hmget(owners_key, expired_fields) or []
+                        pipe.multi()
+                        pipe.hdel(key, *expired_fields)
+                        pipe.zrem(exp_key, *expired_fields)
+                        pipe.hdel(owners_key, *expired_fields)
+                        pipe.execute()
+
+                        for fld, raw_owner in zip(expired_fields, expired_owners_raw):
+                            owner = (
+                                self._decode_redis_str(raw_owner)
+                                if raw_owner is not None
+                                else None
+                            )
+                            if owner == self.owner_id and "|" in fld:
+                                f_slot, f_tag = fld.split("|", 1)
+                                if f_slot in self._slots:
+                                    self._slots[f_slot].allocations.pop(f_tag, None)
+                        return len(expired_fields)
+                except Exception:
+                    if _attempt == 7:
+                        raise
+        return 0
+
+    def read_redis_leases(
+        self,
+        redis_client: Any,
+        *,
+        gpu_uuid: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Prune expired leases and return all live cross-process leases."""
+        if redis_client is None:
+            return {}
+        current = float(self._clock() if now is None else now)
+        self.prune_expired_redis_leases(redis_client, gpu_uuid=gpu_uuid, now=current)
+        key, exp_key, owners_key = self._redis_lease_keys(gpu_uuid)
+        raw_map = redis_client.hgetall(key) or {}
+        raw_owners = redis_client.hgetall(owners_key) or {}
+        raw_exp = redis_client.zrange(exp_key, 0, -1, withscores=True) or []
+        owners_map = {
+            self._decode_redis_str(k): self._decode_redis_str(v)
+            for k, v in raw_owners.items()
+        }
+        exp_map = {self._decode_redis_str(k): float(score) for k, score in raw_exp}
+
+        live: dict[str, dict[str, Any]] = {}
+        for raw_k, raw_v in raw_map.items():
+            fld = self._decode_redis_str(raw_k)
+            exp_ts = exp_map.get(fld)
+            if exp_ts is not None and exp_ts <= current:
+                continue
+            slot_name, tag = fld.split("|", 1) if "|" in fld else (fld, "")
+            live[fld] = {
+                "slot": slot_name,
+                "tag": tag,
+                "mb": int(raw_v),
+                "owner_id": owners_map.get(fld),
+                "expires_at": exp_ts,
+            }
+        return live
+
+    def renew_own_redis_leases(
+        self,
+        redis_client: Any,
+        *,
+        gpu_uuid: str | None = None,
+        now: float | None = None,
+        ttl_s: float = SENTINEL_GPU_LEASE_TTL_S,
+    ) -> int:
+        """Extend independent expiry ONLY for live leases owned by ``self.owner_id``."""
+        if redis_client is None:
+            return 0
+        if float(ttl_s) <= 0:
+            raise ValueError("ttl_s must be positive")
+        key, exp_key, owners_key = self._redis_lease_keys(gpu_uuid)
+        current = float(self._clock() if now is None else now)
+        new_expiry = current + float(ttl_s)
+
+        with self._lock:
+            for _attempt in range(8):
+                try:
+                    with redis_client.pipeline() as pipe:
+                        pipe.watch(key, exp_key, owners_key)
+                        raw_exp = pipe.zrange(exp_key, 0, -1, withscores=True) or []
+                        exp_map = {
+                            self._decode_redis_str(k): float(score) for k, score in raw_exp
+                        }
+                        expired_fields = [
+                            fld for fld, score in exp_map.items() if score <= current
+                        ]
+                        expired_set = set(expired_fields)
+                        raw_owners = pipe.hgetall(owners_key) or {}
+                        raw_keys = pipe.hkeys(key) or []
+                        live_hash_fields = {self._decode_redis_str(k) for k in raw_keys}
+
+                        own_live = [
+                            fld
+                            for raw_fld, raw_owner in raw_owners.items()
+                            if (fld := self._decode_redis_str(raw_fld)) in live_hash_fields
+                            and fld not in expired_set
+                            and self._decode_redis_str(raw_owner) == self.owner_id
+                        ]
+                        if not own_live and not expired_fields:
+                            pipe.unwatch()
+                            return 0
+                        pipe.multi()
+                        if expired_fields:
+                            pipe.hdel(key, *expired_fields)
+                            pipe.zrem(exp_key, *expired_fields)
+                            pipe.hdel(owners_key, *expired_fields)
+                        if own_live:
+                            pipe.zadd(exp_key, {fld: new_expiry for fld in own_live})
+                        pipe.execute()
+                        return len(own_live)
+                except Exception:
+                    if _attempt == 7:
+                        raise
+        return 0
+
     def coordinate_redis_slot(
         self,
         redis_client: Any,
@@ -369,6 +541,8 @@ class VRAMLedger:
         mb: int,
         *,
         gpu_uuid: str | None = None,
+        ttl_s: float = SENTINEL_GPU_LEASE_TTL_S,
+        now: float | None = None,
     ) -> int:
         """Coordinate a slot reservation across processes (`inference` + `faces`) via Redis."""
         requested = int(mb)
@@ -376,28 +550,50 @@ class VRAMLedger:
             raise VRAMAllocationError(f"Reservation for {slot}:{tag} must be > 0 MB")
         if not tag or not str(tag).strip():
             raise VRAMAllocationError("Reservation tag must be non-empty")
+        if float(ttl_s) <= 0:
+            raise VRAMAllocationError(f"Lease TTL for {slot}:{tag} must be > 0 s")
         if redis_client is None:
             return self.reserve(slot, tag, requested)
 
-        key = SENTINEL_GPU_RESERVATION_KEY.format(
-            gpu_uuid=gpu_uuid or f"gpu-{self.device_index}"
-        )
+        key, exp_key, owners_key = self._redis_lease_keys(gpu_uuid)
         field = f"{slot}|{tag}"
         with self._lock:
-            slot_cap = self.slot_cap_mb(slot)
+            current = float(self._clock() if now is None else now)
+            self.prune_expired_redis_leases(redis_client, gpu_uuid=gpu_uuid, now=current)
+
+            target = self.slot(slot)
+            slot_cap = target.cap_mb
             max_global = self.max_allocatable_mb
+            local_existing = target.allocations.get(tag, 0)
+            if target.allocated_mb - local_existing + requested > slot_cap:
+                raise VRAMAllocationError(
+                    f"VRAM ledger slot {slot!r} exhausted: requested {requested} MB for {tag!r} "
+                    f"(would reach {target.allocated_mb - local_existing + requested}/{slot_cap} MB)"
+                )
+            if self.allocated_mb - local_existing + requested > max_global:
+                raise VRAMAllocationError(
+                    f"Global VRAM budget exhausted: "
+                    f"{self.allocated_mb - local_existing + requested} MB > "
+                    f"{max_global} MB (guard headroom {self.guard_headroom_mb} MB)"
+                )
+
             for _attempt in range(8):
                 try:
                     with redis_client.pipeline() as pipe:
-                        pipe.watch(key)
+                        pipe.watch(key, exp_key, owners_key)
+                        attempt_now = float(self._clock() if now is None else now)
+                        expired_raw = pipe.zrangebyscore(exp_key, "-inf", attempt_now) or []
+                        expired_fields = [self._decode_redis_str(f) for f in expired_raw]
+                        expired_set = set(expired_fields)
+
                         raw_map = pipe.hgetall(key) or {}
                         slot_other = 0
                         global_other = 0
                         for raw_k, raw_v in raw_map.items():
-                            k = raw_k.decode("utf-8") if isinstance(raw_k, bytes) else str(raw_k)
-                            v = int(raw_v)
-                            if k == field:
+                            k = self._decode_redis_str(raw_k)
+                            if k == field or k in expired_set:
                                 continue
+                            v = int(raw_v)
                             global_other += v
                             k_slot = k.split("|", 1)[0]
                             if k_slot == slot:
@@ -415,9 +611,15 @@ class VRAMLedger:
                                 f"Global cross-process VRAM budget exhausted: "
                                 f"{global_other + requested} MB > {max_global} MB"
                             )
+                        expires_at = attempt_now + float(ttl_s)
                         pipe.multi()
+                        if expired_fields:
+                            pipe.hdel(key, *expired_fields)
+                            pipe.zrem(exp_key, *expired_fields)
+                            pipe.hdel(owners_key, *expired_fields)
                         pipe.hset(key, field, requested)
-                        pipe.expire(key, SENTINEL_GPU_LEASE_TTL_S)
+                        pipe.zadd(exp_key, {field: expires_at})
+                        pipe.hset(owners_key, field, self.owner_id)
                         pipe.execute()
                         self.reserve(slot, tag, requested)
                         return requested
@@ -437,17 +639,183 @@ class VRAMLedger:
         *,
         gpu_uuid: str | None = None,
     ) -> int:
-        """Release a cross-process Redis lease and local slot reservation."""
+        """Release a cross-process Redis lease (hash, expiry ZSET, owner map) and local slot."""
         freed = self.release(slot, tag)
         if redis_client is not None:
-            key = SENTINEL_GPU_RESERVATION_KEY.format(
-                gpu_uuid=gpu_uuid or f"gpu-{self.device_index}"
-            )
+            key, exp_key, owners_key = self._redis_lease_keys(gpu_uuid)
+            field = f"{slot}|{tag}"
             try:
-                redis_client.hdel(key, f"{slot}|{tag}")
+                pipe = redis_client.pipeline()
+                pipe.hdel(key, field)
+                pipe.zrem(exp_key, field)
+                pipe.hdel(owners_key, field)
+                pipe.execute()
             except Exception:
                 logger.debug("Could not remove Redis VRAM lease %s|%s", slot, tag, exc_info=True)
         return freed
+
+    @contextmanager
+    def suspend_for_exclusive(
+        self,
+        coordinator: Any,
+        *,
+        requester: str,
+        reason: str,
+        deadline_s: float = 5.0,
+        request_id: str | None = None,
+        poll_interval_s: float = 0.05,
+        slots: tuple[str, ...] = (SLOT_YOLO_PYTORCH, SLOT_RTMPOSE_ORT, SLOT_FACE_ORT_P2),
+        redis_client: Any = None,
+        gpu_uuid: str | None = None,
+    ) -> Iterator[Any]:
+        """Pause all registered live GPU workers via ``coordinator`` before suspending live slots.
+
+        Fails closed: if any registered live worker fails to drain and ACK before
+        ``deadline_s``, raises :class:`GPUPauseTimeoutError` (:class:`VRAMAllocationError`)
+        without releasing or modifying any live slot reservation.
+        """
+        if coordinator is None:
+            raise VRAMAllocationError(
+                "Exclusive GPU suspend requires an active GPUWorkerCoordinator"
+            )
+        req_id = str(request_id or f"excl-{uuid.uuid4().hex[:12]}")
+        grant = coordinator.request_pause(
+            req_id,
+            reason=reason,
+            requester=requester,
+            deadline_s=deadline_s,
+            poll_interval_s=poll_interval_s,
+        )
+
+        saved_allocations: list[tuple[str, str, int]] = []
+        with self._lock:
+            for slot_name in slots:
+                if slot_name not in self._slots:
+                    continue
+                slot_obj = self._slots[slot_name]
+                for tag, mb in list(slot_obj.allocations.items()):
+                    saved_allocations.append((slot_name, tag, int(mb)))
+                slot_obj.allocations.clear()
+            self._exclusive_suspend_active = True
+
+        if redis_client is not None and saved_allocations:
+            key, exp_key, owners_key = self._redis_lease_keys(gpu_uuid)
+            fields = [f"{s}|{t}" for s, t, _ in saved_allocations]
+            try:
+                pipe = redis_client.pipeline()
+                pipe.hdel(key, *fields)
+                pipe.zrem(exp_key, *fields)
+                pipe.hdel(owners_key, *fields)
+                pipe.execute()
+            except Exception:
+                logger.debug("Could not temporarily clear suspended Redis leases", exc_info=True)
+
+        try:
+            yield grant
+        finally:
+            try:
+                with self._lock:
+                    for slot_name, tag, mb in saved_allocations:
+                        if slot_name in self._slots:
+                            self._slots[slot_name].allocations[tag] = mb
+                    self._exclusive_suspend_active = False
+                if redis_client is not None and saved_allocations:
+                    for slot_name, tag, mb in saved_allocations:
+                        try:
+                            self.coordinate_redis_slot(
+                                redis_client,
+                                slot_name,
+                                tag,
+                                mb,
+                                gpu_uuid=gpu_uuid,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Could not restore suspended Redis lease %s|%s",
+                                slot_name,
+                                tag,
+                                exc_info=True,
+                            )
+            finally:
+                coordinator.release_pause(req_id)
+
+    def reconcile_with_nvml(
+        self,
+        probe_fn: Callable[[int], Any] = probe_nvidia_gpu,
+        *,
+        device_index: int | None = None,
+        drift_warn_mb: int = 512,
+    ) -> dict[str, Any]:
+        """Compare logical ledger allocations against real NVML ``vram_used_mb``."""
+        dev_idx = self.device_index if device_index is None else int(device_index)
+        probe: Any = None
+        try:
+            probe = probe_fn(dev_idx)
+        except Exception:
+            logger.debug("NVML reconciliation probe failed on device %d", dev_idx, exc_info=True)
+            probe = None
+
+        with self._lock:
+            ledger_allocated_mb = int(self.allocated_mb)
+            reconciled_at = float(self._clock())
+            raw_used = getattr(probe, "vram_used_mb", None) if probe is not None else None
+            raw_total = getattr(probe, "vram_total_mb", None) if probe is not None else None
+            probe_source = (
+                str(getattr(probe, "source", "unavailable"))
+                if probe is not None
+                else "unavailable"
+            )
+
+            if raw_used is not None:
+                nvml_used_mb = round(float(raw_used), 1)
+                nvml_total_mb = (
+                    round(float(raw_total), 1)
+                    if raw_total is not None
+                    else float(self.total_memory_mb)
+                )
+                drift_mb = round(nvml_used_mb - float(ledger_allocated_mb), 1)
+                untracked_vram_warning = bool(drift_mb > float(drift_warn_mb))
+                record: dict[str, Any] = {
+                    "nvml_available": True,
+                    "device_index": dev_idx,
+                    "probe_source": probe_source,
+                    "ledger_allocated_mb": ledger_allocated_mb,
+                    "nvml_used_mb": nvml_used_mb,
+                    "nvml_total_mb": nvml_total_mb,
+                    "drift_mb": drift_mb,
+                    "drift_warn_mb": int(drift_warn_mb),
+                    "untracked_vram_warning": untracked_vram_warning,
+                    "reconciled_at": reconciled_at,
+                    "owner_id": self.owner_id,
+                }
+            else:
+                record = {
+                    "nvml_available": False,
+                    "device_index": dev_idx,
+                    "probe_source": probe_source,
+                    "ledger_allocated_mb": ledger_allocated_mb,
+                    "nvml_used_mb": None,
+                    "nvml_total_mb": round(float(raw_total), 1) if raw_total is not None else None,
+                    "drift_mb": None,
+                    "drift_warn_mb": int(drift_warn_mb),
+                    "untracked_vram_warning": False,
+                    "reconciled_at": reconciled_at,
+                    "owner_id": self.owner_id,
+                }
+
+            self._last_nvml_reconciliation = record
+
+        if record["untracked_vram_warning"]:
+            logger.warning(
+                "Untracked GPU VRAM drift on device %d: nvml_used=%.1f MB vs ledger=%d MB "
+                "(drift=%.1f MB > warn=%d MB)",
+                dev_idx,
+                record["nvml_used_mb"],
+                record["ledger_allocated_mb"],
+                record["drift_mb"],
+                record["drift_warn_mb"],
+            )
+        return dict(record)
 
     def allocate_vlm(
         self,
@@ -672,12 +1040,19 @@ class VRAMLedger:
             open_cams = sorted(c for c, open_flag in self._p2_gates.items() if open_flag)
             return {
                 "device_index": self.device_index,
+                "owner_id": self.owner_id,
                 "total_memory_mb": self.total_memory_mb,
                 "allocated_mb": self.allocated_mb,
                 "max_allocatable_mb": self.max_allocatable_mb,
                 "guard_headroom_mb": self.guard_headroom_mb,
                 "pytorch_memory_fraction": self.pytorch_memory_fraction,
+                "exclusive_suspend_active": self._exclusive_suspend_active,
                 "slots": {name: slot.to_dict() for name, slot in self._slots.items()},
+                "nvml_reconciliation": (
+                    dict(self._last_nvml_reconciliation)
+                    if self._last_nvml_reconciliation is not None
+                    else None
+                ),
                 "p2_open_cameras": open_cams,
                 "p2_face_kernels_total": self.total_p2_face_kernels(),
                 "p2_face_kernels_by_camera": {

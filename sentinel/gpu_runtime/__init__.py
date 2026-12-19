@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from sentinel.gpu_runtime.coordinator import (
+    GPU_PAUSE_ACK_KEY,
+    GPU_PAUSE_KEY,
+    GPU_WORKERS_EXP_KEY,
+    GPU_WORKERS_KEY,
+    GPUPauseTimeoutError,
+    GPUWorkerCoordinator,
+    PauseGrant,
+    RegisteredGPUWorker,
+)
 from sentinel.gpu_runtime.nvml_governor import (
     DEFAULT_SETPOINT_C,
     EMERGENCY_CUTOFF_C,
@@ -44,7 +54,9 @@ from sentinel.gpu_runtime.vram_ledger import (
     LEDGER_REDIS_KEY,
     NOMINAL_SLOT_CAPS_MB,
     NOMINAL_TOTAL_VRAM_MB,
+    SENTINEL_GPU_RESERVATION_EXP_KEY,
     SENTINEL_GPU_RESERVATION_KEY,
+    SENTINEL_GPU_RESERVATION_OWNERS_KEY,
     SLOT_FACE_ORT_P2,
     SLOT_MEDIA_CODECS,
     SLOT_PLUGIN_SANDBOX,
@@ -67,7 +79,13 @@ __all__ = [
     "DEFAULT_SETPOINT_C",
     "EMERGENCY_CUTOFF_C",
     "GPUMetricsSnapshot",
+    "GPUPauseTimeoutError",
     "GPURoiTensorBus",
+    "GPUWorkerCoordinator",
+    "GPU_PAUSE_ACK_KEY",
+    "GPU_PAUSE_KEY",
+    "GPU_WORKERS_EXP_KEY",
+    "GPU_WORKERS_KEY",
     "JETSON_8GB_SLOT_CAPS_MB",
     "LEDGER_REDIS_KEY",
     "M_PIN",
@@ -76,7 +94,11 @@ __all__ = [
     "NVMLControlState",
     "NVMLGovernor",
     "NVML_PID_REDIS_KEY",
+    "PauseGrant",
+    "RegisteredGPUWorker",
+    "SENTINEL_GPU_RESERVATION_EXP_KEY",
     "SENTINEL_GPU_RESERVATION_KEY",
+    "SENTINEL_GPU_RESERVATION_OWNERS_KEY",
     "SLOT_FACE_ORT_P2",
     "SLOT_MEDIA_CODECS",
     "SLOT_PLUGIN_SANDBOX",

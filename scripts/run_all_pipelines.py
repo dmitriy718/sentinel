@@ -25,6 +25,7 @@ from sentinel.gpu_runtime import (
     ACTION_SKIP,
     CameraVoIInput,
     GPURoiTensorBus,
+    GPUWorkerCoordinator,
     NVMLGovernor,
     VoIScheduler,
     get_default_nvml_governor,
@@ -168,6 +169,9 @@ class SharedInferenceRuntime:
         self._throttle_level: str | None = None
         self.gpu = None
         self.vram_ledger = get_default_vram_ledger(0)
+        self.gpu_coordinator: GPUWorkerCoordinator | None = None
+        self._worker_id = f"inference-{os.getpid()}"
+        self._worker_heartbeat_at = 0.0
         self.gpu_bus: GPURoiTensorBus | None = None
         self.voi_scheduler: VoIScheduler = get_default_voi_scheduler(0)
         self.nvml_governor: NVMLGovernor = get_default_nvml_governor(0)
@@ -218,6 +222,32 @@ class SharedInferenceRuntime:
     def stop(self, *_args) -> None:
         self.running = False
 
+    def _drain_gpu_for_pause(self) -> None:
+        """Synchronize active CUDA work before ACKing an exclusive GPU pause request."""
+        try:
+            import torch  # noqa: PLC0415
+
+            if torch.cuda.is_available():
+                if self.gpu is not None:
+                    torch.cuda.synchronize(self.gpu.device_index)
+                else:
+                    torch.cuda.synchronize()
+        except Exception:
+            logger.debug("CUDA drain sync skipped", exc_info=True)
+
+    def _poll_gpu_pause(self) -> bool:
+        """Poll coordinator for an active pause request; no-op if Redis is unavailable."""
+        if self.gpu_coordinator is None:
+            return False
+        try:
+            return self.gpu_coordinator.ack_pause_if_requested(
+                self._worker_id,
+                drain_fn=self._drain_gpu_for_pause,
+            )
+        except Exception:
+            logger.debug("GPU pause coordinator poll skipped", exc_info=True)
+            return False
+
     def _ensure_model(self) -> None:
         if self.model is not None:
             return
@@ -263,9 +293,35 @@ class SharedInferenceRuntime:
                 self.gpu.name, self.gpu.compute_capability, self.gpu.total_memory_mb,
                 self.gpu.torch_version, self.gpu.cuda_version,
             )
-            self.vram_ledger = configure_gpu_vram_ledger(
-                self.gpu, apply_hardware_caps=True
+            try:
+                self.vram_ledger = configure_gpu_vram_ledger(
+                    self.gpu,
+                    apply_hardware_caps=True,
+                    redis_client=self._status_redis,
+                )
+            except Exception:
+                logger.debug(
+                    "Redis VRAM coordination unavailable during startup; falling back to local ledger",
+                    exc_info=True,
+                )
+                self.vram_ledger = configure_gpu_vram_ledger(
+                    self.gpu,
+                    apply_hardware_caps=True,
+                    redis_client=None,
+                )
+            self.gpu_coordinator = GPUWorkerCoordinator(
+                self._status_redis,
+                gpu_uuid=f"gpu-{self.gpu.device_index}",
+                device_index=self.gpu.device_index,
             )
+            try:
+                self.gpu_coordinator.register_worker(
+                    self._worker_id,
+                    role="inference",
+                    pid=os.getpid(),
+                )
+            except Exception:
+                logger.debug("GPU worker registration skipped (Redis unavailable)", exc_info=True)
             try:
                 self.gpu_bus = GPURoiTensorBus(
                     device_index=self.gpu.device_index,
@@ -273,6 +329,7 @@ class SharedInferenceRuntime:
                 )
             except Exception:
                 logger.warning("GPURoiTensorBus initialization deferred", exc_info=True)
+            self.vram_ledger.reconcile_with_nvml()
             self.vram_ledger.publish(self._status_redis)
             publish_status(self._status_redis, "running", gpu=self.gpu)
             return True
@@ -532,8 +589,24 @@ class SharedInferenceRuntime:
                     self.encode_budget.total_fps = float(scaled_fps)
                 if now - self._ledger_publish_at >= 5.0:
                     self._ledger_publish_at = now
+                    self.vram_ledger.reconcile_with_nvml()
                     self.vram_ledger.publish(self._status_redis)
                     self.voi_scheduler.publish(self._status_redis)
+                if now - self._worker_heartbeat_at >= 10.0:
+                    self._worker_heartbeat_at = now
+                    if self.gpu_coordinator is not None:
+                        try:
+                            self.gpu_coordinator.heartbeat_worker(
+                                self._worker_id,
+                                role="inference",
+                                pid=os.getpid(),
+                            )
+                        except Exception:
+                            logger.debug("GPU worker heartbeat skipped", exc_info=True)
+                    try:
+                        self.vram_ledger.renew_own_redis_leases(self._status_redis)
+                    except Exception:
+                        logger.debug("VRAM lease renewal skipped", exc_info=True)
                 if now - self._status_at >= 10:
                     self._status_at = now
                     publish_status(self._status_redis, "running", gpu=self.gpu)
@@ -547,6 +620,9 @@ class SharedInferenceRuntime:
                     self._reconcile()
                     self.last_reconcile = now
                 self._publish_live_stats(now)
+                if self._poll_gpu_pause():
+                    time.sleep(0.05)
+                    continue
                 if not self.cameras:
                     time.sleep(1.0)
                     continue
@@ -846,6 +922,11 @@ class SharedInferenceRuntime:
                 self._close_camera(runtime)
             self.cameras.clear()
             self.live_demand.stop()
+            if self.gpu_coordinator is not None:
+                try:
+                    self.gpu_coordinator.unregister_worker(self._worker_id)
+                except Exception:
+                    logger.debug("GPU worker unregister skipped", exc_info=True)
             if self._transient_redis is not None:
                 try:
                     self._transient_redis.close()
