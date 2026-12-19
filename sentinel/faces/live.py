@@ -22,10 +22,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from sentinel.compliance.gate import GateDecision
+from sentinel.faces.model_manifest import PAD_MODEL
 from sentinel.faces.pad import (
+    PAD_TELEMETRY_TTL_SECONDS,
+    MiniFASNetPAD,
+    PADOutcome,
     PADResult,
     VALID_PAD_IR_POLICIES,
     VALID_PAD_POLICIES,
+    get_pad_operational_telemetry,
 )
 
 if TYPE_CHECKING:  # numpy is an inference-only dependency
@@ -272,31 +277,50 @@ class LiveFaceStage:
             return ("unhealthy", self.pad_policy == "required", reason)
         return ("ready", False, None)
 
+    def _pad_model_identity(self) -> tuple[str, str]:
+        if self.pad_gate is not None:
+            model_version = str(getattr(self.pad_gate, "model_version", "") or PAD_MODEL)
+            model_sha256 = str(getattr(self.pad_gate, "model_sha256", "") or "")
+            return (model_version, model_sha256)
+        return (PAD_MODEL, "")
+
     def _invoke_pad(
         self,
         camera_id: int,
         aligned_bgr: np.ndarray,
         *,
+        tenant_id: int | None = None,
         ir_policy: str,
     ) -> PADResult:
         """Invoke ``self.pad_gate.check_liveness`` with fail-closed error handling."""
         fn = self.pad_gate.check_liveness
-        tenant_id = self._camera_tenants.get(camera_id)
+        eff_tenant = int(tenant_id) if tenant_id is not None else self._camera_tenants.get(camera_id)
         kwargs: dict[str, object] = {}
         try:
             sig = inspect.signature(fn)
-            if "tenant_id" in sig.parameters:
-                kwargs["tenant_id"] = tenant_id
-            if "ir_policy" in sig.parameters:
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if has_var_kw or "tenant_id" in sig.parameters:
+                kwargs["tenant_id"] = eff_tenant
+            if has_var_kw or "ir_policy" in sig.parameters:
                 kwargs["ir_policy"] = ir_policy
         except (TypeError, ValueError):
             pass
         try:
-            return fn(camera_id, aligned_bgr, **kwargs)
+            result = fn(camera_id, aligned_bgr, **kwargs)
         except PermissionError:
             raise
         except Exception as exc:
             logger.warning("PAD check_liveness raised unexpectedly for camera %s: %s", camera_id, exc)
+            model_version, model_sha256 = self._pad_model_identity()
+            if eff_tenant is not None:
+                get_pad_operational_telemetry().record(
+                    eff_tenant,
+                    "error_blocked",
+                    model_version=model_version,
+                    model_sha256=model_sha256,
+                )
             return PADResult(
                 is_live=False,
                 liveness_score=0.0,
@@ -304,14 +328,34 @@ class LiveFaceStage:
                 reason="pad_inference_error",
                 status="error",
                 is_ir_abstain=False,
+                model_version=model_version,
+                model_sha256=model_sha256,
             )
+        if eff_tenant is not None and not isinstance(self.pad_gate, MiniFASNetPAD):
+            if getattr(result, "is_ir_abstain", False) or getattr(result, "status", "") == "ir_abstain":
+                outcome: PADOutcome = "ir_abstain"
+            elif getattr(result, "status", "") == "error":
+                outcome = "error_blocked"
+            elif getattr(result, "is_live", False):
+                outcome = "live_pass"
+            else:
+                outcome = "spoof_reject"
+            model_version, model_sha256 = self._pad_model_identity()
+            get_pad_operational_telemetry().record(
+                eff_tenant,
+                outcome,
+                model_version=str(getattr(result, "model_version", "") or model_version),
+                model_sha256=str(getattr(result, "model_sha256", "") or model_sha256),
+            )
+        return result
 
     def publish_status(self, redis_client) -> None:
-        """Best-effort liveness and per-camera funnel flush to main Redis."""
+        """Best-effort liveness, per-camera funnel, and per-tenant PAD telemetry flush to main Redis."""
         import json  # noqa: PLC0415
 
         with self._lock:
             pad_state, pad_degraded, pad_reason = self._current_pad_state()
+            pad_model_version, pad_model_sha256 = self._pad_model_identity()
             payload = {
                 "available": self.available,
                 "reason": self.unavailable_reason,
@@ -324,8 +368,11 @@ class LiveFaceStage:
                 "pad_status": pad_state,
                 "pad_degraded": pad_degraded,
                 "pad_reason": pad_reason,
+                "pad_model_version": pad_model_version,
+                "pad_model_sha256": pad_model_sha256,
             }
             funnel_snapshot = {cam_id: dict(counts) for cam_id, counts in self._funnel.items() if counts}
+            known_tenants = set(self._camera_tenants.values())
         try:
             redis_client.set(FACE_STATUS_KEY, json.dumps(payload), ex=FACE_STATUS_TTL_SECONDS)
         except Exception:
@@ -337,6 +384,14 @@ class LiveFaceStage:
                 redis_client.expire(key, LIVE_FUNNEL_TTL_SECONDS)
             except Exception:
                 logger.debug("Could not publish live face funnel for camera %s", cam_id, exc_info=True)
+        telemetry = get_pad_operational_telemetry()
+        tenant_targets = sorted(known_tenants | set(telemetry.tenant_ids()))
+        if tenant_targets:
+            telemetry.publish_all_to_redis(
+                redis_client,
+                tenant_ids=tenant_targets,
+                ttl_seconds=PAD_TELEMETRY_TTL_SECONDS,
+            )
 
     # ── gate ────────────────────────────────────────────────────────────
 
@@ -347,6 +402,7 @@ class LiveFaceStage:
         trace,
         *,
         context=None,
+        tenant_id: int | None = None,
         live_min_iod: float | None = None,
         live_max_yaw: float | None = None,
         live_min_score: float | None = None,
@@ -373,7 +429,11 @@ class LiveFaceStage:
                 self._camera_overrides.pop(camera_id, None)
             else:
                 self._camera_overrides[camera_id] = (eff_score, eff_iod, eff_yaw)
-            ctx_tenant = getattr(context, "tenant_id", None) if context is not None else None
+            ctx_tenant = (
+                tenant_id
+                if tenant_id is not None
+                else (getattr(context, "tenant_id", None) if context is not None else None)
+            )
             if ctx_tenant is not None:
                 self._camera_tenants[camera_id] = int(ctx_tenant)
             ctx_pad_policy = getattr(context, "pad_policy", None) if context is not None else None
@@ -428,10 +488,17 @@ class LiveFaceStage:
         *,
         seq: int | None = None,
         capture_ts: float | None = None,
+        tenant_id: int | None = None,
     ) -> None:
         with self._lock:
             return self._process_unlocked(
-                camera_id, trace, frame, people, seq=seq, capture_ts=capture_ts
+                camera_id,
+                trace,
+                frame,
+                people,
+                seq=seq,
+                capture_ts=capture_ts,
+                tenant_id=tenant_id,
             )
 
     def _process_unlocked(
@@ -443,6 +510,7 @@ class LiveFaceStage:
         *,
         seq: int | None = None,
         capture_ts: float | None = None,
+        tenant_id: int | None = None,
     ) -> None:
         decision = self._gates.get(camera_id)
         if decision is None or not decision.open or not self.available:
@@ -551,11 +619,22 @@ class LiveFaceStage:
                     self.pad_gate is not None
                     and bool(getattr(self.pad_gate, "healthy", False))
                 )
+                eff_tenant_id = (
+                    int(tenant_id) if tenant_id is not None else self._camera_tenants.get(camera_id)
+                )
                 if eff_pad_policy == "required":
                     if not pad_ready:
                         pad_ok = False
                         self._bump_funnel(camera_id, "skip_pad_unavailable")
                         self._bump_funnel(camera_id, "skip_pad")
+                        if eff_tenant_id is not None:
+                            pad_model_version, pad_model_sha256 = self._pad_model_identity()
+                            get_pad_operational_telemetry().record(
+                                eff_tenant_id,
+                                "unavailable_blocked",
+                                model_version=pad_model_version,
+                                model_sha256=pad_model_sha256,
+                            )
                         pad_err = (
                             (
                                 getattr(self.pad_gate, "last_health_error", None)
@@ -576,6 +655,7 @@ class LiveFaceStage:
                         pad_res = self._invoke_pad(
                             camera_id,
                             aligned,
+                            tenant_id=eff_tenant_id,
                             ir_policy=eff_pad_ir_policy,
                         )
                         if getattr(pad_res, "is_ir_abstain", False) and not pad_res.is_live:
@@ -612,6 +692,7 @@ class LiveFaceStage:
                         pad_res = self._invoke_pad(
                             camera_id,
                             aligned,
+                            tenant_id=eff_tenant_id,
                             ir_policy=eff_pad_ir_policy,
                         )
                         if getattr(pad_res, "is_ir_abstain", False) and not pad_res.is_live:

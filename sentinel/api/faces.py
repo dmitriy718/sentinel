@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
@@ -66,8 +67,16 @@ from sentinel.faces.media import FaceMediaError, read_media
 from sentinel.faces.migration import GalleryMigrationError, GalleryModelMigration
 from sentinel.faces.model_manifest import (
     DEFAULT_ENCRYPTION_VERSION,
+    PAD_MODEL,
     FaceModelError,
     get_embedding_model_spec,
+)
+from sentinel.faces.pad import (
+    LabeledPADSample,
+    evaluate_labeled_pad_dataset,
+    get_pad_operational_telemetry,
+    pad_telemetry_key,
+    parse_pad_telemetry_snapshot,
 )
 from sentinel.faces.persist import erase_identity, linked_expiry, utcnow
 from sentinel.storage.cleanup_outbox import (
@@ -344,6 +353,113 @@ async def get_model_migration_status(
     except (GalleryMigrationError, FaceModelError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return status_obj.to_dict()
+
+
+# ── PAD operational telemetry & labeled ISO/IEC 30107-3 evaluation ──────
+
+
+class LabeledPADSampleBody(BaseModel):
+    label: Literal["bona_fide", "attack"]
+    attack_species: str = Field(default="generic", min_length=1, max_length=64)
+    predicted_status: Literal["live", "spoof", "ir_abstain", "error"]
+    live_prob: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
+class PADEvaluateBody(BaseModel):
+    dataset_id: str = Field(min_length=1, max_length=128)
+    model_version: str = Field(default=PAD_MODEL, min_length=1, max_length=64)
+    model_sha256: str = Field(default="", max_length=64)
+    ir_policy: Literal["abstain_block", "allow_ir_exempt"] = "abstain_block"
+    samples: list[LabeledPADSampleBody] = Field(min_length=1, max_length=50000)
+
+    @field_validator("dataset_id", "model_version")
+    @classmethod
+    def _strip_nonempty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("value must be non-empty")
+        return cleaned
+
+    @field_validator("model_sha256")
+    @classmethod
+    def _validate_sha256(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned and not _SHA256.match(cleaned):
+            raise ValueError("model_sha256 must be empty or a 64-character SHA-256 hex digest")
+        return cleaned
+
+
+@router.get("/pad/telemetry")
+async def get_pad_telemetry(user: User = Depends(get_current_user)):
+    """Tenant-scoped unlabeled operational PAD telemetry (NEVER certification evidence)."""
+    _owner_or_admin(user)
+    import redis.asyncio as redis_async  # noqa: PLC0415
+
+    config = load_config()
+    snapshot: dict | None = None
+    client = redis_async.Redis.from_url(config.redis.url, socket_timeout=2, socket_connect_timeout=2)
+    try:
+        raw = await client.get(pad_telemetry_key(user.tenant_id))
+        snapshot = parse_pad_telemetry_snapshot(raw, expected_tenant_id=user.tenant_id)
+    except Exception:
+        snapshot = None
+    finally:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+    if snapshot is None:
+        snapshot = get_pad_operational_telemetry().snapshot_for_tenant(user.tenant_id)
+    return snapshot
+
+
+@router.post("/pad/evaluate")
+async def evaluate_pad_benchmark(
+    body: PADEvaluateBody,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Evaluate a labeled PAD benchmark dataset per ISO/IEC 30107-3 with 95% Wilson CIs."""
+    _owner_or_admin(user)
+    samples = [
+        LabeledPADSample(
+            label=item.label,
+            attack_species=item.attack_species,
+            predicted_status=item.predicted_status,
+            live_prob=item.live_prob,
+        )
+        for item in body.samples
+    ]
+    try:
+        report = evaluate_labeled_pad_dataset(
+            samples,
+            dataset_id=body.dataset_id,
+            model_version=body.model_version,
+            model_sha256=body.model_sha256,
+            ir_policy=body.ir_policy,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        "faces.pad_benchmark_evaluated",
+        "face_pad",
+        report.dataset_id,
+        {
+            "model_version": report.model_version,
+            "model_sha256": report.model_sha256,
+            "total_samples": report.total_samples,
+            "bona_fide_count": report.bona_fide_count,
+            "attack_count": report.attack_count,
+            "apcer": round(report.apcer, 6),
+            "bpcer": round(report.bpcer, 6),
+            "acer": round(report.acer, 6),
+        },
+    )
+    await session.commit()
+    return {"tenant_id": user.tenant_id, **report.to_dict()}
 
 
 @router.get("/jurisdictions")
