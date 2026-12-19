@@ -147,6 +147,20 @@ CAPABILITY_CONTRACT: tuple[CapabilityContractEntry, ...] = (
         verification_gate="tests/test_license_device_id.py",
         doc_anchor="host_license_enforcement",
     ),
+    CapabilityContractEntry(
+        capability_id="watchdog_readiness",
+        maturity="production_ready",
+        runtime_key="watchdog_readiness",
+        verification_gate="tests/test_watchdog_and_readiness.py",
+        doc_anchor="watchdog_readiness",
+    ),
+    CapabilityContractEntry(
+        capability_id="optical_tamper",
+        maturity="production_ready",
+        runtime_key="optical_tamper",
+        verification_gate="tests/test_tamper_forensics_pipeline.py",
+        doc_anchor="optical_tamper",
+    ),
     # Hardware-gated capabilities (require specific NVIDIA/TPM/weight provisioning)
     CapabilityContractEntry(
         capability_id="tensorrt_export",
@@ -190,6 +204,20 @@ CAPABILITY_CONTRACT: tuple[CapabilityContractEntry, ...] = (
         verification_gate="tests/test_pq_tpm_quote.py",
         doc_anchor="c2pa_pq_tpm_provenance",
     ),
+    CapabilityContractEntry(
+        capability_id="face_pad",
+        maturity="hardware_gated",
+        runtime_key="face_pad",
+        verification_gate="tests/test_face_pad_policy.py",
+        doc_anchor="face_pad",
+    ),
+    CapabilityContractEntry(
+        capability_id="privacy_redactor_3d_twin",
+        maturity="hardware_gated",
+        runtime_key=None,
+        verification_gate="tests/test_privacy_redactor.py",
+        doc_anchor="privacy_redactor_3d_twin",
+    ),
     # Experimental capabilities (tested modules awaiting full live pipeline hardening)
     CapabilityContractEntry(
         capability_id="postgres_ha",
@@ -197,13 +225,6 @@ CAPABILITY_CONTRACT: tuple[CapabilityContractEntry, ...] = (
         runtime_key="postgres_ha",
         verification_gate="tests/test_pg_ha_and_sdk_v4.py",
         doc_anchor="postgres_ha",
-    ),
-    CapabilityContractEntry(
-        capability_id="optical_tamper",
-        maturity="experimental",
-        runtime_key="optical_tamper",
-        verification_gate="tests/test_tamper_cuda.py",
-        doc_anchor="optical_tamper",
     ),
     CapabilityContractEntry(
         capability_id="stgcn_causal_forecasting",
@@ -232,20 +253,6 @@ CAPABILITY_CONTRACT: tuple[CapabilityContractEntry, ...] = (
         runtime_key="vlm_triage",
         verification_gate="tests/test_edge_vlm_triage.py",
         doc_anchor="vlm_triage",
-    ),
-    CapabilityContractEntry(
-        capability_id="face_pad",
-        maturity="experimental",
-        runtime_key="face_pad",
-        verification_gate="tests/test_face_pad.py",
-        doc_anchor="face_pad",
-    ),
-    CapabilityContractEntry(
-        capability_id="privacy_redactor_3d_twin",
-        maturity="experimental",
-        runtime_key=None,
-        verification_gate="tests/test_privacy_redactor.py",
-        doc_anchor="privacy_redactor_3d_twin",
     ),
     # Contract-only capabilities (verified API/schema/crypto contracts, not live-wired)
     CapabilityContractEntry(

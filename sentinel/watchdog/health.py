@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import psutil
@@ -19,12 +19,15 @@ class SystemHealth:
     memory_used_mb: float
     memory_total_mb: float
     memory_percent: float
-    disk_used_gb: float
-    disk_total_gb: float
-    disk_percent: float
+    disk_used_gb: float | None
+    disk_total_gb: float | None
+    disk_percent: float | None
     gpu_temp_c: float | None
     cpu_temp_c: float | None
     uptime_seconds: float
+    mount_missing: bool = False
+    status: str = "ok"
+    degraded_reasons: list[str] = field(default_factory=list)
 
 
 def get_gpu_temperature() -> float | None:
@@ -82,7 +85,7 @@ def get_cpu_temperature() -> float | None:
 
 
 def get_system_health(data_dir: str = "/mnt/sentinel-data") -> SystemHealth:
-    """Collect current system health metrics."""
+    """Collect current system health metrics without masking missing storage mounts."""
     import time as time_mod
 
     cpu = psutil.cpu_percent(interval=0.5)
@@ -91,15 +94,53 @@ def get_system_health(data_dir: str = "/mnt/sentinel-data") -> SystemHealth:
     memory_used = mem.used / (1024 * 1024)
     memory_total = mem.total / (1024 * 1024)
 
+    mount_missing = False
+    degraded_reasons: list[str] = []
+    status = "ok"
+    disk_used: float | None
+    disk_total: float | None
+    disk_percent: float | None
+
     try:
-        disk = psutil.disk_usage(data_dir)
+        data_path = Path(data_dir)
+        if not data_path.exists():
+            raise FileNotFoundError(f"Storage mount path does not exist: {data_dir}")
+        disk = psutil.disk_usage(str(data_path))
         disk_used = disk.used / (1024 * 1024 * 1024)
         disk_total = disk.total / (1024 * 1024 * 1024)
-        disk_percent = disk.percent
+        disk_percent = float(disk.percent)
     except (FileNotFoundError, OSError):
-        disk_used = 0.0
-        disk_total = 0.0
-        disk_percent = 0.0
+        mount_missing = True
+        disk_used = None
+        disk_total = None
+        disk_percent = None
+        degraded_reasons.append("storage_mount_missing")
+        status = "critical"
+
+    if not mount_missing and disk_percent is not None:
+        disk_state = check_disk_space(disk_percent)
+        if disk_state == "critical":
+            degraded_reasons.append("storage_disk_critical")
+            status = "critical"
+        elif disk_state == "cleanup":
+            degraded_reasons.append("storage_disk_high")
+            if status == "ok":
+                status = "degraded"
+
+    if check_memory_pressure(mem.percent):
+        degraded_reasons.append("memory_pressure")
+        if status == "ok":
+            status = "degraded"
+
+    gpu_temp = get_gpu_temperature()
+    thermal = check_thermal_throttle(gpu_temp)
+    if thermal == "pause":
+        degraded_reasons.append("gpu_thermal_critical")
+        status = "critical"
+    elif thermal in ("throttle", "reduce"):
+        degraded_reasons.append(f"gpu_thermal_{thermal}")
+        if status == "ok":
+            status = "degraded"
 
     uptime_seconds = time_mod.time() - psutil.boot_time()
 
@@ -111,9 +152,12 @@ def get_system_health(data_dir: str = "/mnt/sentinel-data") -> SystemHealth:
         disk_used_gb=disk_used,
         disk_total_gb=disk_total,
         disk_percent=disk_percent,
-        gpu_temp_c=get_gpu_temperature(),
+        gpu_temp_c=gpu_temp,
         cpu_temp_c=get_cpu_temperature(),
         uptime_seconds=uptime_seconds,
+        mount_missing=mount_missing,
+        status=status,
+        degraded_reasons=degraded_reasons,
     )
 
 
@@ -137,15 +181,18 @@ def check_thermal_throttle(gpu_temp: float | None) -> str | None:
     return None
 
 
-def check_disk_space(disk_percent: float) -> str | None:
+def check_disk_space(disk_percent: float | None) -> str | None:
     """Check disk space status.
 
     Returns:
+        "mount_missing" if disk_percent is None (mount unreadable/missing).
         None if OK.
         "warn" if >80% used.
         "cleanup" if >90% used.
         "critical" if >95% used.
     """
+    if disk_percent is None:
+        return "mount_missing"
     if disk_percent > 95:
         return "critical"
     if disk_percent > 90:

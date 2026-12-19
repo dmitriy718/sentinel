@@ -385,6 +385,40 @@ def _probe_ota_capability() -> tuple[bool, bool, str | None]:
     )
 
 
+def _probe_plugins_capability() -> tuple[bool, bool, str | None]:
+    has_ort = importlib.util.find_spec("onnxruntime") is not None
+    key_file = os.getenv("SENTINEL_PLUGIN_SIGNING_KEY_FILE", "").strip()
+    if has_ort and key_file and Path(key_file).is_file():
+        return (True, True, None)
+    return (
+        True,
+        False,
+        "Plugin registry is metadata-only unless onnxruntime and a signed plugin key (SENTINEL_PLUGIN_SIGNING_KEY_FILE) are provisioned",
+    )
+
+
+def _probe_mesh_capability() -> tuple[bool, bool, str | None]:
+    peers = os.getenv("SENTINEL_MESH_PEERS", "").strip()
+    if peers:
+        return (True, True, None)
+    return (
+        True,
+        False,
+        "Single-node mode active; multi-node quorum-fenced mesh peers (SENTINEL_MESH_PEERS) are not configured",
+    )
+
+
+def _probe_watchdog_readiness_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
+    explicit_data_dir = getattr(config.storage, "data_dir", None)
+    if explicit_data_dir and not Path(str(explicit_data_dir)).exists():
+        return (
+            True,
+            False,
+            f"Configured storage data_dir mount is missing: {explicit_data_dir}",
+        )
+    return (True, True, None)
+
+
 def _probe_zero_copy_decode_capability(
     config: SentinelConfig,
 ) -> tuple[bool, bool, str | None]:
@@ -439,6 +473,9 @@ def capability_manifest(config: SentinelConfig) -> dict:
     pad_available, pad_ready, pad_reason = _probe_face_pad_capability(config)
     pg_available, pg_ready, pg_reason = _probe_postgres_ha_capability(config)
     ota_available, ota_ready, ota_reason = _probe_ota_capability()
+    plugins_available, plugins_ready, plugins_reason = _probe_plugins_capability()
+    mesh_available, mesh_ready, mesh_reason = _probe_mesh_capability()
+    wd_available, wd_ready, wd_reason = _probe_watchdog_readiness_capability(config)
     zc_available, zc_ready, zc_reason = _probe_zero_copy_decode_capability(config)
 
     if not config.faces.enabled:
@@ -546,17 +583,17 @@ def capability_manifest(config: SentinelConfig) -> dict:
         ),
         (
             "plugins",
-            True,
-            False,
+            plugins_available,
+            plugins_ready,
             "Sandboxed vision plugins",
-            "Plugin registry is metadata-only; sandboxed signed ONNX executors are not provisioned",
+            plugins_reason,
         ),
         (
             "mesh",
-            True,
-            False,
+            mesh_available,
+            mesh_ready,
             "Multi-node mesh clustering",
-            "Single-node mode active; multi-node mesh peers are not configured",
+            mesh_reason,
         ),
         (
             "ota",
@@ -564,6 +601,13 @@ def capability_manifest(config: SentinelConfig) -> dict:
             ota_ready,
             "Signed OTA fleet updates",
             ota_reason,
+        ),
+        (
+            "watchdog_readiness",
+            wd_available,
+            wd_ready,
+            "Dependency-aware readiness & watchdog health",
+            wd_reason,
         ),
     ]
     capabilities = [

@@ -170,6 +170,7 @@ class RedisConfig(BaseModel):
 
 
 class StorageConfig(BaseModel):
+    data_dir: str | None = None
     clips_dir: str = "/mnt/sentinel-data/clips"
     models_dir: str = "/mnt/sentinel-data/models"
     logs_dir: str = "/mnt/sentinel-data/logs"

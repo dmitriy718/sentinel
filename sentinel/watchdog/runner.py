@@ -21,6 +21,7 @@ from sentinel.watchdog.health import (
     check_thermal_throttle,
     get_system_health,
 )
+from sentinel.watchdog.monitor import ProcessMonitor
 from sentinel.watchdog.recovery import create_backup
 
 logger = logging.getLogger("sentinel.watchdog")
@@ -47,8 +48,18 @@ class MemoryRestartGate:
         return False
 
 
-def run_watchdog(stop_event: threading.Event | None = None) -> None:
-    """Main watchdog loop. Monitors system health until SIGTERM/SIGINT."""
+def _resolve_watchdog_data_dir(config) -> str:
+    explicit = getattr(config.storage, "data_dir", None)
+    if explicit:
+        return str(explicit)
+    return str(Path(config.storage.clips_dir).parent)
+
+
+def run_watchdog(
+    stop_event: threading.Event | None = None,
+    process_monitor: ProcessMonitor | None = None,
+) -> None:
+    """Main watchdog loop. Monitors system health and service liveness until SIGTERM/SIGINT."""
     config = load_config()
     redis_client = redis.Redis.from_url(
         config.redis.url,
@@ -58,6 +69,8 @@ def run_watchdog(stop_event: threading.Event | None = None) -> None:
     last_backup_date = ""
     memory_restart_gate = MemoryRestartGate()
     nvml_governor = NVMLGovernor()
+    monitor = process_monitor if process_monitor is not None else ProcessMonitor()
+    data_dir = _resolve_watchdog_data_dir(config)
     stop = stop_event or threading.Event()
 
     if threading.current_thread() is threading.main_thread():
@@ -74,7 +87,25 @@ def run_watchdog(stop_event: threading.Event | None = None) -> None:
         while not stop.is_set():
             try:
                 # 1. Check system health & coordinate NVML PID state without clobbering inference GPU telemetry
-                health = get_system_health()
+                if data_dir == "/mnt/sentinel-data":
+                    health = get_system_health()
+                else:
+                    try:
+                        health = get_system_health(data_dir)
+                    except TypeError:
+                        health = get_system_health()
+
+                # 1b. Drive ProcessMonitor so safe_mode and crash counters reflect real process health
+                service_states = monitor.check_all_services()
+                if hasattr(monitor, "crash_counts") and callable(monitor.crash_counts):
+                    worker_crash_counts = monitor.crash_counts()
+                else:
+                    worker_crash_counts = {
+                        svc: len(ts)
+                        for svc, ts in getattr(monitor, "_restart_counts", {}).items()
+                    }
+                safe_mode = bool(getattr(monitor, "safe_mode", False))
+
                 effective_gpu_temp = health.gpu_temp_c
                 nvml_state = None
                 if effective_gpu_temp is not None:
@@ -101,17 +132,50 @@ def run_watchdog(stop_event: threading.Event | None = None) -> None:
                     except Exception:
                         emergency = False
 
+                mount_missing = bool(getattr(health, "mount_missing", False)) or (
+                    health.disk_percent is None
+                )
+                degraded_reasons = list(getattr(health, "degraded_reasons", []) or [])
+                if mount_missing and "storage_mount_missing" not in degraded_reasons:
+                    degraded_reasons.append("storage_mount_missing")
+                if safe_mode and "watchdog_safe_mode" not in degraded_reasons:
+                    degraded_reasons.append("watchdog_safe_mode")
+                for svc, state in sorted(service_states.items()):
+                    if state == "safe_mode":
+                        reason = f"service_safe_mode:{svc}"
+                        if reason not in degraded_reasons:
+                            degraded_reasons.append(reason)
+                    elif state == "restarted":
+                        reason = f"service_restarted:{svc}"
+                        if reason not in degraded_reasons:
+                            degraded_reasons.append(reason)
+
+                watchdog_status = str(getattr(health, "status", "ok") or "ok")
+                if mount_missing or safe_mode:
+                    watchdog_status = "critical"
+                elif degraded_reasons and watchdog_status == "ok":
+                    watchdog_status = "degraded"
+
                 # Publish health to Redis for API/dashboard
                 health_data = {
                     "cpu_percent": health.cpu_percent,
                     "memory_percent": health.memory_percent,
                     "memory_used_mb": round(health.memory_used_mb),
                     "disk_percent": health.disk_percent,
-                    "disk_used_gb": round(health.disk_used_gb, 1),
+                    "disk_used_gb": (
+                        round(health.disk_used_gb, 1)
+                        if health.disk_used_gb is not None
+                        else None
+                    ),
                     "gpu_temp_c": effective_gpu_temp,
                     "cpu_temp_c": health.cpu_temp_c,
                     "uptime_seconds": round(health.uptime_seconds),
-                    "safe_mode": False,
+                    "safe_mode": safe_mode,
+                    "mount_missing": mount_missing,
+                    "status": watchdog_status,
+                    "degraded_reasons": degraded_reasons,
+                    "service_states": service_states,
+                    "worker_crash_counts": worker_crash_counts,
                 }
                 redis_client.set("sentinel:health", json.dumps(health_data), ex=30)
 
@@ -152,8 +216,21 @@ def run_watchdog(stop_event: threading.Event | None = None) -> None:
                     redis_client.delete("sentinel:control:throttle")
 
                 # 3. Disk management
-                disk_status = check_disk_space(health.disk_percent)
-                if disk_status == "critical":
+                disk_status = (
+                    "mount_missing"
+                    if mount_missing or health.disk_percent is None
+                    else check_disk_space(health.disk_percent)
+                )
+                if disk_status == "mount_missing":
+                    logger.critical(
+                        "Storage data_dir mount is missing or unreadable — pausing new clip writes"
+                    )
+                    redis_client.set(
+                        "sentinel:control:disable_clip_writes",
+                        "1",
+                        ex=60,
+                    )
+                elif disk_status == "critical":
                     logger.critical(
                         "Disk %.0f%% full — pausing new clip writes; "
                         "retention cleanup will preserve tenant boundaries",

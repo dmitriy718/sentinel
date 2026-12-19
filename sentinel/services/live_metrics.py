@@ -29,6 +29,7 @@ from sentinel.utils.transient_redis import LIVE_STATS_KEY, get_transient_redis_a
 logger = logging.getLogger(__name__)
 
 PATTERNS_METRICS_KEY = "sentinel:patterns:metrics"
+PATTERNS_STATUS_KEY = "sentinel:patterns:status"
 FACES_STATUS_KEY = "sentinel:faces:status"
 FACES_LIVE_STATUS_KEY = "sentinel:faces:live:status"
 FACES_METRICS_KEY = "sentinel:faces:metrics"
@@ -381,6 +382,7 @@ async def _sample_main_redis() -> None:
         nvml_pid_raw = await client.get(NVML_PID_REDIS_KEY)
         ledger_raw = await client.get(LEDGER_REDIS_KEY)
         patterns_map = await _read_hash_or_json(client, PATTERNS_METRICS_KEY)
+        patterns_status_raw = await client.get(PATTERNS_STATUS_KEY)
         faces_raw = await client.get(FACES_STATUS_KEY)
         if not faces_raw:
             faces_raw = await client.get(FACES_LIVE_STATUS_KEY)
@@ -400,6 +402,12 @@ async def _sample_main_redis() -> None:
 
     if patterns_map:
         apply_pattern_metrics(patterns_map)
+
+    patterns_status = _decode_json(patterns_status_raw)
+    if isinstance(patterns_status, dict):
+        drift_summary = patterns_status.get("drift_summary")
+        if isinstance(drift_summary, dict):
+            global_metrics_registry.apply_risk_drift_summary(drift_summary)
 
     faces_status = _decode_json(faces_raw)
     if faces_status or faces_metrics_map:

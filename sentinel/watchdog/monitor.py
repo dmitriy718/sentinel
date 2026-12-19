@@ -141,3 +141,8 @@ class ProcessMonitor:
         for service in SERVICES:
             results[service] = self.check_and_restart(service)
         return results
+
+    def crash_counts(self) -> dict[str, int]:
+        """Return recent crash/restart counts within the reset window per service."""
+        services = list(dict.fromkeys([*SERVICES, *self._restart_counts.keys()]))
+        return {service: self._get_restart_count(service) for service in services}

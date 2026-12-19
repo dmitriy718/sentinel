@@ -35,7 +35,11 @@ from sentinel.api.deps import (
     require_write_access,
 )
 from sentinel.config import load_config
-from sentinel.capabilities import capability_manifest, model_is_provisioned
+from sentinel.capabilities import (
+    capability_manifest,
+    face_models_provisioned,
+    model_is_provisioned,
+)
 from sentinel.startup_validation import validate_startup_config
 from sentinel.inference.gpu import STATUS_KEY as INFERENCE_STATUS_KEY
 from sentinel.inference.gpu import read_status as read_inference_status
@@ -524,12 +528,17 @@ class SystemHealthResponse(BaseModel):
     cpu_percent: float
     memory_percent: float
     memory_used_mb: int
-    disk_percent: float
-    disk_used_gb: float
+    disk_percent: float | None
+    disk_used_gb: float | None
     gpu_temp_c: float | None
     cpu_temp_c: float | None
     uptime_seconds: int
     safe_mode: bool
+    mount_missing: bool = False
+    status: str = "ok"
+    degraded_reasons: list[str] = Field(default_factory=list)
+    service_states: dict[str, str] = Field(default_factory=dict)
+    worker_crash_counts: dict[str, int] = Field(default_factory=dict)
 
 
 @router.get("/health", response_model=SystemHealthResponse)
@@ -934,6 +943,816 @@ async def get_continuity(
     return await _continuity_snapshot(user.tenant_id, session)
 
 
+_INFERENCE_FRESHNESS_MAX_AGE_S = 120.0
+_DEFAULT_CLIPS_DIR = "/mnt/sentinel-data/clips"
+_DEFAULT_TRANSIENT_REDIS_URL = "redis://127.0.0.1:6380/0"
+
+
+async def _probe_mediamtx_reachability(
+    rtsp_url: str,
+    *,
+    timeout: float = 1.0,
+) -> tuple[bool, str]:
+    """Bounded TCP reachability probe for MediaMTX when WHEP is enabled."""
+    parts = urlsplit(rtsp_url)
+    host = parts.hostname
+    if not host:
+        return False, "MediaMTX URL is invalid or missing a hostname"
+    port = parts.port
+    if port is None:
+        port = 8554 if parts.scheme.lower() in {"rtsp", "rtsps"} else 8889
+    writer = None
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port),
+            timeout=timeout,
+        )
+        return True, f"MediaMTX reachable ({host}:{port})"
+    except (asyncio.TimeoutError, OSError):
+        return False, f"MediaMTX unreachable ({host}:{port})"
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.2)
+            except Exception:
+                pass
+
+
+def _probe_storage_mount(
+    config,
+    *,
+    disk_ready_threshold: float = 95.0,
+) -> dict:
+    """Verify configured storage data_dir mount existence and disk utilization."""
+    explicit_data_dir = getattr(config.storage, "data_dir", None)
+    is_prod = str(getattr(config, "environment", "")).strip().lower() == "production"
+    clips_dir = str(getattr(config.storage, "clips_dir", _DEFAULT_CLIPS_DIR))
+
+    if explicit_data_dir:
+        target_path = Path(str(explicit_data_dir))
+        strict_mount = True
+    else:
+        target_path = Path(clips_dir).parent
+        strict_mount = is_prod or (clips_dir != _DEFAULT_CLIPS_DIR)
+
+    try:
+        if strict_mount:
+            if not target_path.exists():
+                raise FileNotFoundError("Configured storage data_dir mount is missing")
+            disk = psutil.disk_usage(str(target_path))
+        else:
+            probe_path = target_path
+            while not probe_path.exists() and probe_path != probe_path.parent:
+                probe_path = probe_path.parent
+            if not probe_path.exists():
+                raise FileNotFoundError("Storage volume path is missing")
+            disk = psutil.disk_usage(str(probe_path))
+    except (FileNotFoundError, OSError):
+        return {
+            "status": "critical",
+            "ready": False,
+            "mount_missing": True,
+            "disk_percent": None,
+            "free_percent": None,
+            "degraded_reason": "storage_mount_missing",
+            "detail": "Configured storage mount is missing or unreadable",
+            "action": "Mount or repair the configured Sentinel storage volume",
+        }
+
+    disk_percent = round(float(disk.percent), 1)
+    free_percent = round(max(0.0, 100.0 - float(disk.percent)), 1)
+    if disk.percent >= 95.0:
+        return {
+            "status": "critical",
+            "ready": False,
+            "mount_missing": False,
+            "disk_percent": disk_percent,
+            "free_percent": free_percent,
+            "degraded_reason": "storage_disk_critical",
+            "detail": f"Disk critically full ({disk_percent:.1f}% used, {free_percent:.1f}% free)",
+            "action": "Free disk space immediately or export old evidence",
+        }
+    if disk.percent >= 90.0:
+        return {
+            "status": "degraded",
+            "ready": disk.percent < disk_ready_threshold,
+            "mount_missing": False,
+            "disk_percent": disk_percent,
+            "free_percent": free_percent,
+            "degraded_reason": None,
+            "detail": f"Disk usage high ({disk_percent:.1f}% used, {free_percent:.1f}% free)",
+            "action": "Export or remove old evidence",
+        }
+    if disk.percent >= 80.0:
+        return {
+            "status": "warning",
+            "ready": True,
+            "mount_missing": False,
+            "disk_percent": disk_percent,
+            "free_percent": free_percent,
+            "degraded_reason": None,
+            "detail": f"{free_percent:.1f}% free ({disk_percent:.1f}% used)",
+            "action": None,
+        }
+    return {
+        "status": "ok",
+        "ready": True,
+        "mount_missing": False,
+        "disk_percent": disk_percent,
+        "free_percent": free_percent,
+        "degraded_reason": None,
+        "detail": f"{free_percent:.1f}% free",
+        "action": None,
+    }
+
+
+def _probe_models_and_pad(config, *, manifest: dict | None = None) -> dict:
+    """Check YOLO detector, face recognition models, and PAD model provisioning."""
+    from sentinel.faces.model_manifest import pad_model_status  # noqa: PLC0415
+
+    is_prod = str(getattr(config, "environment", "")).strip().lower() == "production"
+    detector_ok = (
+        bool(manifest["model_ready"])
+        if isinstance(manifest, dict) and "model_ready" in manifest
+        else model_is_provisioned(config)
+    )
+    faces_enabled = bool(getattr(config.faces, "enabled", True))
+    faces_ok = face_models_provisioned(config) if faces_enabled else True
+    pad_policy = str(getattr(config.faces, "pad_policy", "required"))
+    pad_required = faces_enabled and pad_policy == "required"
+    if faces_enabled and pad_policy != "disabled":
+        pad_ok, pad_reason = pad_model_status(config)
+    else:
+        pad_ok, pad_reason = True, None
+
+    missing_reasons: list[str] = []
+    missing_labels: list[str] = []
+    if not detector_ok:
+        missing_reasons.append("detector_model_missing")
+        missing_labels.append("detector")
+    if faces_enabled and not faces_ok:
+        missing_reasons.append("face_models_missing")
+        missing_labels.append("face_models")
+    if pad_required and not pad_ok:
+        missing_reasons.append("pad_model_missing")
+        missing_labels.append("pad_model")
+
+    if not missing_labels:
+        status = "ok"
+        ready = True
+        degraded_reasons: list[str] = []
+        detail = f"Detector ({config.inference.model_name}), face models, and PAD ({pad_policy}) verified"
+        action = None
+    elif is_prod:
+        status = "degraded"
+        ready = False
+        degraded_reasons = missing_reasons
+        detail = f"Missing required production models: {', '.join(missing_labels)}"
+        action = "Provision missing detector/face/PAD model artifacts before serving production traffic"
+    else:
+        status = "warning"
+        ready = True
+        degraded_reasons = []
+        detail = f"Unprovisioned model artifacts in non-production: {', '.join(missing_labels)}"
+        action = None
+
+    return {
+        "status": status,
+        "ready": ready,
+        "detector_provisioned": detector_ok,
+        "face_models_provisioned": faces_ok,
+        "faces_enabled": faces_enabled,
+        "pad_policy": pad_policy,
+        "pad_verified": pad_ok,
+        "pad_reason": pad_reason,
+        "degraded_reasons": degraded_reasons,
+        "detail": detail,
+        "action": action,
+    }
+
+
+def _probe_key_vault() -> dict:
+    """Inspect HardwareRootOfTrust / KeyVault custody assurance truthfully."""
+    try:
+        from sentinel.security.hardware_rot import HardwareRootOfTrust  # noqa: PLC0415
+
+        rot_status = HardwareRootOfTrust().status()
+        custody = str(rot_status.get("custody_assurance") or "host_bound_only")
+        backend_type = str(rot_status.get("backend_type") or "unknown")
+        tpm2_active = bool(rot_status.get("tpm_sealed_active", False))
+        wrap_separated = bool(rot_status.get("wrap_key_separated", False))
+        if custody in {"tpm2_sealed", "external_secret_kms"}:
+            return {
+                "status": "ok",
+                "ready": True,
+                "custody_assurance": custody,
+                "backend_type": backend_type,
+                "tpm2_active": tpm2_active,
+                "wrap_key_separated": wrap_separated,
+                "degraded_reason": None,
+                "detail": f"KeyVault custody active ({custody}, backend={backend_type})",
+                "action": None,
+            }
+        return {
+            "status": "warning",
+            "ready": True,
+            "custody_assurance": custody,
+            "backend_type": backend_type,
+            "tpm2_active": False,
+            "wrap_key_separated": wrap_separated,
+            "degraded_reason": None,
+            "detail": (
+                f"KeyVault using host-bound software ratchet ({custody}); "
+                "configure TPM 2.0 or SENTINEL_VAULT_WRAP_KEY_FILE for hardware/KMS custody"
+            ),
+            "action": None,
+        }
+    except Exception:
+        logger.warning("KeyVault readiness probe failed", exc_info=True)
+        return {
+            "status": "critical",
+            "ready": False,
+            "custody_assurance": "unavailable",
+            "backend_type": "unavailable",
+            "tpm2_active": False,
+            "wrap_key_separated": False,
+            "degraded_reason": "key_vault_unavailable",
+            "detail": "KeyVault root-of-trust could not be inspected",
+            "action": "Verify KeyVault directory permissions and wrapping key configuration",
+        }
+
+
+async def collect_dependency_readiness(
+    request: Request,
+    config,
+    *,
+    engine=None,
+    session: AsyncSession | None = None,
+    manifest: dict | None = None,
+    camera_ids: list[int] | None = None,
+    storage_ready_threshold: float = 95.0,
+) -> dict:
+    """Probe all 11 real Sentinel dependencies with bounded timeouts and zero PII/secrets."""
+    from sentinel.faces.service import HEARTBEAT_KEY, read_heartbeat  # noqa: PLC0415
+    from sentinel.maintenance import pending_vacuum  # noqa: PLC0415
+    from sentinel.models.base import get_session as _get_db_session  # noqa: PLC0415
+    from sentinel.storage.cleanup_outbox import outbox_health_counts  # noqa: PLC0415
+    from sentinel.utils.camera_source import (  # noqa: PLC0415
+        inspect_camera_credential_protection,
+    )
+
+    is_prod = str(getattr(config, "environment", "")).strip().lower() == "production"
+    degraded_reasons: list[str] = []
+
+    def _add_reason(code: str | None) -> None:
+        if code and code not in degraded_reasons:
+            degraded_reasons.append(code)
+
+    # 1. Database (SELECT 1)
+    db_ok = False
+    vacuum_pending = False
+    db_engine = engine if engine is not None else getattr(request.app.state, "engine", None)
+    if session is not None:
+        try:
+            await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=2.0)
+            db_ok = True
+            if session.bind is not None:
+                vacuum_pending = bool(
+                    await asyncio.wait_for(pending_vacuum(session.bind), timeout=1.5)
+                )
+        except Exception:
+            db_ok = False
+    elif db_engine is not None:
+        try:
+            async with db_engine.connect() as connection:
+                await asyncio.wait_for(connection.execute(text("SELECT 1")), timeout=2.0)
+            db_ok = True
+        except Exception:
+            db_ok = False
+    if not db_ok:
+        _add_reason("database_unavailable")
+
+    database_check = {
+        "status": "ok" if db_ok else "critical",
+        "ready": db_ok,
+        "detail": (
+            "Database query completed · pending vacuum (post-upgrade maintenance runs automatically)"
+            if db_ok and vacuum_pending
+            else ("Database query completed" if db_ok else "Database unavailable")
+        ),
+        "action": None if db_ok else "Check database connectivity and credentials",
+    }
+
+    # 2. Primary Redis (PING) + worker/queue telemetry
+    redis_main_ok = False
+    inference_status = None
+    faces_beat = None
+    alert_dead_letter: int | None = None
+    watchdog_health: dict | None = None
+    cameras_online = 0
+
+    r_main = redis_async.from_url(
+        config.redis.url,
+        socket_connect_timeout=1.5,
+        socket_timeout=1.5,
+    )
+    try:
+        redis_main_ok = bool(await asyncio.wait_for(r_main.ping(), timeout=2.0))
+        if redis_main_ok:
+            if hasattr(r_main, "get"):
+                try:
+                    raw_inf = await asyncio.wait_for(
+                        r_main.get(INFERENCE_STATUS_KEY), timeout=1.0
+                    )
+                    inference_status = read_inference_status(raw_inf)
+                except Exception:
+                    inference_status = None
+                try:
+                    raw_faces = await asyncio.wait_for(
+                        r_main.get(HEARTBEAT_KEY), timeout=1.0
+                    )
+                    faces_beat = read_heartbeat(raw_faces)
+                except Exception:
+                    faces_beat = None
+                try:
+                    raw_wd = await asyncio.wait_for(
+                        r_main.get("sentinel:health"), timeout=1.0
+                    )
+                    if raw_wd:
+                        parsed_wd = json.loads(raw_wd)
+                        if isinstance(parsed_wd, dict):
+                            watchdog_health = parsed_wd
+                except Exception:
+                    watchdog_health = None
+            if hasattr(r_main, "xlen"):
+                try:
+                    alert_dead_letter = int(
+                        await asyncio.wait_for(
+                            r_main.xlen("sentinel:alerts:dead-letter"), timeout=1.0
+                        )
+                    )
+                except Exception:
+                    alert_dead_letter = None
+            if camera_ids and hasattr(r_main, "mget"):
+                try:
+                    values = await asyncio.wait_for(
+                        r_main.mget([f"sentinel:heartbeat:{cid}" for cid in camera_ids]),
+                        timeout=1.0,
+                    )
+                    cameras_online = sum(v is not None for v in values)
+                except Exception:
+                    cameras_online = 0
+    except Exception:
+        redis_main_ok = False
+    finally:
+        try:
+            await r_main.aclose()
+        except Exception:
+            pass
+
+    if not redis_main_ok:
+        _add_reason("redis_main_unavailable")
+
+    redis_main_check = {
+        "status": "ok" if redis_main_ok else "critical",
+        "ready": redis_main_ok,
+        "detail": "Connected" if redis_main_ok else "Unavailable",
+        "action": None if redis_main_ok else "Start or reconnect primary Redis",
+    }
+
+    # 3. Transient Redis (PING)
+    transient_url = str(getattr(config.redis, "transient_url", _DEFAULT_TRANSIENT_REDIS_URL))
+    transient_explicit = (
+        is_prod
+        or transient_url != _DEFAULT_TRANSIENT_REDIS_URL
+        or bool(os.getenv("SENTINEL_REDIS__TRANSIENT_URL"))
+        or bool(os.getenv("SENTINEL_REDIS_TRANSIENT_URL"))
+    )
+    redis_transient_ok = False
+    r_transient = redis_async.from_url(
+        transient_url,
+        socket_connect_timeout=1.0,
+        socket_timeout=1.0,
+    )
+    try:
+        redis_transient_ok = bool(await asyncio.wait_for(r_transient.ping(), timeout=1.5))
+    except Exception:
+        redis_transient_ok = False
+    finally:
+        try:
+            await r_transient.aclose()
+        except Exception:
+            pass
+
+    if redis_transient_ok:
+        redis_transient_check = {
+            "status": "ok",
+            "ready": True,
+            "detail": "Connected",
+            "action": None,
+        }
+    elif transient_explicit:
+        _add_reason("redis_transient_unavailable")
+        redis_transient_check = {
+            "status": "degraded",
+            "ready": False,
+            "detail": "Transient Redis unavailable (live video relay degraded)",
+            "action": "Start or reconnect redis-transient",
+        }
+    else:
+        redis_transient_check = {
+            "status": "warning",
+            "ready": True,
+            "detail": "Transient Redis not running (optional in non-production)",
+            "action": None,
+        }
+
+    # 4. Startup validation
+    startup_report = getattr(request.app.state, "startup_validation", None)
+    if startup_report is None:
+        startup_report = validate_startup_config(config, role="api")
+    if not startup_report.ok:
+        _add_reason("startup_validation_failed")
+    startup_check = {
+        "status": (
+            "ok"
+            if startup_report.ok and not startup_report.warnings
+            else ("warning" if startup_report.ok else "critical")
+        ),
+        "ready": bool(startup_report.ok),
+        "error_count": len(startup_report.errors),
+        "warning_count": len(startup_report.warnings),
+        "detail": (
+            f"Passed ({len(startup_report.warnings)} warnings)"
+            if startup_report.ok
+            else f"{len(startup_report.errors)} fatal startup configuration error(s)"
+        ),
+        "action": (
+            None
+            if startup_report.ok
+            else "Resolve fatal findings in startup_validation before accepting traffic"
+        ),
+    }
+
+    # 5. Camera credential protection
+    cred_ok = False
+    credential_protection = "unresolved"
+    unresolved_camera_count = 0
+    if db_ok and (session is not None or db_engine is not None):
+        try:
+            cred_target = session if session is not None else db_engine
+            cred_status = await asyncio.wait_for(
+                inspect_camera_credential_protection(cred_target),
+                timeout=2.0,
+            )
+            cred_ok = bool(cred_status["ready"])
+            credential_protection = str(cred_status["status"])
+            unresolved_camera_count = int(cred_status["unresolved_camera_count"])
+        except Exception:
+            logger.warning(
+                "Camera credential readiness check failed; marking readiness degraded",
+                exc_info=True,
+            )
+            cred_ok = False
+            credential_protection = "unresolved"
+            unresolved_camera_count = 0
+    if not cred_ok:
+        _add_reason("camera_credentials_unresolved")
+    if cred_ok:
+        cred_detail = "All stored RTSP camera credentials verified encrypted"
+    elif unresolved_camera_count > 0:
+        cred_detail = f"{unresolved_camera_count} camera(s) have unprotected RTSP credentials"
+    else:
+        cred_detail = "Unresolved camera credential migration checkpoint requires verification"
+    camera_credentials_check = {
+        "status": "ok" if cred_ok else "critical",
+        "ready": cred_ok,
+        "credential_protection": credential_protection,
+        "unresolved_camera_count": unresolved_camera_count,
+        "detail": cred_detail,
+        "action": (
+            None
+            if cred_ok
+            else "Run `sentinelctl cameras verify-credentials --repair` to encrypt unresolved camera credentials"
+        ),
+    }
+
+    # 6. Cleanup outbox (dead_letter / failed / pending)
+    outbox_counts = {"pending": 0, "failed": 0, "dead_letter": 0}
+    outbox_probe_ok = False
+    if db_ok:
+        try:
+            if session is not None:
+                outbox_counts = await asyncio.wait_for(
+                    outbox_health_counts(session), timeout=2.0
+                )
+            elif db_engine is not None:
+                async for probe_sess in _get_db_session(db_engine):
+                    outbox_counts = await asyncio.wait_for(
+                        outbox_health_counts(probe_sess), timeout=2.0
+                    )
+                    break
+            outbox_probe_ok = True
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if not is_prod and (
+                "no such table" in err_lower or "does not exist" in err_lower
+            ):
+                outbox_probe_ok = True
+            else:
+                logger.warning("Cleanup outbox readiness probe failed: %s", exc)
+                outbox_probe_ok = False
+
+    dead_letter_count = int(outbox_counts.get("dead_letter", 0))
+    failed_count = int(outbox_counts.get("failed", 0))
+    pending_count = int(outbox_counts.get("pending", 0))
+    if not db_ok or not outbox_probe_ok:
+        _add_reason("cleanup_outbox_unavailable")
+        cleanup_outbox_check = {
+            "status": "degraded",
+            "ready": False,
+            "pending": pending_count,
+            "failed": failed_count,
+            "dead_letter": dead_letter_count,
+            "detail": "Cleanup outbox status could not be queried",
+            "action": "Verify database connectivity and cleanup_outbox_items table",
+        }
+    elif dead_letter_count > 0:
+        _add_reason("cleanup_outbox_dead_letter")
+        cleanup_outbox_check = {
+            "status": "critical",
+            "ready": False,
+            "pending": pending_count,
+            "failed": failed_count,
+            "dead_letter": dead_letter_count,
+            "detail": f"{dead_letter_count} dead-letter and {failed_count} failed cleanup outbox item(s)",
+            "action": "Inspect and replay dead-letter cleanup_outbox_items before resuming normal operation",
+        }
+    elif failed_count > 0:
+        cleanup_outbox_check = {
+            "status": "warning",
+            "ready": True,
+            "pending": pending_count,
+            "failed": failed_count,
+            "dead_letter": 0,
+            "detail": f"{failed_count} cleanup outbox item(s) retrying ({pending_count} pending)",
+            "action": None,
+        }
+    else:
+        cleanup_outbox_check = {
+            "status": "ok",
+            "ready": True,
+            "pending": pending_count,
+            "failed": 0,
+            "dead_letter": 0,
+            "detail": f"Healthy ({pending_count} pending, 0 failed, 0 dead-letter)",
+            "action": None,
+        }
+
+    # 7. Storage mount existence & disk usage
+    storage_mount_check = await asyncio.wait_for(
+        asyncio.to_thread(
+            _probe_storage_mount,
+            config,
+            disk_ready_threshold=storage_ready_threshold,
+        ),
+        timeout=1.5,
+    )
+    _add_reason(storage_mount_check.get("degraded_reason"))
+
+    # 8. Models & PAD
+    models_and_pad_check = await asyncio.wait_for(
+        asyncio.to_thread(_probe_models_and_pad, config, manifest=manifest),
+        timeout=1.5,
+    )
+    for reason in models_and_pad_check.get("degraded_reasons", []):
+        _add_reason(reason)
+
+    # 9. KeyVault / HardwareRootOfTrust custody
+    key_vault_check = await asyncio.wait_for(
+        asyncio.to_thread(_probe_key_vault),
+        timeout=1.5,
+    )
+    _add_reason(key_vault_check.get("degraded_reason"))
+
+    # 10. MediaMTX WHEP reachability (when whep_enabled=True)
+    whep_enabled = bool(getattr(config.streaming, "whep_enabled", False))
+    if not whep_enabled:
+        mediamtx_whep_check = {
+            "status": "ok",
+            "ready": True,
+            "enabled": False,
+            "reachable": None,
+            "detail": "WHEP streaming disabled (streaming.whep_enabled=false)",
+            "action": None,
+        }
+    else:
+        mediamtx_url = str(
+            getattr(config.streaming, "mediamtx_rtsp_url", "rtsp://mediamtx:8554")
+        )
+        mtx_ok, mtx_detail = await _probe_mediamtx_reachability(
+            mediamtx_url, timeout=1.0
+        )
+        if not mtx_ok:
+            _add_reason("mediamtx_unreachable")
+        mediamtx_whep_check = {
+            "status": "ok" if mtx_ok else "degraded",
+            "ready": mtx_ok,
+            "enabled": True,
+            "reachable": mtx_ok,
+            "detail": mtx_detail,
+            "action": None if mtx_ok else "Start MediaMTX (--profile whep) or disable streaming.whep_enabled",
+        }
+
+    # 11. Workers & queues (inference freshness, faces heartbeat freshness, alert dead-letter, watchdog safe_mode)
+    now_ts = time.time()
+    inf_state = (
+        str(inference_status.get("state") or "")
+        if isinstance(inference_status, dict)
+        else ""
+    )
+    inf_updated_at = (
+        inference_status.get("updated_at")
+        if isinstance(inference_status, dict)
+        else None
+    )
+    inf_age_s: float | None = None
+    if isinstance(inf_updated_at, (int, float)) and not isinstance(inf_updated_at, bool):
+        inf_age_s = max(0.0, now_ts - float(inf_updated_at))
+    inference_fresh = (
+        inf_state == "running"
+        and (inf_age_s is None or inf_age_s <= _INFERENCE_FRESHNESS_MAX_AGE_S)
+    )
+    faces_enabled = bool(getattr(config.faces, "enabled", True))
+    faces_fresh = (
+        True
+        if not faces_enabled
+        else bool(faces_beat and faces_beat.get("state") == "ready")
+    )
+    watchdog_safe_mode = bool(
+        isinstance(watchdog_health, dict) and watchdog_health.get("safe_mode")
+    )
+
+    worker_degraded: list[str] = []
+    if alert_dead_letter is not None and alert_dead_letter > 0:
+        worker_degraded.append("alert_stream_dead_letter")
+    if watchdog_safe_mode:
+        worker_degraded.append("watchdog_safe_mode")
+    if is_prod:
+        if not inference_fresh:
+            worker_degraded.append("inference_worker_stale")
+        if faces_enabled and not faces_fresh:
+            worker_degraded.append("faces_worker_stale")
+    for reason in worker_degraded:
+        _add_reason(reason)
+
+    if worker_degraded:
+        wq_status = "degraded"
+        wq_ready = False
+        wq_detail = f"Worker/queue degradation: {', '.join(worker_degraded)}"
+        wq_action = "Inspect inference/faces worker heartbeats, watchdog safe_mode, and sentinel:alerts:dead-letter"
+    elif not inference_fresh or (faces_enabled and not faces_fresh):
+        wq_status = "warning"
+        wq_ready = True
+        wq_detail = (
+            f"Optional worker heartbeats not active in non-production "
+            f"(inference={'ok' if inference_fresh else 'absent'}, "
+            f"faces={'ok' if faces_fresh else 'absent'}, "
+            f"alert_dead_letter={alert_dead_letter if alert_dead_letter is not None else 0})"
+        )
+        wq_action = None
+    else:
+        wq_status = "ok"
+        wq_ready = True
+        wq_detail = (
+            f"Inference & faces heartbeats fresh; alert dead-letter queue length "
+            f"{alert_dead_letter if alert_dead_letter is not None else 0}"
+        )
+        wq_action = None
+
+    workers_and_queues_check = {
+        "status": wq_status,
+        "ready": wq_ready,
+        "inference_fresh": inference_fresh,
+        "faces_fresh": faces_fresh,
+        "alert_dead_letter": alert_dead_letter if alert_dead_letter is not None else 0,
+        "watchdog_safe_mode": watchdog_safe_mode,
+        "detail": wq_detail,
+        "action": wq_action,
+    }
+
+    checks_map = {
+        "database": {
+            "status": database_check["status"],
+            "ready": database_check["ready"],
+            "detail": database_check["detail"],
+        },
+        "redis_main": {
+            "status": redis_main_check["status"],
+            "ready": redis_main_check["ready"],
+            "detail": redis_main_check["detail"],
+        },
+        "redis_transient": {
+            "status": redis_transient_check["status"],
+            "ready": redis_transient_check["ready"],
+            "detail": redis_transient_check["detail"],
+        },
+        "startup_validation": {
+            "status": startup_check["status"],
+            "ready": startup_check["ready"],
+            "error_count": startup_check["error_count"],
+            "warning_count": startup_check["warning_count"],
+            "detail": startup_check["detail"],
+        },
+        "camera_credentials": {
+            "status": camera_credentials_check["status"],
+            "ready": camera_credentials_check["ready"],
+            "credential_protection": credential_protection,
+            "unresolved_camera_count": unresolved_camera_count,
+            "detail": camera_credentials_check["detail"],
+        },
+        "cleanup_outbox": {
+            "status": cleanup_outbox_check["status"],
+            "ready": cleanup_outbox_check["ready"],
+            "pending": cleanup_outbox_check["pending"],
+            "failed": cleanup_outbox_check["failed"],
+            "dead_letter": cleanup_outbox_check["dead_letter"],
+            "detail": cleanup_outbox_check["detail"],
+        },
+        "storage_mount": {
+            "status": storage_mount_check["status"],
+            "ready": storage_mount_check["ready"],
+            "mount_missing": storage_mount_check["mount_missing"],
+            "disk_percent": storage_mount_check["disk_percent"],
+            "free_percent": storage_mount_check["free_percent"],
+            "detail": storage_mount_check["detail"],
+        },
+        "models_and_pad": {
+            "status": models_and_pad_check["status"],
+            "ready": models_and_pad_check["ready"],
+            "detector_provisioned": models_and_pad_check["detector_provisioned"],
+            "face_models_provisioned": models_and_pad_check["face_models_provisioned"],
+            "pad_policy": models_and_pad_check["pad_policy"],
+            "pad_verified": models_and_pad_check["pad_verified"],
+            "detail": models_and_pad_check["detail"],
+        },
+        "key_vault": {
+            "status": key_vault_check["status"],
+            "ready": key_vault_check["ready"],
+            "custody_assurance": key_vault_check["custody_assurance"],
+            "backend_type": key_vault_check["backend_type"],
+            "tpm2_active": key_vault_check["tpm2_active"],
+            "wrap_key_separated": key_vault_check["wrap_key_separated"],
+            "detail": key_vault_check["detail"],
+        },
+        "mediamtx_whep": {
+            "status": mediamtx_whep_check["status"],
+            "ready": mediamtx_whep_check["ready"],
+            "enabled": mediamtx_whep_check["enabled"],
+            "reachable": mediamtx_whep_check["reachable"],
+            "detail": mediamtx_whep_check["detail"],
+        },
+        "workers_and_queues": {
+            "status": workers_and_queues_check["status"],
+            "ready": workers_and_queues_check["ready"],
+            "inference_fresh": workers_and_queues_check["inference_fresh"],
+            "faces_fresh": workers_and_queues_check["faces_fresh"],
+            "alert_dead_letter": workers_and_queues_check["alert_dead_letter"],
+            "watchdog_safe_mode": workers_and_queues_check["watchdog_safe_mode"],
+            "detail": workers_and_queues_check["detail"],
+        },
+    }
+
+    return {
+        "ready": len(degraded_reasons) == 0,
+        "status": "ok" if len(degraded_reasons) == 0 else "degraded",
+        "degraded_reasons": degraded_reasons,
+        "checks": checks_map,
+        "check_actions": {
+            "database": database_check["action"],
+            "redis_main": redis_main_check["action"],
+            "redis_transient": redis_transient_check["action"],
+            "startup_validation": startup_check["action"],
+            "camera_credentials": camera_credentials_check["action"],
+            "cleanup_outbox": cleanup_outbox_check["action"],
+            "storage_mount": storage_mount_check["action"],
+            "models_and_pad": models_and_pad_check["action"],
+            "key_vault": key_vault_check["action"],
+            "mediamtx_whep": mediamtx_whep_check["action"],
+            "workers_and_queues": workers_and_queues_check["action"],
+        },
+        "startup_report": startup_report,
+        "credential_protection": credential_protection,
+        "unresolved_camera_count": unresolved_camera_count,
+        "database_connected": db_ok,
+        "redis_connected": redis_main_ok,
+        "inference_status": inference_status,
+        "faces_beat": faces_beat,
+        "cameras_online": cameras_online,
+    }
+
+
 @router.get("/readiness")
 async def get_readiness_center(
     request: Request,
@@ -942,9 +1761,6 @@ async def get_readiness_center(
 ):
     """Actionable edge-appliance readiness, scoped to the current tenant."""
     config = load_config()
-    startup_report = getattr(request.app.state, "startup_validation", None)
-    if startup_report is None:
-        startup_report = validate_startup_config(config, role="api")
     camera_result = await session.execute(
         select(Camera).where(
             Camera.tenant_id == user.tenant_id,
@@ -952,134 +1768,151 @@ async def get_readiness_center(
         )
     )
     cameras = camera_result.scalars().all()
-    client = redis_async.from_url(
-        config.redis.url,
-        socket_connect_timeout=2,
-        socket_timeout=2,
-    )
-    redis_ok = False
-    online = 0
-    inference_status = None
-    faces_beat = None
-    try:
-        redis_ok = bool(await client.ping())
-        inference_status = read_inference_status(await client.get(INFERENCE_STATUS_KEY))
-        from sentinel.faces.service import HEARTBEAT_KEY, read_heartbeat
-
-        faces_beat = read_heartbeat(await client.get(HEARTBEAT_KEY))
-        if cameras:
-            values = await client.mget(
-                [f"sentinel:heartbeat:{camera.id}" for camera in cameras]
-            )
-            online = sum(value is not None for value in values)
-    except Exception:
-        pass
-    finally:
-        await client.aclose()
-
     manifest = capability_manifest(config)
-    root = Path(config.storage.clips_dir).resolve()
-    probe_path = root
-    while not probe_path.exists() and probe_path != probe_path.parent:
-        probe_path = probe_path.parent
-    disk = await asyncio.to_thread(psutil.disk_usage, str(probe_path))
-    from sentinel.maintenance import pending_vacuum
-    from sentinel.utils.camera_source import inspect_camera_credential_protection
 
-    vacuum_pending = await pending_vacuum(session.bind) if session.bind is not None else False
-    cred_status = await inspect_camera_credential_protection(session)
-    cred_ready = bool(cred_status["ready"])
-    unresolved_cam_count = int(cred_status["unresolved_camera_count"])
-    if cred_ready:
-        cred_detail = "All stored RTSP camera credentials verified encrypted"
-    elif unresolved_cam_count > 0:
-        cred_detail = f"{unresolved_cam_count} camera(s) have unprotected RTSP credentials"
-    else:
-        cred_detail = "Unresolved camera credential migration checkpoint requires verification"
+    dep = await collect_dependency_readiness(
+        request,
+        config,
+        session=session,
+        manifest=manifest,
+        camera_ids=[c.id for c in cameras],
+        storage_ready_threshold=90.0,
+    )
+    dep_checks = dep["checks"]
+    actions = dep["check_actions"]
+    startup_report = dep["startup_report"]
+    online = dep["cameras_online"]
+    inference_status = dep["inference_status"]
+    faces_beat = dep["faces_beat"]
+
+    gpu_check = _gpu_check(inference_status)
+    faces_check = _faces_check(faces_beat, config.faces.enabled)
+    cameras_ready = bool(cameras) and online == len(cameras)
+    model_ready = bool(manifest["model_ready"])
+
     checks = [
         {
             "key": "database",
-            "ready": True,
-            "detail": (
-                "Database query completed · pending vacuum (post-upgrade maintenance runs automatically)"
-                if vacuum_pending
-                else "Database query completed"
-            ),
-            "action": None,
+            "ready": dep_checks["database"]["ready"],
+            "status": dep_checks["database"]["status"],
+            "detail": dep_checks["database"]["detail"],
+            "action": actions["database"],
         },
         {
             "key": "camera_credentials",
-            "ready": cred_ready,
-            "detail": cred_detail,
-            "action": (
-                None
-                if cred_ready
-                else "Run `sentinelctl cameras verify-credentials --repair` to encrypt unresolved camera credentials"
-            ),
+            "ready": dep_checks["camera_credentials"]["ready"],
+            "status": dep_checks["camera_credentials"]["status"],
+            "detail": dep_checks["camera_credentials"]["detail"],
+            "action": actions["camera_credentials"],
         },
         {
             "key": "redis",
-            "ready": redis_ok,
-            "detail": "Connected" if redis_ok else "Unavailable",
-            "action": None if redis_ok else "Start or reconnect Redis",
+            "ready": dep_checks["redis_main"]["ready"],
+            "status": dep_checks["redis_main"]["status"],
+            "detail": dep_checks["redis_main"]["detail"],
+            "action": actions["redis_main"],
+        },
+        {
+            "key": "redis_transient",
+            "ready": dep_checks["redis_transient"]["ready"],
+            "status": dep_checks["redis_transient"]["status"],
+            "detail": dep_checks["redis_transient"]["detail"],
+            "action": actions["redis_transient"],
+        },
+        {
+            "key": "cleanup_outbox",
+            "ready": dep_checks["cleanup_outbox"]["ready"],
+            "status": dep_checks["cleanup_outbox"]["status"],
+            "detail": dep_checks["cleanup_outbox"]["detail"],
+            "action": actions["cleanup_outbox"],
         },
         {
             "key": "model",
-            "ready": manifest["model_ready"],
+            "ready": model_ready,
+            "status": "ok" if model_ready else "degraded",
             "detail": (
                 f"{manifest['model']} ({manifest['precision']})"
-                if manifest["model_ready"]
+                if model_ready
                 else "Verified model artifact is missing"
             ),
             "action": (
                 None
-                if manifest["model_ready"]
+                if model_ready
                 else "Run scripts/download_models.py"
             ),
         },
-        _gpu_check(inference_status),
-        _faces_check(faces_beat, config.faces.enabled),
+        {
+            "key": "models_and_pad",
+            "ready": dep_checks["models_and_pad"]["ready"],
+            "status": dep_checks["models_and_pad"]["status"],
+            "detail": dep_checks["models_and_pad"]["detail"],
+            "action": actions["models_and_pad"],
+        },
+        gpu_check,
+        faces_check,
         {
             "key": "cameras",
-            "ready": bool(cameras) and online == len(cameras),
+            "ready": cameras_ready,
+            "status": "ok" if cameras_ready else "degraded",
             "detail": f"{online} of {len(cameras)} online",
             "action": (
                 None
-                if cameras and online == len(cameras)
+                if cameras_ready
                 else "Open Cameras and run commissioning"
             ),
         },
         {
             "key": "storage",
-            "ready": disk.percent < 90,
-            "detail": f"{100 - disk.percent:.1f}% free",
-            "action": (
-                None
-                if disk.percent < 90
-                else "Export or remove old evidence"
-            ),
+            "ready": dep_checks["storage_mount"]["ready"],
+            "status": dep_checks["storage_mount"]["status"],
+            "detail": dep_checks["storage_mount"]["detail"],
+            "action": actions["storage_mount"],
+        },
+        {
+            "key": "storage_mount",
+            "ready": dep_checks["storage_mount"]["ready"],
+            "status": dep_checks["storage_mount"]["status"],
+            "detail": dep_checks["storage_mount"]["detail"],
+            "action": actions["storage_mount"],
+        },
+        {
+            "key": "key_vault",
+            "ready": dep_checks["key_vault"]["ready"],
+            "status": dep_checks["key_vault"]["status"],
+            "detail": dep_checks["key_vault"]["detail"],
+            "action": actions["key_vault"],
+        },
+        {
+            "key": "mediamtx_whep",
+            "ready": dep_checks["mediamtx_whep"]["ready"],
+            "status": dep_checks["mediamtx_whep"]["status"],
+            "detail": dep_checks["mediamtx_whep"]["detail"],
+            "action": actions["mediamtx_whep"],
+        },
+        {
+            "key": "workers_and_queues",
+            "ready": dep_checks["workers_and_queues"]["ready"],
+            "status": dep_checks["workers_and_queues"]["status"],
+            "detail": dep_checks["workers_and_queues"]["detail"],
+            "action": actions["workers_and_queues"],
         },
         {
             "key": "startup_validation",
-            "ready": startup_report.ok,
-            "detail": (
-                f"Passed ({len(startup_report.warnings)} warnings)"
-                if startup_report.ok
-                else f"{len(startup_report.errors)} fatal startup configuration error(s)"
-            ),
-            "action": (
-                None
-                if startup_report.ok
-                else "Resolve fatal findings in startup_validation before accepting traffic"
-            ),
+            "ready": dep_checks["startup_validation"]["ready"],
+            "status": dep_checks["startup_validation"]["status"],
+            "detail": dep_checks["startup_validation"]["detail"],
+            "action": actions["startup_validation"],
         },
     ]
     return {
         "ready": all(check["ready"] for check in checks),
+        "status": dep["status"],
+        "degraded_reasons": dep["degraded_reasons"],
         "architecture": platform_lib.machine().lower(),
         "resource_mode": config.inference.resource_mode,
-        "credential_protection": cred_status["status"],
+        "credential_protection": dep["credential_protection"],
         "checks": checks,
+        "dependency_checks": dep_checks,
         "startup_validation": startup_report.summary_dict(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -1091,14 +1924,22 @@ def _faces_check(beat: dict | None, enabled: bool) -> dict:
         return {
             "key": "faces",
             "ready": True,
+            "status": "ok",
             "detail": "Face recognition is switched off (faces.enabled=false)",
             "action": None,
         }
     if beat and beat.get("state") == "ready":
-        return {"key": "faces", "ready": True, "detail": "Faces service running on the GPU", "action": None}
+        return {
+            "key": "faces",
+            "ready": True,
+            "status": "ok",
+            "detail": "Faces service running on the GPU",
+            "action": None,
+        }
     return {
         "key": "faces",
         "ready": False,
+        "status": "degraded",
         "detail": "Faces service is not reporting",
         "action": "Start the faces service on a host with an NVIDIA GPU and provision face models",
     }
@@ -1111,6 +1952,7 @@ def _gpu_check(status: dict | None) -> dict:
         return {
             "key": "gpu",
             "ready": True,
+            "status": "ok",
             "detail": f"{gpu['name']} (CUDA {gpu.get('cuda_version') or '?'})",
             "action": None,
         }
@@ -1118,12 +1960,14 @@ def _gpu_check(status: dict | None) -> dict:
         return {
             "key": "gpu",
             "ready": False,
+            "status": "critical",
             "detail": status.get("reason") or "No usable GPU",
             "action": "Inference is stopped. Install an NVIDIA GPU with drivers and the NVIDIA container runtime.",
         }
     return {
         "key": "gpu",
         "ready": False,
+        "status": "degraded",
         "detail": "Inference service is not reporting",
         "action": "Start the inference service on a host with an NVIDIA GPU",
     }
