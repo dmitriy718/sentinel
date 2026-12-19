@@ -366,6 +366,19 @@ class VLMConfig(BaseModel):
         return validate_local_vlm_endpoint(cleaned)
 
 
+class TamperConfig(BaseModel):
+    """Optical camera tamper forensics (blackout, occlusion, blur/spray, redirect)."""
+
+    enabled: bool = True
+    check_hz: float = Field(default=1.0, gt=0.0, le=15.0)
+    hold_s: float = Field(default=2.0, ge=0.5, le=30.0)
+    cooldown_s: float = Field(default=120.0, ge=5.0, le=3600.0)
+    laplacian_blur_threshold: float = Field(default=18.0, gt=0.0)
+    entropy_blackout_threshold: float = Field(default=1.6, gt=0.0)
+    ssim_redirect_threshold: float = Field(default=0.35, gt=0.0, lt=1.0)
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+
+
 class SentinelConfig(BaseSettings):
     """Root configuration.
 
@@ -384,6 +397,7 @@ class SentinelConfig(BaseSettings):
     faces: FacesConfig = Field(default_factory=FacesConfig)
     patterns: PatternsConfig = Field(default_factory=PatternsConfig)
     vlm: VLMConfig = Field(default_factory=VLMConfig)
+    tamper: TamperConfig = Field(default_factory=TamperConfig)
     environment: Literal["development", "production", "test", "staging", "demo", "e2e"] = Field(
         default="development",
         validation_alias=AliasChoices(
@@ -492,6 +506,7 @@ def _apply_legacy_env(data: dict[str, Any]) -> None:
         ("faces", FacesConfig),
         ("patterns", PatternsConfig),
         ("vlm", VLMConfig),
+        ("tamper", TamperConfig),
     ):
         for field_name in section_type.model_fields:
             env_name = f"SENTINEL_{section_name}_{field_name}".upper()

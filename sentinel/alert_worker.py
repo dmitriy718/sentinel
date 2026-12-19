@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import signal
 import socket
-from typing import Literal
+from typing import Any, Literal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -66,6 +66,7 @@ class AlertEvent(BaseModel):
     thumbnail_path: str | None = Field(default=None, max_length=500)
     timestamp: datetime
     simulation: bool = False
+    metadata: dict[str, Any] | None = None
     model_config = ConfigDict(extra="forbid")
 
 
@@ -159,6 +160,14 @@ async def persist_alert(
 
         original_type = event.original_alert_type or event.alert_type
         severity = AlertEngine().classify_severity(original_type)
+        alert_metadata: dict[str, Any] = dict(event.metadata or {})
+        alert_metadata.update(
+            {
+                "class_name": event.class_name,
+                "original_alert_type": original_type,
+                "simulation": event.simulation,
+            }
+        )
         alert = Alert(
             source_event_id=event_id,
             tenant_id=event.tenant_id,
@@ -168,11 +177,7 @@ async def persist_alert(
             severity=severity,
             confidence=event.confidence,
             bbox=event.bbox,
-            metadata_={
-                "class_name": event.class_name,
-                "original_alert_type": original_type,
-                "simulation": event.simulation,
-            },
+            metadata_=alert_metadata,
             created_at=event.timestamp.astimezone(timezone.utc),
         )
         session.add(alert)

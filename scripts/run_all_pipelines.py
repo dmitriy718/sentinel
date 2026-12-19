@@ -51,6 +51,7 @@ from sentinel.inference.live import (
 )
 from sentinel.inference.live_nvenc import LiveEncoderManager
 from sentinel.inference.pipeline import DetectionPipeline
+from sentinel.inference.tamper_cuda import TamperForensicsStage
 from sentinel.inference.zero_copy_decode import (
     DecodeCapabilities,
     ZeroCopyFrameSource,
@@ -90,6 +91,15 @@ class CameraRuntime:
     pipeline: DetectionPipeline
     reader: CaptureReader
     last_seq: int = 0
+    was_connected: bool = False
+
+
+def build_tamper_stage(config) -> TamperForensicsStage | None:
+    """Create the shared :class:`TamperForensicsStage` when enabled in config."""
+    tamper_cfg = getattr(config, "tamper", None)
+    if tamper_cfg is None or not bool(getattr(tamper_cfg, "enabled", False)):
+        return None
+    return TamperForensicsStage.from_config(config)
 
 
 def build_live_encoder_manager(
@@ -372,6 +382,7 @@ class SharedInferenceRuntime:
         self.face_stage = None
         self.pattern_stage = None
         self.gop_forensics = None
+        self.tamper_stage: TamperForensicsStage | None = build_tamper_stage(self.config)
         self._pattern_status_at = 0.0
         self._status_at = 0.0
         import redis as redis_sync
@@ -534,6 +545,7 @@ class SharedInferenceRuntime:
                 gpu=self.gpu,
                 decode_telemetry=self.collect_decode_telemetry(),
                 whep_encoder=self.collect_whep_encoder_status(),
+                tamper=self.collect_tamper_status(),
             )
             return True
         return False
@@ -671,6 +683,8 @@ class SharedInferenceRuntime:
                 self.face_stage.forget(camera_id)
             if self.pattern_stage is not None:
                 self.pattern_stage.forget(camera_id)
+            if self.tamper_stage is not None:
+                self.tamper_stage.reset_reference(camera_id)
             logger.info("Stopped removed/disabled camera %s", camera_id)
         for camera_id, definition in definitions.items():
             runtime = self.cameras.get(camera_id)
@@ -683,6 +697,7 @@ class SharedInferenceRuntime:
                     config=self.config,
                     zones=definition.zones,
                     profile_config=definition.profile_config,
+                    tamper_stage=self.tamper_stage,
                 )
                 pipeline.running = True
                 pipeline.live = self.live_output
@@ -709,8 +724,11 @@ class SharedInferenceRuntime:
                     self.cpu_pool.flush_camera(camera_id, timeout=5.0)
                     if self.live_encoder_manager is not None:
                         self.live_encoder_manager.stop_camera(camera_id)
+                    if self.tamper_stage is not None:
+                        self.tamper_stage.reset_reference(camera_id)
                     runtime.reader = self._start_reader(definition)
                     runtime.last_seq = 0
+                    runtime.was_connected = False
         if definitions:
             self._ensure_model()
         for runtime in self.cameras.values():
@@ -718,6 +736,7 @@ class SharedInferenceRuntime:
             runtime.pipeline.face_stage = self.face_stage
             runtime.pipeline.pattern_stage = self.pattern_stage
             runtime.pipeline.gop_forensics = self.gop_forensics
+            runtime.pipeline.tamper_stage = self.tamper_stage
             if self._loaded_model_sha256 is not None:
                 runtime.pipeline._loaded_model_sha256 = self._loaded_model_sha256
             if self._loaded_trt_hmac is not None:
@@ -746,6 +765,34 @@ class SharedInferenceRuntime:
             "sei_sync_mode": "disabled",
             "total_frames_pushed": 0,
         }
+
+    def collect_tamper_status(self) -> dict:
+        if self.tamper_stage is not None:
+            return self.tamper_stage.status()
+        tamper_cfg = getattr(self.config, "tamper", None)
+        return {
+            "enabled": False,
+            "device_policy": str(getattr(tamper_cfg, "device", "auto")),
+            "last_device_used": "none",
+            "check_hz": float(getattr(tamper_cfg, "check_hz", 1.0)),
+            "cameras_monitored": 0,
+            "confirmed_events_total": 0,
+            "avg_latency_ms": 0.0,
+            "frames_analyzed": 0,
+            "frames_skipped_cadence": 0,
+        }
+
+    def _sync_tamper_reconnects(self) -> None:
+        """Reset tamper baseline when a camera reader drops and reconnects."""
+        if self.tamper_stage is None:
+            return
+        for camera_id, runtime in list(self.cameras.items()):
+            connected = bool(getattr(runtime.reader, "connected", False))
+            if not connected and runtime.was_connected:
+                runtime.was_connected = False
+                self.tamper_stage.reset_reference(camera_id)
+            elif connected:
+                runtime.was_connected = True
 
     def _feed_live_encoder(self, camera_id: int, captured) -> None:
         manager = self.live_encoder_manager
@@ -886,6 +933,7 @@ class SharedInferenceRuntime:
                         gpu=self.gpu,
                         decode_telemetry=self.collect_decode_telemetry(),
                         whep_encoder=self.collect_whep_encoder_status(),
+                        tamper=self.collect_tamper_status(),
                     )
                     if self.face_stage is not None:
                         self.face_stage.publish_status(self._status_redis)
@@ -903,6 +951,7 @@ class SharedInferenceRuntime:
                 if not self.cameras:
                     time.sleep(1.0)
                     continue
+                self._sync_tamper_reconnects()
 
                 sample = next(iter(self.cameras.values())).pipeline.redis_client
                 try:
@@ -932,6 +981,8 @@ class SharedInferenceRuntime:
                     time.sleep(0.5)
                     continue
                 if self._throttle_level == "pause":
+                    if self.tamper_stage is not None:
+                        self.tamper_stage.reset_all()
                     for runtime in self.cameras.values():
                         runtime.reader.resume()
                 self._throttle_level = level
@@ -1237,6 +1288,8 @@ class SharedInferenceRuntime:
                 self.gpu_bus.shutdown()
             else:
                 self.vram_ledger.zeroize_all_p2(reason="runtime_shutdown")
+            if self.tamper_stage is not None:
+                self.tamper_stage.reset_all()
             for runtime in self.cameras.values():
                 self._close_camera(runtime)
             self.cameras.clear()

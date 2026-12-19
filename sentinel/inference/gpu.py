@@ -81,6 +81,7 @@ def publish_status(
     reason: str | None = None,
     decode_telemetry: dict[str, Any] | None = None,
     whep_encoder: dict[str, Any] | None = None,
+    tamper: dict[str, Any] | None = None,
 ) -> None:
     """Best-effort status for the readiness center (expires if inference dies)."""
     payload: dict[str, Any] = {
@@ -93,6 +94,8 @@ def publish_status(
         payload["decode_telemetry"] = decode_telemetry
     if whep_encoder is not None:
         payload["whep_encoder"] = whep_encoder
+    if tamper is not None:
+        payload["tamper"] = tamper
     try:
         redis_client.set(STATUS_KEY, json.dumps(payload), ex=STATUS_TTL_SECONDS)
     except Exception:

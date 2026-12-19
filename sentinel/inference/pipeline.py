@@ -77,6 +77,7 @@ class DetectionPipeline:
         save_clips: bool = True,
         detect_all: bool = True,
         profile_config: dict | None = None,
+        tamper_stage=None,
     ):
         self.camera_id = camera_id
         self.tenant_id = tenant_id
@@ -160,7 +161,7 @@ class DetectionPipeline:
         # Optional ORT-CUDA GOP DCT forensic head, attached by runtime (None = off).
         self.gop_forensics = None
         # Optional F4.03 GPU optical tamper monitor + shared calm coalescer + F4.06 depth stage
-        self.tamper_stage = None
+        self.tamper_stage = tamper_stage
         self.quiet_coalescer = None
         self.depth_stage = None
         self._last_gop_forensic_score: float | None = None
@@ -316,6 +317,12 @@ class DetectionPipeline:
         from sentinel.utils.transient_redis import get_transient_redis
 
         self.running = True
+        if self.tamper_stage is None and bool(
+            getattr(getattr(self.config, "tamper", None), "enabled", False)
+        ):
+            from sentinel.inference.tamper_cuda import TamperForensicsStage  # noqa: PLC0415
+
+            self.tamper_stage = TamperForensicsStage.from_config(self.config)
         settings = LiveSettings.from_config(self.config)
         factory = lambda: get_transient_redis(self.config)  # noqa: E731
         demand = LiveDemand(factory)
@@ -542,22 +549,42 @@ class DetectionPipeline:
 
         if self.tamper_stage is not None:
             tamper_input = gpu_tensor if gpu_tensor is not None else _get_cpu_frame()
-            t_res = self.tamper_stage.analyze(self.camera_id, tamper_input)
-            if t_res.emit_alert and t_res.tamper_type != "none":
+            t_res = self.tamper_stage.analyze(
+                self.camera_id,
+                tamper_input,
+                ts=capture_ts,
+            )
+            if t_res.is_tampered and t_res.confirmed and t_res.emit_alert:
                 self.trace.emit_throttled(
                     f"tamper:{t_res.tamper_type}",
                     30.0,
                     "tamper",
-                    f"optical tamper confirmed: {t_res.tamper_type} (ssim={t_res.ssim_ref:.2f})",
+                    (
+                        f"optical tamper confirmed: {t_res.tamper_type} "
+                        f"(ssim={t_res.ssim_ref:.2f}, lap_var={t_res.laplacian_var:.1f}, "
+                        f"entropy={t_res.entropy_bits:.2f}, dev={t_res.device_used}, "
+                        f"{t_res.latency_ms:.2f}ms)"
+                    ),
                 )
                 self._trigger_alert(
                     frame=cpu_frame_box[0],
-                    alert_type=f"tamper_{t_res.tamper_type}",
-                    class_name="tamper",
+                    alert_type="camera_tamper",
+                    class_name=t_res.tamper_type,
                     confidence=1.0,
                     bbox={"x1": 0.0, "y1": 0.0, "x2": float(w), "y2": float(h)},
                     zone_id=None,
                     frame_getter=_get_cpu_frame,
+                    metadata={
+                        "tamper_kind": t_res.tamper_type,
+                        "tamper_severity": t_res.severity,
+                        "laplacian_var": t_res.laplacian_var,
+                        "entropy": t_res.entropy_bits,
+                        "ssim": t_res.ssim_ref,
+                        "mean_shift": t_res.mean_shift,
+                        "device_used": t_res.device_used,
+                        "latency_ms": t_res.latency_ms,
+                        "reason": t_res.reason,
+                    },
                 )
         self._trace_detections(result, infer_ms=infer_ms, device=device)
         frame_started = time.monotonic()
@@ -1037,6 +1064,7 @@ class DetectionPipeline:
         zone_id: int | None,
         *,
         frame_getter=None,
+        metadata: dict | None = None,
     ) -> None:
         zone_label = f" in zone {zone_id}" if zone_id is not None else ""
         if self.alert_engine.should_suppress(self.camera_id, alert_type, zone_id):
@@ -1078,6 +1106,8 @@ class DetectionPipeline:
             "thumbnail_path": thumb_path,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        if metadata is not None:
+            alert_data["metadata"] = dict(metadata)
 
         track_id = self._track_for_bbox(bbox, class_name)
         payload = json.dumps(alert_data)

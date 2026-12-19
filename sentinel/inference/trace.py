@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 TRACE_KEY_PREFIX = "sentinel:trace:"
 TRACE_MAXLEN = 500
 TRACE_TTL_SECONDS = 3600
-STAGES = ("system", "detect", "track", "rule", "alert", "face", "pattern")
+STAGES = ("system", "detect", "track", "rule", "alert", "face", "pattern", "tamper")
 
 
 def trace_key(camera_id: int) -> str:

@@ -309,12 +309,22 @@ def _probe_optical_tamper_capability(config: SentinelConfig) -> tuple[bool, bool
     if not has_torch:
         return (False, False, "PyTorch runtime is not installed for optical tamper forensics")
     tamper_cfg = getattr(config, "tamper", None)
-    if not bool(getattr(tamper_cfg, "enabled", False)):
+    if tamper_cfg is None or not bool(getattr(tamper_cfg, "enabled", False)):
         return (
             True,
             False,
-            "Optical tamper forensics stage is not enabled in the live inference pipeline",
+            "Disabled in configuration (tamper.enabled=false)",
         )
+    device_policy = str(getattr(tamper_cfg, "device", "auto")).strip().lower()
+    if device_policy == "cuda":
+        import torch  # noqa: PLC0415
+
+        if not torch.cuda.is_available():
+            return (
+                True,
+                False,
+                "Optical tamper device='cuda' requested but no CUDA device is available",
+            )
     return (True, True, None)
 
 

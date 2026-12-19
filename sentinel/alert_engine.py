@@ -18,6 +18,7 @@ SEVERITY_MAP: dict[str, str] = {
     "theft": "high",
     "vandalism": "high",
     "trespass": "high",
+    "camera_tamper": "high",
     "face_recognized": "info",
     "queue_long": "medium",
     "loiter": "medium",

@@ -366,7 +366,6 @@ def test_capability_manifest_is_truthful_for_nl_search_and_4x_subsystems(
     for key in (
         "early_warning",
         "whep_live",
-        "optical_tamper",
         "vlm_triage",
         "face_pad",
         "multi_modal_sensors",
@@ -377,10 +376,17 @@ def test_capability_manifest_is_truthful_for_nl_search_and_4x_subsystems(
         assert caps[key]["ready"] is False, f"{key} falsely reported ready=True"
         assert caps[key]["reason"]
 
-    # postgres_ha reflects actual PostgreSQL URL + asyncpg driver
-    # (in this config URL is postgresql+asyncpg)
+    # optical_tamper is wired into the production stage graph and enabled by default
     import importlib.util
 
+    assert caps["optical_tamper"]["ready"] is (importlib.util.find_spec("torch") is not None)
+    cfg_tamper_off = _valid_prod_config(tmp_path, tamper={"enabled": False})
+    caps_tamper_off = {c["key"]: c for c in capability_manifest(cfg_tamper_off)["capabilities"]}
+    assert caps_tamper_off["optical_tamper"]["ready"] is False
+    assert caps_tamper_off["optical_tamper"]["reason"]
+
+    # postgres_ha reflects actual PostgreSQL URL + asyncpg driver
+    # (in this config URL is postgresql+asyncpg)
     assert caps["postgres_ha"]["ready"] is (importlib.util.find_spec("asyncpg") is not None)
 
     # Provisioning OTA pubkey flips ota to ready=True
