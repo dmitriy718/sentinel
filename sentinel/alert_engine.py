@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from collections.abc import Callable
 
 SEVERITY_MAP: dict[str, str] = {
     "weapon": "critical",
@@ -47,10 +48,12 @@ class AlertEngine:
         dedup_window_s: float = 30.0,
         flood_threshold: int = 5,
         flood_window_s: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.dedup_window_s = dedup_window_s
         self.flood_threshold = flood_threshold
         self.flood_window_s = flood_window_s
+        self._clock = clock
         self._last_alert: dict[tuple, float] = {}
         self._alert_times: dict[int, list[float]] = defaultdict(list)
 
@@ -74,7 +77,7 @@ class AlertEngine:
         in an exit zone).
         """
         key = (camera_id, alert_type, zone_id)
-        now = time.monotonic()
+        now = self._clock()
         oldest_relevant = now - max(_DEDUP_WINDOW_BY_SEVERITY.values())
         self._last_alert = {
             existing_key: timestamp
@@ -92,7 +95,7 @@ class AlertEngine:
 
     def record_alert(self, camera_id: int) -> None:
         """Record an alert timestamp for flood detection."""
-        now = time.monotonic()
+        now = self._clock()
         self._alert_times[camera_id].append(now)
         cutoff = now - self.flood_window_s
         self._alert_times[camera_id] = [
@@ -101,7 +104,7 @@ class AlertEngine:
 
     def is_flooding(self, camera_id: int) -> bool:
         """Check if camera is producing too many alerts (flood condition)."""
-        now = time.monotonic()
+        now = self._clock()
         cutoff = now - self.flood_window_s
         recent = [t for t in self._alert_times.get(camera_id, []) if t > cutoff]
         if recent:
