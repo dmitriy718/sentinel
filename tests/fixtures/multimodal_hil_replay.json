@@ -1,0 +1,207 @@
+{
+  "fixture_version": "1.0",
+  "description": "Deterministic timestamped hardware-in-loop (HIL) multi-modal sensor fusion replay suite (radar, thermal, acoustic, optical).",
+  "engine_defaults": {
+    "max_skew_s": 2.0,
+    "stale_after_s": 15.0,
+    "trigger_threshold": 0.65
+  },
+  "trials": [
+    {
+      "trial_id": "sync_tri_modal_intrusion",
+      "expected_trigger": true,
+      "tenant_id": 1,
+      "camera_id": 101,
+      "observations": [
+        {"sensor_id": "radar:101", "modality": "radar", "monotonic_ts": 100.0, "confidence": 0.62, "event_type": "intrusion", "payload": {"range_m": 2.4, "velocity_mps": 1.1}},
+        {"sensor_id": "thermal:101", "modality": "thermal", "monotonic_ts": 100.4, "confidence": 0.58, "event_type": "thermal_hotspot", "payload": {"peak_temp_c": 37.2}},
+        {"sensor_id": "acoustic:101", "modality": "acoustic", "monotonic_ts": 100.9, "confidence": 0.60, "event_type": "acoustic_doa", "payload": {"azimuth_deg": 18.5, "rms_db": 81.2}}
+      ]
+    },
+    {
+      "trial_id": "sync_radar_thermal_fire_fall",
+      "expected_trigger": true,
+      "tenant_id": 1,
+      "camera_id": 101,
+      "observations": [
+        {"sensor_id": "radar:101", "modality": "radar", "monotonic_ts": 200.0, "confidence": 0.70, "event_type": "radar_fall", "payload": {"z_height_m": 0.24}},
+        {"sensor_id": "thermal:101", "modality": "thermal", "monotonic_ts": 200.6, "confidence": 0.68, "event_type": "thermal_hotspot", "payload": {"peak_temp_c": 78.4}}
+      ]
+    },
+    {
+      "trial_id": "sync_thermal_acoustic_alarm",
+      "expected_trigger": true,
+      "tenant_id": 1,
+      "camera_id": 102,
+      "observations": [
+        {"sensor_id": "thermal:102", "modality": "thermal", "monotonic_ts": 300.1, "confidence": 0.65, "event_type": "thermal_hotspot", "payload": {"peak_temp_c": 74.0}},
+        {"sensor_id": "acoustic:102", "modality": "acoustic", "monotonic_ts": 300.8, "confidence": 0.72, "event_type": "alarm", "payload": {"rms_db": 88.5}}
+      ]
+    },
+    {
+      "trial_id": "sync_radar_acoustic_glass_break",
+      "expected_trigger": true,
+      "tenant_id": 1,
+      "camera_id": 103,
+      "observations": [
+        {"sensor_id": "radar:103", "modality": "radar", "monotonic_ts": 400.0, "confidence": 0.60, "event_type": "radar_presence", "payload": {"range_m": 1.6}},
+        {"sensor_id": "acoustic:103", "modality": "acoustic", "monotonic_ts": 401.2, "confidence": 0.75, "event_type": "glass_break", "payload": {"azimuth_deg": -24.0}}
+      ]
+    },
+    {
+      "trial_id": "sync_four_modal_high_conf",
+      "expected_trigger": true,
+      "tenant_id": 1,
+      "camera_id": 104,
+      "observations": [
+        {"sensor_id": "optical:104", "modality": "optical", "monotonic_ts": 500.0, "confidence": 0.65, "event_type": "person", "payload": {"bbox": [10, 20, 120, 240]}},
+        {"sensor_id": "radar:104", "modality": "radar", "monotonic_ts": 500.2, "confidence": 0.65, "event_type": "radar_presence", "payload": {"range_m": 3.1}},
+        {"sensor_id": "thermal:104", "modality": "thermal", "monotonic_ts": 500.3, "confidence": 0.65, "event_type": "thermal_hotspot", "payload": {"peak_temp_c": 69.5}},
+        {"sensor_id": "acoustic:104", "modality": "acoustic", "monotonic_ts": 500.5, "confidence": 0.65, "event_type": "acoustic_doa", "payload": {"azimuth_deg": 5.0}}
+      ]
+    },
+    {
+      "trial_id": "degraded_thermal_offline_radar_acoustic",
+      "expected_trigger": true,
+      "degraded": true,
+      "tenant_id": 1,
+      "camera_id": 105,
+      "registered_sensors": [
+        {"sensor_id": "thermal:105", "modality": "thermal", "calibrated": true, "offline": true}
+      ],
+      "observations": [
+        {"sensor_id": "radar:105", "modality": "radar", "monotonic_ts": 600.0, "confidence": 0.64, "event_type": "radar_presence", "payload": {"range_m": 2.0}},
+        {"sensor_id": "acoustic:105", "modality": "acoustic", "monotonic_ts": 600.5, "confidence": 0.70, "event_type": "glass_break", "payload": {"rms_db": 86.0}}
+      ]
+    },
+    {
+      "trial_id": "degraded_thermal_uncalibrated_radar_acoustic",
+      "expected_trigger": true,
+      "degraded": true,
+      "tenant_id": 1,
+      "camera_id": 106,
+      "registered_sensors": [
+        {"sensor_id": "thermal:106", "modality": "thermal", "calibrated": false}
+      ],
+      "observations": [
+        {"sensor_id": "radar:106", "modality": "radar", "monotonic_ts": 700.0, "confidence": 0.65, "event_type": "intrusion", "payload": {"range_m": 1.9}},
+        {"sensor_id": "thermal:106", "modality": "thermal", "monotonic_ts": 700.1, "confidence": 0.95, "event_type": "thermal_hotspot", "payload": {"peak_temp_c": 95.0}},
+        {"sensor_id": "acoustic:106", "modality": "acoustic", "monotonic_ts": 700.4, "confidence": 0.68, "event_type": "acoustic_doa", "payload": {"azimuth_deg": 12.0}}
+      ]
+    },
+    {
+      "trial_id": "degraded_acoustic_stale_radar_thermal",
+      "expected_trigger": true,
+      "degraded": true,
+      "tenant_id": 1,
+      "camera_id": 107,
+      "registered_sensors": [
+        {"sensor_id": "acoustic:107", "modality": "acoustic", "calibrated": true, "last_seen_ts": 750.0}
+      ],
+      "observations": [
+        {"sensor_id": "radar:107", "modality": "radar", "monotonic_ts": 800.0, "confidence": 0.66, "event_type": "intrusion", "payload": {"range_m": 2.8}},
+        {"sensor_id": "thermal:107", "modality": "thermal", "monotonic_ts": 800.7, "confidence": 0.62, "event_type": "thermal_hotspot", "payload": {"peak_temp_c": 71.0}}
+      ]
+    },
+    {
+      "trial_id": "degraded_radar_only_privacy_fall",
+      "expected_trigger": true,
+      "degraded": true,
+      "radar_only_privacy": true,
+      "tenant_id": 1,
+      "camera_id": 108,
+      "registered_sensors": [
+        {"sensor_id": "thermal:108", "modality": "thermal", "calibrated": true, "offline": true}
+      ],
+      "observations": [
+        {"sensor_id": "optical:108", "modality": "optical", "monotonic_ts": 900.0, "confidence": 0.90, "event_type": "person", "payload": {"frame": "raw_jpeg", "thumbnail_path": "/tmp/leaked.jpg"}},
+        {"sensor_id": "radar:108", "modality": "radar", "monotonic_ts": 900.1, "confidence": 0.88, "event_type": "radar_fall", "payload": {"range_m": 1.8, "thumbnail": "should_strip", "crop": "should_strip"}},
+        {"sensor_id": "acoustic:108", "modality": "acoustic", "monotonic_ts": 900.3, "confidence": 0.55, "event_type": "impact", "payload": {"rms_db": 80.5, "snapshot": "should_strip"}}
+      ]
+    },
+    {
+      "trial_id": "degraded_single_strong_radar_fall",
+      "expected_trigger": true,
+      "degraded": true,
+      "tenant_id": 1,
+      "camera_id": 109,
+      "registered_sensors": [
+        {"sensor_id": "thermal:109", "modality": "thermal", "calibrated": true, "offline": true},
+        {"sensor_id": "acoustic:109", "modality": "acoustic", "calibrated": true, "offline": true}
+      ],
+      "observations": [
+        {"sensor_id": "radar:109", "modality": "radar", "monotonic_ts": 1000.0, "confidence": 0.92, "event_type": "radar_fall", "payload": {"z_height_m": 0.18}}
+      ]
+    },
+    {
+      "trial_id": "negative_ambient_quiet",
+      "expected_trigger": false,
+      "tenant_id": 1,
+      "camera_id": 110,
+      "observations": [
+        {"sensor_id": "radar:110", "modality": "radar", "monotonic_ts": 1100.0, "confidence": 0.12, "event_type": "background", "payload": {}},
+        {"sensor_id": "thermal:110", "modality": "thermal", "monotonic_ts": 1100.2, "confidence": 0.08, "event_type": "background", "payload": {}},
+        {"sensor_id": "acoustic:110", "modality": "acoustic", "monotonic_ts": 1100.4, "confidence": 0.10, "event_type": "background", "payload": {}}
+      ]
+    },
+    {
+      "trial_id": "negative_single_weak_radar_clutter",
+      "expected_trigger": false,
+      "tenant_id": 1,
+      "camera_id": 111,
+      "observations": [
+        {"sensor_id": "radar:111", "modality": "radar", "monotonic_ts": 1200.0, "confidence": 0.45, "event_type": "clutter", "payload": {}},
+        {"sensor_id": "thermal:111", "modality": "thermal", "monotonic_ts": 1200.1, "confidence": 0.05, "event_type": "background", "payload": {}},
+        {"sensor_id": "acoustic:111", "modality": "acoustic", "monotonic_ts": 1200.2, "confidence": 0.05, "event_type": "background", "payload": {}}
+      ]
+    },
+    {
+      "trial_id": "negative_clock_skew_stale_thermal_rejected",
+      "expected_trigger": false,
+      "tenant_id": 1,
+      "camera_id": 112,
+      "observations": [
+        {"sensor_id": "radar:112", "modality": "radar", "monotonic_ts": 1310.0, "confidence": 0.55, "event_type": "radar_presence", "payload": {}},
+        {"sensor_id": "thermal:112", "modality": "thermal", "monotonic_ts": 1304.0, "confidence": 0.90, "event_type": "thermal_hotspot", "payload": {}}
+      ]
+    },
+    {
+      "trial_id": "negative_clock_skew_stale_acoustic_rejected",
+      "expected_trigger": false,
+      "tenant_id": 1,
+      "camera_id": 113,
+      "observations": [
+        {"sensor_id": "thermal:113", "modality": "thermal", "monotonic_ts": 1420.0, "confidence": 0.52, "event_type": "thermal_hotspot", "payload": {}},
+        {"sensor_id": "acoustic:113", "modality": "acoustic", "monotonic_ts": 1412.5, "confidence": 0.92, "event_type": "glass_break", "payload": {}}
+      ]
+    },
+    {
+      "trial_id": "negative_uncalibrated_thermal_alone_blocked",
+      "expected_trigger": false,
+      "degraded": true,
+      "tenant_id": 1,
+      "camera_id": 114,
+      "registered_sensors": [
+        {"sensor_id": "thermal:114", "modality": "thermal", "calibrated": false}
+      ],
+      "observations": [
+        {"sensor_id": "thermal:114", "modality": "thermal", "monotonic_ts": 1500.0, "confidence": 0.95, "event_type": "thermal_hotspot", "payload": {}},
+        {"sensor_id": "radar:114", "modality": "radar", "monotonic_ts": 1500.1, "confidence": 0.10, "event_type": "background", "payload": {}}
+      ]
+    },
+    {
+      "trial_id": "negative_all_sensors_offline_failsafe",
+      "expected_trigger": false,
+      "degraded": true,
+      "tenant_id": 1,
+      "camera_id": 115,
+      "reference_ts": 1600.0,
+      "registered_sensors": [
+        {"sensor_id": "radar:115", "modality": "radar", "calibrated": true, "offline": true},
+        {"sensor_id": "thermal:115", "modality": "thermal", "calibrated": true, "offline": true},
+        {"sensor_id": "acoustic:115", "modality": "acoustic", "calibrated": true, "offline": true}
+      ],
+      "observations": []
+    }
+  ]
+}

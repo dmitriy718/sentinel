@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import threading
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -24,10 +25,36 @@ from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
 from sentinel.models.alert import Alert
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.sensors.acoustic_doa import AcousticArrayStage
+from sentinel.sensors.fusion import SensorObservation
 from sentinel.services.acoustic_detector import global_acoustic_detector
 from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/acoustic", tags=["acoustic"])
+
+_acoustic_stages_lock = threading.Lock()
+_acoustic_stages: dict[tuple[int, int], AcousticArrayStage] = {}
+
+
+def _get_acoustic_stage(
+    tenant_id: int, camera_id: int, mic_spacing_m: float
+) -> AcousticArrayStage:
+    """Return a persistent tenant- and camera-scoped AcousticArrayStage."""
+    key = (int(tenant_id), int(camera_id))
+    with _acoustic_stages_lock:
+        stage = _acoustic_stages.get(key)
+        if stage is None:
+            stage = AcousticArrayStage(mic_spacing_m=mic_spacing_m)
+            _acoustic_stages[key] = stage
+        else:
+            stage.mic_spacing_m = float(mic_spacing_m)
+        return stage
+
+
+def reset_acoustic_stages() -> None:
+    """Clear cached tenant-scoped AcousticArrayStage instances."""
+    with _acoustic_stages_lock:
+        _acoustic_stages.clear()
 
 
 class UpdateAcousticConfigRequest(BaseModel):
@@ -294,7 +321,7 @@ async def estimate_acoustic_doa(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     import struct
-    from sentinel.sensors.acoustic_doa import AcousticArrayStage
+    from sentinel.api.sensors import get_fusion_engine
 
     require_write_access(current_user)
     await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
@@ -314,8 +341,34 @@ async def estimate_acoustic_doa(
         [v * inv_max for v in pcm_vals[:half]],
         [v * inv_max for v in pcm_vals[half:]],
     ]
-    stage = AcousticArrayStage(mic_spacing_m=payload.mic_spacing_m)
+    stage = _get_acoustic_stage(
+        current_user.tenant_id, payload.camera_id, payload.mic_spacing_m
+    )
     res = stage.analyze_multichannel(payload.camera_id, stereo, sample_rate=payload.sample_rate)
+
+    fusion_engine = get_fusion_engine()
+    acoustic_conf = (
+        min(1.0, max(0.5, res.coherence + 0.3))
+        if res.rms_db >= stage.rms_trigger_db
+        else 0.0
+    )
+    fusion_engine.ingest(
+        SensorObservation(
+            tenant_id=current_user.tenant_id,
+            camera_id=payload.camera_id,
+            sensor_id=f"acoustic:{payload.camera_id}",
+            modality="acoustic",
+            monotonic_ts=fusion_engine.now(),
+            confidence=acoustic_conf,
+            event_type="acoustic_doa",
+            payload={
+                "azimuth_deg": res.azimuth_deg,
+                "tau_s": res.tau_s,
+                "coherence": res.coherence,
+                "rms_db": res.rms_db,
+            },
+        )
+    )
     return {
         "camera_id": res.camera_id,
         "azimuth_deg": res.azimuth_deg,
