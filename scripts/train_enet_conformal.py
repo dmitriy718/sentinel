@@ -237,6 +237,12 @@ class TrainingDataset:
     labels: np.ndarray  # (N,) float32
     base_logits: np.ndarray  # (N,) float32
     ht_weights: np.ndarray  # (N,) float32
+    group_id: np.ndarray | None = None  # (N,) int64 physical-window source ID
+
+    def resolved_group_ids(self) -> np.ndarray:
+        if self.group_id is not None:
+            return np.asarray(self.group_id, dtype=np.int64)
+        return np.arange(self.sequences.shape[0], dtype=np.int64)
 
 
 PROVENANCE_CLEAN = "clean_commercial"
@@ -287,18 +293,37 @@ def _clamp_synthetic_feature(fname: str, val: float) -> float:
     return float(val)
 
 
-def build_synthetic_bootstrap_dataset(*, samples_per_pattern: int = 80, seed: int = 42) -> TrainingDataset:
-    """Generate propensity-weighted ``(T=8, D=25)`` allowlisted sequences across all 10 patterns."""
+def build_synthetic_bootstrap_dataset(
+    *,
+    samples_per_pattern: int = 80,
+    seed: int = 42,
+    sibling_negatives_per_sample: int = 4,
+) -> TrainingDataset:
+    """Generate propensity-weighted ``(T=8, D=25)`` allowlisted sequences across all 10 patterns.
+
+    Each physical trajectory receives a unique ``group_id`` shared across its primary row and
+    any deterministically rotated sibling-class ``y=0`` negative rows so group-level
+    train/calibration splits have zero sequence leakage while guaranteeing rich held-out
+    negative calibration coverage (``n_cal >= 24`` per pattern at default settings).
+    """
     rng = np.random.default_rng(seed)
     seqs: list[np.ndarray] = []
     p_idxs: list[int] = []
     labels: list[float] = []
     logits: list[float] = []
     ht_ws: list[float] = []
+    gids: list[int] = []
+
+    n_pats = len(ENET_PATTERNS)
+    n_sib = max(0, min(int(sibling_negatives_per_sample), n_pats - 1))
+    next_gid = 0
 
     for pat_idx, pat_name in enumerate(ENET_PATTERNS):
         spec = catalog.PATTERNS[pat_name]
+        other_pats = [idx for idx in range(n_pats) if idx != pat_idx]
         for i in range(samples_per_pattern):
+            gid = next_gid
+            next_gid += 1
             is_pos = (i % 3) == 0
             frames: list[dict[str, float]] = []
             for t in range(ENET_WINDOW_T):
@@ -316,11 +341,26 @@ def build_synthetic_bootstrap_dataset(*, samples_per_pattern: int = 80, seed: in
             base_l = cal.logit_prior(pat_name, frames[-1])
             # Simulate MNAR propensity: sampled negatives have pi in [0.05, 0.5], labeled alerts have pi = 1.0
             pi = 1.0 if is_pos else float(rng.choice([0.05, 0.10, 0.25, 1.0]))
+            base_w = 1.0 / clamp_propensity(pi)
+
             seqs.append(seq_fp16)
             p_idxs.append(pat_idx)
             labels.append(1.0 if is_pos else 0.0)
             logits.append(float(base_l))
-            ht_ws.append(1.0 / clamp_propensity(pi))
+            ht_ws.append(base_w)
+            gids.append(gid)
+
+            if n_sib > 0 and other_pats:
+                offset = (i * n_sib) % len(other_pats)
+                for k in range(n_sib):
+                    other_idx = other_pats[(offset + k) % len(other_pats)]
+                    other_name = ENET_PATTERNS[other_idx]
+                    seqs.append(seq_fp16)
+                    p_idxs.append(other_idx)
+                    labels.append(0.0)
+                    logits.append(float(cal.logit_prior(other_name, frames[-1])))
+                    ht_ws.append(0.25 * base_w)
+                    gids.append(gid)
 
     ht_arr = np.asarray(ht_ws, dtype=np.float32)
     ht_arr = ht_arr / max(float(np.mean(ht_arr)), 1e-6)
@@ -330,6 +370,7 @@ def build_synthetic_bootstrap_dataset(*, samples_per_pattern: int = 80, seed: in
         labels=np.asarray(labels, dtype=np.float32),
         base_logits=np.asarray(logits, dtype=np.float32),
         ht_weights=ht_arr,
+        group_id=np.asarray(gids, dtype=np.int64),
     )
 
 
@@ -372,6 +413,7 @@ def load_corpus_dataset(corpus_path: Path | str) -> TrainingDataset:
     labels: list[float] = []
     logits: list[float] = []
     ht_ws: list[float] = []
+    gids: list[int] = []
     neg_expansion_scale = 0.25
 
     for idx, entry in enumerate(windows):
@@ -403,6 +445,7 @@ def load_corpus_dataset(corpus_path: Path | str) -> TrainingDataset:
                 labels.append(0.0)
                 logits.append(float(cal.logit_prior(pat_name, frames[-1])))
                 ht_ws.append(base_w * neg_expansion_scale)
+                gids.append(idx)
         else:
             if mapped_pat not in catalog.PATTERNS:
                 raise ValueError(f"Unknown pattern {mapped_pat!r} in corpus window {idx}")
@@ -412,6 +455,7 @@ def load_corpus_dataset(corpus_path: Path | str) -> TrainingDataset:
             labels.append(1.0)
             logits.append(float(entry.get("base_logit", cal.logit_prior(mapped_pat, frames[-1]))))
             ht_ws.append(base_w)
+            gids.append(idx)
 
             # Sibling-class negatives ensure every pattern has H0 coverage even without foils.
             for pat_idx, pat_name in enumerate(ENET_PATTERNS):
@@ -422,6 +466,7 @@ def load_corpus_dataset(corpus_path: Path | str) -> TrainingDataset:
                 labels.append(0.0)
                 logits.append(float(cal.logit_prior(pat_name, frames[-1])))
                 ht_ws.append(base_w * neg_expansion_scale)
+                gids.append(idx)
 
     ht_arr = np.asarray(ht_ws, dtype=np.float32)
     ht_arr = ht_arr / max(float(np.mean(ht_arr)), 1e-6)
@@ -431,6 +476,7 @@ def load_corpus_dataset(corpus_path: Path | str) -> TrainingDataset:
         labels=np.asarray(labels, dtype=np.float32),
         base_logits=np.asarray(logits, dtype=np.float32),
         ht_weights=ht_arr,
+        group_id=np.asarray(gids, dtype=np.int64),
     )
 
 
@@ -449,8 +495,9 @@ def load_exported_json_dataset(input_json: Path | str) -> TrainingDataset:
     labels: list[float] = []
     logits: list[float] = []
     ht_ws: list[float] = []
+    gids: list[int] = []
 
-    for entry in windows:
+    for idx, entry in enumerate(windows):
         if isinstance(entry, dict) and "provenance" in entry and entry.get("provenance") != PROVENANCE_CLEAN:
             raise ValueError(
                 f"Refusing non-commercial window provenance {entry.get('provenance')!r} in E-Net training JSON"
@@ -470,6 +517,7 @@ def load_exported_json_dataset(input_json: Path | str) -> TrainingDataset:
         labels.append(y)
         logits.append(base_l)
         ht_ws.append(role_w / pi)
+        gids.append(idx)
 
     ht_arr = np.asarray(ht_ws, dtype=np.float32)
     ht_arr = ht_arr / max(float(np.mean(ht_arr)), 1e-6)
@@ -479,11 +527,12 @@ def load_exported_json_dataset(input_json: Path | str) -> TrainingDataset:
         labels=np.asarray(labels, dtype=np.float32),
         base_logits=np.asarray(logits, dtype=np.float32),
         ht_weights=ht_arr,
+        group_id=np.asarray(gids, dtype=np.int64),
     )
 
 
 def merge_training_datasets(datasets: Sequence[TrainingDataset]) -> TrainingDataset:
-    """Concatenate one or more :class:`TrainingDataset` sources and re-normalize HT weights."""
+    """Concatenate one or more :class:`TrainingDataset` sources with globally disjoint ``group_id``s."""
     if not datasets:
         raise ValueError("At least one TrainingDataset is required")
     if len(datasets) == 1:
@@ -494,59 +543,118 @@ def merge_training_datasets(datasets: Sequence[TrainingDataset]) -> TrainingData
     lgts = np.concatenate([d.base_logits for d in datasets], axis=0).astype(np.float32)
     ht_w = np.concatenate([d.ht_weights for d in datasets], axis=0).astype(np.float32)
     ht_w = ht_w / max(float(np.mean(ht_w)), 1e-6)
+
+    offset = 0
+    remapped_gids: list[np.ndarray] = []
+    for d in datasets:
+        g = d.resolved_group_ids()
+        if g.size == 0:
+            remapped_gids.append(np.empty(0, dtype=np.int64))
+            continue
+        _, inv = np.unique(g, return_inverse=True)
+        remapped_gids.append(inv.astype(np.int64) + offset)
+        offset += int(inv.max()) + 1
+    merged_gids = np.concatenate(remapped_gids, axis=0).astype(np.int64)
+
     return TrainingDataset(
         sequences=seqs,
         pattern_idx=p_idx,
         labels=lbls,
         base_logits=lgts,
         ht_weights=ht_w,
+        group_id=merged_gids,
     )
 
 
 def ensure_multiclass_negative_coverage(
     dataset: TrainingDataset,
     *,
-    min_negatives_per_pattern: int = 8,
+    min_negatives_per_pattern: int = 120,
     seed: int = 42,
 ) -> TrainingDataset:
-    """Ensure every pattern has ``y=0`` negatives drawn from benign foils or sibling classes."""
+    """Ensure every pattern has distinct ``y=0`` physical-window negatives from foils & sibling classes.
+
+    Draws strictly without replacement across distinct physical ``group_id``s (first from
+    benign/negative physical windows of other patterns, then from sibling-class windows),
+    preserving each borrowed window's original ``group_id`` so train/calibration group
+    splits remain 100% leak-free.
+    """
     rng = np.random.default_rng(seed)
+    src_gids = dataset.resolved_group_ids()
+
     extra_seqs: list[np.ndarray] = []
     extra_p: list[int] = []
     extra_y: list[float] = []
     extra_l: list[float] = []
     extra_w: list[float] = []
+    extra_g: list[int] = []
 
-    neg_pool = np.flatnonzero(dataset.labels < 0.5)
+    # Build one representative row index per unique physical group_id for Tier 1 (negatives) and Tier 2 (siblings).
+    neg_gid_to_row: dict[int, int] = {}
+    all_gid_to_row: dict[int, int] = {}
+    for row_i in range(dataset.sequences.shape[0]):
+        gid = int(src_gids[row_i])
+        if gid not in all_gid_to_row:
+            all_gid_to_row[gid] = row_i
+        if dataset.labels[row_i] < 0.5 and gid not in neg_gid_to_row:
+            neg_gid_to_row[gid] = row_i
+
     for pat_idx, pat_name in enumerate(ENET_PATTERNS):
-        cur_neg = int(np.sum((dataset.pattern_idx == pat_idx) & (dataset.labels < 0.5)))
-        needed = max(0, int(min_negatives_per_pattern) - cur_neg)
+        pat_mask = dataset.pattern_idx == pat_idx
+        cur_neg_gids = set(src_gids[pat_mask & (dataset.labels < 0.5)].tolist())
+        existing_pat_gids = set(src_gids[pat_mask].tolist())
+        needed = max(0, int(min_negatives_per_pattern) - len(cur_neg_gids))
         if needed == 0:
             continue
-        sibling_pool = np.flatnonzero(dataset.pattern_idx != pat_idx)
-        donor_pool = neg_pool if neg_pool.size > 0 else sibling_pool
-        if donor_pool.size == 0:
-            continue
-        chosen = rng.choice(donor_pool, size=needed, replace=donor_pool.size < needed)
+
+        # Tier 1: distinct benign/negative physical windows not already associated with pat_idx.
+        tier1_rows = [row_i for gid, row_i in neg_gid_to_row.items() if gid not in existing_pat_gids]
+        # Tier 2: distinct sibling-class physical windows (from other patterns) not in existing_pat_gids or Tier 1.
+        tier1_gids = {int(src_gids[r]) for r in tier1_rows}
+        tier2_rows = [
+            row_i
+            for gid, row_i in all_gid_to_row.items()
+            if gid not in existing_pat_gids and gid not in tier1_gids
+        ]
+
+        chosen_rows: list[int] = []
+        if tier1_rows:
+            perm1 = rng.permutation(len(tier1_rows))
+            for idx_pos in perm1[:needed]:
+                chosen_rows.append(tier1_rows[int(idx_pos)])
+        remaining = needed - len(chosen_rows)
+        if remaining > 0 and tier2_rows:
+            perm2 = rng.permutation(len(tier2_rows))
+            for idx_pos in perm2[:remaining]:
+                chosen_rows.append(tier2_rows[int(idx_pos)])
+
         prior_bias = float(catalog.PATTERNS[pat_name].bias)
-        for src_i in chosen:
-            extra_seqs.append(dataset.sequences[int(src_i)])
+        for src_i in chosen_rows:
+            extra_seqs.append(dataset.sequences[src_i])
             extra_p.append(pat_idx)
             extra_y.append(0.0)
             extra_l.append(prior_bias)
             extra_w.append(0.25)
+            extra_g.append(int(src_gids[src_i]))
 
     if not extra_seqs:
         return dataset
 
-    addon = TrainingDataset(
-        sequences=np.stack(extra_seqs, axis=0).astype(np.float16),
-        pattern_idx=np.asarray(extra_p, dtype=np.int64),
-        labels=np.asarray(extra_y, dtype=np.float32),
-        base_logits=np.asarray(extra_l, dtype=np.float32),
-        ht_weights=np.asarray(extra_w, dtype=np.float32),
+    seqs = np.concatenate([dataset.sequences, np.stack(extra_seqs, axis=0).astype(np.float16)], axis=0)
+    p_idx = np.concatenate([dataset.pattern_idx, np.asarray(extra_p, dtype=np.int64)], axis=0)
+    lbls = np.concatenate([dataset.labels, np.asarray(extra_y, dtype=np.float32)], axis=0)
+    lgts = np.concatenate([dataset.base_logits, np.asarray(extra_l, dtype=np.float32)], axis=0)
+    ht_w = np.concatenate([dataset.ht_weights, np.asarray(extra_w, dtype=np.float32)], axis=0)
+    ht_w = ht_w / max(float(np.mean(ht_w)), 1e-6)
+    gids = np.concatenate([src_gids, np.asarray(extra_g, dtype=np.int64)], axis=0)
+    return TrainingDataset(
+        sequences=seqs,
+        pattern_idx=p_idx,
+        labels=lbls,
+        base_logits=lgts,
+        ht_weights=ht_w,
+        group_id=gids,
     )
-    return merge_training_datasets([dataset, addon])
 
 
 def load_training_dataset(
@@ -609,32 +717,61 @@ def _stratified_train_cal_split(
     pattern_idx: np.ndarray,
     labels: np.ndarray,
     *,
+    group_id: np.ndarray | None = None,
     cal_fraction: float = 0.20,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Deterministic stratified train/calibration split ensuring per-(pattern, label) coverage."""
+    """Deterministic group-level stratified train/calibration split with zero window leakage.
+
+    All rows sharing a physical ``group_id`` are assigned atomically to either ``tr_idx``
+    or ``cal_idx``, guaranteeing ``set(group_id[tr_idx]).isdisjoint(set(group_id[cal_idx]))``
+    whenever at least two distinct physical windows exist.
+    """
     rng = np.random.default_rng(seed)
-    tr_parts: list[int] = []
-    cal_parts: list[int] = []
     p_arr = np.asarray(pattern_idx, dtype=np.int64)
     y_bin = (np.asarray(labels, dtype=np.float32) >= 0.5).astype(np.int64)
+    g_arr = (
+        np.asarray(group_id, dtype=np.int64)
+        if group_id is not None
+        else np.arange(p_arr.size, dtype=np.int64)
+    )
 
-    for pat_i in range(len(ENET_PATTERNS)):
-        for y_v in (0, 1):
-            idxs = np.flatnonzero((p_arr == pat_i) & (y_bin == y_v))
-            if idxs.size == 0:
-                continue
-            shuffled = rng.permutation(idxs)
-            if shuffled.size == 1:
-                tr_parts.append(int(shuffled[0]))
-            else:
-                n_cal = max(1, int(round(cal_fraction * shuffled.size)))
-                n_cal = min(n_cal, shuffled.size - 1)
-                cal_parts.extend(int(i) for i in shuffled[:n_cal])
-                tr_parts.extend(int(i) for i in shuffled[n_cal:])
+    gid_to_rows: dict[int, list[int]] = {}
+    for row_i in range(p_arr.size):
+        gid_to_rows.setdefault(int(g_arr[row_i]), []).append(row_i)
 
-    if not cal_parts:
-        cal_parts = list(tr_parts)
+    strata: dict[tuple[int, int], list[int]] = {}
+    for gid in sorted(gid_to_rows):
+        rows = gid_to_rows[gid]
+        pos_pats = [int(p_arr[r]) for r in rows if y_bin[r] == 1]
+        if pos_pats:
+            stratum = (min(pos_pats), 1)
+        else:
+            unique_pats = sorted({int(p_arr[r]) for r in rows})
+            stratum = (unique_pats[0], 0) if len(unique_pats) == 1 else (-1, 0)
+        strata.setdefault(stratum, []).append(gid)
+
+    tr_gids: list[int] = []
+    cal_gids: list[int] = []
+    for stratum in sorted(strata):
+        s_gids = np.asarray(strata[stratum], dtype=np.int64)
+        shuffled = rng.permutation(s_gids)
+        if shuffled.size == 1:
+            tr_gids.append(int(shuffled[0]))
+        else:
+            n_cal = max(1, int(round(cal_fraction * shuffled.size)))
+            n_cal = min(n_cal, shuffled.size - 1)
+            cal_gids.extend(int(g) for g in shuffled[:n_cal])
+            tr_gids.extend(int(g) for g in shuffled[n_cal:])
+
+    if not cal_gids:
+        if len(tr_gids) >= 2:
+            cal_gids.append(tr_gids.pop())
+        else:
+            cal_gids = list(tr_gids)
+
+    tr_parts = [r for gid in tr_gids for r in gid_to_rows[gid]]
+    cal_parts = [r for gid in cal_gids for r in gid_to_rows[gid]]
     return np.asarray(tr_parts, dtype=np.int64), np.asarray(cal_parts, dtype=np.int64)
 
 
@@ -665,7 +802,12 @@ def train_and_export_enet(
     l0_all = torch.as_tensor(dataset.base_logits, dtype=torch.float32, device=device)
     w_all = torch.as_tensor(dataset.ht_weights, dtype=torch.float32, device=device)
 
-    tr_idx_np, cal_idx_np = _stratified_train_cal_split(dataset.pattern_idx, dataset.labels, seed=seed)
+    tr_idx_np, cal_idx_np = _stratified_train_cal_split(
+        dataset.pattern_idx,
+        dataset.labels,
+        group_id=dataset.resolved_group_ids(),
+        seed=seed,
+    )
     tr_idx = torch.as_tensor(tr_idx_np, dtype=torch.long, device=device)
     cal_idx = torch.as_tensor(cal_idx_np, dtype=torch.long, device=device)
 

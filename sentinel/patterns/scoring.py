@@ -261,6 +261,7 @@ class SequentialRiskGate(EventGate):
         self.enet_session = enet_session
         self.risk_metadata: dict[str, dict[str, Any]] = {}
         self._stgcn_null_residuals: dict[str, deque[float]] = {p: deque(maxlen=256) for p in PATTERNS}
+        self._last_stgcn_null_forecast: dict[str, Any] = {}
 
     def configure_pattern_risk(
         self,
@@ -352,11 +353,20 @@ class SequentialRiskGate(EventGate):
 
         stgcn_null_buf = self._stgcn_null_residuals.setdefault(result.pattern, deque(maxlen=256))
         cfg_stgcn_log_z = (meta.get("eprocess_cfg") or {}).get("stgcn_null_mgf_log_z")
+        manifest_sg_log_z = (
+            float(cfg_stgcn_log_z)
+            if (
+                not isinstance(cfg_stgcn_log_z, bool)
+                and isinstance(cfg_stgcn_log_z, (int, float))
+                and math.isfinite(float(cfg_stgcn_log_z))
+            )
+            else None
+        )
         stgcn_e, stgcn_raw_delta = stgcn_pattern_tilted_evalue(
             result.pattern,
             stgcn_forecast,
             null_residuals=stgcn_null_buf,
-            manifest_log_z=float(cfg_stgcn_log_z) if isinstance(cfg_stgcn_log_z, (int, float)) else None,
+            manifest_log_z=manifest_sg_log_z,
         )
 
         step = self.eprocess.observe(
@@ -369,9 +379,17 @@ class SequentialRiskGate(EventGate):
             enet_tilted_e=enet_e,
             stgcn_tilted_e=stgcn_e,
         )
-        # Strictly F_{s-1}-measurable null calibration: update buffer only AFTER step e-value evaluation.
-        if stgcn_raw_delta is not None and not result.over:
+        # Strictly F_{s-1}-measurable null calibration: update buffer only AFTER step e-value evaluation,
+        # and deduplicate per distinct PrecursorForecast instance so repeated camera-level frames/groups
+        # never collapse Empirical-Bernstein variance with identical copies.
+        if (
+            stgcn_raw_delta is not None
+            and not result.over
+            and stgcn_forecast is not None
+            and stgcn_forecast is not self._last_stgcn_null_forecast.get(result.pattern)
+        ):
             stgcn_null_buf.append(stgcn_raw_delta)
+            self._last_stgcn_null_forecast[result.pattern] = stgcn_forecast
 
         if not (step.fired and result.over):
             reason = "persisting" if (result.over or step.log_e > 0.0) else "below"

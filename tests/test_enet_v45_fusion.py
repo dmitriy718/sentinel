@@ -234,10 +234,13 @@ def test_v1_manifest_fails_closed_and_risk_api_surfaces_schema_mismatch(tmp_path
 
 
 def test_bootstrap_dataset_and_new_feature_range_bounds():
-    """Bootstrap dataset covers all 25 features / 10 patterns and clamps all 7 new features cleanly."""
+    """Bootstrap dataset covers all 25 features / 10 patterns, clamps all 7 new features, and calibrates < 1.5 on cal_idx."""
     from scripts.train_enet_conformal import (
+        TemporalENetMLP,
         _clamp_synthetic_feature,
+        _stratified_train_cal_split,
         build_synthetic_bootstrap_dataset,
+        calibrate_null_mgf_log_z,
     )
 
     assert _clamp_synthetic_feature("pocket_tuck_ratio", -0.4) == 0.0
@@ -252,23 +255,40 @@ def test_bootstrap_dataset_and_new_feature_range_bounds():
     assert _clamp_synthetic_feature("follow_distance", -0.5) == 0.0
     assert _clamp_synthetic_feature("pacing_reversals", -2.0) == 0.0
 
-    ds = build_synthetic_bootstrap_dataset(samples_per_pattern=30, seed=17)
-    assert ds.sequences.shape == (30 * len(ENET_PATTERNS), ENET_WINDOW_T, 25)
+    ds = build_synthetic_bootstrap_dataset(samples_per_pattern=80, seed=17)
+    assert ds.sequences.ndim == 3 and ds.sequences.shape[1:] == (ENET_WINDOW_T, 25)
     assert ds.sequences.dtype == np.float16
     assert np.all(np.isfinite(ds.sequences))
-    for pat_idx in range(len(ENET_PATTERNS)):
+
+    gids = ds.resolved_group_ids()
+    tr_idx, cal_idx = _stratified_train_cal_split(ds.pattern_idx, ds.labels, group_id=gids, seed=17)
+    assert set(gids[tr_idx].tolist()).isdisjoint(set(gids[cal_idx].tolist()))
+
+    for pat_idx, pat_name in enumerate(ENET_PATTERNS):
         pat_mask = ds.pattern_idx == pat_idx
         assert int(np.sum(pat_mask & (ds.labels >= 0.5))) >= 1
-        assert int(np.sum(pat_mask & (ds.labels < 0.5))) >= 1
+        cal_neg = int(np.sum((ds.pattern_idx[cal_idx] == pat_idx) & (ds.labels[cal_idx] < 0.5)))
+        assert cal_neg >= 24, f"Pattern {pat_name} has only {cal_neg} held-out negatives in cal_idx"
+
+    torch.manual_seed(17)
+    model = TemporalENetMLP().eval()
+    with torch.no_grad():
+        cal_out = model(torch.as_tensor(ds.sequences[cal_idx], dtype=torch.float32))[:, 0, :].numpy()
+    mgf_map = calibrate_null_mgf_log_z(cal_out, ds.pattern_idx[cal_idx], ds.labels[cal_idx], delta_bound=1.5)
+    for pat_name in ENET_PATTERNS:
+        assert 0.0 <= mgf_map[pat_name] < 1.5, f"Bootstrap cal_idx pattern {pat_name} hit ceiling {mgf_map[pat_name]}"
 
 
 def test_composable_cli_corpus_and_input_json_provenance_and_negative_coverage(tmp_path: Path):
-    """--corpus and --input-json compose cleanly, enforce clean_commercial provenance, and balance y=0 across all 10 patterns."""
+    """--corpus and --input-json compose cleanly, enforce provenance, split leak-free by group_id, and calibrate < 1.5 on cal_idx."""
     from scripts.datasets_patterns import BehavioralCorpusConfig, export_behavioral_corpus
     from scripts.train_enet_conformal import (
         TemporalENetMLP,
+        TrainingDataset,
         _parse_args,
+        _stratified_train_cal_split,
         calibrate_null_mgf_log_z,
+        ensure_multiclass_negative_coverage,
         load_corpus_dataset,
         load_training_dataset,
     )
@@ -276,7 +296,7 @@ def test_composable_cli_corpus_and_input_json_provenance_and_negative_coverage(t
     corpus_dir = tmp_path / "corpus"
     export_behavioral_corpus(
         corpus_dir,
-        BehavioralCorpusConfig(samples_per_class=4, fps=12.0, seed=42, include_hard_negatives=True),
+        BehavioralCorpusConfig(samples_per_class=12, fps=12.0, seed=42, include_hard_negatives=True),
     )
 
     hn_json = tmp_path / "hard_negatives.json"
@@ -337,33 +357,64 @@ def test_composable_cli_corpus_and_input_json_provenance_and_negative_coverage(t
     with pytest.raises(ValueError, match="clean_commercial"):
         load_corpus_dataset(poisoned_dir)
 
-    # Composed dataset covers all 10 patterns with rich y=0 negative coverage.
-    composed = load_training_dataset(corpus_path=corpus_dir, input_json=hn_json, seed=42)
-    assert composed.sequences.ndim == 3 and composed.sequences.shape[1:] == (8, 25)
-    assert np.all(np.isfinite(composed.sequences))
-    for pat_idx, pat_name in enumerate(ENET_PATTERNS):
-        n_neg = int(np.sum((composed.pattern_idx == pat_idx) & (composed.labels < 0.5)))
-        assert n_neg >= 20, f"Pattern {pat_name} has insufficient y=0 negative coverage ({n_neg})"
-
-    # Held-out calibration computes clean per-pattern null_mgf_log_z < delta_bound (no 1.5 fallback).
+    # Verify both load_corpus_dataset() alone and composed (--corpus + --input-json) have zero group_id leakage
+    # across train/cal splits and calibrate null_mgf_log_z < 1.5 strictly on the held-out cal_idx split.
     torch.manual_seed(42)
     model = TemporalENetMLP().eval()
-    with torch.no_grad():
-        cal_out = model(torch.as_tensor(composed.sequences, dtype=torch.float32))[:, 0, :].numpy()
-    mgf_map = calibrate_null_mgf_log_z(
-        cal_out,
-        composed.pattern_idx,
-        composed.labels,
-        delta_bound=1.5,
-    )
-    assert set(mgf_map) == set(ENET_PATTERNS)
-    for pat_idx, pat_name in enumerate(ENET_PATTERNS):
-        assert 0.0 <= mgf_map[pat_name] < 1.5, (
-            f"Pattern {pat_name} fell back to delta_bound={mgf_map[pat_name]}"
+
+    corpus_ds = load_corpus_dataset(corpus_dir)
+    composed = load_training_dataset(corpus_path=corpus_dir, input_json=hn_json, seed=42)
+    for label_name, ds in (("corpus", corpus_ds), ("composed", composed)):
+        assert ds.sequences.ndim == 3 and ds.sequences.shape[1:] == (8, 25)
+        assert np.all(np.isfinite(ds.sequences))
+        gids = ds.resolved_group_ids()
+        tr_idx, cal_idx = _stratified_train_cal_split(ds.pattern_idx, ds.labels, group_id=gids, seed=42)
+        assert tr_idx.size > 0 and cal_idx.size > 0
+        assert set(gids[tr_idx].tolist()).isdisjoint(set(gids[cal_idx].tolist())), (
+            f"{label_name} leaked physical windows across train/cal split"
         )
-        neg_mask = (composed.pattern_idx == pat_idx) & (composed.labels < 0.5)
-        tilted = tilt_center_log_mgf(cal_out[neg_mask, pat_idx], manifest_log_z=mgf_map[pat_name], delta_bound=1.5)
-        assert float(np.mean(tilted)) <= 1.0 + 1e-6
+
+        with torch.no_grad():
+            cal_out = model(torch.as_tensor(ds.sequences[cal_idx], dtype=torch.float32))[:, 0, :].numpy()
+        p_cal = ds.pattern_idx[cal_idx]
+        y_cal = ds.labels[cal_idx]
+        mgf_map = calibrate_null_mgf_log_z(cal_out, p_cal, y_cal, delta_bound=1.5)
+        assert set(mgf_map) == set(ENET_PATTERNS)
+        for pat_idx, pat_name in enumerate(ENET_PATTERNS):
+            cal_neg_mask = (p_cal == pat_idx) & (y_cal < 0.5)
+            assert int(np.sum(cal_neg_mask)) >= 20, (
+                f"{label_name} pattern {pat_name} has only {int(np.sum(cal_neg_mask))} held-out negatives"
+            )
+            assert 0.0 <= mgf_map[pat_name] < 1.5, (
+                f"{label_name} pattern {pat_name} hit delta_bound ceiling ({mgf_map[pat_name]}) on cal_idx"
+            )
+            tilted = tilt_center_log_mgf(
+                cal_out[cal_neg_mask, pat_idx],
+                manifest_log_z=mgf_map[pat_name],
+                delta_bound=1.5,
+            )
+            assert float(np.mean(tilted)) <= 1.0 + 1e-6
+
+    # Verify ensure_multiclass_negative_coverage draws distinct windows from sibling_pool (not duplicating tiny neg_pool)
+    # and preserves donor group_ids so group-level splitting stays strictly leak-free.
+    rng = np.random.default_rng(9)
+    n_donor = 30
+    tiny_ds = TrainingDataset(
+        sequences=rng.normal(0.0, 0.5, size=(n_donor, 8, 25)).astype(np.float16),
+        pattern_idx=np.array([0] * 2 + [i % len(ENET_PATTERNS) for i in range(n_donor - 2)], dtype=np.int64),
+        labels=np.array([0.0, 0.0] + [1.0] * (n_donor - 2), dtype=np.float32),
+        base_logits=np.zeros(n_donor, dtype=np.float32),
+        ht_weights=np.ones(n_donor, dtype=np.float32),
+        group_id=np.arange(n_donor, dtype=np.int64),
+    )
+    balanced = ensure_multiclass_negative_coverage(tiny_ds, min_negatives_per_pattern=20, seed=9)
+    b_gids = balanced.resolved_group_ids()
+    # Pattern 1 should have pulled distinct donor windows from BOTH the 2 negatives AND sibling_pool (20 distinct gids).
+    p1_neg_gids = b_gids[(balanced.pattern_idx == 1) & (balanced.labels < 0.5)]
+    assert p1_neg_gids.size == 20
+    assert len(set(p1_neg_gids.tolist())) == 20
+    tr_b, cal_b = _stratified_train_cal_split(balanced.pattern_idx, balanced.labels, group_id=b_gids, seed=9)
+    assert set(b_gids[tr_b].tolist()).isdisjoint(set(b_gids[cal_b].tolist()))
 
 
 def test_tilt_centered_stgcn_fusion_preserves_villes_inequality():
@@ -422,7 +473,8 @@ def test_tilt_centered_stgcn_fusion_preserves_villes_inequality():
     empirical_fpr = ever_fired / n_traj
     assert empirical_fpr <= alpha + 0.015, f"Ville's inequality violated with ST-GCN fusion: FPR={empirical_fpr:.4f}"
 
-    # 3. SequentialRiskGate.observe() accepts stgcn_forecast cleanly and maintains calm behavior under H0.
+    # 3. SequentialRiskGate.observe() deduplicates repeated identical PrecursorForecast instances
+    #    so one camera-level forecast never inflates _stgcn_null_residuals across frames/groups.
     gate = SequentialRiskGate(cooldown_s=30.0)
     calm_res = score_pattern("rapid_approach", {"approach_speed": 0.1, "min_distance": 2.4, "motion_zscore": -0.2})
     fc_calm = PrecursorForecast(
@@ -433,10 +485,10 @@ def test_tilt_centered_stgcn_fusion_preserves_villes_inequality():
         confirmed_precursor=None,
         emit_alert=False,
     )
-    for step_idx in range(25):
+    for step_idx in range(30):
         dec = gate.observe(
             calm_res,
-            group=frozenset({1, 2}),
+            group=frozenset({1, 2 + (step_idx % 3)}),
             capture_ts=10.0 + step_idx * 0.1,
             stage="early_warning",
             shadow=False,
@@ -444,6 +496,39 @@ def test_tilt_centered_stgcn_fusion_preserves_villes_inequality():
             stgcn_forecast=fc_calm,
         )
         assert dec.fire is False
+    assert len(gate._stgcn_null_residuals["rapid_approach"]) == 1
+
+    # Distinct PrecursorForecast instances DO append one residual each.
+    for extra_idx in range(3):
+        fc_next = PrecursorForecast(
+            camera_id=1,
+            scores={"approach_surge": 0.09 + 0.01 * extra_idx},
+            epistemic_sd=0.06,
+            time_to_contact_s=5.0,
+            confirmed_precursor=None,
+            emit_alert=False,
+        )
+        gate.observe(
+            calm_res,
+            group=frozenset({1, 2}),
+            capture_ts=20.0 + extra_idx * 0.1,
+            stage="early_warning",
+            shadow=False,
+            max_gap_s=0.5,
+            stgcn_forecast=fc_next,
+        )
+    assert len(gate._stgcn_null_residuals["rapid_approach"]) == 4
+
+    # Bool score values must be rejected cleanly (fail closed).
+    fc_bool = PrecursorForecast(
+        camera_id=1,
+        scores={"approach_surge": True},  # type: ignore[dict-item]
+        epistemic_sd=0.05,
+        time_to_contact_s=1.0,
+        confirmed_precursor=None,
+        emit_alert=False,
+    )
+    assert stgcn_pattern_tilted_evalue("rapid_approach", fc_bool) == (None, None)
 
 
 def test_stage_stgcn_pt_sg_rk_budget_trace_and_live_relay_stripping(tmp_path: Path):
@@ -645,3 +730,63 @@ def test_stage_stgcn_pt_sg_rk_budget_trace_and_live_relay_stripping(tmp_path: Pa
     san_extra = sanitize_packet(extra_pkt, role="owner", mode="analyst")
     assert san_extra is not None
     assert san_extra["pt"]["sg"] == {"top_precursor": PRECURSOR_CLASSES[0], "ttc_s": 1.2, "conf": 0.77}
+
+    # PatternStage._stgcn_summary rejects bool score/ttc fields cleanly.
+    bool_fc = PrecursorForecast(
+        camera_id=7,
+        scores={"approach_surge": True},  # type: ignore[dict-item]
+        epistemic_sd=0.05,
+        time_to_contact_s=True,  # type: ignore[arg-type]
+        confirmed_precursor="approach_surge",
+        emit_alert=False,
+    )
+    assert PatternStage._stgcn_summary(bool_fc) is None
+
+    # A fresh empty forecast (sg=None) clears stale pt['sg'] from the current frame's packet.
+    class EmptySTGCNForecaster:
+        def forecast(self, camera_id, skeletons, *, pair_features=None, ts=0.0):
+            return PrecursorForecast(
+                camera_id=int(camera_id),
+                scores={k: 0.0 for k in PRECURSOR_CLASSES},
+                epistemic_sd=0.05,
+                time_to_contact_s=6.0,
+                confirmed_precursor=None,
+                emit_alert=False,
+            )
+
+    stage.stgcn_forecaster = EmptySTGCNForecaster()
+    cleared_pt = None
+    for extra_step in range(3):
+        now_clk[0] += 1.0 / 15.0
+        wall_clk[0] += 1.0 / 15.0
+        xa = 500.0
+        tr1 = SimpleNamespace(
+            track_id=1,
+            class_name="person",
+            bbox=(xa, 180.0, xa + 90.0, 520.0),
+            velocity=(160.0, 0.0),
+            created_at=490.0,
+            gate_violation=False,
+        )
+        tr2 = SimpleNamespace(
+            track_id=2,
+            class_name="person",
+            bbox=(540.0, 180.0, 630.0, 520.0),
+            velocity=(0.0, 0.0),
+            created_at=490.0,
+            gate_violation=False,
+        )
+        pf_clear = stage.process(
+            7,
+            trace_sink,
+            frame,
+            [tr1, tr2],
+            [("knife", (xa + 35.0, 210.0, xa + 65.0, 255.0), 0.48)],
+            seq=20 + extra_step,
+            capture_ts=wall_clk[0],
+        )
+        while pose_worker.run_once():
+            pass
+        if pf_clear.pt is not None:
+            cleared_pt = pf_clear.pt
+    assert cleared_pt is not None and "sg" not in cleared_pt

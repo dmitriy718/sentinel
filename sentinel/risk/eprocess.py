@@ -173,7 +173,10 @@ def stgcn_pattern_tilted_evalue(
     matched = [
         float(scores[c])
         for c in precursors
-        if c in scores and isinstance(scores[c], (int, float)) and math.isfinite(float(scores[c]))
+        if c in scores
+        and not isinstance(scores[c], bool)
+        and isinstance(scores[c], (int, float))
+        and math.isfinite(float(scores[c]))
     ]
     if not matched:
         return None, None

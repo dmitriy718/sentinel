@@ -729,6 +729,8 @@ class PatternStage:
                             if out.pt is not None:
                                 if "risk" in out.pt or cam.gate_open or confirmed:
                                     out.pt["sg"] = sg
+                                else:
+                                    out.pt.pop("sg", None)
                             elif confirmed:
                                 settings = self._settings.get(camera_id)
                                 pt_new: dict[str, Any] = {
@@ -741,6 +743,16 @@ class PatternStage:
                                 if settings is not None and settings.shadow:
                                     pt_new["sh"] = True
                                 out.pt = pt_new
+                        elif out.pt is not None:
+                            out.pt.pop("sg", None)
+                        if (
+                            out.pt is not None
+                            and not out.pt.get("sk")
+                            and "risk" not in out.pt
+                            and "sg" not in out.pt
+                            and not out.pt.get("inactive")
+                        ):
+                            out.pt = None
         return out
 
     def _process_unlocked(
@@ -1672,17 +1684,27 @@ class PatternStage:
             valid_items = [
                 (k, float(v))
                 for k, v in scores.items()
-                if k in PRECURSOR_CLASSES and isinstance(v, (int, float)) and math.isfinite(float(v))
+                if k in PRECURSOR_CLASSES
+                and not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
             ]
             if not valid_items:
                 return None
             top_name = max(valid_items, key=lambda kv: kv[1])[0]
-        raw_conf = float(scores[top_name])
+        raw_conf_val = scores.get(top_name)
+        if isinstance(raw_conf_val, bool) or not isinstance(raw_conf_val, (int, float)):
+            return None
+        raw_conf = float(raw_conf_val)
         if not math.isfinite(raw_conf) or raw_conf <= 0.0:
             return None
-        raw_ttc = float(getattr(forecast, "time_to_contact_s", 0.0))
-        if not math.isfinite(raw_ttc):
+        raw_ttc_val = getattr(forecast, "time_to_contact_s", 0.0)
+        if isinstance(raw_ttc_val, bool) or not isinstance(raw_ttc_val, (int, float)):
             raw_ttc = 0.0
+        else:
+            raw_ttc = float(raw_ttc_val)
+            if not math.isfinite(raw_ttc):
+                raw_ttc = 0.0
         return {
             "top_precursor": top_name,
             "ttc_s": round(max(0.0, min(10.0, raw_ttc)), 2),
