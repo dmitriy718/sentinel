@@ -27,7 +27,15 @@ from sentinel.faces.gallery import (
     load_gallery,
 )
 from sentinel.faces.gates import load_camera_context
-from sentinel.faces.matching import MAX_SAMPLES_PER_IDENTITY, worker_enroll_decision
+from sentinel.faces.matching import (
+    ENROLL_SAMPLES,
+    ENROLL_SAMPLES_FAST,
+    MAX_SAMPLES_PER_IDENTITY,
+    PROVISIONAL_TTL_S,
+    auto_enroll_tier,
+    enroll_rejected_key,
+    worker_enroll_decision,
+)
 from sentinel.faces.media import write_media
 from sentinel.models.face import FaceRecognitionLog, FaceRelease, FaceSettings, KnownFace, KnownFaceSample
 
@@ -104,6 +112,18 @@ class FaceEventPersister:
                 ex=messages.REPLAY_TTL_SECONDS,
             )
 
+    async def _notify_enroll_discarded(self, enroll_key: str, reason: str) -> None:
+        if not enroll_key or self.redis is None:
+            return
+        try:
+            await self.redis.set(
+                enroll_rejected_key(enroll_key),
+                reason,
+                ex=int(PROVISIONAL_TTL_S),
+            )
+        except Exception:
+            logger.debug("Could not publish enroll discard feedback", exc_info=True)
+
     async def persist(self, session: AsyncSession, env: messages.Envelope) -> PersistOutcome:
         ctx = await load_camera_context(session, env.camera_id, faces_enabled=self.faces_enabled)
         if ctx is None:
@@ -115,6 +135,8 @@ class FaceEventPersister:
         if env.type == "grow_sample":
             return await self._grow(session, env, ctx.tenant_id)
         if not ctx.auto_enroll:
+            enroll_key = str(env.payload.get("enroll_key", ""))[:96]
+            await self._notify_enroll_discarded(enroll_key, "auto_enroll_disabled")
             return PersistOutcome("rejected", f"auto-enrollment not allowed: {ctx.auto_enroll_reason}")
         return await self._enroll(session, env, ctx.tenant_id)
 
@@ -266,28 +288,39 @@ class FaceEventPersister:
         if today >= cap:
             if settings is not None:
                 settings.auto_enroll_paused_until = day_start + timedelta(days=1)
+            await self._notify_enroll_discarded(enroll_key, "daily_cap")
             self._trace(env.camera_id, "identity: automatic enrollment paused for today (daily cap reached); "
                         "the owner has been notified")
             return PersistOutcome("rejected", "daily auto-enroll cap reached; paused")
         samples = payload.get("samples") or []
-        if len(samples) < 3:
+        if len(samples) < ENROLL_SAMPLES_FAST:
+            await self._notify_enroll_discarded(enroll_key, "not_enough_samples")
             return PersistOutcome("rejected", "not enough samples")
         vectors = []
-        for i, item in enumerate(samples[:5]):
+        for i, item in enumerate(samples[:MAX_SAMPLES_PER_IDENTITY]):
             raw = messages.open_blob(env.camera_id, env.msg_id, env.ts, f"enroll_new:{i}", item["embedding"])
             vectors.append((embedding_from_bytes(raw), item.get("quality") or {}))
+        if len(vectors) < ENROLL_SAMPLES and not all(auto_enroll_tier(q) == "tier_a" for _, q in vectors):
+            await self._notify_enroll_discarded(enroll_key, "tier_a_required")
+            return PersistOutcome("rejected", "two-sample enrollment requires all samples to pass tier_a")
         gallery = await load_gallery(session, tenant_id)
-        decision, identity_id, top1 = worker_enroll_decision(gallery, [v for v, _ in vectors])
+        decision, identity_id, top1 = worker_enroll_decision(
+            gallery,
+            [v for v, _ in vectors],
+            qualities=[q for _, q in vectors],
+        )
         track = payload.get("track")
         if decision == "suppressed":
             return PersistOutcome("skipped", "matches a do-not-re-enroll template")
         if decision == "discard":
+            await self._notify_enroll_discarded(enroll_key, "discard")
             self._trace(env.camera_id, f"identity: enrollment for track #{track} discarded (similar to an existing "
                         f"identity, similarity {top1:.2f}, but not enough to attach)", track=track)
             return PersistOutcome("skipped", "ambiguous; discarded")
         if decision == "attach":
             face = await self._active_face(session, tenant_id, identity_id)
             if face is None:
+                await self._notify_enroll_discarded(enroll_key, "attach_inactive")
                 return PersistOutcome("skipped", "attach target inactive")
             added = await self._add_samples(session, tenant_id, face, vectors)
             return PersistOutcome("persisted", f"attached {added} sample(s) to identity {face.id}",
@@ -303,7 +336,7 @@ class FaceEventPersister:
         )
         session.add(face)
         await session.flush()
-        await self._add_samples(session, tenant_id, face, vectors[:3])
+        await self._add_samples(session, tenant_id, face, vectors[:MAX_SAMPLES_PER_IDENTITY])
         if payload.get("thumb"):
             jpeg = messages.open_blob(env.camera_id, env.msg_id, env.ts, "enroll_new:thumb", payload["thumb"])
             ref = f"enroll:{face.id}:thumb"

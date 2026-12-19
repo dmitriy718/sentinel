@@ -232,9 +232,10 @@ def test_service_auto_enrolls_new_person_once_with_three_spaced_samples():
     svc, emb, _t, main, traces = _service(Gallery([], [], 1), clock=lambda: clock[0])
     base = vec(30)
     t0 = time.time()
+    tier_b_q = {"score": 0.85, "iod_px": 30, "sharpness": 120, "yaw": 3}
     for i in range(5):
         emb.next = near(base, 0.95)
-        svc.handle_crop(_crop_fields(3, 12, ts=t0 + i * 1.1))
+        svc.handle_crop(_crop_fields(3, 12, ts=t0 + i * 1.1, quality=tier_b_q))
     events = _events(main)
     assert [e.type for e in events] == ["enroll_new"]
     assert len(events[0].payload["samples"]) == 3
@@ -257,7 +258,7 @@ def test_service_never_enrolls_when_not_eligible_or_uncertain_or_low_quality():
         svc2.handle_crop(_crop_fields(3, 14, ts=t0 + i * 1.2))
         emb2.next = vec(60 + i)
         svc2.handle_crop(_crop_fields(3, 15, ts=t0 + i * 1.2,
-                                      quality={"score": 0.95, "iod_px": 25, "sharpness": 120, "yaw": 3}))
+                                      quality={"score": 0.95, "iod_px": 18, "sharpness": 120, "yaw": 3}))
     assert _events(main2) == []
 
 

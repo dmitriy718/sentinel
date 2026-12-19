@@ -32,13 +32,18 @@ from sentinel.faces import messages
 from sentinel.faces.live import CROPS_STREAM, resolved_key
 from sentinel.utils.transient_redis import live_meta_channel
 from sentinel.faces.matching import (
+    AUTO_ENROLL_MIN_IOD,
+    ENROLL_SAMPLE_SPACING_S,
     Gallery,
     ProvisionalMap,
     Sample,
     TrackState,
+    auto_enroll_tier,
     band_for,
+    enroll_rejected_key,
     l2n,
     passes_auto_enroll_gate,
+    quality_weighted_mean,
 )
 
 logger = logging.getLogger("sentinel.faces.service")
@@ -166,6 +171,33 @@ class FacesService:
         now = self._clock()
         for key in [k for k, s in self._tracks.items() if now - s.last_seen > TRACK_IDLE_S]:
             del self._tracks[key]
+
+    def clear_provisional(self, enroll_key: str) -> bool:
+        """Remove a pending provisional entry and unblock any track waiting on it."""
+        removed = self._provisional.remove(enroll_key)
+        cleared_track = False
+        for state in self._tracks.values():
+            if state.enroll_key == enroll_key:
+                state.clear_enrolled()
+                cleared_track = True
+        return removed or cleared_track
+
+    def _clear_discarded_provisional(self, enroll_key: str | None) -> bool:
+        if not enroll_key:
+            return False
+        key = enroll_rejected_key(enroll_key)
+        try:
+            rejected = self.main.get(key)
+        except Exception:
+            return False
+        if not rejected:
+            return False
+        self.clear_provisional(enroll_key)
+        try:
+            self.main.delete(key)
+        except Exception:
+            pass
+        return True
 
     def _publish(self, camera_id: int, packet: dict) -> None:
         try:
@@ -336,31 +368,36 @@ class FacesService:
             )
             return
         if state.enrolled:
-            packet["st"] = "new"
-            self._publish(camera_id, packet)
-            return
-        if self._provisional.matches(emb) is not None:
-            packet["st"] = "new"
-            self._publish(camera_id, packet)
-            return  # already proposed; waiting for the worker to commit it
-        if not passes_auto_enroll_gate(quality) or payload.get("overlapping") or payload.get("box_jump"):
-            packet.update(st="lowq", n=f"{len(state.collected)}/3")
+            if not (state.enroll_key and self._clear_discarded_provisional(state.enroll_key)):
+                packet["st"] = "new"
+                self._publish(camera_id, packet)
+                return
+        while (provisional_key := self._provisional.matches(emb)) is not None:
+            if not self._clear_discarded_provisional(provisional_key):
+                packet["st"] = "new"
+                self._publish(camera_id, packet)
+                return  # already proposed; waiting for the worker to commit it
+        eff_min_iod = AUTO_ENROLL_MIN_IOD
+        tier = auto_enroll_tier(quality)
+        if tier is None or payload.get("overlapping") or payload.get("box_jump"):
+            packet.update(st="lowq", n=f"{len(state.collected)}/{state.target_samples}")
             self._publish(camera_id, packet)
             trace.emit_throttled(
                 f"lowq:{camera_id}:{track_id}", 5.0, "face",
                 f"identity: {who} is a new person, but this view is not good enough to enroll "
-                f"(needs a sharp, frontal face with eyes at least 40 px apart)",
+                f"(needs a sharp, frontal face with eyes at least {eff_min_iod:g} px apart)",
                 track=track_id,
             )
             return
-        ready = state.offer_sample(Sample(emb, quality, capture_ts, thumb))
-        packet.update(st="new", n=f"{len(state.collected)}/3")
+        ready = state.offer_sample(Sample(emb, quality, capture_ts, thumb), tier=tier)
+        target = state.target_samples
+        packet.update(st="new", n=f"{len(state.collected)}/{target}")
         self._publish(camera_id, packet)
         if not ready:
             trace.emit_throttled(
                 f"collect:{camera_id}:{track_id}:{len(state.collected)}", 30.0, "face",
                 f"identity: {who} is a new person → collecting enrollment samples "
-                f"{len(state.collected)}/3 (at least 1 s apart)",
+                f"{len(state.collected)}/{target} (at least {ENROLL_SAMPLE_SPACING_S:g} s apart)",
                 track=track_id,
             )
             return
@@ -378,8 +415,9 @@ class FacesService:
             "thumb": messages.seal_blob(camera_id, mid, ts, "enroll_new:thumb", best_thumb),
         })
         state.enrolled = True
+        state.enroll_key = enroll_key
         state.abort_collection()
-        self._provisional.add(enroll_key, np.mean([s.embedding for s in samples], axis=0))
+        self._provisional.add(enroll_key, quality_weighted_mean(samples))
         self.metrics["enroll_proposed"] += 1
         trace.emit(
             "face",

@@ -10,16 +10,20 @@ an uncalibrated score, never shown as a percentage):
 * ``< UNCERTAIN_FLOOR`` (= the novelty threshold): a new person. Only on
   consented cameras with auto-enrollment on does this start sample collection.
 
-Automatic enrollment needs 3 samples, each at least 1 s apart, all passing the
-stricter auto-enroll quality gate, agreeing with each other (pairwise cosine at
-least ``PAIRWISE_MIN``), collected without a box jump or overlap on the track,
-and not matching a suppression template.
+Automatic enrollment uses a two-tier quality gate: Tier A (sharp close-ups)
+needs 2 samples and Tier B (desk/room distance) needs 3 samples, each at least
+``ENROLL_SAMPLE_SPACING_S`` (0.8 s) apart, agreeing with each other (pairwise
+cosine at least ``PAIRWISE_MIN`` for Tier A or ``PAIRWISE_MIN_TIER_B`` for
+Tier B), collected without a box jump or overlap on the track, and not matching
+a suppression template.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -34,15 +38,32 @@ GROWTH_POSE_DELTA_DEG = 10.0
 MAX_SAMPLES_PER_IDENTITY = 5
 SUPPRESSION_MATCH = 0.42
 PAIRWISE_MIN = 0.50
+PAIRWISE_MIN_TIER_B = 0.52
 ENROLL_SAMPLES = 3
-ENROLL_SAMPLE_SPACING_S = 1.0
-AUTO_ENROLL_MIN_IOD = 40.0
-AUTO_ENROLL_MAX_YAW = 15.0
-AUTO_ENROLL_MIN_SHARPNESS = 60.0
-AUTO_ENROLL_MIN_SCORE = 0.90
+ENROLL_SAMPLES_FAST = 2
+ENROLL_SAMPLE_SPACING_S = 0.8
+# Tier A (fast 2-sample auto-enroll)
+TIER_A_MIN_SCORE = 0.88
+TIER_A_MIN_IOD = 36.0
+TIER_A_MAX_YAW = 18.0
+TIER_A_MAX_ROLL = 18.0
+TIER_A_PITCH_RANGE = (0.36, 0.72)
+TIER_A_MIN_SHARPNESS = 50.0
+# Tier B (standard desk/room distance 3-sample auto-enroll; defaults for overrides)
+AUTO_ENROLL_MIN_IOD = 24.0
+AUTO_ENROLL_MAX_YAW = 24.0
+AUTO_ENROLL_MAX_ROLL = 25.0
+AUTO_ENROLL_PITCH_RANGE = (0.30, 0.80)
+AUTO_ENROLL_MIN_SHARPNESS = 38.0
+AUTO_ENROLL_MIN_SCORE = 0.80
 PROVISIONAL_CAP = 256
 PROVISIONAL_TTL_S = 120.0
 STRONG_ABOVE = 0.55
+ENROLL_REJECTED_KEY_PREFIX = "sentinel:faces:enroll_rejected:"
+
+
+def enroll_rejected_key(enroll_key: str) -> str:
+    return f"{ENROLL_REJECTED_KEY_PREFIX}{enroll_key}"
 
 
 def l2n(vec: np.ndarray) -> np.ndarray:
@@ -219,13 +240,75 @@ class Gallery:
         return all(abs(yaw - y) > GROWTH_POSE_DELTA_DEG for y in ident.sample_yaws) if ident.sample_yaws else True
 
 
-def passes_auto_enroll_gate(quality: dict) -> bool:
-    return (
-        float(quality.get("iod_px", 0)) >= AUTO_ENROLL_MIN_IOD
-        and abs(float(quality.get("yaw", 90))) <= AUTO_ENROLL_MAX_YAW
-        and float(quality.get("sharpness", 0)) >= AUTO_ENROLL_MIN_SHARPNESS
-        and float(quality.get("score", 0)) >= AUTO_ENROLL_MIN_SCORE
-    )
+def _finite_float(quality: dict, key: str, default: float) -> float | None:
+    val = quality.get(key, default)
+    if val is None:
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def auto_enroll_tier(
+    quality: dict,
+    *,
+    min_iod: float | None = None,
+    max_yaw: float | None = None,
+    min_score: float | None = None,
+) -> str | None:
+    """Classify a live crop quality dict as ``"tier_a"``, ``"tier_b"``, or ``None``.
+
+    Optional ``min_iod``, ``max_yaw``, and ``min_score`` overrides apply to Tier B
+    and also tighten Tier A whenever stricter than Tier A defaults.
+    """
+    if not isinstance(quality, dict):
+        return None
+    score = _finite_float(quality, "score", 0.0)
+    iod_px = _finite_float(quality, "iod_px", 0.0)
+    sharpness = _finite_float(quality, "sharpness", 0.0)
+    yaw = _finite_float(quality, "yaw", 90.0)
+    roll = _finite_float(quality, "roll", 0.0)
+    pitch = _finite_float(quality, "pitch", 0.50)
+    if None in (score, iod_px, sharpness, yaw, roll, pitch):
+        return None
+    assert score is not None and iod_px is not None and sharpness is not None
+    assert yaw is not None and roll is not None and pitch is not None
+
+    eff_min_iod = AUTO_ENROLL_MIN_IOD if min_iod is None else float(min_iod)
+    eff_max_yaw = AUTO_ENROLL_MAX_YAW if max_yaw is None else float(max_yaw)
+    eff_min_score = AUTO_ENROLL_MIN_SCORE if min_score is None else float(min_score)
+
+    if (
+        score >= max(TIER_A_MIN_SCORE, eff_min_score)
+        and iod_px >= max(TIER_A_MIN_IOD, eff_min_iod)
+        and abs(yaw) <= min(TIER_A_MAX_YAW, eff_max_yaw)
+        and abs(roll) <= TIER_A_MAX_ROLL
+        and TIER_A_PITCH_RANGE[0] <= pitch <= TIER_A_PITCH_RANGE[1]
+        and sharpness >= TIER_A_MIN_SHARPNESS
+    ):
+        return "tier_a"
+    if (
+        score >= eff_min_score
+        and iod_px >= eff_min_iod
+        and abs(yaw) <= eff_max_yaw
+        and abs(roll) <= AUTO_ENROLL_MAX_ROLL
+        and AUTO_ENROLL_PITCH_RANGE[0] <= pitch <= AUTO_ENROLL_PITCH_RANGE[1]
+        and sharpness >= AUTO_ENROLL_MIN_SHARPNESS
+    ):
+        return "tier_b"
+    return None
+
+
+def passes_auto_enroll_gate(
+    quality: dict,
+    *,
+    min_iod: float | None = None,
+    max_yaw: float | None = None,
+    min_score: float | None = None,
+) -> bool:
+    return auto_enroll_tier(quality, min_iod=min_iod, max_yaw=max_yaw, min_score=min_score) is not None
 
 
 @dataclass
@@ -236,16 +319,46 @@ class Sample:
     thumb: bytes
 
 
+def quality_weighted_mean(samples: Sequence[Sample]) -> np.ndarray:
+    """Return L2-normalized mean embedding weighted by ``score * min(iod_px, 60.0)``."""
+    if not samples:
+        raise ValueError("samples must not be empty")
+    vecs = [l2n(s.embedding).astype(np.float64, copy=False) for s in samples]
+    weights: list[float] = []
+    for s in samples:
+        q = s.quality if isinstance(s.quality, dict) else {}
+        score = _finite_float(q, "score", 0.0)
+        iod = _finite_float(q, "iod_px", 0.0)
+        if score is not None and iod is not None and score > 0.0 and iod > 0.0:
+            weights.append(score * min(iod, 60.0))
+        else:
+            weights.append(0.0)
+    if sum(weights) <= 0.0:
+        weights = [1.0] * len(vecs)
+    acc = np.zeros_like(vecs[0], dtype=np.float64)
+    for vec, weight in zip(vecs, weights):
+        acc += weight * vec
+    return l2n(acc.astype(np.float32))
+
+
 class TrackState:
     """Per (camera, track) decisions and enrollment samples."""
 
     def __init__(self) -> None:
         self.decisions: deque[int | None] = deque(maxlen=3)
         self.collected: list[Sample] = []
+        self.collected_tiers: list[str | None] = []
         self.first_ts: float | None = None
         self.enrolled = False
+        self.enroll_key: str | None = None
         self.last_seen = time.monotonic()
         self.last_recognized: tuple[int, float] | None = None
+
+    @property
+    def target_samples(self) -> int:
+        if self.collected_tiers and all(t == "tier_a" for t in self.collected_tiers):
+            return ENROLL_SAMPLES_FAST
+        return ENROLL_SAMPLES
 
     def record(self, identity_id: int | None) -> int | None:
         """Add a decision; return the identity once 2 of the last 3 agree."""
@@ -256,22 +369,33 @@ class TrackState:
 
     def abort_collection(self) -> None:
         self.collected.clear()
+        self.collected_tiers.clear()
         self.first_ts = None
 
-    def offer_sample(self, sample: Sample) -> bool:
+    def clear_enrolled(self) -> None:
+        self.enrolled = False
+        self.enroll_key = None
+
+    def offer_sample(self, sample: Sample, *, tier: str | None = None) -> bool:
         """Keep a sample for enrollment if spaced and consistent; True when ready."""
         if self.collected and sample.ts - self.collected[-1].ts < ENROLL_SAMPLE_SPACING_S:
             return False
+        resolved_tier = tier if tier is not None else auto_enroll_tier(sample.quality)
+        all_tier_a = resolved_tier == "tier_a" and all(t == "tier_a" for t in self.collected_tiers)
+        pairwise_min = PAIRWISE_MIN if all_tier_a else PAIRWISE_MIN_TIER_B
+        sample_vec = l2n(sample.embedding)
         for other in self.collected:
-            if float(np.dot(l2n(sample.embedding), l2n(other.embedding))) < PAIRWISE_MIN:
+            if float(np.dot(sample_vec, l2n(other.embedding))) < pairwise_min:
                 self.abort_collection()  # inconsistent: probably a different person / track switch
                 self.collected.append(sample)
+                self.collected_tiers.append(resolved_tier)
                 self.first_ts = sample.ts
                 return False
         if not self.collected:
             self.first_ts = sample.ts
         self.collected.append(sample)
-        return len(self.collected) >= ENROLL_SAMPLES
+        self.collected_tiers.append(resolved_tier)
+        return len(self.collected) >= self.target_samples
 
 
 class ProvisionalMap:
@@ -292,6 +416,9 @@ class ProvisionalMap:
         self._items[key] = (l2n(emb), self._clock())
         self._prune()
 
+    def remove(self, key: str) -> bool:
+        return self._items.pop(key, None) is not None
+
     def matches(self, emb: np.ndarray, threshold: float = RECOGNIZED) -> str | None:
         self._prune()
         emb = l2n(emb)
@@ -305,18 +432,29 @@ class ProvisionalMap:
         return len(self._items)
 
 
-def worker_enroll_decision(gallery: Gallery, embeddings: list[np.ndarray]) -> tuple[str, int | None, float]:
+def worker_enroll_decision(
+    gallery: Gallery,
+    embeddings: list[np.ndarray],
+    *,
+    qualities: Sequence[dict] | None = None,
+) -> tuple[str, int | None, float]:
     """Server-side dedup at persist time (panel round 2, binding).
 
     Returns ("create" | "attach" | "discard" | "suppressed", identity_id, top1).
     """
-    mean = l2n(np.mean([l2n(e) for e in embeddings], axis=0))
+    if qualities is not None and len(qualities) == len(embeddings):
+        mean = quality_weighted_mean(
+            [Sample(e, q if isinstance(q, dict) else {}, 0.0, b"") for e, q in zip(embeddings, qualities)]
+        )
+    else:
+        mean = l2n(np.mean([l2n(e) for e in embeddings], axis=0))
     if any(gallery.is_suppressed(e) for e in embeddings) or gallery.is_suppressed(mean):
         return "suppressed", None, 0.0
     scores = []
     for ident in gallery.identities.values():
-        if ident.samples:
-            scores.append((max(float(np.dot(mean, s)) for s in ident.samples), ident.identity_id))
+        compatible = [s for s in ident.samples if s.shape == mean.shape]
+        if compatible:
+            scores.append((max(float(np.dot(mean, s)) for s in compatible), ident.identity_id))
     scores.sort(reverse=True)
     top1, best = scores[0] if scores else (-1.0, None)
     top2 = scores[1][0] if len(scores) > 1 else -1.0
