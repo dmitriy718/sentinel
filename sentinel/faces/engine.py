@@ -596,7 +596,7 @@ def _gate(
 
 
 def _clamped_live_floor(value: float | None, floor: float) -> float:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return floor
     try:
         parsed = float(value)
@@ -606,7 +606,7 @@ def _clamped_live_floor(value: float | None, floor: float) -> float:
 
 
 def _clamped_live_ceiling(value: float | None, ceiling: float) -> float:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return ceiling
     try:
         parsed = float(value)

@@ -55,6 +55,7 @@ TIER_A_MIN_SHARPNESS = 50.0
 # Tier B (standard desk/room distance 3-sample auto-enroll; defaults for overrides)
 AUTO_ENROLL_MIN_IOD = 24.0
 AUTO_ENROLL_MAX_YAW = 24.0
+AUTO_ENROLL_MAX_YAW_LIMIT = 25.0  # aligned with LIVE_MAX_YAW_DEG and API upper bound
 AUTO_ENROLL_MAX_ROLL = 25.0
 AUTO_ENROLL_PITCH_RANGE = (0.30, 0.80)
 AUTO_ENROLL_MIN_SHARPNESS = 38.0
@@ -76,18 +77,28 @@ def l2n(vec: np.ndarray) -> np.ndarray:
     return l2_normalize_vec(vec)
 
 
-def _finite_threshold(value: float | None, default: float) -> float:
-    if value is None:
-        return default
+def validated_recognized_threshold(value: float | None, default: float = RECOGNIZED) -> float:
+    """Return a finite recognized threshold in ``[UNCERTAIN_FLOOR, 1.0]``."""
+    fallback = default if not isinstance(default, bool) else RECOGNIZED
+    try:
+        fallback_f = float(fallback)
+    except (TypeError, ValueError):
+        fallback_f = RECOGNIZED
+    if not (math.isfinite(fallback_f) and UNCERTAIN_FLOOR <= fallback_f <= 1.0):
+        fallback_f = RECOGNIZED
+    if value is None or isinstance(value, bool):
+        return fallback_f
     try:
         parsed = float(value)
     except (TypeError, ValueError):
-        return default
-    return parsed if math.isfinite(parsed) else default
+        return fallback_f
+    if not (math.isfinite(parsed) and UNCERTAIN_FLOOR <= parsed <= 1.0):
+        return fallback_f
+    return parsed
 
 
 def band_for(similarity: float, *, recognized_threshold: float | None = None) -> str:
-    rec = _finite_threshold(recognized_threshold, RECOGNIZED)
+    rec = validated_recognized_threshold(recognized_threshold, RECOGNIZED)
     if similarity >= max(STRONG_ABOVE, rec):
         return "strong"
     if similarity >= rec:
@@ -130,7 +141,7 @@ class Gallery:
         recognized_threshold: float | None = None,
     ) -> None:
         self.model_name = model_name
-        self.recognized_threshold = _finite_threshold(recognized_threshold, RECOGNIZED)
+        self.recognized_threshold = validated_recognized_threshold(recognized_threshold, RECOGNIZED)
         self.identities = {i.identity_id: i for i in identities}
         # Partition identities by model_name so 128-d legacy and 512-d clean embeddings never mix
         self._by_model: dict[str, list[Identity]] = {}
@@ -221,7 +232,7 @@ class Gallery:
         scores.sort(reverse=True)
         top1, best = scores[0] if scores else (-1.0, None)
         top2 = scores[1][0] if len(scores) > 1 else -1.0
-        eff_recognized = _finite_threshold(recognized_threshold, self.recognized_threshold)
+        eff_recognized = validated_recognized_threshold(recognized_threshold, self.recognized_threshold)
         if top1 >= eff_recognized and top1 - top2 >= MARGIN:
             return MatchResult(best, top1, top2, "candidate")
         if top1 >= UNCERTAIN_FLOOR:
@@ -277,14 +288,56 @@ def _finite_float(quality: dict, key: str, default: float) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
-def _parse_finite_override(val: float | None, default: float) -> float | None:
+def _parse_bounded_override(
+    val: float | None,
+    default: float,
+    *,
+    min_value: float | None = None,
+    exclusive_min: float | None = None,
+    max_value: float | None = None,
+) -> float | None:
     if val is None:
         return default
+    if isinstance(val, bool):
+        return None
     try:
         parsed = float(val)
     except (TypeError, ValueError):
         return None
-    return parsed if math.isfinite(parsed) else None
+    if not math.isfinite(parsed):
+        return None
+    if min_value is not None and parsed < min_value:
+        return None
+    if exclusive_min is not None and parsed <= exclusive_min:
+        return None
+    if max_value is not None and parsed > max_value:
+        return None
+    return parsed
+
+
+def resolve_auto_enroll_thresholds(
+    *,
+    min_iod: float | None = None,
+    max_yaw: float | None = None,
+    min_score: float | None = None,
+) -> tuple[float, float, float] | None:
+    """Validate optional auto-enroll threshold overrides; return ``None`` if any is invalid.
+
+    Enforces ``min_iod >= AUTO_ENROLL_MIN_IOD``, ``0.0 < max_yaw <= AUTO_ENROLL_MAX_YAW_LIMIT``,
+    and ``AUTO_ENROLL_MIN_SCORE <= min_score <= 1.0``, rejecting ``bool``, non-finite, negative,
+    and out-of-bounds values so junk crops can never pass.
+    """
+    eff_min_iod = _parse_bounded_override(min_iod, AUTO_ENROLL_MIN_IOD, min_value=AUTO_ENROLL_MIN_IOD)
+    eff_max_yaw = _parse_bounded_override(
+        max_yaw, AUTO_ENROLL_MAX_YAW, exclusive_min=0.0, max_value=AUTO_ENROLL_MAX_YAW_LIMIT
+    )
+    eff_min_score = _parse_bounded_override(
+        min_score, AUTO_ENROLL_MIN_SCORE, min_value=AUTO_ENROLL_MIN_SCORE, max_value=1.0
+    )
+    if None in (eff_min_iod, eff_max_yaw, eff_min_score):
+        return None
+    assert eff_min_iod is not None and eff_max_yaw is not None and eff_min_score is not None
+    return eff_min_iod, eff_max_yaw, eff_min_score
 
 
 def auto_enroll_tier(
@@ -297,8 +350,8 @@ def auto_enroll_tier(
     """Classify a live crop quality dict as ``"tier_a"``, ``"tier_b"``, or ``None``.
 
     Optional ``min_iod``, ``max_yaw``, and ``min_score`` overrides apply to Tier B
-    and also tighten Tier A whenever stricter than Tier A defaults. Non-finite
-    override values fail closed (return ``None``).
+    and also tighten Tier A whenever stricter than Tier A defaults. Invalid,
+    non-finite, boolean, or out-of-bounds override values fail closed (return ``None``).
     """
     if not isinstance(quality, dict):
         return None
@@ -313,12 +366,10 @@ def auto_enroll_tier(
     assert score is not None and iod_px is not None and sharpness is not None
     assert yaw is not None and roll is not None and pitch is not None
 
-    eff_min_iod = _parse_finite_override(min_iod, AUTO_ENROLL_MIN_IOD)
-    eff_max_yaw = _parse_finite_override(max_yaw, AUTO_ENROLL_MAX_YAW)
-    eff_min_score = _parse_finite_override(min_score, AUTO_ENROLL_MIN_SCORE)
-    if None in (eff_min_iod, eff_max_yaw, eff_min_score):
+    resolved = resolve_auto_enroll_thresholds(min_iod=min_iod, max_yaw=max_yaw, min_score=min_score)
+    if resolved is None:
         return None
-    assert eff_min_iod is not None and eff_max_yaw is not None and eff_min_score is not None
+    eff_min_iod, eff_max_yaw, eff_min_score = resolved
 
     if (
         score >= max(TIER_A_MIN_SCORE, eff_min_score)
@@ -357,14 +408,12 @@ def auto_enroll_skip_reason(
     yaw = _finite_float(quality, "yaw", 90.0)
     roll = _finite_float(quality, "roll", 0.0)
     pitch = _finite_float(quality, "pitch", 0.50)
-    eff_min_iod = _parse_finite_override(min_iod, AUTO_ENROLL_MIN_IOD)
-    eff_max_yaw = _parse_finite_override(max_yaw, AUTO_ENROLL_MAX_YAW)
-    eff_min_score = _parse_finite_override(min_score, AUTO_ENROLL_MIN_SCORE)
-    if None in (score, iod_px, sharpness, yaw, roll, pitch, eff_min_iod, eff_max_yaw, eff_min_score):
+    resolved = resolve_auto_enroll_thresholds(min_iod=min_iod, max_yaw=max_yaw, min_score=min_score)
+    if resolved is None or None in (score, iod_px, sharpness, yaw, roll, pitch):
         return "invalid_quality"
+    eff_min_iod, eff_max_yaw, eff_min_score = resolved
     assert score is not None and iod_px is not None and sharpness is not None
     assert yaw is not None and roll is not None and pitch is not None
-    assert eff_min_iod is not None and eff_max_yaw is not None and eff_min_score is not None
     if score < eff_min_score:
         return "low_score"
     if iod_px < eff_min_iod:

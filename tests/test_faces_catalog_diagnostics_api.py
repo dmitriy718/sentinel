@@ -824,3 +824,214 @@ async def test_diagnostics_degrades_gracefully_when_main_redis_unavailable(diag_
     assert body["cameras"][0]["live_funnel"] == {}
     assert body["cameras"][0]["service_funnel"] == {}
     assert body["summary"]["crops_consumed"] == 0
+
+
+# ── 6. Fix Round 1: strict bounds validation, persist overrides & tenant PATCH isolation ─
+
+
+def test_matching_and_band_reject_out_of_bounds_negative_bool_and_nan_overrides():
+    from sentinel.faces.matching import (
+        RECOGNIZED,
+        auto_enroll_skip_reason,
+        band_for,
+        validated_recognized_threshold,
+    )
+
+    good = {
+        "score": 0.92,
+        "iod_px": 45.0,
+        "yaw": 4.0,
+        "roll": 1.0,
+        "pitch": 0.55,
+        "sharpness": 180.0,
+    }
+    # Sub-floor, negative, zero, >ceiling, bool, and non-finite auto_enroll overrides fail closed
+    for bad_kwargs in (
+        {"min_iod": -5.0},
+        {"min_iod": 0.0},
+        {"min_iod": 23.9},
+        {"min_iod": True},
+        {"min_iod": float("nan")},
+        {"max_yaw": -10.0},
+        {"max_yaw": 0.0},
+        {"max_yaw": 25.1},
+        {"max_yaw": 45.0},
+        {"max_yaw": False},
+        {"max_yaw": float("inf")},
+        {"min_score": -0.2},
+        {"min_score": 0.50},
+        {"min_score": 1.05},
+        {"min_score": True},
+        {"min_score": float("-inf")},
+    ):
+        assert auto_enroll_tier(good, **bad_kwargs) is None, bad_kwargs
+        assert auto_enroll_skip_reason(good, **bad_kwargs) == "invalid_quality", bad_kwargs
+
+    # API upper bound max_yaw=25.0 is valid (matches LIVE_MAX_YAW_DEG=25.0)
+    assert auto_enroll_tier({**good, "yaw": 24.5}, max_yaw=25.0) == "tier_b"
+
+    # Recognized threshold validation enforces [UNCERTAIN_FLOOR, 1.0] and rejects bool / NaN / negative
+    for bad_rec in (-0.5, 0.0, 0.25, 1.1, True, False, float("nan"), float("inf"), "bad"):
+        assert validated_recognized_threshold(bad_rec) == pytest.approx(RECOGNIZED)
+
+    base = _vec(55)
+    probe_low = _near(base, 0.35, seed=56)  # in uncertain band [0.30, 0.42)
+    gallery = Gallery([Identity(1, [base])], [], version=1, recognized_threshold=-1.0)
+    assert gallery.recognized_threshold == pytest.approx(RECOGNIZED)
+    # Invalid override (-0.5, 0.10, True, NaN) must fall back to default (0.42), never match 0.35 as candidate!
+    for bad_rec in (-0.5, 0.10, True, float("nan"), 1.5):
+        assert gallery.match(probe_low, recognized_threshold=bad_rec).kind == "uncertain"
+        assert band_for(0.35, recognized_threshold=bad_rec) == "weak"
+
+
+def test_faces_service_trace_never_formats_invalid_override_and_live_recognize_only_keeps_floors():
+    from sentinel.inference.trace import read_trace
+
+    # 1) FacesService trace with corrupted negative override never prints negative IOD
+    main_r = fakeredis.FakeRedis()
+    transient_r = fakeredis.FakeRedis()
+    clock = _Clock(700.0)
+    wall = _Clock(1_700_000_200.0)
+    novel_vec = _vec(401)
+    bad_ctx = CameraFaceContext(
+        camera_id=14,
+        tenant_id=1,
+        gate=_gate(True),
+        auto_enroll=True,
+        auto_enroll_reason="on",
+        auto_enroll_min_iod=-99.0,
+    )
+    svc = FacesService(
+        embedder=_ScriptedEmbedder([novel_vec]),
+        transient=transient_r,
+        main=main_r,
+        load_context=lambda _cam: bad_ctx,
+        load_gallery=lambda _tid: Gallery([], [], version=1),
+        load_version=lambda _tid: 1,
+        trace_factory=lambda cam: InferenceTrace(main_r, cam),
+        clock=clock,
+        wall=wall,
+    )
+    good_q = {"score": 0.92, "iod_px": 45.0, "yaw": 4.0, "roll": 1.0, "pitch": 0.55, "sharpness": 180.0}
+    svc.handle_crop(_make_crop_fields(14, 1, wall.now, good_q))
+    assert svc.metrics["enroll_proposed"] == 0
+    lines = [e["message"] for e in read_trace(main_r, 14, after=None)]
+    assert any("invalid_quality" in line and "-99" not in line for line in lines)
+
+    # 2) LiveFaceStage with auto_enroll=False ignores ctx.auto_enroll_min_iod and preserves LIVE_* defaults
+    live_transient = fakeredis.FakeRedis()
+    trace = InferenceTrace(fakeredis.FakeRedis(), 15)
+    rec_only_ctx = CameraFaceContext(
+        camera_id=15,
+        tenant_id=1,
+        gate=_gate(True),
+        auto_enroll=False,
+        auto_enroll_reason="automatic enrollment is not enabled",
+        auto_enroll_min_iod=60.0,
+    )
+    stage = LiveFaceStage(
+        detector=_FixedDetector([_frontal_face(score=0.95, scale=1.0)]),  # iod ~ 40 px (< 60, >= 24)
+        transient=live_transient,
+        clock=_Clock(100.0),
+    )
+    stage.set_gate(15, rec_only_ctx.gate, trace, context=rec_only_ctx)
+    person = PersonBox(track_id=1, x1=200, y1=40, x2=360, y2=460, confidence=0.9)
+    stage.process(15, trace, _frame(), [person])
+    assert stage.sent_crops == 1
+
+
+@pytest.mark.asyncio
+async def test_patch_auto_enroll_settings_is_strictly_tenant_isolated(diag_env):
+    # Tenant A updates thresholds
+    r_a = await diag_env["owner_a"].patch(
+        "/api/faces/settings/auto-enroll",
+        json={"min_iod": 44.0, "max_yaw": 16.0, "min_score": 0.90},
+    )
+    assert r_a.status_code == 200, r_a.text
+
+    # Tenant B's diagnostics must still show untouched defaults and None overrides
+    diag_b = (await diag_env["owner_b"].get("/api/faces/auto-enroll/diagnostics")).json()
+    assert diag_b["thresholds"]["overrides"] == {"min_iod": None, "max_yaw": None, "min_score": None}
+    assert diag_b["thresholds"]["auto_enroll_min_iod"] == pytest.approx(AUTO_ENROLL_MIN_IOD)
+    assert diag_b["thresholds"]["auto_enroll_max_yaw"] == pytest.approx(AUTO_ENROLL_MAX_YAW)
+    assert diag_b["thresholds"]["auto_enroll_min_score"] == pytest.approx(AUTO_ENROLL_MIN_SCORE)
+
+    # Tenant B sets distinct values; Tenant A remains unchanged
+    r_b = await diag_env["owner_b"].patch(
+        "/api/faces/settings/auto-enroll",
+        json={"min_iod": 28.0},
+    )
+    assert r_b.status_code == 200, r_b.text
+    diag_a = (await diag_env["owner_a"].get("/api/faces/auto-enroll/diagnostics")).json()
+    assert diag_a["thresholds"]["overrides"] == {"min_iod": 44.0, "max_yaw": 16.0, "min_score": 0.90}
+
+
+@pytest.mark.asyncio
+async def test_persist_honors_tenant_auto_enroll_overrides_on_two_sample_enroll(tmp_path):
+    from sentinel.faces.gates import AUTO_ENROLL_ATTESTATION_VERSION
+    from sentinel.faces.persist import FaceEventPersister
+    from sentinel.models.face import Site
+
+    engine = await _setup_db()
+    try:
+        tenant, _owner, camera = await _seed_base(engine)
+        async for session in get_session(engine):
+            site = Site(tenant_id=tenant.id, name="Lab", country="US", region="FL", site_type="residential")
+            session.add(site)
+            await session.flush()
+            cam = await session.get(Camera, camera.id)
+            cam.site_id = site.id
+            cam.audience = AUDIENCE_CONSENTED_POPULATION
+            cam.face_recognition_enabled = True
+            session.add(
+                FaceSettings(
+                    tenant_id=tenant.id,
+                    onboarding_state="active",
+                    acknowledged_policy_hash=current_policy_hash(),
+                    auto_enroll_consented=True,
+                    auto_enroll_attestation_version=AUTO_ENROLL_ATTESTATION_VERSION,
+                    auto_enroll_min_iod=55.0,  # stricter than Tier A default 36.0!
+                )
+            )
+            await session.commit()
+
+            v = _vec(808)
+            q_44 = {"score": 0.92, "iod_px": 44.0, "yaw": 4.0, "roll": 1.0, "pitch": 0.55, "sharpness": 180.0}
+            msg_id, ts = messages.new_msg_id(), time.time()
+            fields = messages.build_envelope(
+                messages.EVENT_PURPOSE,
+                "enroll_new",
+                camera.id,
+                {
+                    "enroll_key": f"{camera.id}:1:100.000",
+                    "track": 1,
+                    "first_ts": 100.0,
+                    "samples": [
+                        {
+                            "quality": q_44,
+                            "embedding": messages.seal_blob(camera.id, msg_id, ts, f"enroll_new:{i}", v.astype("<f4").tobytes()),
+                        }
+                        for i in range(2)
+                    ],
+                    "thumb": messages.seal_blob(camera.id, msg_id, ts, "enroll_new:thumb", b"\xff\xd8thumb"),
+                },
+                msg_id=msg_id,
+                ts=ts,
+            )
+            persister = FaceEventPersister(faces_dir=str(tmp_path), faces_enabled=True)
+            out = await persister.persist(session, await persister.open(fields))
+            assert out.status == "rejected"
+            assert "tier_a" in out.detail
+    finally:
+        await engine.dispose()
+
+
+def test_opt_float_guards_non_finite_and_bool():
+    from sentinel.api.faces import _finite_opt_float
+    from sentinel.faces.gates import _opt_float
+
+    for bad in (None, True, False, float("nan"), float("inf"), float("-inf")):
+        assert _opt_float(bad) is None
+        assert _finite_opt_float(bad) is None
+    assert _opt_float(32.5) == pytest.approx(32.5)
+    assert _finite_opt_float(0.45) == pytest.approx(0.45)

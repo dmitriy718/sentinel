@@ -17,7 +17,6 @@ import asyncio
 import base64
 import json
 import logging
-import math
 import os
 import signal
 import time
@@ -49,6 +48,8 @@ from sentinel.faces.matching import (
     l2n,
     passes_auto_enroll_gate,
     quality_weighted_mean,
+    resolve_auto_enroll_thresholds,
+    validated_recognized_threshold,
 )
 
 logger = logging.getLogger("sentinel.faces.service")
@@ -317,11 +318,7 @@ class FacesService:
         trace = self._trace(camera_id)
         who = f"track #{track_id}"
         ctx_rec = getattr(ctx, "recognized_threshold", None)
-        eff_recognized = (
-            float(ctx_rec)
-            if ctx_rec is not None and math.isfinite(float(ctx_rec))
-            else gallery.recognized_threshold
-        )
+        eff_recognized = validated_recognized_threshold(ctx_rec, gallery.recognized_threshold)
         ctx_min_iod = getattr(ctx, "auto_enroll_min_iod", None)
         ctx_max_yaw = getattr(ctx, "auto_enroll_max_yaw", None)
         ctx_min_score = getattr(ctx, "auto_enroll_min_score", None)
@@ -462,11 +459,12 @@ class FacesService:
                 packet["st"] = "new"
                 self._publish(camera_id, packet)
                 return  # already proposed; waiting for the worker to commit it
-        eff_min_iod = (
-            float(ctx_min_iod)
-            if ctx_min_iod is not None and math.isfinite(float(ctx_min_iod))
-            else AUTO_ENROLL_MIN_IOD
+        resolved_ae = resolve_auto_enroll_thresholds(
+            min_iod=ctx_min_iod,
+            max_yaw=ctx_max_yaw,
+            min_score=ctx_min_score,
         )
+        eff_min_iod = resolved_ae[0] if resolved_ae is not None else AUTO_ENROLL_MIN_IOD
         tier = auto_enroll_tier(
             quality,
             min_iod=ctx_min_iod,

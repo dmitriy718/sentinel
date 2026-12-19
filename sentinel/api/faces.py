@@ -18,6 +18,7 @@ Privacy rules (panel-approved):
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -118,6 +119,21 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat()
 
 
+def _finite_opt_float(value: float | None) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _finite_or_default(value: float | None, default: float) -> float:
+    parsed = _finite_opt_float(value)
+    return parsed if parsed is not None else default
+
+
 def _naive(value: datetime) -> datetime:
     return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
 
@@ -183,15 +199,11 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
             pass
     settings = await _settings(session, user.tenant_id)
     models_ready = face_models_provisioned(config)
-    recognized_threshold = (
-        float(settings.recognized_threshold)
-        if settings is not None and settings.recognized_threshold is not None
-        else RECOGNIZED
+    recognized_threshold = _finite_or_default(
+        settings.recognized_threshold if settings is not None else None, RECOGNIZED
     )
-    watchlist_threshold = (
-        float(settings.watchlist_threshold)
-        if settings is not None and settings.watchlist_threshold is not None
-        else WATCHLIST_THRESHOLD
+    watchlist_threshold = _finite_or_default(
+        settings.watchlist_threshold if settings is not None else None, WATCHLIST_THRESHOLD
     )
     return {
         "enabled": config.faces.enabled,
@@ -203,20 +215,14 @@ async def face_status(user: User = Depends(get_current_user), session: AsyncSess
         "thresholds": {
             "recognized": recognized_threshold,
             "watchlist": watchlist_threshold,
-            "auto_enroll_min_iod": (
-                float(settings.auto_enroll_min_iod)
-                if settings is not None and settings.auto_enroll_min_iod is not None
-                else AUTO_ENROLL_MIN_IOD
+            "auto_enroll_min_iod": _finite_or_default(
+                settings.auto_enroll_min_iod if settings is not None else None, AUTO_ENROLL_MIN_IOD
             ),
-            "auto_enroll_max_yaw": (
-                float(settings.auto_enroll_max_yaw)
-                if settings is not None and settings.auto_enroll_max_yaw is not None
-                else AUTO_ENROLL_MAX_YAW
+            "auto_enroll_max_yaw": _finite_or_default(
+                settings.auto_enroll_max_yaw if settings is not None else None, AUTO_ENROLL_MAX_YAW
             ),
-            "auto_enroll_min_score": (
-                float(settings.auto_enroll_min_score)
-                if settings is not None and settings.auto_enroll_min_score is not None
-                else AUTO_ENROLL_MIN_SCORE
+            "auto_enroll_min_score": _finite_or_default(
+                settings.auto_enroll_min_score if settings is not None else None, AUTO_ENROLL_MIN_SCORE
             ),
             "source": "unmeasured",
             "note": "Similarity is not a probability.",
@@ -583,26 +589,13 @@ async def auto_enroll_diagnostics(
             "top_skip_reasons": top_skips,
         })
 
-    eff_rec = (
-        float(settings.recognized_threshold)
-        if settings is not None and settings.recognized_threshold is not None
-        else RECOGNIZED
-    )
-    eff_iod = (
-        float(settings.auto_enroll_min_iod)
-        if settings is not None and settings.auto_enroll_min_iod is not None
-        else AUTO_ENROLL_MIN_IOD
-    )
-    eff_yaw = (
-        float(settings.auto_enroll_max_yaw)
-        if settings is not None and settings.auto_enroll_max_yaw is not None
-        else AUTO_ENROLL_MAX_YAW
-    )
-    eff_score = (
-        float(settings.auto_enroll_min_score)
-        if settings is not None and settings.auto_enroll_min_score is not None
-        else AUTO_ENROLL_MIN_SCORE
-    )
+    ov_iod = _finite_opt_float(settings.auto_enroll_min_iod if settings is not None else None)
+    ov_yaw = _finite_opt_float(settings.auto_enroll_max_yaw if settings is not None else None)
+    ov_score = _finite_opt_float(settings.auto_enroll_min_score if settings is not None else None)
+    eff_rec = _finite_or_default(settings.recognized_threshold if settings is not None else None, RECOGNIZED)
+    eff_iod = ov_iod if ov_iod is not None else AUTO_ENROLL_MIN_IOD
+    eff_yaw = ov_yaw if ov_yaw is not None else AUTO_ENROLL_MAX_YAW
+    eff_score = ov_score if ov_score is not None else AUTO_ENROLL_MIN_SCORE
     return {
         "service": service_state,
         "auto_enroll_enabled": bool(settings and settings.auto_enroll_consented),
@@ -612,9 +605,9 @@ async def auto_enroll_diagnostics(
             "auto_enroll_max_yaw": eff_yaw,
             "auto_enroll_min_score": eff_score,
             "overrides": {
-                "min_iod": settings.auto_enroll_min_iod if settings else None,
-                "max_yaw": settings.auto_enroll_max_yaw if settings else None,
-                "min_score": settings.auto_enroll_min_score if settings else None,
+                "min_iod": ov_iod,
+                "max_yaw": ov_yaw,
+                "min_score": ov_score,
             },
             "defaults": {
                 "recognized": RECOGNIZED,
@@ -688,26 +681,17 @@ async def update_auto_enroll_settings(
         **changed,
     )
     await session.commit()
+    ov_iod = _finite_opt_float(settings.auto_enroll_min_iod)
+    ov_yaw = _finite_opt_float(settings.auto_enroll_max_yaw)
+    ov_score = _finite_opt_float(settings.auto_enroll_min_score)
     return {
-        "min_iod": settings.auto_enroll_min_iod,
-        "max_yaw": settings.auto_enroll_max_yaw,
-        "min_score": settings.auto_enroll_min_score,
+        "min_iod": ov_iod,
+        "max_yaw": ov_yaw,
+        "min_score": ov_score,
         "effective": {
-            "min_iod": (
-                float(settings.auto_enroll_min_iod)
-                if settings.auto_enroll_min_iod is not None
-                else AUTO_ENROLL_MIN_IOD
-            ),
-            "max_yaw": (
-                float(settings.auto_enroll_max_yaw)
-                if settings.auto_enroll_max_yaw is not None
-                else AUTO_ENROLL_MAX_YAW
-            ),
-            "min_score": (
-                float(settings.auto_enroll_min_score)
-                if settings.auto_enroll_min_score is not None
-                else AUTO_ENROLL_MIN_SCORE
-            ),
+            "min_iod": ov_iod if ov_iod is not None else AUTO_ENROLL_MIN_IOD,
+            "max_yaw": ov_yaw if ov_yaw is not None else AUTO_ENROLL_MAX_YAW,
+            "min_score": ov_score if ov_score is not None else AUTO_ENROLL_MIN_SCORE,
         },
     }
 

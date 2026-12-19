@@ -300,7 +300,13 @@ class FaceEventPersister:
         for i, item in enumerate(samples[:MAX_SAMPLES_PER_IDENTITY]):
             raw = messages.open_blob(env.camera_id, env.msg_id, env.ts, f"enroll_new:{i}", item["embedding"])
             vectors.append((embedding_from_bytes(raw), item.get("quality") or {}))
-        if len(vectors) < ENROLL_SAMPLES and not all(auto_enroll_tier(q) == "tier_a" for _, q in vectors):
+        min_iod = settings.auto_enroll_min_iod if settings is not None else None
+        max_yaw = settings.auto_enroll_max_yaw if settings is not None else None
+        min_score = settings.auto_enroll_min_score if settings is not None else None
+        if len(vectors) < ENROLL_SAMPLES and not all(
+            auto_enroll_tier(q, min_iod=min_iod, max_yaw=max_yaw, min_score=min_score) == "tier_a"
+            for _, q in vectors
+        ):
             await self._notify_enroll_discarded(enroll_key, "tier_a_required")
             return PersistOutcome("rejected", "two-sample enrollment requires all samples to pass tier_a")
         gallery = await load_gallery(session, tenant_id)
