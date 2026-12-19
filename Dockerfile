@@ -41,7 +41,7 @@ COPY --chown=sentinel:sentinel sentinel/ ./sentinel/
 COPY --chown=sentinel:sentinel scripts/ ./scripts/
 COPY --chown=sentinel:sentinel config/sentinel.yaml.example ./config/sentinel.yaml.example
 
-ARG SENTINEL_VERSION=4.1.0
+ARG SENTINEL_VERSION=4.2.0
 LABEL org.opencontainers.image.title="sentinel-core" \
       org.opencontainers.image.description="Sentinel by Horizon control plane (API, worker, watchdog)" \
       org.opencontainers.image.version="${SENTINEL_VERSION}" \

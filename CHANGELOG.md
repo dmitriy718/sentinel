@@ -6,6 +6,20 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [4.2.0] - 2026-12-19
+
+### Summary
+
+Sentinel **4.2.0** completes Milestone 2 (Ranks 9–16) of the 40-subsystem production hardening progression: single-lookup DNS-pinned outbound HTTP/SMTP SSRF protection (F-06), ordered face consent decision traces & match-time expiry enforcement, deterministic frame-to-client alert pipeline E2E replay fixtures, durable per-object media cleanup outbox fixing F-03, versioned 128/512-D face embedding metadata (Migration `025`, F-09) with reversible gallery migration, independent per-owner GPU Redis lease expirations & process-aware pause/resume coordinator with NVML reconciliation (F-07 & F-08), unified fail-closed MJPEG/WS stream revalidation (F-02), and full Merkle proof hash/range/root verification with offline evidence bundle verifier (F-01).
+
+### Added & Hardened
+
+- **Outbound SSRF, Consent Traces & Replay Pipeline (Ranks 9–11):** `PinnedPublicAsyncTransport` & pinned-IP SMTP across `webhook`, `slack`, `email`, `s3_archive`, `sso`, and `remote` blocking IPv4-mapped/6to4/Teredo/NAT64/CGNAT/3xx bypasses (F-06); ordered 15-reason `PolicyDecisionStep` traces, `Identity.expires_at` match-time cutoff, `docs/legal/JURISDICTION_POLICY_MATRIX.md`, and concurrent withdrawal race tests; injectable `AlertEngine(clock=...)` + deterministic frame-to-client E2E replay suite.
+- **Durable Cleanup Outbox, Biometric Model Versioning & GPU Coordinator (Ranks 12–14):** Fixed F-03 (`camera.purge_deleted` import & error swallowing) and built `sentinel/storage/cleanup_outbox.py` + 60s `maintenance.py` reconciliation + strict prod clip scoping; `EMBEDDING_MODELS` registry, Migration `025` (`embedding_dim`, `encryption_version`), versioned `v1`/`v2` AAD, mixed-model suppression grouping, and reversible `GalleryModelMigration` (F-09); independent `:exp`/`:owners` Redis GPU leases (F-08), `GPUWorkerCoordinator` worker pause/drain/ACK/resume wired into inference & faces loops (F-07), and `reconcile_with_nvml`.
+- **Fail-Closed Live Streams & Cryptographic Evidence Verification (Ranks 15–16):** Unified fail-closed `sentinel/api/stream_auth.py` across MJPEG & WebSocket with explicit `4503` DB-outage close (F-02); `MerkleAuditEngine.verify_inclusion_proof` recomputing every block hash, validating contiguous ranges, and binding computed root to signed epoch seal (F-01), plus offline `sentinel/provenance/verifier.py` and `sentinelctl evidence verify`.
+
+---
+
 ## [4.1.0] - 2026-12-19
 
 ### Summary

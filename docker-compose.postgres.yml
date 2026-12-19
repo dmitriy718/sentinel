@@ -17,7 +17,7 @@ x-postgres-client: &postgres-client
 
 services:
   postgres-init:
-    image: sentinel-core:4.1.0
+    image: sentinel-core:4.2.0
     build:
       context: .
       dockerfile: Dockerfile
