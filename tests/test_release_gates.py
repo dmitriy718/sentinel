@@ -12,7 +12,7 @@ import yaml
 
 from scripts import bump_version, check_release, generate_release_manifest
 from sentinel.provenance.c2pa_tsa import build_c2pa_manifest
-from sentinel.version import __version__
+from sentinel.version import API_VERSION, __version__
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -142,7 +142,7 @@ def test_check_release_catches_lockfile_doc_and_surface_drift(tmp_path: Path):
         encoding="utf-8",
     )
     (repo_docs / "CLAUDE.md").write_text(
-        (repo_docs / "CLAUDE.md").read_text(encoding="utf-8").replace("Sentinel 4.0", "Sentinel 3.0"),
+        (repo_docs / "CLAUDE.md").read_text(encoding="utf-8").replace(f"Sentinel {API_VERSION}", "Sentinel 3.0"),
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="citation-cff.*claude-md-header"):

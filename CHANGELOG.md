@@ -6,6 +6,20 @@ Format: [Semantic Versioning](https://semver.org/). Dates in YYYY-MM-DD.
 
 ---
 
+## [4.1.0] - 2026-12-19
+
+### Summary
+
+Sentinel **4.1.0** completes Milestone 1 (Ranks 1–8) of the 40-subsystem production hardening progression: cross-worker session revocation & MJPEG stream wakeup, centralized tenant-scope enforcement & platform-admin telemetry gating, pinned Compose attack-surface auditing & secret/volume rotation, hardened CI/release automation with CycloneDX SBOM & Ed25519 manifest signing, fail-closed startup configuration validation, executable capability-contract documentation gates, shared API operation contracts & durable outbox tables (Migration `024`), and resumable Migration `006` backfills with database postcondition verification & repair CLI.
+
+### Added & Hardened
+
+- **Auth, Session & Tenant Isolation (Ranks 1–2):** `SessionRevocationHub` cross-worker Redis pub/sub broadcast, bulk-SQL revocation notifications in tenant wipe/admin routes, refresh-token rotation replay session revocation, immediate MJPEG wakeup, centralized `sentinel/utils/tenant_scope.py` across 12 core routers/services, platform-admin gating on `/metrics`, `/api/metrics/summary`, and `/api/system/gpu/nvml`, plus full adversarial auth & two-tenant mutation suites.
+- **Deployment, CI & Release Automation (Ranks 3–4):** Verified `@sha256:` image pinning (`mediamtx`, `postgres`), PostgreSQL secret-file injection (`postgres-init` + `DatabaseConfig.password_file`), `scripts/audit_deployment_surface.py`, `scripts/rotate_secrets.py` (Redis/JWT/device-key DB re-encryption & SHA-256 volume swap/rollback), atomic `scripts/bump_version.py`, `scripts/generate_release_manifest.py`, `.github/workflows/release.yml`, and hardened `ci.yml` integration/GPU lanes.
+- **Startup Validation, Docs Contract, API Outbox & DB Resilience (Ranks 5–8):** `sentinel/startup_validation.py` wired into `main.py` lifespan and `/api/ready` (`503` gate), 33-entry `sentinel/capability_contract.py` enforced by `scripts/check_release.py`, versioned 7-domain `docs/TROUBLESHOOTING_RUNBOOK.md`, `sentinel/api/contracts.py`, Migration `024` (`outbox_jobs`, `cleanup_outbox_items`, `migration_checkpoints`, `VARCHAR(40)` `footage_change_requests.status`), honest `POST /api/s3-archive/test-connection`, tenant-scoped `/api/system/jobs`, resumable dialect-safe Migration `006` backfill, `sentinel/migrations/postconditions.py`, and `sentinelctl db verify/repair`.
+
+---
+
 ## [4.0.0] - 2026-12-17
 
 ### Summary

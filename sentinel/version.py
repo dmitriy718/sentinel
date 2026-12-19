@@ -2,5 +2,5 @@
 
 from __future__ import annotations
 
-__version__ = "4.0.0"
-API_VERSION = "4.0"
+__version__ = "4.1.0"
+API_VERSION = "4.1"
