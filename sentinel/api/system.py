@@ -984,8 +984,18 @@ async def get_readiness_center(
         probe_path = probe_path.parent
     disk = await asyncio.to_thread(psutil.disk_usage, str(probe_path))
     from sentinel.maintenance import pending_vacuum
+    from sentinel.utils.camera_source import inspect_camera_credential_protection
 
     vacuum_pending = await pending_vacuum(session.bind) if session.bind is not None else False
+    cred_status = await inspect_camera_credential_protection(session)
+    cred_ready = bool(cred_status["ready"])
+    unresolved_cam_count = int(cred_status["unresolved_camera_count"])
+    if cred_ready:
+        cred_detail = "All stored RTSP camera credentials verified encrypted"
+    elif unresolved_cam_count > 0:
+        cred_detail = f"{unresolved_cam_count} camera(s) have unprotected RTSP credentials"
+    else:
+        cred_detail = "Unresolved camera credential migration checkpoint requires verification"
     checks = [
         {
             "key": "database",
@@ -996,6 +1006,16 @@ async def get_readiness_center(
                 else "Database query completed"
             ),
             "action": None,
+        },
+        {
+            "key": "camera_credentials",
+            "ready": cred_ready,
+            "detail": cred_detail,
+            "action": (
+                None
+                if cred_ready
+                else "Run `sentinelctl cameras verify-credentials --repair` to encrypt unresolved camera credentials"
+            ),
         },
         {
             "key": "redis",
@@ -1058,6 +1078,7 @@ async def get_readiness_center(
         "ready": all(check["ready"] for check in checks),
         "architecture": platform_lib.machine().lower(),
         "resource_mode": config.inference.resource_mode,
+        "credential_protection": cred_status["status"],
         "checks": checks,
         "startup_validation": startup_report.summary_dict(),
         "generated_at": datetime.now(timezone.utc).isoformat(),

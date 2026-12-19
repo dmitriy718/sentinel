@@ -55,7 +55,11 @@ from sentinel.models.base import get_engine
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.zone import Zone
-from sentinel.utils.camera_source import reveal_camera_uri
+from sentinel.utils.camera_source import (
+    is_camera_uri_protected,
+    redact_camera_uri,
+    reveal_camera_uri,
+)
 from sentinel.utils.logging import setup_logging
 from sentinel.utils.transient_redis import get_transient_redis
 
@@ -78,6 +82,53 @@ class CameraRuntime:
     pipeline: DetectionPipeline
     reader: CaptureReader
     last_seq: int = 0
+
+
+def resolve_camera_source_for_inference(
+    camera_id: int,
+    source_type: str | None,
+    raw_uri: str | None,
+    *,
+    environment: str = "production",
+) -> tuple[str | None, str | None]:
+    """Validate and decrypt a camera URI for inference, quarantining unsafe/corrupt rows.
+
+    Returns ``(plaintext_uri, None)`` when safe to start capture, or
+    ``(None, quarantine_reason)`` when the camera must be quarantined without
+    affecting other cameras. All logged URIs are strictly redacted.
+    """
+    if not isinstance(raw_uri, str) or not raw_uri.strip():
+        logger.error("Camera %s quarantined: missing source_uri", camera_id)
+        return None, "missing_source_uri"
+
+    is_prod = (environment or "").strip().lower() == "production"
+    if not is_camera_uri_protected(raw_uri, source_type):
+        redacted = redact_camera_uri(raw_uri)
+        if is_prod:
+            logger.error(
+                "Camera %s quarantined: unprotected RTSP credential in production "
+                "(uri=%s); run 'sentinelctl cameras verify-credentials --repair'",
+                camera_id,
+                redacted,
+            )
+            return None, "unprotected_rtsp_uri"
+        logger.warning(
+            "Camera %s has unprotected RTSP credential (uri=%s); "
+            "run 'sentinelctl cameras verify-credentials --repair'",
+            camera_id,
+            redacted,
+        )
+
+    try:
+        return reveal_camera_uri(raw_uri), None
+    except Exception as exc:
+        logger.error(
+            "Camera %s quarantined: credential decryption failed (%s, uri=%s)",
+            camera_id,
+            type(exc).__name__,
+            redact_camera_uri(raw_uri),
+        )
+        return None, "credential_decryption_failed"
 
 
 async def load_camera_definitions(
@@ -133,14 +184,15 @@ async def load_camera_definitions(
                     }
                 )
         definitions: dict[int, CameraDefinition] = {}
+        env_name = getattr(config, "environment", "production")
         for camera in cameras:
-            try:
-                source_uri = reveal_camera_uri(camera.source_uri)
-            except Exception:
-                logger.error(
-                    "Camera %s credentials are unavailable; camera skipped",
-                    camera.id,
-                )
+            source_uri, quarantine_reason = resolve_camera_source_for_inference(
+                camera.id,
+                camera.source_type,
+                camera.source_uri,
+                environment=env_name,
+            )
+            if quarantine_reason is not None or source_uri is None:
                 continue
             profile = profile_by_camera.get(camera.id)
             definitions[camera.id] = CameraDefinition(

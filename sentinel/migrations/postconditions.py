@@ -16,6 +16,8 @@ from sentinel.migrations.runner import (
     MIGRATION_006_MAX_TRACKED_ERRORS,
     MIGRATION_006_MAX_TRACKED_MALFORMED,
     MIGRATION_006_TASK_NAME,
+    MIGRATION_007_TASK_NAME,
+    MIGRATION_027_TASK_NAME,
     _checkpoint_timestamp,
     _column_length,
     _column_names,
@@ -28,6 +30,8 @@ from sentinel.models.incident import IncidentAlert
 from sentinel.models.outbox import MigrationCheckpoint
 from sentinel.utils.camera_source import (
     camera_source_fingerprint,
+    is_camera_uri_protected,
+    list_unresolved_credential_checkpoints_sync,
     protect_camera_uri,
     reveal_camera_uri,
     scan_unprotected_camera_uris,
@@ -317,21 +321,32 @@ async def _check_migration_006(conn: AsyncConnection) -> PostconditionCheck:
 
 async def _check_migration_007(conn: AsyncConnection) -> PostconditionCheck:
     unprotected = await scan_unprotected_camera_uris(conn)
-    count = len(unprotected)
-    ok = count == 0
-    message = (
-        "All RTSP camera URIs are encrypted with source fingerprints"
-        if ok
-        else f"{count} RTSP camera(s) have unprotected URIs or missing source fingerprints"
+    unresolved_checkpoints = await conn.run_sync(
+        list_unresolved_credential_checkpoints_sync
     )
+    count = len(unprotected)
+    unresolved_count = count if count > 0 else len(unresolved_checkpoints)
+    ok = count == 0 and len(unresolved_checkpoints) == 0
+    if ok:
+        message = "All RTSP camera URIs are encrypted with source fingerprints"
+    elif count > 0:
+        message = (
+            f"{count} RTSP camera(s) have unprotected URIs or missing source fingerprints"
+        )
+    else:
+        message = (
+            f"{len(unresolved_checkpoints)} unresolved camera credential migration "
+            "checkpoint(s) require verification"
+        )
     return PostconditionCheck(
         name="migration_007_camera_credentials",
         ok=ok,
-        unresolved_count=count,
+        unresolved_count=unresolved_count,
         message=message,
         details={
             "unprotected_cameras": unprotected[:100],
             "truncated": count > 100,
+            "unresolved_checkpoints": unresolved_checkpoints,
         },
     )
 
@@ -874,6 +889,13 @@ async def repair_migration_backfills(
                     else None
                 ),
             )
+            if not failed_camera_ids:
+                await _clear_unresolved_credential_checkpoints(
+                    conn,
+                    repaired_camera_ids=[
+                        cid for cid in target_ids if cid not in set(failed_camera_ids)
+                    ],
+                )
 
     postconditions_after = await verify_migration_postconditions(engine)
     return {
@@ -900,9 +922,247 @@ async def repair_migration_backfills(
     }
 
 
+async def _clear_unresolved_credential_checkpoints(
+    conn: AsyncConnection,
+    *,
+    repaired_camera_ids: list[int],
+) -> None:
+    """Clear any unresolved ``007``/``027`` credential checkpoints once 0 unresolved rows remain."""
+    tables = await _table_names(conn)
+    if "migration_checkpoints" not in tables:
+        return
+    now_ts = _checkpoint_timestamp(conn.dialect.name)
+    details_json = json.dumps(
+        {
+            "repaired_camera_ids": repaired_camera_ids[:100],
+            "failed_camera_ids": [],
+        }
+    )
+    await conn.execute(
+        text(
+            "UPDATE migration_checkpoints "
+            "SET status = 'completed', failed_rows = 0, last_error = NULL, "
+            "details_json = :details_json, updated_at = :updated_at "
+            "WHERE migration_version IN ('007', '027') "
+            "AND status != 'completed'"
+        ),
+        {"details_json": details_json, "updated_at": now_ts},
+    )
+
+
+async def verify_and_repair_camera_credentials(
+    engine: AsyncEngine,
+    *,
+    repair: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Audit all stored camera credentials and optionally encrypt unprotected RTSP rows.
+
+    Always verifies both encryption prefix/fingerprint presence AND decryptability
+    of ``enc:v1:`` ciphertexts without crashing on corrupt rows or leaking secrets.
+    """
+    async with engine.connect() as conn:
+        tables = await _table_names(conn)
+        total_cameras = 0
+        rtsp_cameras = 0
+        if "cameras" in tables:
+            total_cameras = int(
+                (await conn.execute(text("SELECT COUNT(*) FROM cameras"))).scalar_one() or 0
+            )
+            rtsp_cameras = int(
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM cameras "
+                            "WHERE LOWER(TRIM(source_type)) = 'rtsp'"
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+        findings = await scan_unprotected_camera_uris(conn, verify_decryptable=True)
+        unresolved_checkpoints = await conn.run_sync(
+            list_unresolved_credential_checkpoints_sync
+        )
+
+    repairable = [
+        item for item in findings if "undecryptable_rtsp_uri" not in item["reasons"]
+    ]
+    undecryptable = [
+        item for item in findings if "undecryptable_rtsp_uri" in item["reasons"]
+    ]
+    would_repair = len(repairable)
+
+    if not repair or dry_run:
+        ok = (len(findings) == 0) and (len(unresolved_checkpoints) == 0)
+        return {
+            "ok": ok,
+            "mode": "repair" if repair else "verify",
+            "dry_run": bool(dry_run),
+            "checked_at": _utcnow_iso(),
+            "total_cameras": total_cameras,
+            "rtsp_cameras": rtsp_cameras,
+            "unresolved_count": len(findings),
+            "unprotected_count": len(repairable),
+            "undecryptable_count": len(undecryptable),
+            "would_repair": would_repair if repair else 0,
+            "repaired": 0,
+            "failed_camera_ids": [int(item["camera_id"]) for item in undecryptable],
+            "unresolved_checkpoints": unresolved_checkpoints,
+            "findings": findings[:100],
+            "truncated": len(findings) > 100,
+        }
+
+    repaired_ids: list[int] = []
+    failed_camera_ids: list[int] = [int(item["camera_id"]) for item in undecryptable]
+
+    if repairable or unresolved_checkpoints:
+        target_ids = [int(item["camera_id"]) for item in repairable]
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync: MigrationCheckpoint.__table__.create(sync, checkfirst=True)
+            )
+            if target_ids:
+                cam_cols = await _column_names(conn, "cameras")
+                if "source_fingerprint" not in cam_cols:
+                    await conn.exec_driver_sql(
+                        "ALTER TABLE cameras ADD COLUMN source_fingerprint VARCHAR(64)"
+                    )
+                rows = (
+                    await conn.execute(
+                        text(
+                            "SELECT id, source_type, source_uri FROM cameras "
+                            "WHERE id IN :ids ORDER BY id"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"ids": target_ids},
+                    )
+                ).fetchall()
+
+                for camera_id, source_type, stored_uri in rows:
+                    cid = int(camera_id)
+                    try:
+                        plain_uri = reveal_camera_uri(stored_uri)
+                        if is_camera_uri_protected(stored_uri, source_type):
+                            protected_uri = stored_uri
+                        else:
+                            protected_uri = protect_camera_uri(plain_uri, source_type)
+                        fingerprint = camera_source_fingerprint(plain_uri, source_type)
+                        if not is_camera_uri_protected(protected_uri, source_type) or not fingerprint:
+                            raise ValueError("Camera credential protection post-check failed")
+                    except Exception:
+                        logger.error(
+                            "Credential repair failed for camera %s",
+                            cid,
+                        )
+                        if cid not in failed_camera_ids:
+                            failed_camera_ids.append(cid)
+                        continue
+
+                    await conn.execute(
+                        text(
+                            "UPDATE cameras SET source_uri = :source_uri, "
+                            "source_fingerprint = :fingerprint WHERE id = :camera_id"
+                        ),
+                        {
+                            "source_uri": protected_uri,
+                            "fingerprint": fingerprint,
+                            "camera_id": cid,
+                        },
+                    )
+                    repaired_ids.append(cid)
+
+                await conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_cameras_source_fingerprint "
+                    "ON cameras(source_fingerprint)"
+                )
+
+            findings_after_tx = await scan_unprotected_camera_uris(
+                conn, verify_decryptable=True
+            )
+            if not findings_after_tx and not failed_camera_ids:
+                await _clear_unresolved_credential_checkpoints(
+                    conn, repaired_camera_ids=repaired_ids
+                )
+                await _upsert_checkpoint_state(
+                    conn,
+                    migration_version="027",
+                    task_name=MIGRATION_027_TASK_NAME,
+                    status="completed",
+                    cursor_id=max(repaired_ids, default=0),
+                    total_rows=len(target_ids),
+                    processed_rows=len(repaired_ids),
+                    failed_rows=0,
+                    details={
+                        "repaired_camera_ids": repaired_ids[:100],
+                        "failed_camera_ids": [],
+                    },
+                    last_error=None,
+                )
+            else:
+                remaining_ids = sorted(
+                    set(failed_camera_ids)
+                    | {int(item["camera_id"]) for item in findings_after_tx}
+                )
+                await _upsert_checkpoint_state(
+                    conn,
+                    migration_version="027",
+                    task_name=MIGRATION_027_TASK_NAME,
+                    status="unresolved",
+                    cursor_id=max(repaired_ids, default=0),
+                    total_rows=len(findings),
+                    processed_rows=len(repaired_ids),
+                    failed_rows=len(remaining_ids),
+                    details={
+                        "repaired_camera_ids": repaired_ids[:100],
+                        "failed_camera_ids": remaining_ids[:100],
+                    },
+                    last_error=(
+                        f"{len(remaining_ids)} camera(s) remain unresolved after repair"
+                    ),
+                )
+
+    async with engine.connect() as conn:
+        findings_after = await scan_unprotected_camera_uris(conn, verify_decryptable=True)
+        unresolved_checkpoints_after = await conn.run_sync(
+            list_unresolved_credential_checkpoints_sync
+        )
+
+    unprotected_after = [
+        item for item in findings_after if "undecryptable_rtsp_uri" not in item["reasons"]
+    ]
+    undecryptable_after = [
+        item for item in findings_after if "undecryptable_rtsp_uri" in item["reasons"]
+    ]
+    final_failed_ids = sorted(
+        set(failed_camera_ids) | {int(item["camera_id"]) for item in findings_after}
+    )
+    ok_after = (len(findings_after) == 0) and (len(unresolved_checkpoints_after) == 0)
+    return {
+        "ok": ok_after,
+        "mode": "repair",
+        "dry_run": False,
+        "checked_at": _utcnow_iso(),
+        "total_cameras": total_cameras,
+        "rtsp_cameras": rtsp_cameras,
+        "unresolved_count": len(findings_after),
+        "unprotected_count": len(unprotected_after),
+        "undecryptable_count": len(undecryptable_after),
+        "would_repair": would_repair,
+        "repaired": len(repaired_ids),
+        "repaired_camera_ids": repaired_ids,
+        "failed_camera_ids": final_failed_ids,
+        "unresolved_checkpoints": unresolved_checkpoints_after,
+        "findings": findings_after[:100],
+        "truncated": len(findings_after) > 100,
+    }
+
+
 __all__ = [
+    "MIGRATION_007_TASK_NAME",
+    "MIGRATION_027_TASK_NAME",
     "MigrationPostconditionsReport",
     "PostconditionCheck",
     "repair_migration_backfills",
+    "verify_and_repair_camera_credentials",
     "verify_migration_postconditions",
 ]

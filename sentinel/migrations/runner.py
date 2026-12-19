@@ -48,17 +48,22 @@ from sentinel.models.zone import Zone
 from sentinel.provenance.models import PROVENANCE_MODELS, ProvenanceReceipt, RatchetEpochPublicKey
 from sentinel.utils.camera_source import (
     camera_source_fingerprint,
+    is_camera_uri_protected,
     protect_camera_uri,
+    redact_credentials_in_text,
     reveal_camera_uri,
+    scan_unprotected_camera_uris_sync,
 )
 
 logger = logging.getLogger("sentinel.migrations")
 
-MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 27))
+MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 28))
 MIGRATION_006_TASK_NAME = "incident_alerts_backfill"
 MIGRATION_006_BATCH_SIZE = 200
 MIGRATION_006_MAX_TRACKED_MALFORMED = 500
 MIGRATION_006_MAX_TRACKED_ERRORS = 100
+MIGRATION_007_TASK_NAME = "camera_credentials_encrypt"
+MIGRATION_027_TASK_NAME = "camera_credentials_audit"
 
 
 def _migration_timestamp() -> str:
@@ -510,6 +515,538 @@ async def _migrate_006_incident_alerts_resumable(
     return True
 
 
+class _CameraCredentialMigrationError(RuntimeError):
+    """Internal rollback signal carrying structured failure state for 007/027."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed_camera_ids: list[int],
+        total_rows: int,
+        processed_rows: int,
+        cursor_id: int,
+        last_error: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.failed_camera_ids = failed_camera_ids
+        self.total_rows = total_rows
+        self.processed_rows = processed_rows
+        self.cursor_id = cursor_id
+        self.last_error = last_error
+        self.details = details or {}
+
+
+async def _upsert_migration_checkpoint(
+    connection,
+    *,
+    migration_version: str,
+    task_name: str,
+    status: str,
+    cursor_id: int,
+    total_rows: int,
+    processed_rows: int,
+    failed_rows: int,
+    details: dict[str, Any],
+    last_error: str | None = None,
+) -> None:
+    """Insert or update a ``migration_checkpoints`` row idempotently."""
+    now_ts = _checkpoint_timestamp(connection.dialect.name)
+    existing = (
+        await connection.execute(
+            text(
+                "SELECT id FROM migration_checkpoints "
+                "WHERE migration_version = :version AND task_name = :task"
+            ),
+            {"version": migration_version, "task": task_name},
+        )
+    ).first()
+    params = {
+        "version": migration_version,
+        "task": task_name,
+        "status": status,
+        "cursor_id": cursor_id,
+        "total_rows": total_rows,
+        "processed_rows": processed_rows,
+        "failed_rows": failed_rows,
+        "details_json": json.dumps(details),
+        "last_error": last_error,
+        "updated_at": now_ts,
+    }
+    if existing is None:
+        await connection.execute(
+            text(
+                "INSERT INTO migration_checkpoints "
+                "(migration_version, task_name, status, cursor_id, total_rows, "
+                "processed_rows, failed_rows, details_json, last_error, updated_at) "
+                "VALUES (:version, :task, :status, :cursor_id, :total_rows, "
+                ":processed_rows, :failed_rows, :details_json, :last_error, :updated_at)"
+            ),
+            params,
+        )
+    else:
+        await connection.execute(
+            text(
+                "UPDATE migration_checkpoints "
+                "SET status = :status, cursor_id = :cursor_id, total_rows = :total_rows, "
+                "processed_rows = :processed_rows, failed_rows = :failed_rows, "
+                "details_json = :details_json, last_error = :last_error, updated_at = :updated_at "
+                "WHERE migration_version = :version AND task_name = :task"
+            ),
+            params,
+        )
+
+
+async def _migrate_007_camera_credentials(engine: AsyncEngine) -> bool:
+    """Atomic, resumable camera credential encryption migration (Migration 007).
+
+    Fixes Finding F-05: never silently skips failed camera rows or marks ``007``
+    applied while any RTSP row remains unprotected. On any per-row failure or
+    failed postcondition, rolls back partial row mutations, persists a ``failed``
+    checkpoint with ``failed_camera_ids`` in ``migration_checkpoints``, leaves
+    ``007`` out of ``schema_migrations``, and raises ``RuntimeError``.
+    """
+    async with engine.begin() as prep_conn:
+        if prep_conn.dialect.name == "postgresql":
+            await prep_conn.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+        already = (
+            await prep_conn.execute(
+                text("SELECT 1 FROM schema_migrations WHERE version = '007'")
+            )
+        ).first()
+        if already is not None:
+            return False
+
+        await prep_conn.run_sync(
+            lambda sync: MigrationCheckpoint.__table__.create(sync, checkfirst=True)
+        )
+        tables = await _table_names(prep_conn)
+        if "cameras" in tables:
+            camera_columns = await _column_names(prep_conn, "cameras")
+            if "source_fingerprint" not in camera_columns:
+                await prep_conn.exec_driver_sql(
+                    "ALTER TABLE cameras ADD COLUMN source_fingerprint VARCHAR(64)"
+                )
+
+    try:
+        async with engine.begin() as connection:
+            if connection.dialect.name == "postgresql":
+                await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+            already = (
+                await connection.execute(
+                    text("SELECT 1 FROM schema_migrations WHERE version = '007'")
+                )
+            ).first()
+            if already is not None:
+                return False
+
+            tables = await _table_names(connection)
+            if "cameras" not in tables:
+                await _upsert_migration_checkpoint(
+                    connection,
+                    migration_version="007",
+                    task_name=MIGRATION_007_TASK_NAME,
+                    status="completed",
+                    cursor_id=0,
+                    total_rows=0,
+                    processed_rows=0,
+                    failed_rows=0,
+                    details={"failed_camera_ids": [], "migrated_rows": 0},
+                    last_error=None,
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (:version, :applied_at)"
+                    ),
+                    {"version": "007", "applied_at": _migration_timestamp()},
+                )
+                return True
+
+            camera_rows = (
+                await connection.execute(
+                    text(
+                        "SELECT id, source_type, source_uri FROM cameras ORDER BY id"
+                    )
+                )
+            ).fetchall()
+
+            total_rows = len(camera_rows)
+            processed_rows = 0
+            migrated_rows = 0
+            cursor_id = 0
+            failed_camera_ids: list[int] = []
+            last_error: str | None = None
+
+            for row in camera_rows:
+                camera_id = int(row[0])
+                source_type = row[1]
+                stored_uri = row[2]
+                cursor_id = camera_id
+                try:
+                    plain_uri = reveal_camera_uri(stored_uri)
+                    if is_camera_uri_protected(stored_uri, source_type):
+                        protected_uri = stored_uri
+                    else:
+                        protected_uri = protect_camera_uri(plain_uri, source_type)
+                    fingerprint = camera_source_fingerprint(plain_uri, source_type)
+                    if not is_camera_uri_protected(protected_uri, source_type) or not fingerprint:
+                        raise ValueError("Camera credential protection post-check failed")
+                except Exception as exc:
+                    failed_camera_ids.append(camera_id)
+                    last_error = redact_credentials_in_text(
+                        f"camera_id={camera_id}: {type(exc).__name__}: {exc}"
+                    )[:500]
+                    logger.error(
+                        "Migration 007 failed to protect credentials for camera %s (%s)",
+                        camera_id,
+                        type(exc).__name__,
+                    )
+                    continue
+
+                await connection.execute(
+                    text(
+                        "UPDATE cameras SET source_uri = :source_uri, "
+                        "source_fingerprint = :fingerprint WHERE id = :camera_id"
+                    ),
+                    {
+                        "source_uri": protected_uri,
+                        "fingerprint": fingerprint,
+                        "camera_id": camera_id,
+                    },
+                )
+                processed_rows += 1
+                migrated_rows += 1
+
+            if failed_camera_ids:
+                raise _CameraCredentialMigrationError(
+                    f"Migration 007 failed for {len(failed_camera_ids)} camera(s): "
+                    f"{failed_camera_ids[:20]}",
+                    failed_camera_ids=failed_camera_ids,
+                    total_rows=total_rows,
+                    processed_rows=processed_rows,
+                    cursor_id=cursor_id,
+                    last_error=last_error
+                    or f"{len(failed_camera_ids)} camera(s) failed credential protection",
+                    details={
+                        "failed_camera_ids": failed_camera_ids,
+                        "migrated_rows": 0,
+                    },
+                )
+
+            await connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_cameras_source_fingerprint "
+                "ON cameras(source_fingerprint)"
+            )
+
+            # Mandatory postcondition: 100% of RTSP rows must be protected & fingerprinted.
+            unprotected = await connection.run_sync(scan_unprotected_camera_uris_sync)
+            if unprotected:
+                unprotected_ids = [int(item["camera_id"]) for item in unprotected]
+                raise _CameraCredentialMigrationError(
+                    f"Migration 007 postcondition failed: {len(unprotected_ids)} RTSP camera(s) "
+                    f"remain unprotected: {unprotected_ids[:20]}",
+                    failed_camera_ids=unprotected_ids,
+                    total_rows=total_rows,
+                    processed_rows=processed_rows,
+                    cursor_id=cursor_id,
+                    last_error=(
+                        f"postcondition_failed: {len(unprotected_ids)} unprotected RTSP camera(s)"
+                    ),
+                    details={
+                        "failed_camera_ids": unprotected_ids,
+                        "unprotected_cameras": unprotected[:100],
+                    },
+                )
+
+            await _upsert_migration_checkpoint(
+                connection,
+                migration_version="007",
+                task_name=MIGRATION_007_TASK_NAME,
+                status="completed",
+                cursor_id=cursor_id,
+                total_rows=total_rows,
+                processed_rows=processed_rows,
+                failed_rows=0,
+                details={
+                    "failed_camera_ids": [],
+                    "migrated_rows": migrated_rows,
+                },
+                last_error=None,
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "007", "applied_at": _migration_timestamp()},
+            )
+            return True
+    except _CameraCredentialMigrationError as exc:
+        try:
+            async with engine.begin() as err_conn:
+                await _upsert_migration_checkpoint(
+                    err_conn,
+                    migration_version="007",
+                    task_name=MIGRATION_007_TASK_NAME,
+                    status="failed",
+                    cursor_id=exc.cursor_id,
+                    total_rows=exc.total_rows,
+                    processed_rows=exc.processed_rows,
+                    failed_rows=len(exc.failed_camera_ids),
+                    details=exc.details,
+                    last_error=exc.last_error,
+                )
+        except Exception:
+            logger.warning(
+                "Could not persist failed checkpoint state for Migration 007",
+                exc_info=True,
+            )
+        raise RuntimeError(str(exc)) from exc
+    except Exception as exc:
+        err_msg = redact_credentials_in_text(f"{type(exc).__name__}: {exc}")[:500]
+        try:
+            async with engine.begin() as err_conn:
+                await _upsert_migration_checkpoint(
+                    err_conn,
+                    migration_version="007",
+                    task_name=MIGRATION_007_TASK_NAME,
+                    status="failed",
+                    cursor_id=0,
+                    total_rows=0,
+                    processed_rows=0,
+                    failed_rows=1,
+                    details={"failed_camera_ids": []},
+                    last_error=err_msg,
+                )
+        except Exception:
+            logger.warning(
+                "Could not persist failed checkpoint state for Migration 007",
+                exc_info=True,
+            )
+        raise
+
+
+async def _migrate_027_verify_camera_credentials(engine: AsyncEngine) -> bool:
+    """Post-007 camera credential audit & remediation migration (Migration 027).
+
+    Catches legacy installations that already recorded ``007`` in
+    ``schema_migrations`` from older Sentinel builds while still storing
+    plaintext RTSP credentials or missing ``source_fingerprint`` values.
+    Atomically encrypts remaining unprotected rows, verifies the postcondition,
+    and records checkpoint state in ``migration_checkpoints``. If any row cannot
+    be protected, persists ``status='unresolved'`` (blocking ``/api/ready``) and
+    raises ``RuntimeError`` without marking ``027`` applied.
+    """
+    async with engine.begin() as prep_conn:
+        if prep_conn.dialect.name == "postgresql":
+            await prep_conn.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+        already = (
+            await prep_conn.execute(
+                text("SELECT 1 FROM schema_migrations WHERE version = '027'")
+            )
+        ).first()
+        if already is not None:
+            return False
+
+        await prep_conn.run_sync(
+            lambda sync: MigrationCheckpoint.__table__.create(sync, checkfirst=True)
+        )
+        tables = await _table_names(prep_conn)
+        if "cameras" in tables:
+            camera_columns = await _column_names(prep_conn, "cameras")
+            if "source_fingerprint" not in camera_columns:
+                await prep_conn.exec_driver_sql(
+                    "ALTER TABLE cameras ADD COLUMN source_fingerprint VARCHAR(64)"
+                )
+
+    try:
+        async with engine.begin() as connection:
+            if connection.dialect.name == "postgresql":
+                await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+            already = (
+                await connection.execute(
+                    text("SELECT 1 FROM schema_migrations WHERE version = '027'")
+                )
+            ).first()
+            if already is not None:
+                return False
+
+            tables = await _table_names(connection)
+            if "cameras" not in tables:
+                await _upsert_migration_checkpoint(
+                    connection,
+                    migration_version="027",
+                    task_name=MIGRATION_027_TASK_NAME,
+                    status="completed",
+                    cursor_id=0,
+                    total_rows=0,
+                    processed_rows=0,
+                    failed_rows=0,
+                    details={"repaired_camera_ids": [], "failed_camera_ids": []},
+                    last_error=None,
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (:version, :applied_at)"
+                    ),
+                    {"version": "027", "applied_at": _migration_timestamp()},
+                )
+                return True
+
+            unprotected = await connection.run_sync(scan_unprotected_camera_uris_sync)
+            target_ids = [int(item["camera_id"]) for item in unprotected]
+            repaired_camera_ids: list[int] = []
+            failed_camera_ids: list[int] = []
+            last_error: str | None = None
+            cursor_id = 0
+
+            if target_ids:
+                rows = (
+                    await connection.execute(
+                        text(
+                            "SELECT id, source_type, source_uri FROM cameras "
+                            "WHERE id IN :ids ORDER BY id"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"ids": target_ids},
+                    )
+                ).fetchall()
+
+                for row in rows:
+                    camera_id = int(row[0])
+                    source_type = row[1]
+                    stored_uri = row[2]
+                    cursor_id = camera_id
+                    try:
+                        plain_uri = reveal_camera_uri(stored_uri)
+                        if is_camera_uri_protected(stored_uri, source_type):
+                            protected_uri = stored_uri
+                        else:
+                            protected_uri = protect_camera_uri(plain_uri, source_type)
+                        fingerprint = camera_source_fingerprint(plain_uri, source_type)
+                        if not is_camera_uri_protected(protected_uri, source_type) or not fingerprint:
+                            raise ValueError("Camera credential protection post-check failed")
+                    except Exception as exc:
+                        failed_camera_ids.append(camera_id)
+                        last_error = redact_credentials_in_text(
+                            f"camera_id={camera_id}: {type(exc).__name__}: {exc}"
+                        )[:500]
+                        logger.error(
+                            "Migration 027 could not protect credentials for camera %s (%s)",
+                            camera_id,
+                            type(exc).__name__,
+                        )
+                        continue
+
+                    await connection.execute(
+                        text(
+                            "UPDATE cameras SET source_uri = :source_uri, "
+                            "source_fingerprint = :fingerprint WHERE id = :camera_id"
+                        ),
+                        {
+                            "source_uri": protected_uri,
+                            "fingerprint": fingerprint,
+                            "camera_id": camera_id,
+                        },
+                    )
+                    repaired_camera_ids.append(camera_id)
+
+                await connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_cameras_source_fingerprint "
+                    "ON cameras(source_fingerprint)"
+                )
+
+            remaining = await connection.run_sync(scan_unprotected_camera_uris_sync)
+            unresolved_ids = sorted(
+                set(failed_camera_ids) | {int(item["camera_id"]) for item in remaining}
+            )
+            if unresolved_ids:
+                raise _CameraCredentialMigrationError(
+                    f"Migration 027 left {len(unresolved_ids)} unresolved camera credential(s): "
+                    f"{unresolved_ids[:20]}",
+                    failed_camera_ids=unresolved_ids,
+                    total_rows=len(target_ids),
+                    processed_rows=len(repaired_camera_ids),
+                    cursor_id=cursor_id,
+                    last_error=last_error
+                    or f"{len(unresolved_ids)} camera(s) remain unprotected after audit",
+                    details={
+                        "failed_camera_ids": unresolved_ids,
+                        "repaired_camera_ids": [],
+                        "unprotected_cameras": remaining[:100],
+                    },
+                )
+
+            await _upsert_migration_checkpoint(
+                connection,
+                migration_version="027",
+                task_name=MIGRATION_027_TASK_NAME,
+                status="completed",
+                cursor_id=cursor_id,
+                total_rows=len(target_ids),
+                processed_rows=len(repaired_camera_ids),
+                failed_rows=0,
+                details={
+                    "repaired_camera_ids": repaired_camera_ids,
+                    "failed_camera_ids": [],
+                },
+                last_error=None,
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "027", "applied_at": _migration_timestamp()},
+            )
+            return True
+    except _CameraCredentialMigrationError as exc:
+        try:
+            async with engine.begin() as err_conn:
+                await _upsert_migration_checkpoint(
+                    err_conn,
+                    migration_version="027",
+                    task_name=MIGRATION_027_TASK_NAME,
+                    status="unresolved",
+                    cursor_id=exc.cursor_id,
+                    total_rows=exc.total_rows,
+                    processed_rows=exc.processed_rows,
+                    failed_rows=len(exc.failed_camera_ids),
+                    details=exc.details,
+                    last_error=exc.last_error,
+                )
+        except Exception:
+            logger.warning(
+                "Could not persist unresolved checkpoint state for Migration 027",
+                exc_info=True,
+            )
+        raise RuntimeError(str(exc)) from exc
+    except Exception as exc:
+        err_msg = redact_credentials_in_text(f"{type(exc).__name__}: {exc}")[:500]
+        try:
+            async with engine.begin() as err_conn:
+                await _upsert_migration_checkpoint(
+                    err_conn,
+                    migration_version="027",
+                    task_name=MIGRATION_027_TASK_NAME,
+                    status="unresolved",
+                    cursor_id=0,
+                    total_rows=0,
+                    processed_rows=0,
+                    failed_rows=1,
+                    details={"failed_camera_ids": [], "repaired_camera_ids": []},
+                    last_error=err_msg,
+                )
+        except Exception:
+            logger.warning(
+                "Could not persist unresolved checkpoint state for Migration 027",
+                exc_info=True,
+            )
+        raise
+
+
 async def _table_names(connection) -> set[str]:
     return set(await connection.run_sync(lambda sync: inspect(sync).get_table_names()))
 
@@ -679,58 +1216,17 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             applied_now.append("006")
             applied.add("006")
 
+    if "007" not in applied:
+        if await _migrate_007_camera_credentials(engine):
+            applied_now.append("007")
+            applied.add("007")
+
     async with engine.begin() as connection:
         if connection.dialect.name == "postgresql":
             await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
         result = await connection.execute(text("SELECT version FROM schema_migrations"))
         applied = {row[0] for row in result}
         tables = await _table_names(connection)
-
-        if "007" not in applied:
-            camera_columns = await _column_names(connection, "cameras")
-            if "source_fingerprint" not in camera_columns:
-                await connection.exec_driver_sql(
-                    "ALTER TABLE cameras ADD COLUMN source_fingerprint VARCHAR(64)"
-                )
-            camera_rows = await connection.execute(
-                text("SELECT id, source_type, source_uri FROM cameras")
-            )
-            for camera_id, source_type, stored_uri in camera_rows:
-                try:
-                    plain_uri = reveal_camera_uri(stored_uri)
-                    protected_uri = protect_camera_uri(plain_uri, source_type)
-                    fingerprint = camera_source_fingerprint(
-                        plain_uri, source_type
-                    )
-                except Exception:
-                    logger.error(
-                        "Camera %s credentials could not be migrated",
-                        camera_id,
-                    )
-                    continue
-                await connection.execute(
-                    text(
-                        "UPDATE cameras SET source_uri = :source_uri, "
-                        "source_fingerprint = :fingerprint WHERE id = :camera_id"
-                    ),
-                    {
-                        "source_uri": protected_uri,
-                        "fingerprint": fingerprint,
-                        "camera_id": camera_id,
-                    },
-                )
-            await connection.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_cameras_source_fingerprint "
-                "ON cameras(source_fingerprint)"
-            )
-            await connection.execute(
-                text(
-                    "INSERT INTO schema_migrations(version, applied_at) "
-                    "VALUES (:version, :applied_at)"
-                ),
-                {"version": "007", "applied_at": _migration_timestamp()},
-            )
-            applied_now.append("007")
 
         if "008" not in applied:
             clip_columns = await _column_names(connection, "alert_clips")
@@ -897,6 +1393,12 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
                     {"version": version, "applied_at": _migration_timestamp()},
                 )
                 applied_now.append(version)
+                applied.add(version)
+
+    if "027" not in applied:
+        if await _migrate_027_verify_camera_credentials(engine):
+            applied_now.append("027")
+            applied.add("027")
 
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))

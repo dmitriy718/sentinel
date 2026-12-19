@@ -7,6 +7,7 @@ available.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -579,16 +580,42 @@ async def liveness_check() -> dict[str, str]:
 async def readiness_check(request: Request):
     """Dependency readiness probe without customer or camera metadata."""
     from sentinel.api.system import get_service_status
+    from sentinel.utils.camera_source import inspect_camera_credential_protection
 
     result = await get_service_status(request)
     startup_report = getattr(request.app.state, "startup_validation", None)
     if startup_report is None:
         startup_report = validate_startup_config(load_config(), role="api")
-    is_ready = result.status == "ok" and startup_report.ok
+
+    cred_ok = False
+    credential_protection = "unresolved"
+    unresolved_camera_count = 0
+    engine = getattr(request.app.state, "engine", None)
+    if result.database == "connected" and engine is not None:
+        try:
+            cred_status = await asyncio.wait_for(
+                inspect_camera_credential_protection(engine),
+                timeout=2,
+            )
+            cred_ok = bool(cred_status["ready"])
+            credential_protection = str(cred_status["status"])
+            unresolved_camera_count = int(cred_status["unresolved_camera_count"])
+        except Exception:
+            logger.warning(
+                "Camera credential readiness check failed; marking readiness degraded",
+                exc_info=True,
+            )
+            cred_ok = False
+            credential_protection = "unresolved"
+            unresolved_camera_count = 0
+
+    is_ready = result.status == "ok" and startup_report.ok and cred_ok
     payload = result.model_dump()
     if not is_ready:
         payload["status"] = "degraded"
     payload["startup_validation"] = startup_report.summary_dict()
+    payload["credential_protection"] = credential_protection
+    payload["unresolved_camera_count"] = unresolved_camera_count
     return JSONResponse(
         status_code=200 if is_ready else 503,
         content=payload,

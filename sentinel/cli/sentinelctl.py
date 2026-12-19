@@ -199,6 +199,62 @@ def _resolve_database_url(args: argparse.Namespace) -> str:
     return load_config().database.url
 
 
+def cmd_cameras_verify_credentials(args: argparse.Namespace) -> int:
+    """Audit camera credential encryption/decryptability and optionally repair plaintext RTSP rows."""
+    from sentinel.migrations.postconditions import (  # noqa: PLC0415
+        verify_and_repair_camera_credentials,
+    )
+    from sentinel.models.base import get_engine  # noqa: PLC0415
+
+    db_url = _resolve_database_url(args)
+    repair = bool(getattr(args, "repair", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    async def _run():
+        engine = get_engine(db_url)
+        try:
+            return await verify_and_repair_camera_credentials(
+                engine,
+                repair=repair,
+                dry_run=dry_run,
+            )
+        finally:
+            await engine.dispose()
+
+    result = _run_async(_run())
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        if repair and dry_run:
+            header = f"Camera credentials repair [DRY-RUN]: would_repair={result['would_repair']}"
+        elif repair:
+            header = (
+                f"Camera credentials repair [APPLIED]: repaired={result['repaired']}, "
+                f"unresolved={result['unresolved_count']}"
+            )
+        else:
+            header = (
+                f"Camera credentials verification: {'PASS' if result['ok'] else 'FAIL'} "
+                f"(rtsp={result['rtsp_cameras']}, unresolved={result['unresolved_count']})"
+            )
+        print(header)
+        for item in result["findings"]:
+            reasons = ",".join(item.get("reasons", []))
+            print(
+                f"  [UNRESOLVED] camera_id={item['camera_id']} uri={item['redacted_uri']} "
+                f"reasons={reasons}"
+            )
+        for cp in result["unresolved_checkpoints"]:
+            print(
+                f"  [CHECKPOINT] migration={cp['migration_version']} task={cp['task_name']} "
+                f"status={cp['status']} failed_rows={cp['failed_rows']}"
+            )
+
+    if repair and dry_run:
+        return 0
+    return 0 if result["ok"] else 1
+
+
 def cmd_db_verify(args: argparse.Namespace) -> int:
     """Verify post-migration database postconditions."""
     from sentinel.migrations.postconditions import (  # noqa: PLC0415
@@ -347,6 +403,37 @@ def build_parser() -> argparse.ArgumentParser:
     probe_parser = cam_sub.add_parser("probe", help="Probe camera RTSP reachability")
     probe_parser.add_argument("--uri", type=str, required=True, help="Camera RTSP or HTTP URI")
 
+    # cameras
+    cams_parser = subparsers.add_parser(
+        "cameras", help="Camera credential verification and fleet administration"
+    )
+    cams_sub = cams_parser.add_subparsers(dest="cameras_action", help="Cameras action")
+    cams_verify_parser = cams_sub.add_parser(
+        "verify-credentials",
+        help="Verify all RTSP camera credentials are encrypted and decryptable (optionally repair)",
+    )
+    cams_verify_parser.add_argument(
+        "--repair",
+        action="store_true",
+        help="Atomically encrypt unprotected plaintext RTSP credentials and clear 027 checkpoint",
+    )
+    cams_verify_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview repair counts without mutating the database",
+    )
+    cams_verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
+    cams_verify_parser.add_argument(
+        "--database-url",
+        type=str,
+        default=None,
+        help="SQLAlchemy database URL (defaults to SENTINEL_DATABASE_URL / config)",
+    )
+
     # db
     db_parser = subparsers.add_parser("db", help="Database migration verification and repair")
     db_sub = db_parser.add_subparsers(dest="db_action", help="Database action")
@@ -435,6 +522,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("Usage: sentinelctl camera probe --uri <stream_uri>")
             return 1
+    elif args.subcommand == "cameras":
+        if getattr(args, "cameras_action", None) == "verify-credentials":
+            return cmd_cameras_verify_credentials(args)
+        print(
+            "Usage: sentinelctl cameras verify-credentials "
+            "[--repair] [--dry-run] [--json] [--database-url URL]"
+        )
+        return 1
     elif args.subcommand == "db":
         db_action = getattr(args, "db_action", None)
         if db_action == "verify":

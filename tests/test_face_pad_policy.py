@@ -211,7 +211,6 @@ def test_pad_manifest_preserves_face_models_keys_and_enforces_pinning(
 @pytest.mark.asyncio
 async def test_migration_026_adds_and_backfills_pad_policy_idempotently(tmp_path: Path):
     assert "026" in MIGRATION_VERSIONS
-    assert MIGRATION_VERSIONS[-1] == "026"
 
     db_path = tmp_path / "pre_026.db"
     engine = get_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
@@ -244,7 +243,7 @@ async def test_migration_026_adds_and_backfills_pad_policy_idempotently(tmp_path
             )
 
         applied = await run_migrations(engine)
-        assert applied == ["026"]
+        assert applied == list(MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("026"):])
         # Strictly idempotent on re-run
         assert await run_migrations(engine) == []
 
