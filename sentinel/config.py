@@ -273,6 +273,14 @@ class FacesConfig(BaseModel):
     live_fps: float = 2.0
     # At most this many people per frame are checked for a face.
     max_people_per_frame: int = 4
+    # Presentation-attack detection (PAD) enforcement policy.
+    # ``required`` fails closed whenever the pinned PAD model is missing, unhealthy,
+    # errors at runtime, or abstains on monochrome/IR feeds.
+    pad_policy: Literal["required", "advisory", "disabled"] = "required"
+    # Policy when a monochrome/IR crop causes PAD abstention.
+    pad_ir_policy: Literal["abstain_block", "allow_ir_exempt"] = "abstain_block"
+    # Optional operator-pinned SHA-256 digest for ``minifasnet_v2_80x80.onnx``.
+    pad_model_sha256: str | None = None
 
 
 class PatternsConfig(BaseModel):

@@ -331,18 +331,17 @@ def _probe_vlm_triage_capability(config: SentinelConfig) -> tuple[bool, bool, st
 def _probe_face_pad_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
     if not config.faces.enabled:
         return (True, False, "Face recognition is disabled (faces.enabled=false)")
-    from sentinel.faces.model_manifest import face_models_dir  # noqa: PLC0415
+    pad_policy = getattr(config.faces, "pad_policy", "required")
+    if pad_policy == "disabled":
+        return (True, False, "Face PAD is explicitly disabled (faces.pad_policy=disabled)")
+    from sentinel.faces.model_manifest import pad_model_status  # noqa: PLC0415
 
-    pad_path = face_models_dir(config) / "minifasnet_v2_80x80.onnx"
-    try:
-        provisioned = pad_path.is_file() and pad_path.stat().st_size > 0
-    except OSError:
-        provisioned = False
-    if not provisioned:
+    verified, reason = pad_model_status(config)
+    if not verified:
         return (
             True,
             False,
-            "MiniFASNet-V2 PAD model (minifasnet_v2_80x80.onnx) is not provisioned",
+            f"MiniFASNet-V2 PAD model (minifasnet_v2_80x80.onnx) is not provisioned or unverified: {reason}",
         )
     return (True, True, None)
 

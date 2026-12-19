@@ -85,7 +85,7 @@ def test_head_region_is_upper_part_of_person_and_clipped():
 def test_closed_gate_produces_no_detection_and_explains_why():
     r, trace = _trace()
     detector = _Detector([_frontal_face()])
-    stage = LiveFaceStage(detector=detector, clock=_Clock())
+    stage = LiveFaceStage(detector=detector, clock=_Clock(), pad_policy="disabled")
     stage.set_gate(9, _gate(False), trace)
     stage.process(9, trace, _frame(), [PERSON])
     assert detector.calls == 0
@@ -97,7 +97,7 @@ def test_open_gate_detects_on_gpu_and_reports_quality_rate_limited():
     r, trace = _trace()
     clock = _Clock()
     detector = _Detector([_frontal_face(score=0.95, scale=1.0)])
-    stage = LiveFaceStage(detector=detector, live_fps=2.0, clock=clock)
+    stage = LiveFaceStage(detector=detector, live_fps=2.0, clock=clock, pad_policy="disabled")
     stage.set_gate(9, _gate(True), trace)
     frame = _frame()
     stage.process(9, trace, frame, [PERSON])
@@ -120,7 +120,11 @@ def test_open_gate_detects_on_gpu_and_reports_quality_rate_limited():
 
 def test_small_face_fails_live_gate_with_reason():
     r, trace = _trace()
-    stage = LiveFaceStage(detector=_Detector([_frontal_face(score=0.95, scale=0.4)]), clock=_Clock())
+    stage = LiveFaceStage(
+        detector=_Detector([_frontal_face(score=0.95, scale=0.4)]),
+        clock=_Clock(),
+        pad_policy="disabled",
+    )
     stage.set_gate(9, _gate(True), trace)
     stage.process(9, trace, _frame(), [PERSON])
     line = read_trace(r, 9, after=None)[-1]["message"]
@@ -130,7 +134,7 @@ def test_small_face_fails_live_gate_with_reason():
 def test_no_face_is_reported_once_per_track_window():
     r, trace = _trace()
     clock = _Clock()
-    stage = LiveFaceStage(detector=_Detector([]), clock=clock)
+    stage = LiveFaceStage(detector=_Detector([]), clock=clock, pad_policy="disabled")
     stage.set_gate(9, _gate(True), trace)
     for _ in range(4):
         stage.process(9, trace, _frame(), [PERSON])
@@ -255,7 +259,7 @@ def pipeline(tmp_path, monkeypatch):
 
 def test_pipeline_passes_current_person_tracks_to_face_stage(pipeline):
     detector = _Detector([_frontal_face()])
-    stage = LiveFaceStage(detector=detector, clock=_Clock())
+    stage = LiveFaceStage(detector=detector, clock=_Clock(), pad_policy="disabled")
     stage.set_gate(9, _gate(True), pipeline.trace)
     pipeline.face_stage = stage
     result = types.SimpleNamespace(

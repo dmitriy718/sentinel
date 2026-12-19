@@ -15,9 +15,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import os
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 OPENCV_ZOO_COMMIT = "48b10fa505aeb51fbd127fc60a5c660040e823b7"
 _ZOO_RAW = f"https://github.com/opencv/opencv_zoo/raw/{OPENCV_ZOO_COMMIT}"
@@ -43,6 +44,7 @@ class FaceModelSpec:
     spdx: str
     source: str
     purpose: str
+    metadata: Mapping[str, Any] | None = field(default=None, hash=False)
 
 
 SUPPORTED_ENCRYPTION_VERSIONS: frozenset[str] = frozenset({"v1", "v2"})
@@ -108,6 +110,44 @@ DETECTOR_MODEL = "yunet-2026may"
 EMBEDDER_MODEL = "sface-2021dec"
 #: Models the runtime needs. ``yunet-2023mar`` is optional (parity/fallback).
 REQUIRED_FACE_MODELS: tuple[str, ...] = (DETECTOR_MODEL, EMBEDDER_MODEL)
+
+PAD_MODEL = "minifasnet-v2-80"
+PAD_OUTPUT_CONVENTION: dict[str, Any] = {
+    "live_index": 1,
+    "spoof_indices": [0, 2],
+    "input_size": [80, 80],
+}
+
+#: Dedicated registry for Presentation-Attack Detection (PAD) models.
+#: Kept separate from ``FACE_MODELS`` so detector/embedder manifests stay exact.
+#: Upstream Silent-Face-Anti-Spoofing distributes PyTorch checkpoints rather than
+#: a pre-hosted ONNX binary, so ``sha256`` is intentionally left unpinned until
+#: the operator exports/provisions ``minifasnet_v2_80x80.onnx`` and pins its
+#: SHA-256 via ``faces.pad_model_sha256`` (or a site-pinned manifest override).
+PAD_MODELS: dict[str, FaceModelSpec] = {
+    PAD_MODEL: FaceModelSpec(
+        name=PAD_MODEL,
+        filename="minifasnet_v2_80x80.onnx",
+        url="",
+        sha256="",
+        size_bytes=0,
+        spdx="Apache-2.0",
+        source=(
+            "minivision-ai/Silent-Face-Anti-Spoofing "
+            "(2.7_80x80_MiniFASNetV2 ONNX export; operator-pinned SHA-256 required)"
+        ),
+        purpose="presentation-attack detection (80x80 RGB liveness classifier, 3-class softmax)",
+        metadata={
+            "live_index": 1,
+            "spoof_indices": [0, 2],
+            "input_size": [80, 80],
+            "crop_scale": 2.7,
+            "upstream_repo": "https://github.com/minivision-ai/Silent-Face-Anti-Spoofing",
+            "upstream_artifact": "resources/anti_spoof_models/2.7_80x80_MiniFASNetV2.pth",
+            "pin_required_in_production": True,
+        },
+    ),
+}
 
 _MAX_MODEL_ID_LEN = 32
 _MIN_EMBEDDING_DIM = 16
@@ -259,3 +299,90 @@ def face_models_dir(config) -> Path:
     """Where face models live: ``storage.face_models_dir`` or ``<models_dir>/face``."""
     configured = getattr(config.storage, "face_models_dir", None)
     return Path(configured) if configured else Path(config.storage.models_dir) / "face"
+
+
+def _pad_env_is_production() -> bool:
+    raw = os.getenv("SENTINEL_ENVIRONMENT") or os.getenv("SENTINEL_ENV") or ""
+    return raw.strip().lower() == "production"
+
+
+def verify_pad_model(
+    models_dir: Path | str,
+    *,
+    name: str = PAD_MODEL,
+    manifest: Mapping[str, FaceModelSpec] = PAD_MODELS,
+    expected_sha256: str | None = None,
+    expected_size_bytes: int | None = None,
+    allow_unpinned_dev: bool = False,
+) -> Path:
+    """Verify the pinned PAD model artifact in *models_dir* and return its path.
+
+    Rules:
+    - File must exist and be non-empty.
+    - Whenever a pinned SHA-256 is available (from ``expected_sha256``,
+      ``spec.sha256``, or ``SENTINEL_FACES__PAD_MODEL_SHA256`` /
+      ``SENTINEL_FACES_PAD_MODEL_SHA256``), it MUST be a valid 64-hex digest and
+      match the on-disk file byte-for-byte.
+    - Whenever ``expected_size_bytes`` or ``spec.size_bytes`` is > 0, the file
+      size MUST match.
+    - When no SHA-256 digest is pinned, verification fails closed unless
+      ``allow_unpinned_dev=True`` AND the process is NOT running in production.
+    """
+    spec = manifest.get(name)
+    if spec is None:
+        raise FaceModelError(f"Unknown PAD model: {name}")
+    path = Path(models_dir) / spec.filename
+    if not path.is_file():
+        raise FaceModelError(f"PAD model {spec.name} is missing: {path}")
+    size = path.stat().st_size
+    if size <= 0:
+        raise FaceModelError(f"PAD model {spec.name} is empty: {path}")
+
+    pinned_size = expected_size_bytes if expected_size_bytes is not None else spec.size_bytes
+    if pinned_size and pinned_size > 0 and size != pinned_size:
+        raise FaceModelError(
+            f"PAD model {spec.name} size mismatch: expected {pinned_size}, got {size}"
+        )
+
+    env_sha = (
+        os.getenv("SENTINEL_FACES__PAD_MODEL_SHA256")
+        or os.getenv("SENTINEL_FACES_PAD_MODEL_SHA256")
+        or ""
+    )
+    pinned_sha = (expected_sha256 or spec.sha256 or env_sha).strip().lower()
+    if pinned_sha:
+        if not _SHA_RE.fullmatch(pinned_sha):
+            raise FaceModelError(f"Manifest SHA-256 for PAD model {spec.name} is malformed")
+        actual = sha256_file(path)
+        if not hmac.compare_digest(actual, pinned_sha):
+            raise FaceModelError(f"PAD model {spec.name} SHA-256 mismatch: {path}")
+        return path
+
+    if not allow_unpinned_dev or _pad_env_is_production():
+        raise FaceModelError(
+            f"PAD model {spec.name} requires a pinned SHA-256 digest "
+            "(set faces.pad_model_sha256 or pin sha256 in PAD_MODELS)"
+        )
+    return path
+
+
+def pad_model_status(config, *, allow_unpinned_dev: bool = False) -> tuple[bool, str | None]:
+    """Return ``(verified, reason_or_none)`` for the configured PAD model."""
+    faces_cfg = getattr(config, "faces", None)
+    expected_sha = getattr(faces_cfg, "pad_model_sha256", None) if faces_cfg is not None else None
+    is_prod = str(getattr(config, "environment", "")).strip().lower() == "production"
+    try:
+        verify_pad_model(
+            face_models_dir(config),
+            expected_sha256=expected_sha,
+            allow_unpinned_dev=allow_unpinned_dev and not is_prod,
+        )
+        return True, None
+    except (FaceModelError, OSError) as exc:
+        return False, str(exc)
+
+
+def pad_model_provisioned(config, *, allow_unpinned_dev: bool = False) -> bool:
+    """Return True when the pinned PAD model exists and passes verification."""
+    ok, _reason = pad_model_status(config, allow_unpinned_dev=allow_unpinned_dev)
+    return ok

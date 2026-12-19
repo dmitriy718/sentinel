@@ -17,10 +17,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sentinel.config import load_config
 from sentinel.faces.model_manifest import (
     FACE_MODELS,
+    PAD_MODEL,
+    PAD_MODELS,
     FaceModelError,
     FaceModelSpec,
     face_models_dir,
     verify_artifact,
+    verify_pad_model,
 )
 from sentinel.patterns.manifest import (
     POSE_MODEL,
@@ -113,6 +116,84 @@ def provision_face_models(
     return paths
 
 
+def inspect_pad_model_status(
+    target_dir: Path,
+    *,
+    name: str = PAD_MODEL,
+    expected_sha256: str | None = None,
+    allow_unpinned_dev: bool = False,
+) -> dict[str, str | bool | None]:
+    """Return structured provisioning/verification status for the PAD model."""
+    spec = PAD_MODELS[name]
+    path = target_dir / spec.filename
+    try:
+        verified_path = verify_pad_model(
+            target_dir,
+            name=name,
+            expected_sha256=expected_sha256,
+            allow_unpinned_dev=allow_unpinned_dev,
+        )
+        return {
+            "name": spec.name,
+            "filename": spec.filename,
+            "path": str(verified_path),
+            "ready": True,
+            "sha256": ModelManager.calculate_sha256(verified_path),
+            "reason": None,
+        }
+    except (FaceModelError, OSError) as exc:
+        return {
+            "name": spec.name,
+            "filename": spec.filename,
+            "path": str(path),
+            "ready": False,
+            "sha256": None,
+            "reason": str(exc),
+        }
+
+
+def provision_pad_model(
+    target_dir: Path,
+    *,
+    name: str = PAD_MODEL,
+    expected_sha256: str | None = None,
+    allow_unpinned_dev: bool = False,
+    downloader=None,
+) -> Path:
+    """Verify (and optionally acquire) the pinned PAD model and write provenance."""
+    spec = PAD_MODELS[name]
+    target_dir.mkdir(parents=True, exist_ok=True)
+    manager = ModelManager(str(target_dir))
+    path = target_dir / spec.filename
+    acquisition = "pinned-pad-existing-verified"
+    try:
+        path = verify_pad_model(
+            target_dir,
+            name=name,
+            expected_sha256=expected_sha256,
+            allow_unpinned_dev=allow_unpinned_dev,
+        )
+    except FaceModelError:
+        if downloader is not None:
+            path = downloader(spec, target_dir)
+            acquisition = "pinned-pad-downloaded"
+            path = verify_pad_model(
+                target_dir,
+                name=name,
+                expected_sha256=expected_sha256,
+                allow_unpinned_dev=allow_unpinned_dev,
+            )
+        else:
+            raise
+    manager.write_provenance(
+        path,
+        source=spec.url or spec.source,
+        acquisition=acquisition,
+        license_identifier=spec.spdx,
+    )
+    return path
+
+
 def _provision_faces_cli(face_dir: str | None) -> int:
     config = load_config()
     if face_dir:
@@ -123,7 +204,36 @@ def _provision_faces_cli(face_dir: str | None) -> int:
         print(f"Ready: {path}")
         print(f"SHA-256: {ModelManager.calculate_sha256(path)}")
         print(f"Provenance: {ModelManager._provenance_path(path)}")
+    pad_status = inspect_pad_model_status(
+        target,
+        expected_sha256=getattr(config.faces, "pad_model_sha256", None),
+    )
+    if pad_status["ready"]:
+        print(f"PAD Ready: {pad_status['path']}")
+        print(f"PAD SHA-256: {pad_status['sha256']}")
+    else:
+        print(
+            f"PAD Status: NOT PROVISIONED ({pad_status['reason']}). "
+            "Export/place minifasnet_v2_80x80.onnx in the face models directory, "
+            "pin faces.pad_model_sha256, and re-verify with --pad."
+        )
     print("Sentinel runtime will not contact the network to load these models.")
+    return 0
+
+
+def _provision_pad_cli(face_dir: str | None) -> int:
+    config = load_config()
+    target = Path(face_dir) if face_dir else face_models_dir(config)
+    expected_sha = getattr(config.faces, "pad_model_sha256", None)
+    try:
+        path = provision_pad_model(target, expected_sha256=expected_sha)
+    except FaceModelError as exc:
+        print(f"PAD Verification Failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"PAD Ready: {path}")
+    print(f"PAD SHA-256: {ModelManager.calculate_sha256(path)}")
+    print(f"PAD Provenance: {ModelManager._provenance_path(path)}")
+    print("Sentinel runtime will not contact the network to load this model.")
     return 0
 
 
@@ -268,11 +378,16 @@ def main() -> int:
     parser.add_argument(
         "--face",
         action="store_true",
-        help="Download and verify the pinned face models (YuNet, SFace) only.",
+        help="Download and verify the pinned face models (YuNet, SFace) and report PAD status.",
+    )
+    parser.add_argument(
+        "--pad",
+        action="store_true",
+        help="Verify the pinned face PAD model (minifasnet_v2_80x80.onnx) and write provenance.",
     )
     parser.add_argument(
         "--face-dir",
-        help="Target directory for --face (default: storage.face_models_dir or <models_dir>/face).",
+        help="Target directory for --face/--pad (default: storage.face_models_dir or <models_dir>/face).",
     )
     parser.add_argument(
         "--pose",
@@ -284,16 +399,22 @@ def main() -> int:
         help="Target directory for --pose (default: storage.pose_models_dir or <models_dir>/pose).",
     )
     args = parser.parse_args()
-    if args.face_dir and not args.face:
-        parser.error("--face-dir requires --face")
+    if args.face_dir and not (args.face or args.pad):
+        parser.error("--face-dir requires --face or --pad")
     if args.pose_dir and not args.pose:
         parser.error("--pose-dir requires --pose")
-    if args.face and args.pose:
-        parser.error("--face and --pose cannot be combined in one invocation")
+    if (args.face or args.pad) and args.pose:
+        parser.error("--face/--pad and --pose cannot be combined in one invocation")
+    if args.face and args.pad:
+        parser.error("--face and --pad cannot be combined in one invocation")
     if args.face:
         if args.model or args.recommended or args.apply or args.trust_existing or args.build_engine:
             parser.error("--face cannot be combined with detector options")
         return _provision_faces_cli(args.face_dir)
+    if args.pad:
+        if args.model or args.recommended or args.apply or args.trust_existing or args.build_engine:
+            parser.error("--pad cannot be combined with detector options")
+        return _provision_pad_cli(args.face_dir)
     if args.pose:
         if args.model or args.recommended or args.apply or args.trust_existing or args.build_engine:
             parser.error("--pose cannot be combined with detector options")

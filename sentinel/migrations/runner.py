@@ -54,7 +54,7 @@ from sentinel.utils.camera_source import (
 
 logger = logging.getLogger("sentinel.migrations")
 
-MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 26))
+MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 27))
 MIGRATION_006_TASK_NAME = "incident_alerts_backfill"
 MIGRATION_006_BATCH_SIZE = 200
 MIGRATION_006_MAX_TRACKED_MALFORMED = 500
@@ -885,6 +885,7 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             ("023", _migrate_023_auto_enroll_thresholds),
             ("024", _migrate_024_outbox_and_checkpoints),
             ("025", _migrate_025_face_embedding_metadata),
+            ("026", _migrate_026_face_pad_policy),
         ):
             if version not in applied:
                 await fn(connection)
@@ -1353,4 +1354,19 @@ async def _migrate_025_face_embedding_metadata(connection) -> None:
         await connection.exec_driver_sql(
             "UPDATE face_settings SET active_embedding_model = 'sface-2021dec' "
             "WHERE active_embedding_model IS NULL OR active_embedding_model = ''"
+        )
+
+
+async def _migrate_026_face_pad_policy(connection) -> None:
+    """Add FaceSettings PAD policy columns and backfill fail-closed defaults."""
+    await _add_missing_columns(connection, FaceSettings)
+    tables = await _table_names(connection)
+    if "face_settings" in tables:
+        await connection.exec_driver_sql(
+            "UPDATE face_settings SET pad_policy = 'required' "
+            "WHERE pad_policy IS NULL OR pad_policy = ''"
+        )
+        await connection.exec_driver_sql(
+            "UPDATE face_settings SET pad_ir_policy = 'abstain_block' "
+            "WHERE pad_ir_policy IS NULL OR pad_ir_policy = ''"
         )

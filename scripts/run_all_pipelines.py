@@ -356,6 +356,9 @@ class SharedInferenceRuntime:
             transient=get_transient_redis(self.config, socket_timeout=0.5),
             vram_ledger=self.vram_ledger,
             gpu_bus=self.gpu_bus,
+            pad_policy=faces.pad_policy,
+            pad_ir_policy=faces.pad_ir_policy,
+            pad_model_sha256=faces.pad_model_sha256,
         )
         if self.face_stage.available:
             logger.info("Live face detection ready on GPU %s", self._device_label)

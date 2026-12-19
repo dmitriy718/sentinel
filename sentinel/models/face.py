@@ -205,6 +205,9 @@ class FaceSettings(Base):
     # Active embedding model & explicit reversible gallery migration state (Migration 025).
     active_embedding_model: Mapped[str] = mapped_column(String(32), nullable=False, default="sface-2021dec")
     migration_state: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Presentation-attack detection (PAD) policy settings (Migration 026).
+    pad_policy: Mapped[str | None] = mapped_column(String(16), nullable=True, default="required")
+    pad_ir_policy: Mapped[str | None] = mapped_column(String(24), nullable=True, default="abstain_block")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 

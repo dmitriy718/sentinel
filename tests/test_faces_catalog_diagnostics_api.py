@@ -287,7 +287,12 @@ def test_live_face_stage_accumulates_in_memory_and_flushes_to_main_redis():
     frame = _frame()
 
     # 1) No face detected
-    stage = LiveFaceStage(detector=_FixedDetector([]), transient=transient_r, clock=clock)
+    stage = LiveFaceStage(
+        detector=_FixedDetector([]),
+        transient=transient_r,
+        clock=clock,
+        pad_policy="disabled",
+    )
     stage.set_gate(7, _gate(True), trace)
     stage.process(7, trace, frame, [person])
 
@@ -343,6 +348,7 @@ def test_live_face_stage_honors_context_overrides_and_respects_live_floors():
         detector=_FixedDetector([_frontal_face(score=0.95, scale=1.0)]),
         transient=transient_r,
         clock=clock,
+        pad_policy="disabled",
     )
     stage.set_gate(8, strict_ctx.gate, trace, context=strict_ctx)
     stage.process(8, trace, frame, [person])
@@ -933,6 +939,7 @@ def test_faces_service_trace_never_formats_invalid_override_and_live_recognize_o
         detector=_FixedDetector([_frontal_face(score=0.95, scale=1.0)]),  # iod ~ 40 px (< 60, >= 24)
         transient=live_transient,
         clock=_Clock(100.0),
+        pad_policy="disabled",
     )
     stage.set_gate(15, rec_only_ctx.gate, trace, context=rec_only_ctx)
     person = PersonBox(track_id=1, x1=200, y1=40, x2=360, y2=460, confidence=0.9)

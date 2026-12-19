@@ -5,8 +5,17 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from sentinel.faces.pad import MiniFASNetPAD
+from sentinel.faces.pad import MiniFASNetPAD, is_ir_monochrome
 from sentinel.gpu_runtime.vram_ledger import SLOT_FACE_ORT_P2, VRAMLedger
+
+
+def _rgb_crop(height: int = 80, width: int = 80) -> np.ndarray:
+    """Return a deterministic non-monochrome BGR face crop (distinct R/G/B chroma)."""
+    crop = np.zeros((height, width, 3), dtype=np.uint8)
+    crop[..., 0] = 95   # B
+    crop[..., 1] = 142  # G
+    crop[..., 2] = 198  # R (skin-like chroma, channel diff > 40)
+    return crop
 
 
 def test_minifasnet_pad_enforces_cuda_ort_p2_gate_and_zeroization():
@@ -43,7 +52,9 @@ def test_minifasnet_pad_enforces_cuda_ort_p2_gate_and_zeroization():
     )
     assert ledger.slot(SLOT_FACE_ORT_P2).allocated_mb == 32
 
-    crop = np.full((80, 80, 3), 128, dtype=np.uint8)
+    crop = _rgb_crop(80, 80)
+    assert is_ir_monochrome(crop) is False
+
     # Fail-closed when camera P2 gate is CLOSED
     with pytest.raises(PermissionError):
         pad.check_liveness(1, crop)
@@ -53,10 +64,14 @@ def test_minifasnet_pad_enforces_cuda_ort_p2_gate_and_zeroization():
 
     spoof_res = pad.check_liveness(1, crop)
     assert spoof_res.is_live is False
+    assert spoof_res.status == "spoof"
+    assert spoof_res.is_ir_abstain is False
     assert spoof_res.liveness_score < 0.1
 
     live_res = pad.check_liveness(1, crop)
     assert live_res.is_live is True
+    assert live_res.status == "live"
+    assert live_res.is_ir_abstain is False
     assert live_res.liveness_score > 0.9
 
     # Verify p2_minifasnet_80 scratch buffer was registered and zeroed cleanly on gate close!
@@ -85,8 +100,45 @@ def test_pad_blocks_spoof_before_send_crop():
     ledger = VRAMLedger(total_memory_mb=8192, device_index=0)
     ledger.on_face_gate_decision(3, True)
     pad = MiniFASNetPAD(session=_FakeSess(), vram_ledger=ledger)
-    r = pad.check_liveness(3, np.zeros((112, 112, 3), dtype=np.uint8))
+    r = pad.check_liveness(3, _rgb_crop(112, 112))
     assert r.is_live is False
+    assert r.status == "spoof"
     assert r.spoof_prob > 0.9
     ledger.on_face_gate_decision(3, False)
+    pad.close()
+
+
+def test_pad_abstains_fail_closed_on_monochrome_ir_crops():
+    calls = 0
+
+    class _CountingSess:
+        def get_providers(self):
+            return ["CUDAExecutionProvider"]
+
+        def get_inputs(self):
+            return [type("Inp", (), {"name": "input"})()]
+
+        def run(self, _out, _feeds):
+            nonlocal calls
+            calls += 1
+            return [np.array([[-3.0, 6.0, -2.0]], dtype=np.float32)]
+
+    ledger = VRAMLedger(total_memory_mb=8192, device_index=0)
+    ledger.on_face_gate_decision(4, True)
+    pad = MiniFASNetPAD(session=_CountingSess(), vram_ledger=ledger)
+
+    for mono in (
+        np.full((80, 80, 3), 128, dtype=np.uint8),
+        np.zeros((112, 112, 3), dtype=np.uint8),
+    ):
+        assert is_ir_monochrome(mono) is True
+        res = pad.check_liveness(4, mono)
+        assert res.is_live is False
+        assert res.is_ir_abstain is True
+        assert res.status == "ir_abstain"
+        assert res.reason == "pad_ir_abstain"
+
+    # ORT session must not be invoked when IR abstention fires
+    assert calls == 0
+    ledger.on_face_gate_decision(4, False)
     pad.close()

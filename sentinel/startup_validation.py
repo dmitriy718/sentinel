@@ -419,6 +419,43 @@ def validate_startup_config(
                 )
             )
 
+        if config.faces.enabled:
+            from sentinel.faces.model_manifest import pad_model_status  # noqa: PLC0415
+
+            pad_policy = getattr(config.faces, "pad_policy", "required")
+            if pad_policy == "disabled":
+                findings.append(
+                    ValidationFinding(
+                        code="FACE_PAD_DISABLED",
+                        severity="warning",
+                        message=(
+                            "Face presentation-attack detection is disabled "
+                            "(faces.pad_policy='disabled'); spoof checks will be skipped"
+                        ),
+                        component="faces",
+                    )
+                )
+            else:
+                pad_ok, pad_reason = pad_model_status(config)
+                if not pad_ok:
+                    pad_severity: Literal["error", "warning"] = (
+                        "error"
+                        if (pad_policy == "required" and role in {"inference", "faces"} and is_prod)
+                        else "warning"
+                    )
+                    findings.append(
+                        ValidationFinding(
+                            code="FACE_PAD_MODEL_NOT_PROVISIONED",
+                            severity=pad_severity,
+                            message=(
+                                f"Pinned PAD model (minifasnet_v2_80x80.onnx) is not ready "
+                                f"under faces.pad_policy={pad_policy!r}: {pad_reason}; "
+                                "run scripts/download_models.py --pad after pinning faces.pad_model_sha256"
+                            ),
+                            component="faces",
+                        )
+                    )
+
         if config.patterns.enabled:
             from sentinel.patterns.manifest import pose_model_provisioned  # noqa: PLC0415
 

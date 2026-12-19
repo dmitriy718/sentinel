@@ -129,6 +129,8 @@ class CameraFaceContext:
     auto_enroll_min_iod: float | None = None
     auto_enroll_max_yaw: float | None = None
     auto_enroll_min_score: float | None = None
+    pad_policy: str | None = None
+    pad_ir_policy: str | None = None
 
 
 def _opt_float(value: float | None) -> float | None:
@@ -165,6 +167,8 @@ def _context_for(
         auto_enroll_min_iod=_opt_float(settings.auto_enroll_min_iod) if settings is not None else None,
         auto_enroll_max_yaw=_opt_float(settings.auto_enroll_max_yaw) if settings is not None else None,
         auto_enroll_min_score=_opt_float(settings.auto_enroll_min_score) if settings is not None else None,
+        pad_policy=settings.pad_policy if settings is not None else None,
+        pad_ir_policy=settings.pad_ir_policy if settings is not None else None,
     )
 
 

@@ -14,6 +14,7 @@ running. It never falls back to the CPU.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import time
@@ -21,6 +22,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from sentinel.compliance.gate import GateDecision
+from sentinel.faces.pad import (
+    PADResult,
+    VALID_PAD_IR_POLICIES,
+    VALID_PAD_POLICIES,
+)
 
 if TYPE_CHECKING:  # numpy is an inference-only dependency
     import numpy as np
@@ -94,13 +100,43 @@ class LiveFaceStage:
         vram_ledger=None,
         gpu_bus=None,
         pad_gate=None,
+        pad_policy: str = "required",
+        pad_ir_policy: str = "abstain_block",
+        pad_status: str | None = None,
+        pad_unavailable_reason: str | None = None,
     ) -> None:
+        if pad_policy not in VALID_PAD_POLICIES:
+            raise ValueError(f"Unsupported pad_policy: {pad_policy!r}")
+        if pad_ir_policy not in VALID_PAD_IR_POLICIES:
+            raise ValueError(f"Unsupported pad_ir_policy: {pad_ir_policy!r}")
         self.detector = detector
         # redis-transient client for crops; None means crops are not sent.
         self._transient = transient
         self.vram_ledger = vram_ledger
         self.gpu_bus = gpu_bus
         self.pad_gate = pad_gate
+        self.pad_policy = pad_policy
+        self.pad_ir_policy = pad_ir_policy
+        if pad_status is not None:
+            self.pad_status = pad_status
+        elif pad_policy == "disabled":
+            self.pad_status = "disabled"
+        elif pad_gate is None:
+            self.pad_status = "unavailable"
+        elif not bool(getattr(pad_gate, "healthy", False)):
+            self.pad_status = "unhealthy"
+        else:
+            self.pad_status = "ready"
+        if pad_unavailable_reason is not None:
+            self.pad_unavailable_reason: str | None = pad_unavailable_reason
+        elif self.pad_status == "unavailable":
+            self.pad_unavailable_reason = "PAD model is not loaded or failed manifest verification"
+        elif self.pad_status == "unhealthy":
+            self.pad_unavailable_reason = (
+                getattr(pad_gate, "last_health_error", None) or "PAD startup health check failed"
+            )
+        else:
+            self.pad_unavailable_reason = None
         self._last_box: dict[tuple[int, int], PersonBox] = {}
         self._last_crop: dict[tuple[int, int], float] = {}
         self._camera_crops: dict[int, list[float]] = {}
@@ -112,6 +148,8 @@ class LiveFaceStage:
         self._clock = clock
         self._gates: dict[int, GateDecision] = {}
         self._camera_overrides: dict[int, tuple[float | None, float | None, float | None]] = {}
+        self._camera_tenants: dict[int, int] = {}
+        self._camera_pad_overrides: dict[int, tuple[str | None, str | None]] = {}
         self._funnel: dict[int, dict[str, int]] = {}
         self._gate_announced: dict[int, tuple[float, str]] = {}
         self._last_run: dict[int, float] = {}
@@ -129,8 +167,13 @@ class LiveFaceStage:
         transient=None,
         vram_ledger=None,
         gpu_bus=None,
+        pad_policy: str = "required",
+        pad_ir_policy: str = "abstain_block",
+        pad_model_sha256: str | None = None,
+        allow_unpinned_pad_dev: bool = False,
+        pad_session_factory=None,
     ):
-        """Build the GPU detector, or a stage that explains why it is not running."""
+        """Build the GPU detector and health-checked PAD gate, or report why unavailable."""
         try:
             from sentinel.faces.engine import FaceDetector  # noqa: PLC0415
             from sentinel.faces.model_manifest import DETECTOR_MODEL, resolve_face_models  # noqa: PLC0415
@@ -143,6 +186,38 @@ class LiveFaceStage:
                 device_id=device_id,
                 vram_ledger=ledger,
             )
+            pad_gate = None
+            pad_status = "disabled" if pad_policy == "disabled" else "unavailable"
+            pad_reason: str | None = None
+            if pad_policy != "disabled":
+                try:
+                    from sentinel.faces.pad import MiniFASNetPAD  # noqa: PLC0415
+
+                    pad_gate = MiniFASNetPAD.from_models_dir(
+                        models_dir,
+                        device_id=device_id,
+                        vram_ledger=ledger,
+                        ir_policy=pad_ir_policy,
+                        expected_sha256=pad_model_sha256,
+                        allow_unpinned_dev=allow_unpinned_pad_dev,
+                        session_factory=pad_session_factory,
+                    )
+                    pad_status = "ready"
+                    pad_reason = None
+                except Exception as pad_exc:
+                    pad_gate = None
+                    pad_reason = str(pad_exc).splitlines()[0][:240] or pad_exc.__class__.__name__
+                    pad_status = (
+                        "unhealthy"
+                        if "health check" in pad_reason.lower()
+                        else "unavailable"
+                    )
+                    logger.warning(
+                        "Live face PAD gate %s (pad_policy=%s): %s",
+                        pad_status,
+                        pad_policy,
+                        pad_reason,
+                    )
             return cls(
                 detector=detector,
                 live_fps=live_fps,
@@ -150,6 +225,11 @@ class LiveFaceStage:
                 transient=transient,
                 vram_ledger=ledger,
                 gpu_bus=gpu_bus,
+                pad_gate=pad_gate,
+                pad_policy=pad_policy,
+                pad_ir_policy=pad_ir_policy,
+                pad_status=pad_status,
+                pad_unavailable_reason=pad_reason,
             )
         except Exception as exc:  # missing models, no onnxruntime-gpu, no CUDA
             reason = str(exc).splitlines()[0][:240] or exc.__class__.__name__
@@ -161,6 +241,10 @@ class LiveFaceStage:
                 transient=transient,
                 vram_ledger=vram_ledger,
                 gpu_bus=gpu_bus,
+                pad_policy=pad_policy,
+                pad_ir_policy=pad_ir_policy,
+                pad_status="disabled" if pad_policy == "disabled" else "unavailable",
+                pad_unavailable_reason=None if pad_policy == "disabled" else reason,
             )
 
     @property
@@ -171,11 +255,63 @@ class LiveFaceStage:
         counts = self._funnel.setdefault(int(camera_id), {})
         counts[field] = counts.get(field, 0) + delta
 
+    def _current_pad_state(self) -> tuple[str, bool, str | None]:
+        """Return ``(pad_status, pad_degraded, pad_reason)`` truthfully."""
+        if self.pad_policy == "disabled":
+            return ("disabled", False, None)
+        if self.pad_gate is None:
+            status = self.pad_status if self.pad_status in {"unavailable", "unhealthy"} else "unavailable"
+            reason = self.pad_unavailable_reason or "PAD model is unavailable"
+            return (status, self.pad_policy == "required", reason)
+        if not bool(getattr(self.pad_gate, "healthy", False)):
+            reason = (
+                getattr(self.pad_gate, "last_health_error", None)
+                or self.pad_unavailable_reason
+                or "PAD health check failed"
+            )
+            return ("unhealthy", self.pad_policy == "required", reason)
+        return ("ready", False, None)
+
+    def _invoke_pad(
+        self,
+        camera_id: int,
+        aligned_bgr: np.ndarray,
+        *,
+        ir_policy: str,
+    ) -> PADResult:
+        """Invoke ``self.pad_gate.check_liveness`` with fail-closed error handling."""
+        fn = self.pad_gate.check_liveness
+        tenant_id = self._camera_tenants.get(camera_id)
+        kwargs: dict[str, object] = {}
+        try:
+            sig = inspect.signature(fn)
+            if "tenant_id" in sig.parameters:
+                kwargs["tenant_id"] = tenant_id
+            if "ir_policy" in sig.parameters:
+                kwargs["ir_policy"] = ir_policy
+        except (TypeError, ValueError):
+            pass
+        try:
+            return fn(camera_id, aligned_bgr, **kwargs)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            logger.warning("PAD check_liveness raised unexpectedly for camera %s: %s", camera_id, exc)
+            return PADResult(
+                is_live=False,
+                liveness_score=0.0,
+                spoof_prob=1.0,
+                reason="pad_inference_error",
+                status="error",
+                is_ir_abstain=False,
+            )
+
     def publish_status(self, redis_client) -> None:
         """Best-effort liveness and per-camera funnel flush to main Redis."""
         import json  # noqa: PLC0415
 
         with self._lock:
+            pad_state, pad_degraded, pad_reason = self._current_pad_state()
             payload = {
                 "available": self.available,
                 "reason": self.unavailable_reason,
@@ -183,6 +319,11 @@ class LiveFaceStage:
                 "open_cameras": sorted(c for c, d in self._gates.items() if d.open),
                 "crops_sent": self.sent_crops,
                 "crops_dropped": self.dropped_crops,
+                "pad_policy": self.pad_policy,
+                "pad_ir_policy": self.pad_ir_policy,
+                "pad_status": pad_state,
+                "pad_degraded": pad_degraded,
+                "pad_reason": pad_reason,
             }
             funnel_snapshot = {cam_id: dict(counts) for cam_id, counts in self._funnel.items() if counts}
         try:
@@ -232,12 +373,26 @@ class LiveFaceStage:
                 self._camera_overrides.pop(camera_id, None)
             else:
                 self._camera_overrides[camera_id] = (eff_score, eff_iod, eff_yaw)
+            ctx_tenant = getattr(context, "tenant_id", None) if context is not None else None
+            if ctx_tenant is not None:
+                self._camera_tenants[camera_id] = int(ctx_tenant)
+            ctx_pad_policy = getattr(context, "pad_policy", None) if context is not None else None
+            ctx_pad_ir = getattr(context, "pad_ir_policy", None) if context is not None else None
+            if ctx_pad_policy in VALID_PAD_POLICIES or ctx_pad_ir in VALID_PAD_IR_POLICIES:
+                self._camera_pad_overrides[camera_id] = (
+                    ctx_pad_policy if ctx_pad_policy in VALID_PAD_POLICIES else None,
+                    ctx_pad_ir if ctx_pad_ir in VALID_PAD_IR_POLICIES else None,
+                )
+            else:
+                self._camera_pad_overrides.pop(camera_id, None)
             self._announce(camera_id, trace, force=False)
 
     def forget(self, camera_id: int) -> None:
         with self._lock:
             self._gates.pop(camera_id, None)
             self._camera_overrides.pop(camera_id, None)
+            self._camera_tenants.pop(camera_id, None)
+            self._camera_pad_overrides.pop(camera_id, None)
             self._funnel.pop(camera_id, None)
             self._camera_crops.pop(camera_id, None)
             self._gate_announced.pop(camera_id, None)
@@ -389,18 +544,93 @@ class LiveFaceStage:
             pad_ok = True
             if q.passed_live:
                 self._bump_funnel(camera_id, "quality_passed")
-                if self.pad_gate is not None:
-                    pad_res = self.pad_gate.check_liveness(camera_id, aligned)
-                    if not pad_res.is_live:
+                cam_pad_policy, cam_pad_ir = self._camera_pad_overrides.get(camera_id, (None, None))
+                eff_pad_policy = cam_pad_policy or self.pad_policy
+                eff_pad_ir_policy = cam_pad_ir or self.pad_ir_policy
+                pad_ready = (
+                    self.pad_gate is not None
+                    and bool(getattr(self.pad_gate, "healthy", False))
+                )
+                if eff_pad_policy == "required":
+                    if not pad_ready:
                         pad_ok = False
+                        self._bump_funnel(camera_id, "skip_pad_unavailable")
                         self._bump_funnel(camera_id, "skip_pad")
+                        pad_err = (
+                            (
+                                getattr(self.pad_gate, "last_health_error", None)
+                                if self.pad_gate is not None
+                                else None
+                            )
+                            or self.pad_unavailable_reason
+                            or "pad_model_unavailable"
+                        )
                         trace.emit_throttled(
-                            f"face-pad:{camera_id}:{person.track_id}",
+                            f"face-pad-unavail:{camera_id}",
                             10.0,
                             "face",
-                            f"face: {who}: {pad_res.reason}",
+                            f"face: {who}: PAD required but unavailable ({pad_err}); blocking match",
                             track=person.track_id,
                         )
+                    else:
+                        pad_res = self._invoke_pad(
+                            camera_id,
+                            aligned,
+                            ir_policy=eff_pad_ir_policy,
+                        )
+                        if getattr(pad_res, "is_ir_abstain", False) and not pad_res.is_live:
+                            pad_ok = False
+                            self._bump_funnel(camera_id, "skip_pad_ir_abstain")
+                            self._bump_funnel(camera_id, "skip_pad")
+                            trace.emit_throttled(
+                                f"face-pad:{camera_id}:{person.track_id}",
+                                10.0,
+                                "face",
+                                f"face: {who}: {pad_res.reason}",
+                                track=person.track_id,
+                            )
+                        elif not pad_res.is_live:
+                            pad_ok = False
+                            if getattr(pad_res, "status", "") == "error":
+                                self._bump_funnel(camera_id, "skip_pad_error")
+                            else:
+                                self._bump_funnel(camera_id, "skip_pad_spoof")
+                            self._bump_funnel(camera_id, "skip_pad")
+                            trace.emit_throttled(
+                                f"face-pad:{camera_id}:{person.track_id}",
+                                10.0,
+                                "face",
+                                f"face: {who}: {pad_res.reason}",
+                                track=person.track_id,
+                            )
+                        else:
+                            self._bump_funnel(camera_id, "pad_passed")
+                elif eff_pad_policy == "advisory":
+                    if not pad_ready:
+                        self._bump_funnel(camera_id, "pad_advisory_unavailable")
+                    else:
+                        pad_res = self._invoke_pad(
+                            camera_id,
+                            aligned,
+                            ir_policy=eff_pad_ir_policy,
+                        )
+                        if getattr(pad_res, "is_ir_abstain", False) and not pad_res.is_live:
+                            self._bump_funnel(camera_id, "pad_advisory_ir_abstain")
+                        elif not pad_res.is_live:
+                            if getattr(pad_res, "status", "") == "error":
+                                self._bump_funnel(camera_id, "pad_advisory_error")
+                            else:
+                                self._bump_funnel(camera_id, "pad_advisory_spoof")
+                            trace.emit_throttled(
+                                f"face-pad-advisory:{camera_id}:{person.track_id}",
+                                10.0,
+                                "face",
+                                f"face: {who}: PAD advisory flag ({pad_res.reason})",
+                                track=person.track_id,
+                            )
+                        else:
+                            self._bump_funnel(camera_id, "pad_advisory_live")
+                # eff_pad_policy == "disabled": explicitly skip PAD.
             else:
                 self._bump_funnel(camera_id, "quality_failed")
                 for reason in q.reasons:

@@ -210,7 +210,7 @@ async def test_migration_025_adds_embedding_metadata_and_backfills_idempotently(
             )
 
         applied = await run_migrations(engine)
-        assert applied == ["025"]
+        assert applied == list(MIGRATION_VERSIONS[MIGRATION_VERSIONS.index("025"):])
         assert await run_migrations(engine) == []
 
         async with engine.connect() as conn:
