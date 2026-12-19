@@ -192,15 +192,21 @@ class S3ArchivalEngine:
         older_than_days: int = 7,
         *,
         clips_dir: str,
+        action_request_id: int | None = None,
     ) -> list[str]:
-        """Remove local copies of archived clips. Worker-only, after owner approval.
+        """Remove local copies of archived clips via the durable cleanup outbox.
 
         Only files inside this tenant's clip directory are touched, never
         incident-linked or escalated evidence, and never younger than the
         7-day retention floor. Does not commit; the caller owns the transaction.
         """
-        from sentinel.footage.policy import RETENTION_MIN_DAYS
-        from sentinel.footage.protection import protected_evidence_paths
+        from sentinel.footage.policy import RETENTION_MIN_DAYS  # noqa: PLC0415
+        from sentinel.footage.protection import protected_evidence_paths  # noqa: PLC0415
+        from sentinel.storage.cleanup_outbox import (  # noqa: PLC0415
+            STATUS_COMPLETED,
+            enqueue_cleanup_items,
+            process_cleanup_outbox,
+        )
 
         older_than_days = max(older_than_days, RETENTION_MIN_DAYS)
         tenant_root = (Path(clips_dir) / str(tenant_id)).resolve()
@@ -218,6 +224,8 @@ class S3ArchivalEngine:
         )
         clips = res.scalars().all()
         reclaimed: list[str] = []
+        pending_clips: list[ArchivedClipMetadata] = []
+        outbox_payloads: list[dict[str, object]] = []
 
         for clip in clips:
             if not clip.local_path:
@@ -230,14 +238,46 @@ class S3ArchivalEngine:
             if resolved in protected:
                 continue
             if resolved.is_file():
-                try:
-                    resolved.unlink()
+                pending_clips.append(clip)
+                outbox_payloads.append(
+                    {
+                        "media_kind": "clip",
+                        "target_ref": str(resolved),
+                        "payload_json": {
+                            "clips_dir": clips_dir,
+                            "clip_filename": clip.clip_filename,
+                            "metadata_id": clip.id,
+                        },
+                    }
+                )
+            else:
+                clip.is_local_available = False
+                clip.local_path = None
+
+        if outbox_payloads:
+            enqueued = await enqueue_cleanup_items(
+                db,
+                tenant_id=tenant_id,
+                items=outbox_payloads,
+                action_request_id=action_request_id,
+            )
+            await process_cleanup_outbox(
+                db,
+                item_ids=[row.id for row in enqueued],
+                limit=max(100, len(enqueued) + 10),
+            )
+            for clip, outbox_row in zip(pending_clips, enqueued, strict=True):
+                if outbox_row.status == STATUS_COMPLETED:
                     reclaimed.append(clip.clip_filename)
-                except OSError as exc:
-                    logger.warning("Failed to unlink local clip %s: %s", p.name, exc)
-                    continue
-            clip.is_local_available = False
-            clip.local_path = None
+                    clip.is_local_available = False
+                    clip.local_path = None
+                else:
+                    logger.warning(
+                        "Local clip %s cleanup deferred to outbox retry (status=%s): %s",
+                        clip.clip_filename,
+                        outbox_row.status,
+                        outbox_row.last_error,
+                    )
 
         await db.flush()
         return reclaimed

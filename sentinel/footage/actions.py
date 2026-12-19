@@ -8,6 +8,7 @@ coordinates media staging with the database transaction).
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
@@ -46,6 +47,12 @@ from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
+from sentinel.storage.cleanup_outbox import (
+    cleanup_summary_for_action,
+    enqueue_cleanup_items,
+    process_cleanup_outbox,
+    summarize_cleanup_items,
+)
 from sentinel.storage.s3_archiver import global_s3_archiver
 from sentinel.utils.audit import log_audit
 from sentinel.utils.runtime_flags import set_runtime_flag
@@ -86,7 +93,9 @@ async def _disable_clip_saving(
 async def _wipe(
     session: AsyncSession, request: FootageChangeRequest, config: SentinelConfig
 ) -> dict[str, Any]:
-    return await wipe_tenant_footage(session, request.tenant_id, config)
+    return await wipe_tenant_footage(
+        session, request.tenant_id, config, action_request_id=request.id
+    )
 
 
 async def _delete_incident(
@@ -134,7 +143,16 @@ async def _purge_cameras(
         )
     ).all()
     if not rows:
-        return {"purged": 0, "skipped_legal_hold": len(held_cam_ids)}
+        return {
+            "purged": 0,
+            "skipped_legal_hold": len(held_cam_ids),
+            "media_cleanup_total": 0,
+            "media_cleanup_completed": 0,
+            "media_cleanup_pending": 0,
+            "media_cleanup_failed": 0,
+            "media_cleanup_dead_letter": 0,
+            "media_removed": True,
+        }
 
     for cam_id, cam_name in rows:
         await log_audit(
@@ -172,6 +190,36 @@ async def _purge_cameras(
             DeferredClipRequest.camera_id.in_(cam_id_subq),
         )
     )
+    tenant_clips_root = (
+        Path(config.storage.clips_dir).resolve() / str(request.tenant_id)
+    ).resolve()
+    raw_pattern_clip_paths = [
+        path
+        for path in (
+            await session.execute(
+                select(PatternEventClip.path).where(
+                    PatternEventClip.tenant_id == request.tenant_id,
+                    PatternEventClip.event_id.in_(pattern_event_subq),
+                    PatternEventClip.path.isnot(None),
+                )
+            )
+        ).scalars().all()
+        if path
+    ]
+    scoped_pattern_clip_paths: list[str] = []
+    for raw_clip_path in raw_pattern_clip_paths:
+        p = Path(raw_clip_path)
+        if p.is_symlink() or ".." in p.parts:
+            continue
+        try:
+            resolved_clip = p.resolve()
+        except OSError:
+            continue
+        if resolved_clip != tenant_clips_root and resolved_clip.is_relative_to(
+            tenant_clips_root
+        ):
+            scoped_pattern_clip_paths.append(str(resolved_clip))
+
     await session.execute(
         delete(PatternEventClip).where(PatternEventClip.event_id.in_(pattern_event_subq))
     )
@@ -281,15 +329,62 @@ async def _purge_cameras(
             Camera.id.in_(purge_cam_ids),
         )
     )
-    if face_thumb_refs:
-        from sentinel.faces.crypto import delete_media  # noqa: PLC0415
+    cleanup_items: list[dict[str, Any]] = [
+        {
+            "media_kind": "face_log",
+            "target_ref": ref,
+            "payload_json": {"faces_dir": config.storage.faces_dir},
+        }
+        for ref in face_thumb_refs
+        if not ref.startswith("enroll:")
+    ]
+    for clip_path in scoped_pattern_clip_paths:
+        cleanup_items.append(
+            {
+                "media_kind": "clip",
+                "target_ref": clip_path,
+                "payload_json": {"clips_dir": config.storage.clips_dir},
+            }
+        )
 
-        for ref in face_thumb_refs:
-            try:
-                delete_media(config.storage.faces_dir, request.tenant_id, "log", ref)
-            except Exception:
-                pass
-    result: dict[str, Any] = {"purged": len(rows)}
+    enqueued = (
+        await enqueue_cleanup_items(
+            session,
+            tenant_id=request.tenant_id,
+            items=cleanup_items,
+            action_request_id=request.id,
+        )
+        if cleanup_items
+        else []
+    )
+    # Commit DB row removals and durable cleanup outbox intents atomically
+    # before touching files on disk so a crash leaves retryable outbox state.
+    await session.commit()
+
+    if enqueued:
+        await process_cleanup_outbox(
+            session,
+            config=config,
+            action_request_id=request.id,
+            item_ids=[row.id for row in enqueued] if request.id is None else None,
+            limit=max(100, len(enqueued) + 10),
+        )
+        await session.commit()
+
+    summary = (
+        await cleanup_summary_for_action(session, request.id)
+        if request.id is not None
+        else summarize_cleanup_items(enqueued)
+    )
+    result: dict[str, Any] = {
+        "purged": len(rows),
+        "media_cleanup_total": summary["total"],
+        "media_cleanup_completed": summary["completed"],
+        "media_cleanup_pending": summary["pending"],
+        "media_cleanup_failed": summary["failed"],
+        "media_cleanup_dead_letter": summary["dead_letter"],
+        "media_removed": summary["all_completed"],
+    }
     if held_cam_ids:
         result["skipped_legal_hold"] = len(held_cam_ids)
     return result
@@ -303,8 +398,23 @@ async def _reclaim_archived(
         request.tenant_id,
         older_than_days=int(request.params["older_than_days"]),
         clips_dir=config.storage.clips_dir,
+        action_request_id=request.id,
     )
-    return {"reclaimed_count": len(reclaimed), "reclaimed_files": reclaimed[:100]}
+    summary = (
+        await cleanup_summary_for_action(session, request.id)
+        if request.id is not None
+        else summarize_cleanup_items([])
+    )
+    return {
+        "reclaimed_count": len(reclaimed),
+        "reclaimed_files": reclaimed[:100],
+        "media_cleanup_total": summary["total"],
+        "media_cleanup_completed": summary["completed"],
+        "media_cleanup_pending": summary["pending"],
+        "media_cleanup_failed": summary["failed"],
+        "media_cleanup_dead_letter": summary["dead_letter"],
+        "media_removed": summary["all_completed"],
+    }
 
 
 async def _promote_owner(

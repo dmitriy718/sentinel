@@ -31,8 +31,12 @@ def _check(kind: str, ref: str) -> None:
 def media_path(faces_dir: str, tenant_id: int, kind: str, ref: str) -> Path:
     _check(kind, ref)
     root = Path(faces_dir).resolve()
-    path = (root / str(int(tenant_id)) / kind / f"{ref.replace(':', '_')}.jpg.enc").resolve()
-    if not path.is_relative_to(root / str(int(tenant_id))):
+    tenant_root = root / str(int(tenant_id))
+    raw = tenant_root / kind / f"{ref.replace(':', '_')}.jpg.enc"
+    if raw.is_symlink():
+        raise FaceMediaError("symlink media paths are not permitted")
+    path = raw.resolve()
+    if not path.is_relative_to(tenant_root):
         raise FaceMediaError("media path escapes the tenant directory")
     return path
 
@@ -57,8 +61,19 @@ def read_media(faces_dir: str, tenant_id: int, kind: str, ref: str) -> bytes:
         raise FaceMediaError("face image unavailable") from exc
 
 
-def delete_media(faces_dir: str, tenant_id: int, kind: str, ref: str) -> None:
+def delete_media(faces_dir: str, tenant_id: int, kind: str, ref: str) -> bool:
+    """Delete an encrypted face media object under the tenant's directory.
+
+    Returns ``True`` when the file existed and was unlinked, or ``False`` when
+    the file was already absent (idempotent delete). Raises
+    :class:`FaceMediaError` for invalid or out-of-scope references, and lets
+    filesystem :class:`OSError` (including :class:`PermissionError`) propagate
+    so callers and the cleanup outbox track failed deletions instead of
+    silently dropping them.
+    """
+    path = media_path(faces_dir, tenant_id, kind, ref)
     try:
-        media_path(faces_dir, tenant_id, kind, ref).unlink(missing_ok=True)
-    except FaceMediaError:
-        pass
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False

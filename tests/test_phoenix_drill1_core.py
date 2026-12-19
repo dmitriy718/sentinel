@@ -863,7 +863,9 @@ async def test_wipe_tenant_footage_and_purge_cameras_handle_all_dependent_fks(
             await session.flush()
             purge_res = await _purge_cameras(session, req, config)
             await session.commit()
-            assert purge_res == {"purged": 1}
+            assert purge_res["purged"] == 1
+            assert purge_res["media_cleanup_total"] == 0
+            assert purge_res["media_removed"] is True
 
             assert await session.get(Camera, cam2_id) is None
             preserved_alert = (

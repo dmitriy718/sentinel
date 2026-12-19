@@ -30,6 +30,7 @@ from sentinel.services.heatmap import (
 )
 from sentinel.security.merkle_audit import global_merkle_engine
 from sentinel.services.scheduler import check_schedules
+from sentinel.storage.cleanup_outbox import reconcile_cleanup_outbox
 from sentinel.watchdog.recovery import cleanup_old_clips
 
 logger = logging.getLogger("sentinel.maintenance")
@@ -97,6 +98,7 @@ class MaintenanceState:
     heatmaps_at: float = 0.0
     retention_at: float = 0.0
     footage_changes_at: float = 0.0
+    cleanup_outbox_at: float = 0.0
 
 
 def _restore_heatmap(
@@ -277,6 +279,7 @@ async def run_due_maintenance(
         ("schedules_at", 60, check_schedules),
         ("heatmaps_at", 15 * 60, flush_heatmaps),
         ("footage_changes_at", 60, run_due_footage_changes),
+        ("cleanup_outbox_at", 60, reconcile_cleanup_outbox),
         ("retention_at", 24 * 60 * 60, enforce_tenant_retention),
     )
     for attr, interval_s, fn in tasks:

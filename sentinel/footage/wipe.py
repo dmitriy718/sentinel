@@ -72,12 +72,24 @@ from sentinel.patterns.storage import dpia_root
 from sentinel.provenance.key_vault import crypto_shred_tenant_kek
 from sentinel.provenance.models import ProvenanceReceipt, ensure_provenance_tables
 from sentinel.services import session_revocation
+from sentinel.storage.cleanup_outbox import (
+    STATUS_COMPLETED,
+    cleanup_summary_for_action,
+    cleanup_summary_for_items,
+    enqueue_cleanup_items,
+    process_cleanup_outbox,
+)
 
 logger = logging.getLogger("sentinel.footage.wipe")
 
 
 async def wipe_tenant_footage(
-    session: AsyncSession, tenant_id: int, config: SentinelConfig
+    session: AsyncSession,
+    tenant_id: int,
+    config: SentinelConfig,
+    *,
+    action_request_id: int | None = None,
+    redis_client: Any = None,
 ) -> dict[str, Any]:
     """Delete all tenant footage and footage-derived data. Commits."""
 
@@ -336,6 +348,31 @@ async def wipe_tenant_footage(
             .where(Tenant.id == tenant_id)
             .values(branding=None, s3_config_encrypted=None)
         )
+        cleanup_items: list[dict[str, Any]] = [
+            {
+                "media_kind": "staged_dir",
+                "target_ref": str(target),
+                "payload_json": {"source": str(source)},
+            }
+            for source, target in staged_paths
+        ]
+        cleanup_items.append(
+            {
+                "media_kind": "redis_tenant",
+                "target_ref": f"tenant:{tenant_id}",
+                "payload_json": {
+                    "camera_ids": cam_ids,
+                    "redis_url": config.redis.url,
+                },
+            }
+        )
+        enqueued_rows = await enqueue_cleanup_items(
+            session,
+            tenant_id=tenant_id,
+            items=cleanup_items,
+            action_request_id=action_request_id,
+        )
+        enqueued_ids = [row.id for row in enqueued_rows]
         await session.commit()
     except Exception:
         await session.rollback()
@@ -348,23 +385,78 @@ async def wipe_tenant_footage(
     if affected_user_ids:
         await session_revocation.publish_revocations_async(affected_user_ids)
 
-    # The database deletion is committed and irreversible. Cleanup problems
-    # are reported in the result instead of marking the request failed.
-    media_removed = True
-    try:
-        await _purge_tenant_redis(config.redis.url, tenant_id, cam_ids)
-        await asyncio.to_thread(_destroy_staged_media, staged_paths)
-        # A still-running capture process can recreate a tenant directory during
-        # deletion. Sweep it once more after the cameras and runtime keys are gone.
-        await asyncio.to_thread(_remove_live_tenant_media, config, tenant_id)
-    except Exception:
-        logger.exception("Tenant %s media cleanup incomplete after wipe", tenant_id)
-        media_removed = False
+    # The database deletion and cleanup outbox intents are committed and
+    # irreversible. Run an immediate outbox processing pass; any transient
+    # disk or Redis error stays durably recorded for maintenance retries.
+    await process_cleanup_outbox(
+        session,
+        config=config,
+        redis_client=redis_client,
+        action_request_id=action_request_id,
+        item_ids=enqueued_ids if action_request_id is None else None,
+        limit=max(100, len(enqueued_ids) + 10),
+    )
+    # A still-running capture process can recreate a tenant directory during
+    # deletion. Sweep any recreated directories through the durable outbox too.
+    recreated_live = await asyncio.to_thread(
+        lambda: [p for p in _tenant_media_paths(config, tenant_id) if p.exists()]
+    )
+    if recreated_live:
+        live_rows = await enqueue_cleanup_items(
+            session,
+            tenant_id=tenant_id,
+            items=[
+                {
+                    "media_kind": "staged_dir",
+                    "target_ref": str(path),
+                    "payload_json": {"mode": "live_tenant_dir"},
+                }
+                for path in recreated_live
+            ],
+            action_request_id=action_request_id,
+        )
+        live_ids = [row.id for row in live_rows]
+        enqueued_ids.extend(live_ids)
+        await session.commit()
+        await process_cleanup_outbox(
+            session,
+            config=config,
+            redis_client=redis_client,
+            item_ids=live_ids,
+            limit=max(100, len(live_ids) + 10),
+        )
+    await session.commit()
+
+    summary = (
+        await cleanup_summary_for_action(session, action_request_id)
+        if action_request_id is not None
+        else await cleanup_summary_for_items(session, enqueued_ids)
+    )
+    disk_items = [
+        item for item in summary["items"] if item["media_kind"] == "staged_dir"
+    ]
+    redis_items = [
+        item for item in summary["items"] if item["media_kind"] == "redis_tenant"
+    ]
+    media_removed = all(item["status"] == STATUS_COMPLETED for item in disk_items)
+    redis_purged = all(item["status"] == STATUS_COMPLETED for item in redis_items)
+    if not media_removed:
+        logger.warning(
+            "Tenant %s staged media cleanup incomplete after wipe; retry scheduled in cleanup outbox",
+            tenant_id,
+        )
 
     return {
         "alerts_deleted": alerts_deleted,
         "cameras_deleted": len(cam_ids),
         "media_removed": media_removed,
+        "redis_purged": redis_purged,
+        "media_cleanup_total": summary["total"],
+        "media_cleanup_completed": summary["completed"],
+        "media_cleanup_pending": summary["pending"],
+        "media_cleanup_failed": summary["failed"],
+        "media_cleanup_dead_letter": summary["dead_letter"],
+        "cleanup_all_completed": summary["all_completed"],
         "audit_log_preserved": True,
         "kek_shredded": True,
         "new_key_version": shred_summary["new_key_version"],
@@ -471,11 +563,25 @@ async def _clear_transient_camera_keys(camera_ids: list[int]) -> None:
             pass
 
 
-async def _purge_tenant_redis(
-    redis_url: str, tenant_id: int, camera_ids: list[int]
+async def purge_tenant_redis(
+    redis_url: str,
+    tenant_id: int,
+    camera_ids: list[int],
+    *,
+    redis_client: Any = None,
 ) -> None:
-    """Best-effort removal of volatile tenant data after the DB commit."""
-    client = redis_async.from_url(redis_url, decode_responses=True)
+    """Purge volatile tenant Redis keys and stream entries; raises on Redis errors."""
+    owns_client = redis_client is None
+    client = (
+        redis_async.from_url(
+            redis_url,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        if owns_client
+        else redis_client
+    )
     try:
         keys: set[str] = set()
         patterns = [
@@ -497,7 +603,8 @@ async def _purge_tenant_redis(
             )
         if keys:
             await client.delete(*keys)
-        await _clear_transient_camera_keys(camera_ids)
+        if owns_client:
+            await _clear_transient_camera_keys(camera_ids)
 
         # Clean volatile face & pattern streams for wiped cameras.
         cam_id_set = {int(cid) for cid in camera_ids}
@@ -548,10 +655,16 @@ async def _purge_tenant_redis(
             last_id = entries[-1][0]
             if len(entries) < 249:
                 break
-    except Exception:
-        # Durable database/media deletion has completed. Redis entries expire
-        # or become unresolvable after cameras are removed, so do not misreport
-        # the irreversible operation as failed.
-        pass
     finally:
-        await client.aclose()
+        if owns_client:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+
+async def _purge_tenant_redis(
+    redis_url: str, tenant_id: int, camera_ids: list[int]
+) -> None:
+    """Backward-compatible wrapper around :func:`purge_tenant_redis`."""
+    await purge_tenant_redis(redis_url, tenant_id, camera_ids)

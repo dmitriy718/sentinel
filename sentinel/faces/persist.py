@@ -391,9 +391,12 @@ class FaceEventPersister:
 
 
 async def apply_face_retention(session: AsyncSession, faces_dir: str, *, now: datetime | None = None) -> dict:
-    """Expire identities and sightings per the reconciled retention rules; purge their images."""
-    from sentinel.faces.media import delete_media  # noqa: PLC0415
+    """Expire identities and sightings per the reconciled retention rules; purge their images via outbox."""
     from sentinel.models.face import FaceSuppressionTemplate  # noqa: PLC0415
+    from sentinel.storage.cleanup_outbox import (  # noqa: PLC0415
+        enqueue_cleanup_items,
+        process_cleanup_outbox,
+    )
 
     now = _naive(now) or utcnow()
     expired = (
@@ -402,8 +405,17 @@ async def apply_face_retention(session: AsyncSession, faces_dir: str, *, now: da
         )
     ).scalars().all()
     removed_faces = 0
+    enqueued_ids: list[int] = []
     for face in expired:
-        await erase_identity(session, faces_dir, face, reason="expired")
+        enqueued_ids.extend(
+            await erase_identity(
+                session,
+                faces_dir,
+                face,
+                reason="expired",
+                process_immediately=False,
+            )
+        )
         removed_faces += 1
     old_logs = (
         await session.execute(
@@ -414,14 +426,39 @@ async def apply_face_retention(session: AsyncSession, faces_dir: str, *, now: da
     ).scalars().all()
     for log in old_logs:
         if log.thumbnail_path and log.thumbnail_path.startswith("log:"):
-            delete_media(faces_dir, log.tenant_id, "log", log.thumbnail_path)
+            enqueued = await enqueue_cleanup_items(
+                session,
+                tenant_id=log.tenant_id,
+                items=[
+                    {
+                        "media_kind": "face_log",
+                        "target_ref": log.thumbnail_path,
+                        "payload_json": {"faces_dir": faces_dir},
+                    }
+                ],
+            )
+            enqueued_ids.extend(row.id for row in enqueued)
         await session.delete(log)
     old_templates = (
         await session.execute(select(FaceSuppressionTemplate).where(FaceSuppressionTemplate.retain_until <= now))
     ).scalars().all()
     for template in old_templates:
         await session.delete(template)
-    return {"identities": removed_faces, "sightings": len(old_logs), "suppression_templates": len(old_templates)}
+
+    cleanup_counts = {"processed": 0, "completed": 0, "failed": 0, "dead_letter": 0}
+    if enqueued_ids:
+        cleanup_counts = await process_cleanup_outbox(
+            session,
+            item_ids=enqueued_ids,
+            limit=max(100, len(enqueued_ids) + 10),
+        )
+    return {
+        "identities": removed_faces,
+        "sightings": len(old_logs),
+        "suppression_templates": len(old_templates),
+        "media_cleanup_completed": cleanup_counts["completed"],
+        "media_cleanup_failed": cleanup_counts["failed"] + cleanup_counts["dead_letter"],
+    }
 
 
 async def erase_identity(
@@ -431,14 +468,19 @@ async def erase_identity(
     *,
     reason: str,
     tenant_id: int | None = None,
-) -> None:
-    """Delete an identity, its samples, sightings and images (not legal-hold evidence)."""
-    from sentinel.faces.media import delete_media  # noqa: PLC0415
+    process_immediately: bool = True,
+) -> list[int]:
+    """Delete an identity, its samples, sightings and images (not legal-hold evidence) via cleanup outbox."""
     from sentinel.security.merkle_audit import global_merkle_engine  # noqa: PLC0415
+    from sentinel.storage.cleanup_outbox import (  # noqa: PLC0415
+        enqueue_cleanup_items,
+        process_cleanup_outbox,
+    )
 
     if tenant_id is not None:
         assert_tenant_match(face, tenant_id, resource="known_face")
     resolved_tenant_id = face.tenant_id
+    cleanup_items: list[dict[str, object]] = []
     logs = (
         await session.execute(
             tenant_select(
@@ -453,7 +495,13 @@ async def erase_identity(
             log.known_face_id = None  # evidence keeps its crop; the identity link goes
             continue
         if log.thumbnail_path and log.thumbnail_path.startswith("log:"):
-            delete_media(faces_dir, resolved_tenant_id, "log", log.thumbnail_path)
+            cleanup_items.append(
+                {
+                    "media_kind": "face_log",
+                    "target_ref": log.thumbnail_path,
+                    "payload_json": {"faces_dir": faces_dir},
+                }
+            )
         await session.delete(log)
     samples = (
         await session.execute(
@@ -467,7 +515,23 @@ async def erase_identity(
     for sample in samples:
         await session.delete(sample)
     if face.thumbnail_path and face.thumbnail_path.startswith("enroll:"):
-        delete_media(faces_dir, resolved_tenant_id, "enroll", face.thumbnail_path)
+        cleanup_items.append(
+            {
+                "media_kind": "face_enroll",
+                "target_ref": face.thumbnail_path,
+                "payload_json": {"faces_dir": faces_dir},
+            }
+        )
+    enqueued = (
+        await enqueue_cleanup_items(
+            session,
+            tenant_id=resolved_tenant_id,
+            items=cleanup_items,
+        )
+        if cleanup_items
+        else []
+    )
+    enqueued_ids = [row.id for row in enqueued]
     await global_merkle_engine.append_block(
         session, tenant_id=resolved_tenant_id, action="face.erased",
         payload={"subject_ref": crypto.subject_ref(resolved_tenant_id, face.id), "reason": reason},
@@ -475,3 +539,10 @@ async def erase_identity(
     )
     await session.delete(face)
     await bump_gallery_version(session, resolved_tenant_id)
+    if process_immediately and enqueued_ids:
+        await process_cleanup_outbox(
+            session,
+            item_ids=enqueued_ids,
+            limit=max(100, len(enqueued_ids) + 10),
+        )
+    return enqueued_ids

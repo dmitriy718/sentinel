@@ -63,8 +63,12 @@ from sentinel.faces.matching import (
     RECOGNIZED,
     l2n,
 )
-from sentinel.faces.media import FaceMediaError, delete_media, read_media
+from sentinel.faces.media import FaceMediaError, read_media
 from sentinel.faces.persist import erase_identity, linked_expiry, utcnow
+from sentinel.storage.cleanup_outbox import (
+    enqueue_cleanup_items,
+    process_cleanup_outbox,
+)
 from sentinel.footage.changes import (
     ACTIONS,
     OPEN_STATUSES,
@@ -989,10 +993,21 @@ async def revoke_release(release_id: int, user: User = Depends(get_current_user)
             tenant_select(KnownFace, ctx.tenant_id, KnownFace.release_id == release.id)
         )
     ).scalars().all()
-    faces_dir = load_config().storage.faces_dir
+    config = load_config()
+    faces_dir = config.storage.faces_dir
+    outbox_item_ids: list[int] = []
     for face in faces:
         assert_tenant_match(face, ctx.tenant_id, resource="known_face")
-        await erase_identity(session, faces_dir, face, reason="consent_withdrawn", tenant_id=ctx.tenant_id)
+        outbox_item_ids.extend(
+            await erase_identity(
+                session,
+                faces_dir,
+                face,
+                reason="consent_withdrawn",
+                tenant_id=ctx.tenant_id,
+                process_immediately=False,
+            )
+        )
     templates = (
         await session.execute(
             tenant_select(
@@ -1010,6 +1025,14 @@ async def revoke_release(release_id: int, user: User = Depends(get_current_user)
     await _chain(session, user.tenant_id, "faces.release_revoked", user.id, release_id=release.id,
                  identities_erased=len(faces))
     await _sync_gallery(session, user.tenant_id)
+    if outbox_item_ids:
+        await process_cleanup_outbox(
+            session,
+            config=config,
+            item_ids=outbox_item_ids,
+            limit=max(100, len(outbox_item_ids) + 10),
+        )
+        await session.commit()
     return {"revoked": True, "identities_erased": len(faces)}
 
 
@@ -1180,13 +1203,34 @@ async def merge_identities(body: MergeBody, user: User = Depends(get_current_use
     for log in logs:
         log.known_face_id = keep.id
     keep.sighting_count = int(keep.sighting_count or 0) + int(other.sighting_count or 0)
+    config = load_config()
+    outbox_item_ids: list[int] = []
     if other.thumbnail_path and other.thumbnail_path.startswith("enroll:"):
-        delete_media(load_config().storage.faces_dir, user.tenant_id, "enroll", other.thumbnail_path)
+        enqueued = await enqueue_cleanup_items(
+            session,
+            tenant_id=user.tenant_id,
+            items=[
+                {
+                    "media_kind": "face_enroll",
+                    "target_ref": other.thumbnail_path,
+                    "payload_json": {"faces_dir": config.storage.faces_dir},
+                }
+            ],
+        )
+        outbox_item_ids.extend(row.id for row in enqueued)
     await _chain(session, user.tenant_id, "faces.identities_merged", user.id,
                  keep_ref=crypto.subject_ref(user.tenant_id, keep.id),
                  merged_ref=crypto.subject_ref(user.tenant_id, other.id))
     await session.delete(other)
     await _sync_gallery(session, user.tenant_id)
+    if outbox_item_ids:
+        await process_cleanup_outbox(
+            session,
+            config=config,
+            item_ids=outbox_item_ids,
+            limit=max(100, len(outbox_item_ids) + 10),
+        )
+        await session.commit()
     return {"kept": keep.id, "samples_moved": moved, "sightings_moved": len(logs)}
 
 
@@ -1239,16 +1283,26 @@ async def erase_identity_endpoint(
                 user.tenant_id, template.id, l2n(np.mean(vectors, axis=0))
             )
             template_kept = True
-    await erase_identity(
+    config = load_config()
+    outbox_item_ids = await erase_identity(
         session,
-        load_config().storage.faces_dir,
+        config.storage.faces_dir,
         face,
         reason="erased_by_user",
         tenant_id=user.tenant_id,
+        process_immediately=False,
     )
     settings = await _settings(session, user.tenant_id, create=True)
     settings.last_erasure_at = utcnow()
     await _sync_gallery(session, user.tenant_id)
+    if outbox_item_ids:
+        await process_cleanup_outbox(
+            session,
+            config=config,
+            item_ids=outbox_item_ids,
+            limit=max(100, len(outbox_item_ids) + 10),
+        )
+        await session.commit()
     return {"erased": True, "suppression_template": template_kept}
 
 

@@ -120,19 +120,31 @@ def resolve_tenant_clip_path(
     *,
     clips_dir: str,
     tenant_id: int,
+    environment: str | None = None,
 ) -> Path | None:
-    """Resolve a clip path enforcing tenant directory containment (with flat legacy test fallback)."""
+    """Resolve a clip path enforcing strict tenant directory containment.
+
+    In ``production``, paths MUST reside inside ``clips_dir / str(tenant_id)``
+    with zero legacy flat fallback. Outside production, a legacy flat file
+    directly inside ``clips_dir`` (never another tenant's subdirectory) is
+    permitted for backwards-compatible fixtures.
+    """
     if not raw_path:
         return None
     p = Path(raw_path)
     if p.is_symlink():
         return None
     clips_root = Path(clips_dir).resolve()
-    tenant_root = (clips_root / str(tenant_id)).resolve()
+    tenant_root = (clips_root / str(int(tenant_id))).resolve()
     resolved = p.resolve()
     if resolved.is_relative_to(tenant_root) and resolved.is_file():
         return resolved
-    # Legacy flat unit-test path directly inside clips_dir (never another tenant's subdirectory)
+    active_env = (
+        environment if environment is not None else load_config().environment
+    ).strip().lower()
+    if active_env == "production":
+        return None
+    # Legacy flat non-production path directly inside clips_dir (never another tenant's subdirectory)
     if resolved.parent == clips_root and resolved.is_file():
         return resolved
     return None
@@ -336,10 +348,12 @@ async def get_provenance_receipt(
         )
 
     observed_sha: str | None = None
+    cfg = load_config()
     clip_path = resolve_tenant_clip_path(
         receipt.clip_path,
-        clips_dir=load_config().storage.clips_dir,
+        clips_dir=cfg.storage.clips_dir,
         tenant_id=current_user.tenant_id,
+        environment=cfg.environment,
     )
     if clip_path is not None:
         observed_sha = await asyncio.to_thread(_sha256_file, clip_path)
