@@ -33,6 +33,9 @@ from sentinel.utils.vector_search import VectorMatrixIndex, l2_normalize_vec
 RECOGNIZED = 0.42
 MARGIN = 0.05
 UNCERTAIN_FLOOR = 0.30
+UNCERTAIN_HARD_ABORT = 0.36
+UNCERTAIN_WINDOW_SIZE = 5
+UNCERTAIN_WINDOW_ABORT_COUNT = 2
 GROWTH_MIN = 0.55
 GROWTH_POSE_DELTA_DEG = 10.0
 MAX_SAMPLES_PER_IDENTITY = 5
@@ -349,6 +352,7 @@ class TrackState:
 
     def __init__(self) -> None:
         self.decisions: deque[int | None] = deque(maxlen=3)
+        self.recent_uncertain: deque[float] = deque(maxlen=UNCERTAIN_WINDOW_SIZE)
         self.collected: list[Sample] = []
         self.collected_tiers: list[str | None] = []
         self.first_ts: float | None = None
@@ -363,6 +367,16 @@ class TrackState:
             return ENROLL_SAMPLES_FAST
         return ENROLL_SAMPLES
 
+    @property
+    def uncertain_count(self) -> int:
+        return sum(1 for s in self.recent_uncertain if s >= UNCERTAIN_FLOOR)
+
+    @property
+    def uncertain_tripped(self) -> bool:
+        if any(s >= UNCERTAIN_HARD_ABORT for s in self.recent_uncertain):
+            return True
+        return self.uncertain_count >= UNCERTAIN_WINDOW_ABORT_COUNT
+
     def record(self, identity_id: int | None) -> int | None:
         """Add a decision; return the identity once 2 of the last 3 agree."""
         self.decisions.append(identity_id)
@@ -370,10 +384,27 @@ class TrackState:
             return None
         return identity_id if sum(1 for d in self.decisions if d == identity_id) >= 2 else None
 
-    def abort_collection(self) -> None:
+    def record_novel_decision(self, similarity: float) -> None:
+        """Record a quality-passing novel match in the sliding decision window."""
+        self.recent_uncertain.append(float(similarity))
+
+    def record_uncertain(self, similarity: float) -> bool:
+        """Record an uncertain match; return True if collection must abort.
+
+        Aborts immediately if ``similarity >= UNCERTAIN_HARD_ABORT`` (0.36) or
+        at least ``UNCERTAIN_WINDOW_ABORT_COUNT`` (2) of the last
+        ``UNCERTAIN_WINDOW_SIZE`` (5) quality-passing decisions are uncertain.
+        """
+        sim = float(similarity)
+        self.recent_uncertain.append(sim)
+        return sim >= UNCERTAIN_HARD_ABORT or self.uncertain_tripped
+
+    def abort_collection(self, *, clear_uncertain: bool = True) -> None:
         self.collected.clear()
         self.collected_tiers.clear()
         self.first_ts = None
+        if clear_uncertain:
+            self.recent_uncertain.clear()
 
     def clear_enrolled(self) -> None:
         self.enrolled = False
@@ -447,6 +478,9 @@ class NovelFaceCluster:
     first_ts: float = 0.0
     last_sample_ts: float = 0.0
     updated_at: float = 0.0
+    recent_uncertain: deque[float] = field(
+        default_factory=lambda: deque(maxlen=UNCERTAIN_WINDOW_SIZE)
+    )
 
     @property
     def target_samples(self) -> int:
@@ -455,13 +489,38 @@ class NovelFaceCluster:
         return ENROLL_SAMPLES
 
 
+@dataclass
+class _UncertainGuard:
+    """Per-camera sliding-window uncertain tracker keyed by face embedding."""
+
+    guard_id: int
+    mean: np.ndarray
+    recent_uncertain: deque[float] = field(
+        default_factory=lambda: deque(maxlen=UNCERTAIN_WINDOW_SIZE)
+    )
+    last_ts: float | None = None
+    updated_at: float | None = None
+
+    @property
+    def uncertain_count(self) -> int:
+        return sum(1 for s in self.recent_uncertain if s >= UNCERTAIN_FLOOR)
+
+    @property
+    def tripped(self) -> bool:
+        if any(s >= UNCERTAIN_HARD_ABORT for s in self.recent_uncertain):
+            return True
+        return self.uncertain_count >= UNCERTAIN_WINDOW_ABORT_COUNT
+
+
 class NovelFaceClusterQueue:
     """Per-camera cross-track sample accumulator defeating ByteTrack ID churn.
 
     Groups novel face crops across track IDs using centroid matching, strict
     pairwise consistency against *every* sample already in the candidate
-    cluster (preventing cluster-mean chaining drift), and an ambiguity margin
-    against the runner-up cluster in the same camera.
+    cluster (preventing cluster-mean chaining drift), an ambiguity margin
+    against the runner-up cluster in the same camera, and a sliding-window
+    uncertain guard so oscillating existing identities cannot bypass track
+    hysteresis via track-ID churn.
     """
 
     def __init__(
@@ -479,7 +538,9 @@ class NovelFaceClusterQueue:
         self.margin = float(margin)
         self._clock = clock
         self._next_id = 1
+        self._next_guard_id = 1
         self._by_camera: dict[int, OrderedDict[int, NovelFaceCluster]] = {}
+        self._guards_by_camera: dict[int, OrderedDict[int, _UncertainGuard]] = {}
 
     def _prune_camera(
         self,
@@ -488,29 +549,171 @@ class NovelFaceClusterQueue:
         now: float | None = None,
         sample_ts: float | None = None,
     ) -> int:
+        removed = 0
         clusters = self._by_camera.get(camera_id)
-        if not clusters:
-            return 0
-        expired = [
-            cid
-            for cid, c in clusters.items()
-            if (now is not None and now - c.updated_at > self.ttl_s)
-            or (sample_ts is not None and sample_ts - c.last_sample_ts > self.ttl_s)
-        ]
-        for cid in expired:
-            del clusters[cid]
-        if not clusters:
-            self._by_camera.pop(camera_id, None)
-        return len(expired)
+        if clusters:
+            expired = [
+                cid
+                for cid, c in clusters.items()
+                if (now is not None and now - c.updated_at > self.ttl_s)
+                or (sample_ts is not None and sample_ts - c.last_sample_ts > self.ttl_s)
+            ]
+            for cid in expired:
+                del clusters[cid]
+            if not clusters:
+                self._by_camera.pop(camera_id, None)
+            removed = len(expired)
+
+        guards = self._guards_by_camera.get(camera_id)
+        if guards:
+            expired_guards = [
+                gid
+                for gid, g in guards.items()
+                if (now is not None and g.updated_at is not None and now - g.updated_at > self.ttl_s)
+                or (sample_ts is not None and g.last_ts is not None and sample_ts - g.last_ts > self.ttl_s)
+            ]
+            for gid in expired_guards:
+                del guards[gid]
+            if not guards:
+                self._guards_by_camera.pop(camera_id, None)
+        return removed
 
     def prune(self, now: float | None = None) -> int:
         eff_now = now if now is not None else (self._clock() if self._clock is not None else None)
         if eff_now is None:
             return 0
         removed = 0
-        for cam_id in list(self._by_camera):
+        for cam_id in list(set(self._by_camera) | set(self._guards_by_camera)):
             removed += self._prune_camera(cam_id, now=eff_now)
         return removed
+
+    def _best_guard(self, camera_id: int, vec: np.ndarray) -> _UncertainGuard | None:
+        guards = self._guards_by_camera.get(camera_id)
+        if not guards:
+            return None
+        best: _UncertainGuard | None = None
+        best_score = -1.0
+        for guard in guards.values():
+            if guard.mean.shape == vec.shape:
+                sc = float(np.dot(vec, guard.mean))
+                if sc >= self.cluster_match and sc > best_score:
+                    best_score = sc
+                    best = guard
+        return best
+
+    def _clear_guards_matching(self, camera_id: int, vec: np.ndarray, thresh: float) -> int:
+        guards = self._guards_by_camera.get(camera_id)
+        if not guards:
+            return 0
+        to_remove = [
+            gid
+            for gid, guard in guards.items()
+            if guard.mean.shape == vec.shape and float(np.dot(vec, guard.mean)) >= thresh
+        ]
+        for gid in to_remove:
+            del guards[gid]
+        if not guards:
+            self._guards_by_camera.pop(camera_id, None)
+        return len(to_remove)
+
+    def record_uncertain(
+        self,
+        camera_id: int,
+        emb: np.ndarray,
+        similarity: float,
+        *,
+        ts: float | None = None,
+    ) -> bool:
+        """Record an uncertain match for ``camera_id``; True if guard trips and clears clusters."""
+        vec = l2n(emb)
+        if vec.ndim != 1 or vec.shape[0] == 0:
+            return False
+        sim = float(similarity)
+        now_ttl = self._clock() if self._clock is not None else ts
+        self._prune_camera(camera_id, now=now_ttl, sample_ts=ts)
+
+        cam_clusters = self._by_camera.get(camera_id)
+        best_cluster: NovelFaceCluster | None = None
+        best_cluster_score = -1.0
+        if cam_clusters:
+            for cluster in cam_clusters.values():
+                if cluster.mean.shape == vec.shape:
+                    sc = float(np.dot(vec, cluster.mean))
+                    if sc >= self.cluster_match and sc > best_cluster_score:
+                        best_cluster_score = sc
+                        best_cluster = cluster
+
+        guards = self._guards_by_camera.get(camera_id)
+        guard = self._best_guard(camera_id, vec)
+        if guard is None and self.max_clusters_per_camera > 0:
+            if guards is None:
+                guards = OrderedDict()
+                self._guards_by_camera[camera_id] = guards
+            gid = self._next_guard_id
+            self._next_guard_id += 1
+            seed_window = (
+                deque(best_cluster.recent_uncertain, maxlen=UNCERTAIN_WINDOW_SIZE)
+                if best_cluster is not None
+                else deque(maxlen=UNCERTAIN_WINDOW_SIZE)
+            )
+            guard = _UncertainGuard(
+                guard_id=gid,
+                mean=best_cluster.mean.copy() if best_cluster is not None else vec,
+                recent_uncertain=seed_window,
+                last_ts=ts,
+                updated_at=now_ttl,
+            )
+            guards[gid] = guard
+            while len(guards) > self.max_clusters_per_camera:
+                guards.popitem(last=False)
+
+        if guard is not None:
+            guard.recent_uncertain.append(sim)
+            if ts is not None:
+                guard.last_ts = ts
+            if now_ttl is not None:
+                guard.updated_at = now_ttl
+            assert guards is not None
+            guards.move_to_end(guard.guard_id)
+        if best_cluster is not None:
+            best_cluster.recent_uncertain.append(sim)
+
+        tripped = sim >= UNCERTAIN_HARD_ABORT or (guard is not None and guard.tripped)
+        if tripped:
+            self.clear_matching(camera_id, vec, threshold=PAIRWISE_MIN)
+        return tripped
+
+    def check_novel_guard(
+        self,
+        camera_id: int,
+        emb: np.ndarray,
+        similarity: float = 0.0,
+        *,
+        ts: float | None = None,
+    ) -> bool:
+        """Advance any matching camera-level uncertain guard; True while enrollment is held."""
+        vec = l2n(emb)
+        if vec.ndim != 1 or vec.shape[0] == 0:
+            return False
+        now_ttl = self._clock() if self._clock is not None else ts
+        self._prune_camera(camera_id, now=now_ttl, sample_ts=ts)
+        guard = self._best_guard(camera_id, vec)
+        if guard is None:
+            return False
+        guard.recent_uncertain.append(float(similarity))
+        if ts is not None:
+            guard.last_ts = ts
+        if now_ttl is not None:
+            guard.updated_at = now_ttl
+        guards = self._guards_by_camera.get(camera_id)
+        if guards is not None:
+            if guard.uncertain_count == 0:
+                guards.pop(guard.guard_id, None)
+                if not guards:
+                    self._guards_by_camera.pop(camera_id, None)
+                return False
+            guards.move_to_end(guard.guard_id)
+        return guard.tripped
 
     def offer(
         self,
@@ -519,16 +722,21 @@ class NovelFaceClusterQueue:
         *,
         tier: str,
         min_spacing_s: float = ENROLL_SAMPLE_SPACING_S,
+        similarity: float = 0.0,
+        check_guard: bool = True,
     ) -> tuple[str, list[Sample] | None]:
         """Offer one gated novel crop; returns ``(status, samples_or_none)``.
 
-        Status is one of ``"queued" | "skipped_ambiguous" | "too_soon" | "ready"``.
+        Status is one of
+        ``"queued" | "skipped_ambiguous" | "skipped_uncertain" | "too_soon" | "ready"``.
         """
         emb = l2n(sample.embedding)
         if emb.ndim != 1 or emb.shape[0] == 0:
             return "skipped_ambiguous", None
         now_ttl = self._clock() if self._clock is not None else sample.ts
         self._prune_camera(camera_id, now=now_ttl, sample_ts=sample.ts)
+        if check_guard and self.check_novel_guard(camera_id, emb, similarity, ts=sample.ts):
+            return "skipped_uncertain", None
         cam_clusters = self._by_camera.get(camera_id)
 
         scores: list[tuple[float, NovelFaceCluster]] = []
@@ -546,6 +754,12 @@ class NovelFaceClusterQueue:
                 self._by_camera[camera_id] = cam_clusters
             cid = self._next_id
             self._next_id += 1
+            matching_guard = self._best_guard(camera_id, emb)
+            seed_window = (
+                deque(matching_guard.recent_uncertain, maxlen=UNCERTAIN_WINDOW_SIZE)
+                if matching_guard is not None
+                else deque([float(similarity)], maxlen=UNCERTAIN_WINDOW_SIZE)
+            )
             cluster = NovelFaceCluster(
                 cluster_id=cid,
                 camera_id=camera_id,
@@ -555,6 +769,7 @@ class NovelFaceClusterQueue:
                 first_ts=sample.ts,
                 last_sample_ts=sample.ts,
                 updated_at=now_ttl,
+                recent_uncertain=seed_window,
             )
             cam_clusters[cid] = cluster
             while len(cam_clusters) > self.max_clusters_per_camera:
@@ -581,6 +796,7 @@ class NovelFaceClusterQueue:
         best.last_sample_ts = sample.ts
         best.updated_at = now_ttl
         best.mean = quality_weighted_mean(best.samples)
+        best.recent_uncertain.append(float(similarity))
         assert cam_clusters is not None
         cam_clusters.move_to_end(best.cluster_id)
 
@@ -588,6 +804,7 @@ class NovelFaceClusterQueue:
             del cam_clusters[best.cluster_id]
             if not cam_clusters:
                 self._by_camera.pop(camera_id, None)
+            self._clear_guards_matching(camera_id, best.mean, PAIRWISE_MIN)
             return "ready", list(best.samples)
         return "queued", None
 
@@ -597,14 +814,17 @@ class NovelFaceClusterQueue:
         emb: np.ndarray,
         *,
         threshold: float | None = None,
+        clear_guards: bool = False,
     ) -> int:
-        clusters = self._by_camera.get(camera_id)
-        if not clusters:
-            return 0
         vec = l2n(emb)
         if vec.ndim != 1 or vec.shape[0] == 0:
             return 0
         thresh = self.cluster_match if threshold is None else float(threshold)
+        if clear_guards:
+            self._clear_guards_matching(camera_id, vec, thresh)
+        clusters = self._by_camera.get(camera_id)
+        if not clusters:
+            return 0
         to_remove: list[int] = []
         for cid, cluster in clusters.items():
             matched = cluster.mean.shape == vec.shape and float(np.dot(vec, cluster.mean)) >= thresh

@@ -108,9 +108,9 @@ class FacesService:
         self._traces: dict[int, object] = {}
         self.metrics = {
             "crops_consumed": 0, "crops_stale": 0, "crops_rejected": 0, "crops_gate_closed": 0,
-            "nogroup_recreated": 0, "recognized": 0, "uncertain": 0, "novel": 0,
-            "enroll_proposed": 0, "cluster_enrolled": 0, "cluster_skipped_ambiguous": 0,
-            "events_emitted": 0,
+            "nogroup_recreated": 0, "recognized": 0, "uncertain": 0, "uncertain_aborted": 0,
+            "novel": 0, "enroll_proposed": 0, "cluster_enrolled": 0,
+            "cluster_skipped_ambiguous": 0, "events_emitted": 0,
         }
         self.last_crop_at: float | None = None
         self.running = True
@@ -315,7 +315,8 @@ class FacesService:
                 return
             packet["st"] = "known"
             self.metrics["recognized"] += 1
-            self._novel_clusters.clear_matching(camera_id, emb, threshold=RECOGNIZED)
+            state.abort_collection()
+            self._novel_clusters.clear_matching(camera_id, emb, threshold=RECOGNIZED, clear_guards=True)
             try:
                 self.transient.set(resolved_key(camera_id, track_id), str(agreed), ex=RESOLVED_TTL_S)
             except Exception:
@@ -354,13 +355,37 @@ class FacesService:
             self.metrics["uncertain"] += 1
             packet["st"] = "uncertain"
             self._publish(camera_id, packet)
-            trace.emit_throttled(
-                f"uncertain:{camera_id}:{track_id}", 5.0, "face",
-                f"identity: {who} is uncertain (closest similarity {result.top1:.2f} is between the "
-                f"new-person and match bands) → not recognised, not enrolled",
-                track=track_id,
+            if payload.get("overlapping") or payload.get("box_jump"):
+                trace.emit_throttled(
+                    f"uncertain:{camera_id}:{track_id}", 5.0, "face",
+                    f"identity: {who} is uncertain (closest similarity {result.top1:.2f} is between the "
+                    f"new-person and match bands) → not recognised, not enrolled",
+                    track=track_id,
+                )
+                return
+            track_aborted = state.record_uncertain(result.top1)
+            cluster_aborted = self._novel_clusters.record_uncertain(
+                camera_id, emb, result.top1, ts=capture_ts
             )
-            state.abort_collection()
+            if track_aborted or cluster_aborted:
+                self.metrics["uncertain_aborted"] += 1
+                for prev in state.collected:
+                    self._novel_clusters.clear_matching(camera_id, prev.embedding, threshold=PAIRWISE_MIN)
+                self._novel_clusters.clear_matching(camera_id, emb, threshold=PAIRWISE_MIN)
+                state.abort_collection(clear_uncertain=False)
+                trace.emit_throttled(
+                    f"uncertain_abort:{camera_id}:{track_id}", 5.0, "face",
+                    f"identity: {who} is uncertain (closest similarity {result.top1:.2f} is between the "
+                    f"new-person and match bands) → not recognised, enrollment aborted",
+                    track=track_id,
+                )
+            else:
+                trace.emit_throttled(
+                    f"uncertain:{camera_id}:{track_id}", 5.0, "face",
+                    f"identity: {who} is uncertain (closest similarity {result.top1:.2f} is between the "
+                    f"new-person and match bands) → pausing enrollment, not recognised",
+                    track=track_id,
+                )
             return
 
         self.metrics["novel"] += 1
@@ -403,6 +428,20 @@ class FacesService:
                 track=track_id,
             )
             return
+        state.record_novel_decision(result.top1)
+        cluster_guard_tripped = self._novel_clusters.check_novel_guard(
+            camera_id, emb, result.top1, ts=capture_ts
+        )
+        if state.uncertain_tripped or cluster_guard_tripped:
+            state.abort_collection(clear_uncertain=False)
+            packet["st"] = "uncertain"
+            self._publish(camera_id, packet)
+            trace.emit_throttled(
+                f"uncertain_hold:{camera_id}:{track_id}", 5.0, "face",
+                f"identity: {who} recently matched near the uncertain band → holding enrollment",
+                track=track_id,
+            )
+            return
         sample = Sample(emb, quality, capture_ts, thumb)
         ready = state.offer_sample(sample, tier=tier)
         if ready:
@@ -423,7 +462,12 @@ class FacesService:
             return
 
         cluster_status, cluster_samples = self._novel_clusters.offer(
-            camera_id, sample, tier=tier, min_spacing_s=ENROLL_SAMPLE_SPACING_S
+            camera_id,
+            sample,
+            tier=tier,
+            min_spacing_s=ENROLL_SAMPLE_SPACING_S,
+            similarity=result.top1,
+            check_guard=False,
         )
         if cluster_status == "ready" and cluster_samples:
             first_ts = cluster_samples[0].ts
@@ -480,9 +524,9 @@ class FacesService:
         state.enrolled = True
         state.enroll_key = enroll_key
         state.abort_collection()
-        self._novel_clusters.clear_matching(camera_id, mean, threshold=PAIRWISE_MIN)
+        self._novel_clusters.clear_matching(camera_id, mean, threshold=PAIRWISE_MIN, clear_guards=True)
         for sample in samples:
-            self._novel_clusters.clear_matching(camera_id, sample.embedding, threshold=PAIRWISE_MIN)
+            self._novel_clusters.clear_matching(camera_id, sample.embedding, threshold=PAIRWISE_MIN, clear_guards=True)
         for (cam_id, _tid), other_state in self._tracks.items():
             if cam_id == camera_id and other_state is not state and other_state.collected:
                 if any(
