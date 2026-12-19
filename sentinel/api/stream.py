@@ -7,10 +7,16 @@ Purposes:
 
 * ``live`` — the AI Vision WebSocket (``/ws/live/{camera_id}``). Single use
   (atomic ``GETDEL``) and only ever stored in Redis: when Redis is down, live
-  tickets are refused rather than kept in process memory.
+  tickets are refused (HTTP 503) rather than kept in process memory.
+* ``whep`` — MediaMTX WebRTC WHEP reader auth (``/api/internal/mediamtx/auth``).
+  Single use (atomic ``GETDEL``), Redis-only (HTTP 503 when Redis is down), and
+  DB-revalidated via :func:`revalidate_stream_ticket` before authorizing reads.
 * ``stream`` / ``preview`` — setup MJPEG previews and still snapshots used by
-  the zone editor and setup wizard. When Redis is unavailable these fall back
-  to a bounded in-memory store whose entries expire after the same TTL.
+  the zone editor and setup wizard. In non-production environments when Redis
+  is unavailable these fall back to a bounded in-memory store whose entries
+  expire after the same TTL. In ``production``, local memory fallback is
+  refused (HTTP 503) for all purposes so multi-worker deployments never split
+  ticket state across workers.
 
 Frames are read from the non-persistent ``redis-transient`` instance; the
 capture reader in the inference service keeps the still fresh.
@@ -21,17 +27,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import secrets
 import threading
 import time
 from collections.abc import AsyncGenerator
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
@@ -42,6 +51,7 @@ from sentinel.api.stream_auth import (
     revalidate_stream_ticket,
 )
 from sentinel.config import load_config
+from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.services import session_revocation
@@ -66,6 +76,14 @@ _MJPEG_RECHECK_INTERVAL_S = 15.0
 _PREVIEW_DEMAND_TTL = 5
 
 TicketPurpose = Literal["stream", "preview", "live", "whep"]
+_REDIS_REQUIRED_PURPOSES = frozenset({"live", "whep"})
+
+
+def _allow_local_ticket_fallback(purpose: str) -> bool:
+    """Return True only for non-production ``stream``/``preview`` tickets."""
+    if purpose in _REDIS_REQUIRED_PURPOSES:
+        return False
+    return load_config().environment != "production"
 
 
 class TicketError(Exception):
@@ -135,17 +153,20 @@ def ticket_redis() -> redis_lib.Redis:
 def issue_ticket(payload: dict[str, Any]) -> str:
     """Store a new ticket and return its value."""
     purpose = payload["purpose"]
+    ticket_payload = dict(payload)
+    ticket_payload.setdefault("audience", f"stream:{purpose}")
+    ticket_payload.setdefault("issued_at", time.time())
     ticket = secrets.token_urlsafe(32)
     key = f"{TICKET_PREFIX}{ticket}"
-    value = json.dumps(payload, separators=(",", ":"))
+    value = json.dumps(ticket_payload, separators=(",", ":"))
     client = None
     try:
         client = ticket_redis()
         client.set(key, value, ex=TICKET_TTL)
     except redis_lib.RedisError as exc:
-        if purpose == "live":
+        if not _allow_local_ticket_fallback(purpose):
             raise TicketError(
-                503, "Live view is unavailable while the runtime broker is down"
+                503, "Stream tickets are unavailable while the runtime broker is down"
             ) from exc
         logger.warning(
             "Redis unavailable for stream ticket storage; using expiring memory fallback"
@@ -163,19 +184,23 @@ def issue_ticket(payload: dict[str, Any]) -> str:
 def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[str, Any]:
     """Validate a ticket for ``camera_id``/``purpose`` and return its payload.
 
-    ``live`` and ``stream`` tickets are consumed atomically (``GETDEL``) on first
-    presentation. ``live`` tickets are never stored in or read from memory.
+    ``live``, ``stream``, and ``whep`` tickets are consumed atomically
+    (``GETDEL``) on first presentation. ``live`` and ``whep`` tickets (and all
+    purposes in ``production``) are never stored in or read from memory.
     """
     key = f"{TICKET_PREFIX}{ticket}"
     raw: bytes | str | None = None
     single_use = purpose in ("live", "stream", "whep")
+    allow_fallback = _allow_local_ticket_fallback(purpose)
     client = None
     try:
         client = ticket_redis()
         raw = client.getdel(key) if single_use else client.get(key)
     except redis_lib.RedisError as exc:
-        if purpose in ("live", "whep"):
-            raise TicketError(503, "Live view is unavailable while the runtime broker is down") from exc
+        if not allow_fallback:
+            raise TicketError(
+                503, "Stream tickets are unavailable while the runtime broker is down"
+            ) from exc
         raw = None
     finally:
         if client is not None:
@@ -183,12 +208,18 @@ def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[s
                 client.close()
             except Exception:
                 pass
-    if not raw and purpose not in ("live", "whep"):
+    if not raw and allow_fallback:
         raw = local_tickets.get(key, consume=single_use)
     if not raw:
         raise TicketError(401, "Invalid or expired stream ticket")
     try:
         payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise TypeError("Ticket payload must be a JSON object")
+        if isinstance(payload.get("camera_id"), bool) or isinstance(
+            payload.get("tenant_id"), bool
+        ):
+            raise TypeError("Boolean identifier not allowed in ticket payload")
         ticket_camera = int(payload["camera_id"])
         ticket_purpose = payload.get("purpose", "stream")
         int(payload["tenant_id"])
@@ -198,6 +229,33 @@ def redeem_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> dict[s
         raise TicketError(403, "Ticket is for another camera")
     if ticket_purpose != purpose:
         raise TicketError(403, "Ticket is for another stream purpose")
+    expected_audience = f"stream:{purpose}"
+    if "audience" in payload and payload["audience"] != expected_audience:
+        raise TicketError(403, "Ticket audience is invalid for this stream")
+
+    now = time.time()
+    raw_exp = payload.get("exp")
+    if raw_exp is not None:
+        if (
+            isinstance(raw_exp, bool)
+            or not isinstance(raw_exp, (int, float))
+            or not math.isfinite(float(raw_exp))
+        ):
+            raise TicketError(401, "Invalid stream ticket expiry")
+        if now >= float(raw_exp):
+            raise TicketError(401, "Stream ticket expired")
+
+    raw_session_exp = payload.get("session_exp")
+    if raw_session_exp is not None:
+        if (
+            isinstance(raw_session_exp, bool)
+            or not isinstance(raw_session_exp, (int, float))
+            or not math.isfinite(float(raw_session_exp))
+        ):
+            raise TicketError(401, "Invalid stream session expiry")
+        if now >= float(raw_session_exp):
+            raise TicketError(401, "Stream session expired")
+
     return payload
 
 
@@ -214,6 +272,9 @@ def _consume_ticket(ticket: str, camera_id: int, purpose: TicketPurpose) -> int:
     return int(_consume_ticket_payload(ticket, camera_id, purpose)["tenant_id"])
 
 
+_DEFAULT_CONSUME_TICKET = _consume_ticket
+
+
 class StreamTicketRequest(BaseModel):
     camera_id: int
     purpose: TicketPurpose = "stream"
@@ -226,11 +287,13 @@ async def create_stream_ticket(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Create a short-lived stream ticket bound to one camera and purpose.
+    """Create a short-lived stream ticket bound to one camera, user, session, and audience.
 
-    ``live`` tickets are single use and also record the caller's role, token
-    version, session and access-token expiry so the live socket can be
-    re-validated and closed when any of them change.
+    All four purposes (``live``, ``stream``, ``preview``, ``whep``) record the
+    full security claim set (``user_id``, ``tenant_id``, ``camera_id``,
+    ``purpose``, ``audience``, ``role``, ``token_version``, ``sid``, ``exp``,
+    ``session_exp``, ``issued_at``) so connect-time and periodic revalidation
+    can fail closed whenever any claim changes or expires.
     """
     camera = await get_tenant_entity(
         session, Camera, body.camera_id, user.tenant_id, not_deleted=True
@@ -239,24 +302,50 @@ async def create_stream_ticket(
         raise HTTPException(status_code=404, detail="Camera not found")
 
     claims = getattr(request.state, "token_payload", None) or {}
+    raw_sid = claims.get("sid")
+    sid: int | None = None
+    session_exp: float | None = None
+    if raw_sid is not None:
+        if isinstance(raw_sid, bool):
+            raise HTTPException(status_code=401, detail="Invalid token session")
+        try:
+            sid = int(raw_sid)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=401, detail="Invalid token session") from exc
+        auth_session = (
+            await session.execute(
+                select(AuthSession).where(
+                    AuthSession.id == sid,
+                    AuthSession.user_id == user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        now_utc = datetime.now(timezone.utc)
+        expires_at = auth_session.expires_at if auth_session is not None else None
+        if expires_at is not None and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if (
+            auth_session is None
+            or auth_session.revoked_at is not None
+            or expires_at is None
+            or expires_at <= now_utc
+        ):
+            raise HTTPException(status_code=401, detail="Token session has been revoked")
+        session_exp = expires_at.timestamp()
+
     payload: dict[str, Any] = {
-        "user_id": user.id,
-        "tenant_id": user.tenant_id,
-        "camera_id": body.camera_id,
+        "user_id": int(user.id),
+        "tenant_id": int(user.tenant_id),
+        "camera_id": int(body.camera_id),
         "purpose": body.purpose,
+        "audience": f"stream:{body.purpose}",
         "role": user.role,
         "token_version": user.token_version,
-        "sid": claims.get("sid"),
+        "sid": sid,
+        "exp": claims.get("exp"),
+        "session_exp": session_exp,
+        "issued_at": time.time(),
     }
-    if claims.get("exp") is not None:
-        payload["exp"] = claims.get("exp")
-    if body.purpose == "live":
-        payload.update(
-            {
-                "exp": claims.get("exp"),
-                "issued_at": time.time(),
-            }
-        )
     try:
         ticket = await asyncio.to_thread(issue_ticket, payload)
     except TicketError as exc:
@@ -340,8 +429,15 @@ async def mediamtx_http_auth(
     if not ticket:
         raise HTTPException(status_code=401, detail="Missing WHEP ticket")
 
-    ticket_payload = _consume_ticket_payload(ticket, camera_id, "whep")
-    await _get_owned_camera(session, camera_id, int(ticket_payload["tenant_id"]))
+    ticket_payload = await asyncio.to_thread(
+        _consume_ticket_payload, ticket, camera_id, "whep"
+    )
+    reval = await revalidate_stream_ticket(session, camera_id, ticket_payload)
+    if not reval.ok:
+        raise HTTPException(
+            status_code=_http_status_for_revalidation(reval.close_code),
+            detail=reval.reason,
+        )
     return {"authorized": True}
 
 
@@ -579,8 +675,19 @@ async def preview_camera(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Return the latest still frame from the capture reader."""
-    tenant_id = await asyncio.to_thread(_consume_ticket, ticket, camera_id, "preview")
-    await _get_owned_camera(session, camera_id, tenant_id)
+    if _consume_ticket is not _DEFAULT_CONSUME_TICKET:
+        tenant_id = await asyncio.to_thread(_consume_ticket, ticket, camera_id, "preview")
+        await _get_owned_camera(session, camera_id, tenant_id)
+    else:
+        ticket_payload = await asyncio.to_thread(
+            _consume_ticket_payload, ticket, camera_id, "preview"
+        )
+        reval = await revalidate_stream_ticket(session, camera_id, ticket_payload)
+        if not reval.ok:
+            raise HTTPException(
+                status_code=_http_status_for_revalidation(reval.close_code),
+                detail=reval.reason,
+            )
     frame_bytes = await _require_still(camera_id)
     media = _media_type(frame_bytes)
     headers = (

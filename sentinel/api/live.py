@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -185,14 +186,24 @@ async def _audit(
 
 
 def _deadline(payload: dict[str, Any], max_hours: float) -> float:
-    """Monotonic deadline: access-token expiry, capped at ``max_hours``."""
+    """Monotonic deadline: earliest of ``exp``, ``session_exp``, and ``max_hours`` cap."""
     now_wall = time.time()
     issued = payload.get("issued_at")
-    issued = float(issued) if isinstance(issued, (int, float)) else now_wall
-    deadline_wall = min(issued, now_wall) + max_hours * 3600.0
-    exp = payload.get("exp")
-    if isinstance(exp, (int, float)) and not isinstance(exp, bool):
-        deadline_wall = min(deadline_wall, float(exp))
+    if (
+        isinstance(issued, (int, float))
+        and not isinstance(issued, bool)
+        and math.isfinite(float(issued))
+    ):
+        issued_ts = float(issued)
+    else:
+        issued_ts = now_wall
+    deadline_wall = min(issued_ts, now_wall) + max_hours * 3600.0
+    for claim_key in ("exp", "session_exp"):
+        raw = payload.get(claim_key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val):
+                deadline_wall = min(deadline_wall, val)
     return time.monotonic() + max(0.0, deadline_wall - now_wall)
 
 
