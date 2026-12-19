@@ -13,16 +13,17 @@ from sentinel.version import API_VERSION, __version__
 
 
 def test_version_and_sdk_v4_generation():
-    assert __version__ == "4.0.0"
-    assert API_VERSION == "4.0"
+    parts = __version__.split(".")
+    assert len(parts) == 3 and all(p.isdigit() for p in parts)
+    assert API_VERSION == f"{parts[0]}.{parts[1]}"
 
     py_files = global_sdk_generator.generate_python_sdk()
-    assert 'version = "4.0.0"' in py_files["pyproject.toml"]
+    assert f'version = "{__version__}"' in py_files["pyproject.toml"]
     assert "verify_c2pa" in py_files["sentinel_client/client.py"]
     assert "predict_handover" in py_files["sentinel_client/client.py"]
 
     ts_files = global_sdk_generator.generate_typescript_sdk()
-    assert '"version": "4.0.0"' in ts_files["package.json"]
+    assert f'"version": "{__version__}"' in ts_files["package.json"]
     assert "verifyC2pa" in ts_files["src/client.ts"]
 
     zip_bytes = global_sdk_generator.build_zip_bundle("python")
@@ -49,7 +50,8 @@ def test_get_engine_postgresql_ha_pooling_params(monkeypatch):
 async def test_sdk_stats_and_bundle_api(authed_client):
     stats = await authed_client.get("/api/sdk/stats")
     assert stats.status_code == 200
-    assert stats.json()["generator_version"] == "4.0.0"
+    assert stats.json()["generator_version"] == __version__
+    assert stats.json()["sdk_version"] == __version__
 
     bundle = await authed_client.get("/api/sdk/bundle/python")
     assert bundle.status_code == 200

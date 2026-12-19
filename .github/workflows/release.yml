@@ -1,0 +1,104 @@
+name: Sentinel release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and attest artifacts without publishing a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: sentinel-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install release build dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements-core.lock
+          python -m pip install build wheel setuptools
+
+      - name: Enforce release version synchronization and deployment gates
+        run: |
+          python scripts/bump_version.py --check
+          python scripts/check_release.py
+          VERSION="$(python -c 'from sentinel.version import __version__; print(__version__)')"
+          echo "SENTINEL_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+            if [ "${TAG_VER}" != "${VERSION}" ]; then
+              echo "Tag ${GITHUB_REF} does not match sentinel/version.py (${VERSION})" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Compute deterministic SOURCE_DATE_EPOCH
+        run: |
+          EPOCH="$(git log -1 --pretty=%ct)"
+          echo "SOURCE_DATE_EPOCH=${EPOCH}" >> "$GITHUB_ENV"
+          echo "Using SOURCE_DATE_EPOCH=${EPOCH}"
+
+      - name: Build reproducible source archive, wheel, and sdist
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          mkdir -p dist/release
+          git archive --format=tar --prefix="sentinel-${SENTINEL_VERSION}/" HEAD \
+            | gzip -n > "dist/release/sentinel-${SENTINEL_VERSION}-source.tar.gz"
+          python -m build --no-isolation --outdir dist/release .
+          python -c "from pathlib import Path; from scripts.package_release import verify_wheel_contents; [verify_wheel_contents(p) for p in Path('dist/release').glob('*.whl')]"
+
+      - name: Generate CycloneDX SBOM, SHA256SUMS.txt, and Ed25519 signature
+        env:
+          SENTINEL_RELEASE_SIGNING_KEY_PEM: ${{ secrets.SENTINEL_RELEASE_SIGNING_KEY_PEM }}
+        run: |
+          python scripts/generate_release_manifest.py \
+            --dist-dir dist/release \
+            --version "${SENTINEL_VERSION}" \
+            --source-date-epoch "${SOURCE_DATE_EPOCH}"
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+          if [ -f dist/release/SHA256SUMS.txt.sig ]; then
+            python scripts/generate_release_manifest.py --dist-dir dist/release --verify
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/release/*"
+
+      - name: Upload signed release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sentinel-release-${{ env.SENTINEL_VERSION }}
+          path: dist/release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/release/* \
+            --title "Sentinel ${SENTINEL_VERSION}" \
+            --generate-notes

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sentinel.api.deps import get_current_user
 from sentinel.models.user import User
 from sentinel.sdk.generator import global_sdk_generator
+from sentinel.version import __version__
 
 router = APIRouter(prefix="/api/sdk", tags=["sdk"])
 
@@ -20,8 +21,8 @@ async def get_sdk_stats(
     """Retrieve supported SDK languages and features."""
     return {
         "supported_languages": ["python", "typescript", "go"],
-        "generator_version": "4.0.0",
-        "sdk_version": "4.0.0",
+        "generator_version": __version__,
+        "sdk_version": __version__,
         "features": [
             "Typed asynchronous HTTP client",
             "Automatic JWT Bearer token injection",

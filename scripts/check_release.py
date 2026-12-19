@@ -1,9 +1,10 @@
-"""Fail when checked-in Sentinel release versions or package contracts drift apart."""
+"""Fail when checked-in Sentinel release versions, deployment contracts, or package contracts drift apart."""
 
 from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -11,33 +12,111 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from sentinel.version import __version__  # noqa: E402
+from sentinel.version import API_VERSION, __version__
 
 
-def _package_version(path: str) -> str:
-    data = json.loads((ROOT / path).read_text(encoding="utf-8"))
+def _package_version(root: Path, path: str) -> str:
+    data = json.loads((root / path).read_text(encoding="utf-8"))
     return str(data["version"])
 
 
-def _dockerfile_version(path: str) -> str:
-    text = (ROOT / path).read_text(encoding="utf-8")
+def _package_lock_versions(root: Path, path: str) -> tuple[str, str]:
+    data = json.loads((root / path).read_text(encoding="utf-8"))
+    root_version = str(data.get("version", ""))
+    packages = data.get("packages") or {}
+    root_pkg = packages.get("") if isinstance(packages, dict) else None
+    pkg_version = str(root_pkg.get("version", "")) if isinstance(root_pkg, dict) else ""
+    return root_version, pkg_version
+
+
+def _dockerfile_version(root: Path, path: str) -> str:
+    text = (root / path).read_text(encoding="utf-8")
     match = re.search(r"^\s*ARG\s+SENTINEL_VERSION=([^\s]+)", text, re.MULTILINE)
     if not match:
         raise RuntimeError(f"ARG SENTINEL_VERSION is missing from {path}")
     return match.group(1)
 
 
-def main() -> int:
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    jetson_compose = (ROOT / "docker-compose.jetson.yml").read_text(encoding="utf-8")
-    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    setup_text = (ROOT / "setup.py").read_text(encoding="utf-8")
-    expected_jetson = f"{__version__}-jp61"
+def _citation_version(root: Path, path: str = "CITATION.cff") -> str:
+    text = (root / path).read_text(encoding="utf-8")
+    match = re.search(r'^version:\s*["\']?([^"\'\s]+)["\']?', text, re.MULTILINE)
+    if not match:
+        raise RuntimeError(f"version field is missing from {path}")
+    return match.group(1)
+
+
+def _claude_md_header_version(root: Path, path: str = "CLAUDE.md") -> str:
+    text = (root / path).read_text(encoding="utf-8")
+    match = re.search(r"^#\s+CLAUDE\.md\s+—\s+Sentinel\s+(\d+\.\d+)", text, re.MULTILINE)
+    if not match:
+        raise RuntimeError(f"Sentinel version header is missing from {path}")
+    return match.group(1)
+
+
+def _capability_matrix_header_version(root: Path, path: str = "docs/CAPABILITY_MATRIX.md") -> str:
+    text = (root / path).read_text(encoding="utf-8")
+    match = re.search(r"^#\s+Sentinel\s+(\d+\.\d+\.\d+)\s+Capability Matrix", text, re.MULTILINE)
+    if not match:
+        raise RuntimeError(f"Sentinel version title header is missing from {path}")
+    return match.group(1)
+
+
+def _run_deployment_surface_audit(root: Path) -> None:
+    auditor = root / "scripts" / "audit_deployment_surface.py"
+    if not auditor.is_file():
+        auditor = ROOT / "scripts" / "audit_deployment_surface.py"
+    proc = subprocess.run(
+        [sys.executable, str(auditor), "--no-docker", "--compose-dir", str(root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        details = (proc.stdout + "\n" + proc.stderr).strip()
+        raise RuntimeError(
+            f"Deployment surface audit failed (exit {proc.returncode}):\n{details}"
+        )
+
+
+def run_release_checks(
+    root: Path = ROOT,
+    *,
+    expected_version: str | None = None,
+    expected_api_version: str | None = None,
+) -> str:
+    """Validate all checked-in version strings, dist assets, and static deployment contracts."""
+    if expected_version is None:
+        version_py = (root / "sentinel" / "version.py").read_text(encoding="utf-8")
+        ver_match = re.search(r'^__version__\s*=\s*"([^"]+)"', version_py, re.MULTILINE)
+        api_match = re.search(r'^API_VERSION\s*=\s*"([^"]+)"', version_py, re.MULTILINE)
+        ver = ver_match.group(1) if ver_match else __version__
+        api_ver = api_match.group(1) if api_match else API_VERSION
+    else:
+        ver = expected_version
+        api_ver = expected_api_version or ".".join(ver.split(".")[:2])
+
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    jetson_compose = (root / "docker-compose.jetson.yml").read_text(encoding="utf-8")
+    postgres_compose = (root / "docker-compose.postgres.yml").read_text(encoding="utf-8")
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    setup_text = (root / "setup.py").read_text(encoding="utf-8")
+    expected_jetson = f"{ver}-jp61"
+
+    fe_lock_root, fe_lock_pkg = _package_lock_versions(root, "frontend/package-lock.json")
+    web_lock_root, web_lock_pkg = _package_lock_versions(root, "web/package-lock.json")
 
     versions: dict[str, tuple[str, str]] = {
-        "backend": (__version__, __version__),
-        "dashboard": (_package_version("frontend/package.json"), __version__),
-        "marketing": (_package_version("web/package.json"), __version__),
+        "backend": (ver, ver),
+        "api-version": (api_ver, ".".join(ver.split(".")[:2])),
+        "dashboard": (_package_version(root, "frontend/package.json"), ver),
+        "dashboard-lock-root": (fe_lock_root, ver),
+        "dashboard-lock-package": (fe_lock_pkg, ver),
+        "marketing": (_package_version(root, "web/package.json"), ver),
+        "marketing-lock-root": (web_lock_root, ver),
+        "marketing-lock-package": (web_lock_pkg, ver),
+        "citation-cff": (_citation_version(root), ver),
+        "claude-md-header": (_claude_md_header_version(root), api_ver),
+        "capability-matrix-header": (_capability_matrix_header_version(root), ver),
         "pyproject-python": (
             str(pyproject.get("project", {}).get("requires-python", "")),
             ">=3.12",
@@ -60,7 +139,7 @@ def main() -> int:
     versions["setup-python"] = (setup_py_match.group(1), ">=3.12")
 
     for df in ("Dockerfile", "Dockerfile.inference", "Dockerfile.jetson"):
-        versions[df] = (_dockerfile_version(df), __version__)
+        versions[df] = (_dockerfile_version(root, df), ver)
 
     for image in ("sentinel-core", "sentinel-inference"):
         matches = re.findall(rf"image:\s*{re.escape(image)}:([^\s]+)", compose)
@@ -68,7 +147,14 @@ def main() -> int:
             raise RuntimeError(f"{image} release tag is missing from Compose")
         for idx, tag in enumerate(matches):
             key = image if idx == 0 else f"{image}[{idx}]"
-            versions[key] = (tag, __version__)
+            versions[key] = (tag, ver)
+
+    pg_matches = re.findall(r"image:\s*sentinel-core:([^\s]+)", postgres_compose)
+    if not pg_matches:
+        raise RuntimeError("sentinel-core release tag is missing from docker-compose.postgres.yml")
+    for idx, tag in enumerate(pg_matches):
+        key = "postgres-sentinel-core" if idx == 0 else f"postgres-sentinel-core[{idx}]"
+        versions[key] = (tag, ver)
 
     jetson_matches = re.findall(
         r"image:\s*sentinel-inference-jetson:([^\s]+)", jetson_compose
@@ -91,7 +177,7 @@ def main() -> int:
         "MANIFEST.in",
         "sentinel/web/static/index.html",
     )
-    missing_files = [rel for rel in required_dist_files if not (ROOT / rel).is_file()]
+    missing_files = [rel for rel in required_dist_files if not (root / rel).is_file()]
     if missing_files:
         raise RuntimeError(
             f"Missing required release distribution assets: {', '.join(missing_files)}"
@@ -108,9 +194,16 @@ def main() -> int:
             for component, detail in sorted(mismatches.items())
         )
         raise RuntimeError(
-            f"Release version drift at {__version__}: {details}"
+            f"Release version drift at {ver}: {details}"
         )
-    print(f"Sentinel release versions synchronized at {__version__}")
+
+    _run_deployment_surface_audit(root)
+    return ver
+
+
+def main() -> int:
+    ver = run_release_checks(ROOT)
+    print(f"Sentinel release versions and deployment contracts synchronized at {ver}")
     return 0
 
 

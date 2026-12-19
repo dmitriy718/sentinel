@@ -7,6 +7,8 @@ import logging
 import zipfile
 from pathlib import Path
 
+from sentinel.version import API_VERSION, __version__
+
 logger = logging.getLogger("sentinel.sdk")
 
 
@@ -20,14 +22,14 @@ class SDKGenerator:
         """Generate complete Python async client SDK."""
         files = {}
 
-        files["pyproject.toml"] = """[build-system]
+        files["pyproject.toml"] = f"""[build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
 name = "sentinel-client-python"
-version = "4.0.0"
-description = "Official Python Async Client for Sentinel 4.0 AI Edge Vision Appliance"
+version = "{__version__}"
+description = "Official Python Async Client for Sentinel {API_VERSION} AI Edge Vision Appliance"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -161,20 +163,20 @@ class SentinelClient:
         """Generate complete TypeScript client SDK."""
         files = {}
 
-        files["package.json"] = """{
+        files["package.json"] = f"""{{
   "name": "@sentinel-ai/client",
-  "version": "4.0.0",
-  "description": "Official TypeScript/JavaScript Client SDK for Sentinel 4.0 AI",
+  "version": "{__version__}",
+  "description": "Official TypeScript/JavaScript Client SDK for Sentinel {API_VERSION} AI",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "scripts": {
+  "scripts": {{
     "build": "tsc"
-  },
-  "dependencies": {},
-  "devDependencies": {
+  }},
+  "dependencies": {{}},
+  "devDependencies": {{
     "typescript": "^5.0.0"
-  }
-}
+  }}
+}}
 """
 
         files["tsconfig.json"] = """{

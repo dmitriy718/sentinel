@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
 from sentinel.security.hardware_rot import HardwareRootOfTrust, global_hardware_rot
+from sentinel.version import __version__
 
 # Official C2PA JUMBF UUID box type (16 bytes): d8fec3d6-1b0e-483c-9297-5828877ec481
 C2PA_JUMBF_UUID = bytes.fromhex("d8fec3d61b0e483c92975828877ec481")
@@ -68,7 +69,7 @@ def build_c2pa_manifest(
     signer = rot or global_hardware_rot
     claim = {
         "c2pa_version": "2.1",
-        "claim_generator": "Sentinel/4.0.0",
+        "claim_generator": f"Sentinel/{__version__}",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "camera_id": int(camera_id),
         "assertions": [

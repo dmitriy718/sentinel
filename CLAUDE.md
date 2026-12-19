@@ -1,6 +1,6 @@
-# CLAUDE.md — Sentinel 3.0 Engineering & Agent Reference
+# CLAUDE.md — Sentinel 4.0 Engineering & Agent Reference
 
-Sentinel 3.0 is a local-first AI camera operations, physical-event early warning, and consented face recognition platform running on Python 3.12 and Node.js 22 across Linux x86-64 NVIDIA GPU servers, ARM64 NVIDIA Jetson Orin edge appliances (JetPack 6.1), and CUDA development workstations.
+Sentinel 4.0 is a local-first AI camera operations, physical-event early warning, and consented face recognition platform running on Python 3.12 and Node.js 22 across Linux x86-64 NVIDIA GPU servers, ARM64 NVIDIA Jetson Orin edge appliances (JetPack 6.1), and CUDA development workstations.
 
 ## Non-negotiable architectural invariants
 

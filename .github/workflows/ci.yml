@@ -3,8 +3,14 @@ name: Sentinel validation
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_gpu_lane:
+        description: "Run self-hosted GPU hardware integration lane"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -100,7 +106,7 @@ jobs:
       - name: Validate shell entrypoints
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck
+          sudo apt-get install -y shellcheck python3-yaml
           shellcheck scripts/*.sh
       - name: Validate Compose renderings
         run: |
@@ -108,6 +114,101 @@ jobs:
           docker compose config --quiet
           docker compose -f docker-compose.yml -f docker-compose.camera.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.jetson.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.postgres.yml config --quiet
+      - name: Audit deployment attack surface
+        run: python3 scripts/audit_deployment_surface.py --json
+
+  integration-hardening:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:8.2.4-alpine@sha256:a308ca111032fa8f306a2dc7be7ba5deb8b777ed5d258c733cddba48a1fd7904
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af >/dev/null
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install locked runtimes and test tools
+        run: |
+          python -m pip install --require-hashes -r requirements-core.lock
+          python -m pip install --require-hashes --no-deps --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements-inference-amd64.lock
+          python -m pip install -r requirements-dev.txt
+      - name: Migrations, destructive recovery, stream revocation & GPU/WHEP contracts
+        env:
+          SENTINEL_ENV: test
+          SENTINEL_REDIS_URL: redis://127.0.0.1:6379/0
+        run: |
+          python -m pytest -v \
+            tests/test_migration_runner.py \
+            tests/test_migrations_4_0.py \
+            tests/test_migration_012.py \
+            tests/test_footage_integrity.py \
+            tests/test_footage_executor.py \
+            tests/test_auth_adversarial_integration.py \
+            tests/test_cross_tenant_mutations.py \
+            tests/test_vram_ledger_4_0.py \
+            tests/test_gpu_runtime_ledger_and_voi.py \
+            tests/test_whep_nvenc_gateway.py
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Frontend Playwright browser E2E
+        run: |
+          mkdir -p .venv/bin
+          ln -sf "$(which python)" .venv/bin/python
+          cd frontend
+          npm ci
+          npx playwright install --with-deps chromium
+          npx playwright test --project=chromium
+
+  gpu-hardware-integration:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_gpu_lane == true) ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify NVIDIA GPU availability
+        run: nvidia-smi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install locked GPU runtimes and test tools
+        run: |
+          python -m pip install --require-hashes -r requirements-core.lock
+          python -m pip install --require-hashes --no-deps --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements-inference-amd64.lock
+          python -m pip install -r requirements-dev.txt
+      - name: Run real-model GPU hardware tests
+        env:
+          SENTINEL_ENV: test
+          SENTINEL_REQUIRE_REAL_MODEL: "1"
+        run: python -m pytest -m real_model -v
+      - name: Verify GPU contention, camera capture & WHEP gateway lanes
+        env:
+          SENTINEL_ENV: test
+        run: |
+          python -m pytest -v \
+            tests/test_vram_ledger_4_0.py \
+            tests/test_gpu_runtime_ledger_and_voi.py \
+            tests/test_whep_nvenc_gateway.py \
+            tests/test_gpu_tensor_bus_iobinding_cuda.py
 
   portable-images:
     runs-on: ubuntu-24.04
