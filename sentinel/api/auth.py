@@ -6,9 +6,9 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import (
@@ -28,6 +28,7 @@ from sentinel.middleware.rate_limit import (
     clear_rate_limit,
     enforce_rate_limit,
 )
+from sentinel.services import session_revocation
 from sentinel.utils.audit import log_audit
 from sentinel.utils.security import verify_password_or_dummy
 
@@ -191,13 +192,16 @@ def _set_auth_cookies(
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh_token(
-    body: RefreshRequest,
     request: Request,
     response: Response,
+    body: RefreshRequest | None = Body(default=None),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Rotate a valid refresh token and revoke the old value."""
-    presented_token = body.refresh_token or request.cookies.get("sentinel_refresh")
+    presented_token = (
+        (body.refresh_token if body is not None else None)
+        or request.cookies.get("sentinel_refresh")
+    )
     is_valid_jwt = False
     if presented_token:
         try:
@@ -239,14 +243,34 @@ async def refresh_token(
     expires_at = auth_session.expires_at if auth_session is not None else None
     if expires_at is not None and expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
-    valid_session = (
-        auth_session is not None
-        and auth_session.revoked_at is None
-        and expires_at is not None
-        and expires_at > now
-        and compare_digest(auth_session.refresh_token_hash, token_digest(refresh_jti))
-    )
-    if user is None or not user.is_active or not valid_session:
+    if (
+        user is None
+        or not user.is_active
+        or auth_session is None
+        or auth_session.revoked_at is not None
+        or expires_at is None
+        or expires_at <= now
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+    if not compare_digest(auth_session.refresh_token_hash, token_digest(refresh_jti)):
+        # Rotation replay detected: a previously rotated refresh token was reused
+        # against a still-active session. Revoke the entire session immediately.
+        auth_session.revoked_at = now
+        await log_audit(
+            session,
+            user.tenant_id,
+            user.id,
+            action="auth.refresh_replay_detected",
+            resource_type="auth_session",
+            resource_id=str(auth_session.id),
+            details={"session_id": auth_session.id},
+            ip_address=request.client.host if request.client else None,
+        )
+        await session.commit()
+        await session_revocation.publish_revocations_async([user.id])
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired refresh token",
@@ -277,33 +301,65 @@ async def refresh_token(
 
 @router.post("/logout", status_code=204)
 async def logout(
-    body: RefreshRequest,
     request: Request,
     response: Response,
+    body: RefreshRequest | None = Body(default=None),
     user: User = Depends(get_authenticated_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Revoke the current refresh-token session."""
-    presented_token = body.refresh_token or request.cookies.get("sentinel_refresh")
-    if not presented_token:
-        raise HTTPException(status_code=401, detail="Refresh token is required")
-    payload = decode_token(presented_token, expected_type="refresh")
-    try:
-        session_id = int(payload["sid"])
-        token_user_id = int(payload["sub"])
-    except (KeyError, TypeError, ValueError):
-        raise HTTPException(status_code=401, detail="Invalid token payload")
-    if token_user_id != user.id:
-        raise HTTPException(status_code=401, detail="Invalid token subject")
-    result = await session.execute(
-        select(AuthSession).where(
-            AuthSession.id == session_id, AuthSession.user_id == user.id
-        )
+    """Revoke the active session (via refresh token/cookie or access token ``sid``)."""
+    presented_token = (
+        (body.refresh_token if body is not None else None)
+        or request.cookies.get("sentinel_refresh")
     )
-    auth_session = result.scalar_one_or_none()
-    if auth_session is not None and auth_session.revoked_at is None:
-        auth_session.revoked_at = datetime.now(timezone.utc)
+    session_ids_to_revoke: set[int] = set()
+    claims = getattr(request.state, "token_payload", None) or {}
+    access_sid = claims.get("sid")
+    if access_sid is not None:
+        try:
+            session_ids_to_revoke.add(int(access_sid))
+        except (TypeError, ValueError):
+            pass
+
+    if presented_token:
+        payload = decode_token(presented_token, expected_type="refresh")
+        try:
+            session_id = int(payload["sid"])
+            token_user_id = int(payload["sub"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(status_code=401, detail="Invalid token payload")
+        if token_user_id != user.id:
+            raise HTTPException(status_code=401, detail="Invalid token subject")
+        session_ids_to_revoke.add(session_id)
+
+    now = datetime.now(timezone.utc)
+    if session_ids_to_revoke:
+        result = await session.execute(
+            select(AuthSession).where(
+                AuthSession.id.in_(session_ids_to_revoke),
+                AuthSession.user_id == user.id,
+            )
+        )
+        changed = False
+        for auth_session in result.scalars().all():
+            if auth_session.revoked_at is None:
+                auth_session.revoked_at = now
+                changed = True
+        if changed:
+            await session.commit()
+    else:
+        user.token_version += 1
+        await session.execute(
+            update(AuthSession)
+            .where(
+                AuthSession.user_id == user.id,
+                AuthSession.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
         await session.commit()
+
+    await session_revocation.publish_revocations_async([user.id])
     response.delete_cookie("sentinel_access", path="/api")
     response.delete_cookie("sentinel_refresh", path="/api/auth")
 
@@ -329,7 +385,7 @@ async def auth_change_password(
     """Rate-limited password change endpoint under /api/auth/change-password."""
     from sentinel.api.settings import PasswordChangeRequest, change_password
 
-    return await change_password(
+    result = await change_password(
         body=PasswordChangeRequest(
             current_password=body.current_password,
             new_password=body.new_password,
@@ -339,3 +395,5 @@ async def auth_change_password(
         user=user,
         session=session,
     )
+    await session_revocation.publish_revocations_async([user.id])
+    return result

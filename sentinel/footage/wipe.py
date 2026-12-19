@@ -71,6 +71,7 @@ from sentinel.models.zone import Zone
 from sentinel.patterns.storage import dpia_root
 from sentinel.provenance.key_vault import crypto_shred_tenant_kek
 from sentinel.provenance.models import ProvenanceReceipt, ensure_provenance_tables
+from sentinel.services import session_revocation
 
 logger = logging.getLogger("sentinel.footage.wipe")
 
@@ -92,6 +93,11 @@ async def wipe_tenant_footage(
         select(Camera.id).where(Camera.tenant_id == tenant_id)
     )
     cam_ids = [row[0] for row in cam_ids_result.all()]
+
+    user_ids_result = await session.execute(
+        select(User.id).where(User.tenant_id == tenant_id)
+    )
+    affected_user_ids = [int(row[0]) for row in user_ids_result.all()]
 
     alert_id_subq = select(Alert.id).where(Alert.tenant_id == tenant_id)
     cam_id_subq = select(Camera.id).where(Camera.tenant_id == tenant_id)
@@ -335,6 +341,12 @@ async def wipe_tenant_footage(
         await session.rollback()
         await asyncio.to_thread(_restore_staged_media, staged_paths)
         raise
+
+    # Bulk SQL User/AuthSession updates above bypass SQLAlchemy ORM before_flush
+    # hooks; broadcast explicit revocations immediately so active WS/MJPEG streams
+    # terminate across all workers without waiting for periodic revalidation.
+    if affected_user_ids:
+        await session_revocation.publish_revocations_async(affected_user_ids)
 
     # The database deletion is committed and irreversible. Cleanup problems
     # are reported in the result instead of marking the request failed.

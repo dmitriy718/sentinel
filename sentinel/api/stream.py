@@ -26,6 +26,7 @@ import secrets
 import threading
 import time
 from collections.abc import AsyncGenerator
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 import redis as redis_lib
@@ -40,6 +41,7 @@ from sentinel.config import load_config
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
+from sentinel.services import session_revocation
 from sentinel.utils.transient_redis import (
     get_transient_redis_async,
     legacy_frame_demand_key,
@@ -242,13 +244,13 @@ async def create_stream_ticket(
         "tenant_id": user.tenant_id,
         "camera_id": body.camera_id,
         "purpose": body.purpose,
+        "role": user.role,
         "token_version": user.token_version,
         "sid": claims.get("sid"),
     }
     if body.purpose == "live":
         payload.update(
             {
-                "role": user.role,
                 "exp": claims.get("exp"),
                 "issued_at": time.time(),
             }
@@ -408,27 +410,61 @@ async def _stream_still_authorized(
     try:
         maker = async_sessionmaker(bind=db_bind, expire_on_commit=False)
         async with maker() as db:
-            cam_exists = await db.scalar(
-                select(Camera.id).where(Camera.id == camera_id, Camera.deleted_at.is_(None))
+            cam_query = select(Camera.id).where(
+                Camera.id == camera_id,
+                Camera.deleted_at.is_(None),
             )
+            if ticket_payload and ticket_payload.get("tenant_id") is not None:
+                cam_query = cam_query.where(
+                    Camera.tenant_id == int(ticket_payload["tenant_id"])
+                )
+            cam_exists = await db.scalar(cam_query)
             if cam_exists is None:
                 return False
             if ticket_payload and ticket_payload.get("user_id") is not None:
                 user_row = await db.get(User, int(ticket_payload["user_id"]))
-                if user_row is None or not user_row.is_active:
+                if (
+                    user_row is None
+                    or not user_row.is_active
+                    or user_row.password_change_required
+                ):
+                    return False
+                if (
+                    ticket_payload.get("tenant_id") is not None
+                    and user_row.tenant_id != int(ticket_payload["tenant_id"])
+                ):
                     return False
                 if (
                     ticket_payload.get("token_version") is not None
                     and user_row.token_version != int(ticket_payload["token_version"])
                 ):
                     return False
+                if (
+                    ticket_payload.get("role") is not None
+                    and user_row.role != ticket_payload["role"]
+                ):
+                    return False
                 sid = ticket_payload.get("sid")
                 if sid is not None:
                     sess_row = await db.get(AuthSession, int(sid))
-                    if sess_row is None or sess_row.revoked_at is not None:
+                    if (
+                        sess_row is None
+                        or sess_row.user_id != user_row.id
+                        or sess_row.revoked_at is not None
+                    ):
+                        return False
+                    expires_at = sess_row.expires_at
+                    if expires_at is not None and expires_at.tzinfo is None:
+                        expires_at = expires_at.replace(tzinfo=timezone.utc)
+                    if expires_at is None or expires_at <= datetime.now(timezone.utc):
                         return False
     except Exception:
-        return True
+        logger.warning(
+            "Stream authorization recheck failed for camera %s; closing stream",
+            camera_id,
+            exc_info=True,
+        )
+        return False
     return True
 
 
@@ -438,13 +474,15 @@ async def _mjpeg_generator(
     ticket_payload: dict[str, Any] | None = None,
     db_bind: Any = None,
     max_duration_s: float = _MJPEG_MAX_DURATION_S,
+    revocation_hub: session_revocation.SessionRevocationHub | None = None,
 ) -> AsyncGenerator[bytes, None]:
     """Yield MJPEG parts from the still refreshed by the capture reader.
 
     While the stream is open it keeps a demand key alive so the reader
     refreshes the still at 5 fps instead of its idle 1 fps, enforces a bounded
-    session duration (default 300s), and periodically re-validates revocation
-    and camera deletion.
+    session duration (default 300s), subscribes to ``session_revocation`` for
+    immediate termination on logout/demotion/deactivation/bulk revocation, and
+    periodically re-validates revocation and camera deletion.
     """
     client = get_transient_redis_async()
     key = legacy_frame_key(camera_id)
@@ -454,12 +492,48 @@ async def _mjpeg_generator(
     last_frame: bytes | None = None
     last_sent = 0.0
     last_demand = 0.0
+
+    hub = revocation_hub or session_revocation.get_hub()
+    revoked_event = asyncio.Event()
+    unsubscribe = None
+    user_id_raw = ticket_payload.get("user_id") if ticket_payload else None
+    if user_id_raw is not None:
+        target_user_id = int(user_id_raw)
+        loop = asyncio.get_running_loop()
+
+        def _on_revocation(user_ids: set[int]) -> None:
+            if target_user_id not in user_ids or loop.is_closed():
+                return
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                revoked_event.set()
+            else:
+                loop.call_soon_threadsafe(revoked_event.set)
+
+        unsubscribe = hub.subscribe(_on_revocation)
+
+    async def _sleep_or_wakeup(timeout_s: float) -> None:
+        if revoked_event.is_set():
+            return
+        try:
+            await asyncio.wait_for(revoked_event.wait(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            pass
+
     try:
+        if db_bind is not None and not await _stream_still_authorized(
+            db_bind, camera_id, ticket_payload
+        ):
+            return
         while True:
             now = time.monotonic()
             if max_duration_s > 0 and (now - started_at) >= max_duration_s:
                 break
-            if now - last_recheck >= _MJPEG_RECHECK_INTERVAL_S:
+            if revoked_event.is_set() or (now - last_recheck >= _MJPEG_RECHECK_INTERVAL_S):
+                revoked_event.clear()
                 last_recheck = now
                 if not await _stream_still_authorized(db_bind, camera_id, ticket_payload):
                     break
@@ -469,13 +543,13 @@ async def _mjpeg_generator(
                     last_demand = now
                 frame_data = await client.get(key)
             except redis_lib.RedisError:
-                await asyncio.sleep(0.5)
+                await _sleep_or_wakeup(0.5)
                 continue
             if frame_data and (
                 frame_data != last_frame or now - last_sent >= _MJPEG_KEEPALIVE_S
             ):
                 if _is_svg_frame(frame_data) and _UNSAFE_SVG_PATTERN.search(frame_data):
-                    await asyncio.sleep(_MJPEG_POLL_S)
+                    await _sleep_or_wakeup(_MJPEG_POLL_S)
                     continue
                 last_frame = frame_data
                 last_sent = now
@@ -485,10 +559,15 @@ async def _mjpeg_generator(
                     + frame_data
                     + b"\r\n"
                 )
-            await asyncio.sleep(_MJPEG_POLL_S)
+            await _sleep_or_wakeup(_MJPEG_POLL_S)
     except (asyncio.CancelledError, GeneratorExit):
         pass
     finally:
+        if unsubscribe is not None:
+            try:
+                unsubscribe()
+            except Exception:
+                pass
         try:
             await client.aclose()
         except Exception:

@@ -34,7 +34,7 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 async def notify_user_sessions_changed(user_id: int) -> None:
     """Immediately broadcast session revocation for ``user_id`` across live relays."""
-    await asyncio.to_thread(session_revocation.notify, [user_id])
+    await session_revocation.publish_revocations_async([user_id])
 
 
 def require_admin(user: User) -> User:
