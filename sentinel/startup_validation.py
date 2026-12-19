@@ -444,3 +444,37 @@ def validate_startup_config(
         findings=findings,
         capabilities=capabilities_snapshot,
     )
+
+
+def postconditions_to_findings(
+    report: Any,
+    *,
+    severity: Literal["error", "warning"] = "error",
+) -> list[ValidationFinding]:
+    """Convert failed migration postcondition checks into ``ValidationFinding`` entries."""
+    findings: list[ValidationFinding] = []
+    for check in getattr(report, "checks", []):
+        if getattr(check, "ok", True):
+            continue
+        findings.append(
+            ValidationFinding(
+                code=f"DB_POSTCONDITION_{str(check.name).upper()}",
+                severity=severity,
+                message=str(check.message),
+                component="database",
+            )
+        )
+    return findings
+
+
+async def validate_database_postconditions(engine: Any) -> Any:
+    """Run database migration postcondition checks and return a ``MigrationPostconditionsReport``.
+
+    Callers (startup lifecycle, readiness probes, or ``sentinelctl db verify``)
+    can inspect ``report.ok`` or map failures via ``postconditions_to_findings(report)``.
+    """
+    from sentinel.migrations.postconditions import (  # noqa: PLC0415
+        verify_migration_postconditions,
+    )
+
+    return await verify_migration_postconditions(engine)

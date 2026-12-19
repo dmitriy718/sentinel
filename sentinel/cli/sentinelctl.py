@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+from pathlib import Path
 import platform
 import shutil
 import sys
@@ -168,6 +172,107 @@ def cmd_camera_test(args: argparse.Namespace) -> int:
         return 0
 
 
+def _run_async(coro):
+    """Run an async coroutine cleanly whether or not an event loop is already active."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _resolve_database_url(args: argparse.Namespace) -> str:
+    explicit = getattr(args, "database_url", None)
+    if explicit:
+        return str(explicit)
+    env_url = os.environ.get("SENTINEL_DATABASE_URL")
+    if env_url:
+        return env_url
+    env_path = os.environ.get("SENTINEL_DB_PATH")
+    if env_path:
+        if "://" in env_path:
+            return env_path
+        return f"sqlite+aiosqlite:///{Path(env_path).expanduser().resolve().as_posix()}"
+    from sentinel.config import load_config  # noqa: PLC0415
+
+    return load_config().database.url
+
+
+def cmd_db_verify(args: argparse.Namespace) -> int:
+    """Verify post-migration database postconditions."""
+    from sentinel.migrations.postconditions import (  # noqa: PLC0415
+        verify_migration_postconditions,
+    )
+    from sentinel.models.base import get_engine  # noqa: PLC0415
+
+    db_url = _resolve_database_url(args)
+
+    async def _run():
+        engine = get_engine(db_url)
+        try:
+            return await verify_migration_postconditions(engine)
+        finally:
+            await engine.dispose()
+
+    report = _run_async(_run())
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(f"Database postconditions: {'PASS' if report.ok else 'FAIL'} ({report.checked_at})")
+        for check in report.checks:
+            tag = "PASS" if check.ok else "FAIL"
+            print(
+                f"  [{tag}] {check.name} (unresolved={check.unresolved_count}): {check.message}"
+            )
+    return 0 if report.ok else 1
+
+
+def cmd_db_repair(args: argparse.Namespace) -> int:
+    """Inspect or repair resumable database migration backfills."""
+    from sentinel.migrations.postconditions import (  # noqa: PLC0415
+        repair_migration_backfills,
+    )
+    from sentinel.models.base import get_engine  # noqa: PLC0415
+
+    db_url = _resolve_database_url(args)
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    async def _run():
+        engine = get_engine(db_url)
+        try:
+            return await repair_migration_backfills(engine, dry_run=dry_run)
+        finally:
+            await engine.dispose()
+
+    result = _run_async(_run())
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        mode = "DRY-RUN" if dry_run else "APPLIED"
+        print(
+            f"Database backfill repair [{mode}]: "
+            f"would_repair={result['would_repair']}, repaired={result['repaired']}"
+        )
+        m006 = result["migration_006"]
+        m007 = result["migration_007"]
+        print(
+            f"  [006] incident_alerts: would_repair={m006['would_repair']}, "
+            f"repaired={m006['repaired']}, malformed={len(m006['malformed_incident_ids'])}"
+        )
+        print(
+            f"  [007] camera_credentials: would_repair={m007['would_repair']}, "
+            f"repaired={m007['repaired']}, failed={len(m007['failed_camera_ids'])}"
+        )
+        after = result.get("postconditions_after")
+        if after is not None:
+            print(f"  Postconditions after repair: {'PASS' if after['ok'] else 'FAIL'}")
+
+    if dry_run:
+        return 0
+    return 1 if result["migration_007"]["failed_camera_ids"] else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build sentinelctl command-line arguments parser."""
     parser = argparse.ArgumentParser(
@@ -191,6 +296,45 @@ def build_parser() -> argparse.ArgumentParser:
     cam_sub = cam_parser.add_subparsers(dest="camera_action", help="Camera action")
     probe_parser = cam_sub.add_parser("probe", help="Probe camera RTSP reachability")
     probe_parser.add_argument("--uri", type=str, required=True, help="Camera RTSP or HTTP URI")
+
+    # db
+    db_parser = subparsers.add_parser("db", help="Database migration verification and repair")
+    db_sub = db_parser.add_subparsers(dest="db_action", help="Database action")
+
+    db_verify_parser = db_sub.add_parser(
+        "verify", help="Verify database migration postconditions"
+    )
+    db_verify_parser.add_argument(
+        "--database-url",
+        type=str,
+        default=None,
+        help="SQLAlchemy database URL (defaults to SENTINEL_DATABASE_URL / config)",
+    )
+    db_verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
+
+    db_repair_parser = db_sub.add_parser(
+        "repair", help="Repair resumable migration backfills (006/007)"
+    )
+    db_repair_parser.add_argument(
+        "--database-url",
+        type=str,
+        default=None,
+        help="SQLAlchemy database URL (defaults to SENTINEL_DATABASE_URL / config)",
+    )
+    db_repair_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report exact would-repair counts without mutating the database",
+    )
+    db_repair_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
 
     return parser
 
@@ -218,6 +362,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("Usage: sentinelctl camera probe --uri <stream_uri>")
             return 1
+    elif args.subcommand == "db":
+        db_action = getattr(args, "db_action", None)
+        if db_action == "verify":
+            return cmd_db_verify(args)
+        if db_action == "repair":
+            return cmd_db_repair(args)
+        print("Usage: sentinelctl db {verify|repair} [--dry-run] [--json] [--database-url URL]")
+        return 1
     else:
         parser.print_help()
         return 0

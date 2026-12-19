@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
-from sqlalchemy import inspect, text
+from sqlalchemy import bindparam, inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from sentinel.models.acoustic import AcousticConfig, AcousticEventLog
@@ -33,7 +35,7 @@ from sentinel.models.fleet import DPFederatedRound, E2EEKeyEnvelope, FleetOTABun
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
 from sentinel.models.incident import Incident, IncidentAlert
-from sentinel.models.outbox import OUTBOX_MODELS
+from sentinel.models.outbox import OUTBOX_MODELS, MigrationCheckpoint
 from sentinel.models.pattern import (
     PATTERN_MODELS,
     PatternCalibration,
@@ -53,6 +55,10 @@ from sentinel.utils.camera_source import (
 logger = logging.getLogger("sentinel.migrations")
 
 MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 25))
+MIGRATION_006_TASK_NAME = "incident_alerts_backfill"
+MIGRATION_006_BATCH_SIZE = 200
+MIGRATION_006_MAX_TRACKED_MALFORMED = 500
+MIGRATION_006_MAX_TRACKED_ERRORS = 100
 
 
 def _migration_timestamp() -> str:
@@ -63,6 +69,445 @@ def _migration_timestamp() -> str:
     deprecated process-global default adapter on Python 3.12+.
     """
     return datetime.now(timezone.utc).isoformat()
+
+
+def _checkpoint_timestamp(dialect_name: str) -> datetime | str:
+    """Return a dialect-safe UTC timestamp for ``migration_checkpoints.updated_at``."""
+    if dialect_name == "postgresql":
+        return datetime.now(timezone.utc)
+    return _migration_timestamp()
+
+
+def parse_incident_alert_ids(raw_value: Any) -> tuple[list[int] | None, str | None]:
+    """Parse ``incidents.alert_ids`` into a deduplicated list of integer alert IDs.
+
+    Returns ``(alert_ids, None)`` when valid or ``(None, reason)`` when malformed.
+    """
+    if raw_value is None:
+        return [], None
+
+    parsed: Any
+    if isinstance(raw_value, (bytes, bytearray)):
+        try:
+            raw_value = raw_value.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return None, f"invalid_utf8: {exc.reason}"
+
+    if isinstance(raw_value, str):
+        try:
+            parsed = json.loads(raw_value)
+        except json.JSONDecodeError as exc:
+            return None, f"invalid_json: {exc.msg}"
+    else:
+        parsed = raw_value
+
+    if not isinstance(parsed, list):
+        return None, f"expected_json_list_got_{type(parsed).__name__}"
+
+    deduped: list[int] = []
+    seen: set[int] = set()
+    for item in parsed:
+        if isinstance(item, bool) or not isinstance(item, int):
+            return None, f"non_integer_alert_id_{type(item).__name__}"
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped, None
+
+
+async def _insert_incident_alert_idempotent(
+    connection,
+    incident_id: int,
+    alert_id: int,
+) -> bool:
+    """Insert ``(incident_id, alert_id)`` idempotently across SQLite and PostgreSQL."""
+    if connection.dialect.name == "postgresql":
+        sql = (
+            "INSERT INTO incident_alerts (incident_id, alert_id) "
+            "VALUES (:incident_id, :alert_id) "
+            "ON CONFLICT (incident_id, alert_id) DO NOTHING"
+        )
+    else:
+        sql = (
+            "INSERT OR IGNORE INTO incident_alerts (incident_id, alert_id) "
+            "VALUES (:incident_id, :alert_id)"
+        )
+    result = await connection.execute(
+        text(sql),
+        {"incident_id": incident_id, "alert_id": alert_id},
+    )
+    return bool(result.rowcount and result.rowcount > 0)
+
+
+async def _backfill_incident_alerts_batch(
+    connection,
+    *,
+    cursor_id: int,
+    batch_size: int,
+    has_alerts_table: bool,
+) -> dict[str, Any]:
+    """Process one ordered batch of ``incidents`` for Migration 006."""
+    rows = (
+        await connection.execute(
+            text(
+                "SELECT id, tenant_id, alert_ids FROM incidents "
+                "WHERE id > :cursor ORDER BY id LIMIT :limit"
+            ),
+            {"cursor": cursor_id, "limit": batch_size},
+        )
+    ).fetchall()
+
+    if not rows:
+        return {
+            "row_count": 0,
+            "last_id": cursor_id,
+            "failed_rows": 0,
+            "malformed_entries": [],
+            "inserted_links": 0,
+            "cross_tenant_skipped": 0,
+            "missing_alert_skipped": 0,
+        }
+
+    last_id = cursor_id
+    failed_rows = 0
+    malformed_entries: list[tuple[int, str]] = []
+    inserted_links = 0
+    cross_tenant_skipped = 0
+    missing_alert_skipped = 0
+
+    alert_lookup_stmt = text(
+        "SELECT id, tenant_id FROM alerts WHERE id IN :ids"
+    ).bindparams(bindparam("ids", expanding=True))
+
+    for row in rows:
+        incident_id = int(row[0])
+        incident_tenant_id = row[1]
+        raw_alert_ids = row[2]
+        last_id = incident_id
+
+        alert_ids, parse_error = parse_incident_alert_ids(raw_alert_ids)
+        if parse_error is not None:
+            failed_rows += 1
+            malformed_entries.append((incident_id, parse_error))
+            continue
+
+        if not alert_ids:
+            continue
+
+        if not has_alerts_table:
+            missing_alert_skipped += len(alert_ids)
+            continue
+
+        alert_rows = (
+            await connection.execute(alert_lookup_stmt, {"ids": alert_ids})
+        ).fetchall()
+        alert_tenants = {int(aid): a_tenant for aid, a_tenant in alert_rows}
+
+        for alert_id in alert_ids:
+            if alert_id not in alert_tenants:
+                missing_alert_skipped += 1
+                continue
+            if alert_tenants[alert_id] != incident_tenant_id:
+                cross_tenant_skipped += 1
+                continue
+            if await _insert_incident_alert_idempotent(connection, incident_id, alert_id):
+                inserted_links += 1
+
+    return {
+        "row_count": len(rows),
+        "last_id": last_id,
+        "failed_rows": failed_rows,
+        "malformed_entries": malformed_entries,
+        "inserted_links": inserted_links,
+        "cross_tenant_skipped": cross_tenant_skipped,
+        "missing_alert_skipped": missing_alert_skipped,
+    }
+
+
+def _merge_checkpoint_details(
+    existing: dict[str, Any],
+    batch: dict[str, Any],
+) -> dict[str, Any]:
+    malformed_ids: list[int] = [
+        int(x) for x in existing.get("malformed_incident_ids", [])
+    ]
+    malformed_set = set(malformed_ids)
+    malformed_truncated = bool(existing.get("malformed_truncated", False))
+    malformed_errors: dict[str, str] = dict(existing.get("malformed_errors", {}))
+
+    for incident_id, reason in batch["malformed_entries"]:
+        if incident_id not in malformed_set:
+            if len(malformed_ids) < MIGRATION_006_MAX_TRACKED_MALFORMED:
+                malformed_ids.append(incident_id)
+                malformed_set.add(incident_id)
+            else:
+                malformed_truncated = True
+        if len(malformed_errors) < MIGRATION_006_MAX_TRACKED_ERRORS:
+            malformed_errors[str(incident_id)] = reason
+
+    return {
+        "malformed_incident_ids": malformed_ids,
+        "malformed_truncated": malformed_truncated,
+        "malformed_errors": malformed_errors,
+        "inserted_links": int(existing.get("inserted_links", 0))
+        + int(batch["inserted_links"]),
+        "cross_tenant_skipped": int(existing.get("cross_tenant_skipped", 0))
+        + int(batch["cross_tenant_skipped"]),
+        "missing_alert_skipped": int(existing.get("missing_alert_skipped", 0))
+        + int(batch["missing_alert_skipped"]),
+    }
+
+
+async def _migrate_006_incident_alerts_resumable(
+    engine: AsyncEngine,
+    *,
+    batch_size: int | None = None,
+) -> bool:
+    """Dialect-safe, resumable, checkpointed backfill of ``incident_alerts`` (Migration 006).
+
+    Commits progress per batch to ``migration_checkpoints``. On any database or
+    operational error, records ``status='failed'`` + ``last_error`` and re-raises
+    without recording ``'006'`` in ``schema_migrations``.
+    """
+    effective_batch_size = batch_size or MIGRATION_006_BATCH_SIZE
+
+    async with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+        already = (
+            await conn.execute(
+                text("SELECT 1 FROM schema_migrations WHERE version = '006'")
+            )
+        ).first()
+        if already is not None:
+            return False
+
+        await conn.run_sync(
+            lambda sync: IncidentAlert.__table__.create(sync, checkfirst=True)
+        )
+        await conn.run_sync(
+            lambda sync: MigrationCheckpoint.__table__.create(sync, checkfirst=True)
+        )
+
+        tables = await _table_names(conn)
+        has_incidents = "incidents" in tables
+        has_alerts = "alerts" in tables
+        now_ts = _checkpoint_timestamp(conn.dialect.name)
+
+        if not has_incidents:
+            existing_cp = (
+                await conn.execute(
+                    text(
+                        "SELECT id FROM migration_checkpoints "
+                        "WHERE migration_version = '006' AND task_name = :task"
+                    ),
+                    {"task": MIGRATION_006_TASK_NAME},
+                )
+            ).first()
+            empty_details = json.dumps({"malformed_incident_ids": []})
+            if existing_cp is None:
+                await conn.execute(
+                    text(
+                        "INSERT INTO migration_checkpoints "
+                        "(migration_version, task_name, status, cursor_id, total_rows, "
+                        "processed_rows, failed_rows, details_json, last_error, updated_at) "
+                        "VALUES ('006', :task, 'completed', 0, 0, 0, 0, :details, NULL, :updated_at)"
+                    ),
+                    {
+                        "task": MIGRATION_006_TASK_NAME,
+                        "details": empty_details,
+                        "updated_at": now_ts,
+                    },
+                )
+            else:
+                await conn.execute(
+                    text(
+                        "UPDATE migration_checkpoints SET status = 'completed', "
+                        "last_error = NULL, updated_at = :updated_at "
+                        "WHERE migration_version = '006' AND task_name = :task"
+                    ),
+                    {"task": MIGRATION_006_TASK_NAME, "updated_at": now_ts},
+                )
+            await conn.execute(
+                text(
+                    "INSERT INTO schema_migrations(version, applied_at) "
+                    "VALUES (:version, :applied_at)"
+                ),
+                {"version": "006", "applied_at": _migration_timestamp()},
+            )
+            return True
+
+        total_rows = int(
+            (await conn.execute(text("SELECT COUNT(*) FROM incidents"))).scalar_one()
+            or 0
+        )
+        checkpoint_row = (
+            await conn.execute(
+                text(
+                    "SELECT cursor_id, processed_rows, failed_rows, details_json "
+                    "FROM migration_checkpoints "
+                    "WHERE migration_version = '006' AND task_name = :task"
+                ),
+                {"task": MIGRATION_006_TASK_NAME},
+            )
+        ).first()
+
+        if checkpoint_row is not None:
+            cursor_id = int(checkpoint_row[0] or 0)
+            processed_rows = int(checkpoint_row[1] or 0)
+            failed_rows = int(checkpoint_row[2] or 0)
+            try:
+                details = json.loads(checkpoint_row[3] or "{}")
+                if not isinstance(details, dict):
+                    details = {}
+            except (TypeError, ValueError):
+                details = {}
+            await conn.execute(
+                text(
+                    "UPDATE migration_checkpoints "
+                    "SET status = 'in_progress', total_rows = :total_rows, "
+                    "last_error = NULL, updated_at = :updated_at "
+                    "WHERE migration_version = '006' AND task_name = :task"
+                ),
+                {
+                    "total_rows": total_rows,
+                    "updated_at": now_ts,
+                    "task": MIGRATION_006_TASK_NAME,
+                },
+            )
+        else:
+            cursor_id = 0
+            processed_rows = 0
+            failed_rows = 0
+            details = {
+                "malformed_incident_ids": [],
+                "malformed_truncated": False,
+                "malformed_errors": {},
+                "inserted_links": 0,
+                "cross_tenant_skipped": 0,
+                "missing_alert_skipped": 0,
+            }
+            await conn.execute(
+                text(
+                    "INSERT INTO migration_checkpoints "
+                    "(migration_version, task_name, status, cursor_id, total_rows, "
+                    "processed_rows, failed_rows, details_json, last_error, updated_at) "
+                    "VALUES ('006', :task, 'in_progress', 0, :total_rows, 0, 0, "
+                    ":details, NULL, :updated_at)"
+                ),
+                {
+                    "task": MIGRATION_006_TASK_NAME,
+                    "total_rows": total_rows,
+                    "details": json.dumps(details),
+                    "updated_at": now_ts,
+                },
+            )
+
+    while True:
+        try:
+            async with engine.begin() as conn:
+                if conn.dialect.name == "postgresql":
+                    await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+                batch = await _backfill_incident_alerts_batch(
+                    conn,
+                    cursor_id=cursor_id,
+                    batch_size=effective_batch_size,
+                    has_alerts_table=has_alerts,
+                )
+                if batch["row_count"] == 0:
+                    break
+
+                next_cursor_id = int(batch["last_id"])
+                next_processed = processed_rows + int(batch["row_count"])
+                next_failed = failed_rows + int(batch["failed_rows"])
+                next_details = _merge_checkpoint_details(details, batch)
+
+                await conn.execute(
+                    text(
+                        "UPDATE migration_checkpoints "
+                        "SET cursor_id = :cursor_id, processed_rows = :processed_rows, "
+                        "failed_rows = :failed_rows, details_json = :details_json, "
+                        "status = 'in_progress', last_error = NULL, updated_at = :updated_at "
+                        "WHERE migration_version = '006' AND task_name = :task"
+                    ),
+                    {
+                        "cursor_id": next_cursor_id,
+                        "processed_rows": next_processed,
+                        "failed_rows": next_failed,
+                        "details_json": json.dumps(next_details),
+                        "updated_at": _checkpoint_timestamp(conn.dialect.name),
+                        "task": MIGRATION_006_TASK_NAME,
+                    },
+                )
+            cursor_id = next_cursor_id
+            processed_rows = next_processed
+            failed_rows = next_failed
+            details = next_details
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"[:500]
+            try:
+                async with engine.begin() as err_conn:
+                    await err_conn.execute(
+                        text(
+                            "UPDATE migration_checkpoints "
+                            "SET status = 'failed', last_error = :last_error, "
+                            "updated_at = :updated_at "
+                            "WHERE migration_version = '006' AND task_name = :task"
+                        ),
+                        {
+                            "last_error": err_msg,
+                            "updated_at": _checkpoint_timestamp(err_conn.dialect.name),
+                            "task": MIGRATION_006_TASK_NAME,
+                        },
+                    )
+            except Exception:
+                logger.warning(
+                    "Could not persist failed checkpoint state for Migration 006",
+                    exc_info=True,
+                )
+            logger.error(
+                "Migration 006 incident_alerts backfill failed at cursor_id=%s",
+                cursor_id,
+                exc_info=True,
+            )
+            raise
+
+    final_status = "completed_with_unresolved" if failed_rows > 0 else "completed"
+    async with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+        await conn.execute(
+            text(
+                "UPDATE migration_checkpoints "
+                "SET status = :status, cursor_id = :cursor_id, total_rows = :total_rows, "
+                "processed_rows = :processed_rows, failed_rows = :failed_rows, "
+                "details_json = :details_json, last_error = NULL, updated_at = :updated_at "
+                "WHERE migration_version = '006' AND task_name = :task"
+            ),
+            {
+                "status": final_status,
+                "cursor_id": cursor_id,
+                "total_rows": total_rows,
+                "processed_rows": processed_rows,
+                "failed_rows": failed_rows,
+                "details_json": json.dumps(details),
+                "updated_at": _checkpoint_timestamp(conn.dialect.name),
+                "task": MIGRATION_006_TASK_NAME,
+            },
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO schema_migrations(version, applied_at) "
+                "VALUES (:version, :applied_at)"
+            ),
+            {"version": "006", "applied_at": _migration_timestamp()},
+        )
+    if failed_rows > 0:
+        logger.warning(
+            "Migration 006 completed with %d malformed incident row(s) recorded in migration_checkpoints",
+            failed_rows,
+        )
+    return True
 
 
 async def _table_names(connection) -> set[str]:
@@ -224,42 +669,22 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
                 {"version": "005", "applied_at": _migration_timestamp()},
             )
             applied_now.append("005")
+            applied.add("005")
 
-        if "006" not in applied:
-            await connection.run_sync(
-                lambda sync: IncidentAlert.__table__.create(sync, checkfirst=True)
-            )
-            try:
-                await connection.exec_driver_sql(
-                    """
-                    INSERT OR IGNORE INTO incident_alerts (incident_id, alert_id)
-                    SELECT incidents.id, CAST(json_each.value AS INTEGER)
-                    FROM incidents,
-                         json_each(
-                           CASE
-                             WHEN json_valid(incidents.alert_ids)
-                             THEN incidents.alert_ids
-                             ELSE '[]'
-                           END
-                         )
-                    JOIN alerts
-                      ON alerts.id = CAST(json_each.value AS INTEGER)
-                     AND alerts.tenant_id = incidents.tenant_id
-                    """
-                )
-            except Exception:
-                logger.warning(
-                    "Could not backfill legacy incident memberships",
-                    exc_info=True,
-                )
-            await connection.execute(
-                text(
-                    "INSERT INTO schema_migrations(version, applied_at) "
-                    "VALUES (:version, :applied_at)"
-                ),
-                {"version": "006", "applied_at": _migration_timestamp()},
-            )
+        if set(MIGRATION_VERSIONS).issubset(applied):
+            return applied_now
+
+    if "006" not in applied:
+        if await _migrate_006_incident_alerts_resumable(engine):
             applied_now.append("006")
+            applied.add("006")
+
+    async with engine.begin() as connection:
+        if connection.dialect.name == "postgresql":
+            await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+        result = await connection.execute(text("SELECT version FROM schema_migrations"))
+        applied = {row[0] for row in result}
+        tables = await _table_names(connection)
 
         if "007" not in applied:
             camera_columns = await _column_names(connection, "cameras")
