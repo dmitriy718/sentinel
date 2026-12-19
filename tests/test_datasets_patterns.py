@@ -15,6 +15,8 @@ from scripts.datasets_patterns import (
     PATTERN_DATASET_PROVENANCE,
     SINGLE_PERSON_STGCN_CLASSES,
     BehavioralCorpusConfig,
+    _extract_allowlisted_enet_frames,
+    _synthesize_actor_trajectories,
     export_behavioral_corpus,
     generate_clean_behavioral_corpus,
     import_poselift_byod,
@@ -230,8 +232,8 @@ def test_import_poselift_byod_and_export_smoke(tmp_path: Path):
     out = export_behavioral_corpus(export_dir, cfg)
     assert (export_dir / "corpus.npz").is_file()
     assert (export_dir / "metadata.json").is_file()
-    loaded = np.load(export_dir / "corpus.npz")
-    assert loaded["primary_skeletons"].shape[0] == out["num_samples"]
+    with np.load(export_dir / "corpus.npz") as loaded:
+        assert loaded["primary_skeletons"].shape[0] == out["num_samples"]
     meta = json.loads((export_dir / "metadata.json").read_text(encoding="utf-8"))
     assert meta["provenance"] == "clean_commercial"
 
@@ -263,3 +265,75 @@ def test_import_poselift_byod_and_export_smoke(tmp_path: Path):
 
     with pytest.raises(ValueError, match="map_binary_to"):
         import_poselift_byod(pkl_dir, ann_dir, map_binary_to="nonexistent_class")
+
+
+def test_causal_normalize_mid_sequence_hip_occlusion_tracks_live_shoulders():
+    seq = _make_standing_sequence(12, shift=(200.0, 200.0), scale=80.0)
+    # From frame 5 onward, translate the person strongly right & scale up while hips drop out.
+    for t in range(5, 12):
+        delta_x = (t - 4) * 35.0
+        scale_mul = 1.0 + 0.1 * (t - 4)
+        sho_mid = (seq[4, 5, :2] + seq[4, 6, :2]) * 0.5
+        seq[t, :, :2] = (seq[4, :, :2] - sho_mid) * scale_mul + sho_mid + np.array([delta_x, 0.0], dtype=np.float32)
+        seq[t, 11:13, :2] = 0.0
+        seq[t, 11:13, 2] = 0.05
+
+    norm = causal_normalize_skeleton_sequence(seq)
+    assert np.all(np.isfinite(norm))
+
+    # Shoulders stay centered around y ≈ -1.0 (no 1-torso vertical jump and no freeze on stale frame-4 hip).
+    for t in range(5, 12):
+        sho_mid_norm = (norm[t, 5, :2] + norm[t, 6, :2]) * 0.5
+        assert abs(float(sho_mid_norm[0])) < 0.25, f"stale horizontal drift at t={t}: {sho_mid_norm}"
+        assert -1.25 <= float(sho_mid_norm[1]) <= -0.70, f"vertical jump at t={t}: {sho_mid_norm}"
+        # Normalized shoulder width stays bounded near live shoulder-width scaling (1 / 1.6 = 0.625).
+        sho_w = float(np.linalg.norm(norm[t, 5, :2] - norm[t, 6, :2]))
+        assert 0.55 <= sho_w <= 0.70, f"unexpected torso scale at t={t}: {sho_w}"
+
+
+def test_enet_frames_strictly_causal_and_pair_truncation_symmetric():
+    raw_a = _make_standing_sequence(24, shift=(300.0, 220.0), scale=80.0)
+    raw_b = raw_a.copy()
+    raw_b[:, :, 0] += 180.0
+    timestamps = np.arange(24, dtype=np.float64) / 12.0
+
+    # Inject a dramatic collapse in future frames 14..23 only.
+    perturbed_a = raw_a.copy()
+    perturbed_a[14:, :, 1] += 260.0
+    perturbed_a[14:, :, 0] += np.linspace(0.0, 320.0, 10)[:, None]
+    perturbed_a[14:, 5:7, 0] += 90.0
+
+    # Causal per-frame object_wrist_distance sequence starts at baseline and drops only later.
+    obj_a = np.full(24, 2.5, dtype=np.float64)
+    obj_b = obj_a.copy()
+    obj_b[14:] = 0.2
+
+    meta_a = {"group_size": 2.0, "object_wrist_distance_seq": obj_a, "motion_zscore": 0.0, "dwell_s": 5.0}
+    meta_b = {"group_size": 2.0, "object_wrist_distance_seq": obj_b, "motion_zscore": 0.0, "dwell_s": 5.0}
+
+    frames_a = _extract_allowlisted_enet_frames(raw_a, raw_b, timestamps, 80.0, meta_a)
+    frames_b = _extract_allowlisted_enet_frames(perturbed_a, raw_b, timestamps, 80.0, meta_b)
+
+    # For T=24 and ENET_WINDOW_T=8, end_indices are [0, 3, 7, 10, 13, 16, 20, 23]; first 5 frames <= 13.
+    for idx in range(5):
+        assert frames_a[idx] == frames_b[idx], f"future leakage into E-Net frame {idx}"
+    assert frames_b[-1]["object_wrist_distance"] == pytest.approx(0.2)
+    assert frames_b[0]["object_wrist_distance"] == pytest.approx(2.5)
+
+    # Synthesized concealment_tuck trajectory must NOT leak final tucked object_wrist_distance into frame 0.
+    rng = np.random.default_rng(11)
+    _, _, tuck_meta = _synthesize_actor_trajectories("concealment_tuck", 24, 12.0, rng)
+    tuck_seq = tuck_meta["object_wrist_distance_seq"]
+    assert tuck_seq.shape == (24,)
+    assert tuck_seq[0] == pytest.approx(2.5)
+    assert tuck_seq[-1] == pytest.approx(0.25)
+
+    # Pair positives and pair hard-negative foils must share identical lower-body truncation policy.
+    _, records = generate_clean_behavioral_corpus(
+        BehavioralCorpusConfig(samples_per_class=20, fps=12.0, window_t=24, seed=77, include_hard_negatives=True)
+    )
+    pair_pos = [r for r in records if r["class_name"] in PAIR_SCENE_PRECURSOR_CLASSES]
+    pair_foils = [r for r in records if r["class_name"] in {"hugging", "fast_walk_past", "hallway_side_by_side_non_entry"}]
+    assert pair_pos and pair_foils
+    assert not any(r["truncated_lower_body"] for r in pair_pos)
+    assert not any(r["truncated_lower_body"] for r in pair_foils)

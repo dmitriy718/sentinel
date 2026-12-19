@@ -80,6 +80,9 @@ def _causal_normalize_single(seq: np.ndarray, *, conf_min: float = KEYPOINT_CONF
     has_raw = np.zeros(17, dtype=bool)
     held_norm = np.zeros((17, 2), dtype=np.float64)
     has_norm = np.zeros(17, dtype=bool)
+    has_hip_sho_offset = False
+    last_hip_sho_offset = np.zeros(2, dtype=np.float64)
+    last_sho_width = 0.0
     prev_anchor = np.zeros(2, dtype=np.float64)
     prev_torso = 1.0
 
@@ -93,12 +96,31 @@ def _causal_normalize_single(seq: np.ndarray, *, conf_min: float = KEYPOINT_CONF
             held_raw[valid] = raw_xy[valid]
             has_raw[valid] = True
 
-        if valid[_L_HIP] and valid[_R_HIP]:
-            anchor = (raw_xy[_L_HIP] + raw_xy[_R_HIP]) * 0.5
+        live_hips = bool(valid[_L_HIP] and valid[_R_HIP])
+        live_shos = bool(valid[_L_SHO] and valid[_R_SHO])
+        live_hip_mid = (raw_xy[_L_HIP] + raw_xy[_R_HIP]) * 0.5 if live_hips else None
+        live_sho_mid = (raw_xy[_L_SHO] + raw_xy[_R_SHO]) * 0.5 if live_shos else None
+        live_sho_width = float(np.hypot(*(raw_xy[_L_SHO] - raw_xy[_R_SHO]))) if live_shos else 0.0
+
+        if live_hips and live_shos and live_hip_mid is not None and live_sho_mid is not None:
+            last_hip_sho_offset = live_hip_mid - live_sho_mid
+            last_sho_width = live_sho_width
+            has_hip_sho_offset = True
+
+        if live_hip_mid is not None:
+            anchor = live_hip_mid
+        elif live_sho_mid is not None:
+            if has_hip_sho_offset:
+                # Track live shoulders using last known hip-to-shoulder offset to avoid jumps or freezing.
+                if last_sho_width > 1e-3 and live_sho_width > 1e-3:
+                    scale_ratio = min(3.0, max(0.5, live_sho_width / last_sho_width))
+                else:
+                    scale_ratio = 1.0
+                anchor = live_sho_mid + last_hip_sho_offset * scale_ratio
+            else:
+                anchor = live_sho_mid
         elif has_raw[_L_HIP] and has_raw[_R_HIP]:
             anchor = (held_raw[_L_HIP] + held_raw[_R_HIP]) * 0.5
-        elif valid[_L_SHO] and valid[_R_SHO]:
-            anchor = (raw_xy[_L_SHO] + raw_xy[_R_SHO]) * 0.5
         elif has_raw[_L_SHO] and has_raw[_R_SHO]:
             anchor = (held_raw[_L_SHO] + held_raw[_R_SHO]) * 0.5
         elif has_raw[_L_HIP]:
@@ -115,9 +137,16 @@ def _causal_normalize_single(seq: np.ndarray, *, conf_min: float = KEYPOINT_CONF
             anchor = prev_anchor
         prev_anchor = anchor
 
-        sho_mid = (held_raw[_L_SHO] + held_raw[_R_SHO]) * 0.5 if (has_raw[_L_SHO] and has_raw[_R_SHO]) else None
-        hip_mid = (held_raw[_L_HIP] + held_raw[_R_HIP]) * 0.5 if (has_raw[_L_HIP] and has_raw[_R_HIP]) else None
-        if sho_mid is not None and hip_mid is not None:
+        if live_hip_mid is not None and live_sho_mid is not None:
+            torso = float(np.hypot(*(live_sho_mid - live_hip_mid)))
+        elif live_shos:
+            # Prefer live shoulder-width scaling during mid-sequence hip occlusion or desk truncation.
+            torso = live_sho_width * 1.6
+        elif live_hips:
+            torso = float(np.hypot(*(raw_xy[_L_HIP] - raw_xy[_R_HIP]))) * 2.0
+        elif has_raw[_L_SHO] and has_raw[_R_SHO] and has_raw[_L_HIP] and has_raw[_R_HIP]:
+            sho_mid = (held_raw[_L_SHO] + held_raw[_R_SHO]) * 0.5
+            hip_mid = (held_raw[_L_HIP] + held_raw[_R_HIP]) * 0.5
             torso = float(np.hypot(*(sho_mid - hip_mid)))
         elif has_raw[_L_SHO] and has_raw[_R_SHO]:
             torso = float(np.hypot(*(held_raw[_L_SHO] - held_raw[_R_SHO]))) * 1.6

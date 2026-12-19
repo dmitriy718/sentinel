@@ -209,7 +209,7 @@ def _synthesize_actor_trajectories(
 
     dur_s = max(1e-3, (window_t - 1) / max(fps, 1e-3))
     group_size = 2.0 if has_pair else 1.0
-    object_dist = 2.5
+    object_dist_seq = np.full(window_t, 2.5, dtype=np.float64)
     motion_z = float(rng.normal(0.15, 0.4))
     dwell_s = float(rng.uniform(5.0, 25.0))
     standing_height = 3.0
@@ -268,7 +268,11 @@ def _synthesize_actor_trajectories(
                 pa[w_idx] += rng.normal(0.0, 0.08, size=2)
             ra[0] = side * 0.25 * u
             if tuck > 0.4:
-                object_dist = min(object_dist, 0.25)
+                object_dist_seq[t] = 0.25
+            elif reach > 0.3:
+                object_dist_seq[t] = 0.85
+            elif t > 0 and object_dist_seq[t - 1] <= 0.25:
+                object_dist_seq[t] = 0.25
 
         elif class_name == "grab_and_egress":
             reach = _smoothstep(0.08, 0.28, u) * (1.0 - _smoothstep(0.28, 0.42, u))
@@ -283,7 +287,11 @@ def _synthesize_actor_trajectories(
             if 0.38 <= u <= 0.50:
                 a_seq[t, w_idx, 2] = float(rng.uniform(0.08, 0.24))
             if tuck > 0.3:
-                object_dist = min(object_dist, 0.20)
+                object_dist_seq[t] = 0.20
+            elif reach > 0.3:
+                object_dist_seq[t] = 0.75
+            elif t > 0 and object_dist_seq[t - 1] <= 0.20:
+                object_dist_seq[t] = 0.20
 
         elif class_name == "evasive_loiter":
             # Repeated 180-degree pacing reversals with hunched head shielding.
@@ -405,7 +413,7 @@ def _synthesize_actor_trajectories(
 
     meta = {
         "group_size": group_size,
-        "object_wrist_distance": object_dist,
+        "object_wrist_distance_seq": object_dist_seq,
         "motion_zscore": motion_z,
         "dwell_s": dwell_s,
         "standing_height": standing_height,
@@ -661,23 +669,35 @@ def _extract_allowlisted_enet_frames(
     fallback_scale: float,
     meta: dict[str, Any],
 ) -> list[dict[str, float]]:
-    """Extract ``ENET_WINDOW_T`` causal allowlisted feature dicts from pixel sequences."""
+    """Extract ``ENET_WINDOW_T`` strictly causal allowlisted feature dicts from pixel sequences."""
     t_len = raw_a.shape[0]
-    samples_a, box_hist_a = _raw_to_samples(raw_a, timestamps, fallback_scale)
+    samples_a, full_box_hist_a = _raw_to_samples(raw_a, timestamps, fallback_scale)
+    box_samples_a = list(full_box_hist_a.samples)
     samples_b = _raw_to_samples(raw_b, timestamps, fallback_scale)[0] if raw_b is not None else None
+    obj_dist_seq = meta.get("object_wrist_distance_seq")
 
     end_indices = [
         round(i * (t_len - 1) / max(1, ENET_WINDOW_T - 1))
         for i in range(ENET_WINDOW_T)
     ]
-    # Guarantee at least 2 frames for causal velocity estimates when available.
     frames: list[dict[str, float]] = []
     for end_idx in end_indices:
-        slice_end = max(2, end_idx + 1) if t_len >= 2 else 1
+        slice_end = end_idx + 1
         wa = samples_a[:slice_end]
         wb = samples_b[:slice_end] if samples_b is not None else None
         latest_a = wa[-1]
         ts_now = latest_a.ts
+
+        # Strictly causal BoxHistory containing only samples with s.ts <= ts_now.
+        causal_box_hist_a = BoxHistory(seconds=max(5.0, float(ts_now - timestamps[0]) + 1.0))
+        for bsample in box_samples_a:
+            if bsample.ts <= ts_now:
+                causal_box_hist_a.add(bsample.ts, bsample.box, bsample.velocity)
+
+        if obj_dist_seq is not None and len(obj_dist_seq) > 0:
+            causal_obj_dist = float(obj_dist_seq[min(slice_end - 1, len(obj_dist_seq) - 1)])
+        else:
+            causal_obj_dist = float(meta.get("object_wrist_distance", 2.5))
 
         sa = pf.wrist_speeds(wa)
         ea = float(np.mean(np.square([v for _t, v in sa]))) if sa else 0.0
@@ -736,18 +756,18 @@ def _extract_allowlisted_enet_frames(
             "reaction_impulse": react,
             "alternation_count": alt,
             "overlap_low_velocity_s": overlap_s,
-            "hip_descent_speed": float(pf.peak_descent(box_hist_a, ts_now)),
+            "hip_descent_speed": float(pf.peak_descent(causal_box_hist_a, ts_now)),
             "post_fall_stillness_s": float(stillness_s),
-            "aspect_change": float(pf.peak_aspect_change(box_hist_a, ts_now)),
+            "aspect_change": float(pf.peak_aspect_change(causal_box_hist_a, ts_now)),
             "raised_arm": float(max(pf.raised_arm(s) for s in wa)),
-            "object_wrist_distance": float(meta.get("object_wrist_distance", 2.5)),
+            "object_wrist_distance": causal_obj_dist,
             "group_size": float(meta.get("group_size", 2.0 if wb is not None else 1.0)),
             "track_divergence": track_div,
             "dwell_s": float(meta.get("dwell_s", 10.0)),
             "motion_zscore": float(meta.get("motion_zscore", 0.0)),
             "facing_valid": 1.0 if pf.facing_valid(latest_a) else 0.0,
         }
-        candidate.update(_compute_optional_extended_features(wa, wb, box_hist_a, meta))
+        candidate.update(_compute_optional_extended_features(wa, wb, causal_box_hist_a, meta))
 
         filtered = {
             key: float(val) if math.isfinite(float(val)) else 0.0
@@ -791,6 +811,7 @@ def generate_clean_behavioral_corpus(
         is_solo = cls_name in SINGLE_PERSON_STGCN_CLASSES
         is_pair = cls_name in PAIR_SCENE_PRECURSOR_CLASSES
         is_hn = cls_name in HARD_NEGATIVE_FOILS
+        has_pair = is_pair or cls_name in _PAIR_FOILS
         stream = "solo" if is_solo else ("pair_scene" if is_pair else "hard_negative")
 
         for k in range(cfg.samples_per_class):
@@ -810,7 +831,7 @@ def generate_clean_behavioral_corpus(
                 dtype=np.float64,
             )
 
-            truncate_lower = (cls_name == "seated_desk_fidget") or (not is_pair and float(rng.random()) < 0.22)
+            truncate_lower = (cls_name == "seated_desk_fidget") or (not has_pair and float(rng.random()) < 0.22)
             truncate_hips = (cls_name == "seated_desk_fidget") or (truncate_lower and float(rng.random()) < 0.4)
 
             local_a, local_b, meta = _synthesize_actor_trajectories(cls_name, cfg.window_t, fps, rng)
