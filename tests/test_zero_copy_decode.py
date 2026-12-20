@@ -836,3 +836,53 @@ def test_capture_reader_zero_copy_e2e_feeds_annexb_and_releases_vram():
     assert latest is not None and latest.seq == 11
     assert fed_packets == [b"\x00\x00\x00\x01\x67sps", b"\x00\x00\x00\x01\x65idr"]
     assert ledger.slot(SLOT_MEDIA_CODECS).allocated_mb == 0
+
+
+def test_capture_reader_zero_copy_reconnects_after_initial_offline_camera():
+    """Live zero-copy sources must reset and reconnect when an offline camera comes online."""
+    attempts = 0
+
+    class _OfflineCapture:
+        def isOpened(self) -> bool:
+            return False
+
+        def release(self) -> None:
+            pass
+
+    def _capture_factory(_uri: str, _stype: str):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 2:
+            return _OfflineCapture()
+        return _FakeCapture([np.full((16, 16, 3), 77, dtype=np.uint8)])
+
+    src = ZeroCopyFrameSource(
+        camera_id=9,
+        source_uri="rtsp://127.0.0.1/reconnect",
+        source_type="rtsp",
+        requested_backend="ffmpeg_pinned",
+        capture_factory=_capture_factory,
+    )
+    assert src.can_reconnect is True
+
+    reader = CaptureReader(
+        camera_id=9,
+        source_uri="rtsp://127.0.0.1/reconnect",
+        source_type="rtsp",
+        zero_copy_source=src,
+        initial_backoff_s=0.02,
+        max_backoff_s=0.05,
+    )
+    reader.start()
+    latest = None
+    for _ in range(100):
+        latest = reader.take_new(0)
+        if latest is not None:
+            break
+        threading.Event().wait(0.02)
+    reader.stop()
+    reader.join(timeout=2.0)
+
+    assert attempts >= 2
+    assert latest is not None
+    assert latest.frame.shape == (16, 16, 3)

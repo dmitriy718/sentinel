@@ -503,12 +503,27 @@ class CaptureReader(threading.Thread):
                         zc_frame = None
                         logger.debug("Camera %s zero-copy read raised", self.camera_id, exc_info=True)
                     if zc_frame is not None:
+                        if not self.connected:
+                            logger.info("Camera %s zero-copy capture reader connected", self.camera_id)
                         self.connected = True
                         backoff = self._initial_backoff_s
                         self._store(zc_frame)
                     else:
                         self.connected = False
-                        self._wait(0.05)
+                        if getattr(self._zero_copy_source, "can_reconnect", False):
+                            reset_fn = getattr(self._zero_copy_source, "reset_stream", None)
+                            if callable(reset_fn):
+                                reset_fn()
+                            logger.warning(
+                                "Camera %s unavailable (%s); retry in %.0fs",
+                                self.camera_id,
+                                redact_url_credentials(self.source_uri),
+                                backoff,
+                            )
+                            self._wait(backoff)
+                            backoff = min(backoff * 2, self._max_backoff_s)
+                        else:
+                            self._wait(0.05)
                     continue
                 if self._capture is None:
                     try:

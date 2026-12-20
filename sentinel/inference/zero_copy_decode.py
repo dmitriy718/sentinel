@@ -968,6 +968,38 @@ class ZeroCopyFrameSource:
             if self._capture is cap:
                 self._capture = None
 
+    @property
+    def can_reconnect(self) -> bool:
+        """Return True for live camera/RTSP sources (False for injected finite generators)."""
+        return self._frame_generator is None and self._jpeg_packet_source is None
+
+    def reset_stream(self) -> None:
+        """Reset an exhausted/failed live capture iterator so the next read reconnects."""
+        if self._closed:
+            return
+        if self._iter is not None and hasattr(self._iter, "close"):
+            try:
+                self._iter.close()
+            except Exception:
+                logger.debug(
+                    "ZeroCopyFrameSource cam %s iterator reset close failed",
+                    self.camera_id,
+                    exc_info=True,
+                )
+        if self._capture is not None:
+            try:
+                self._capture.release()
+            except Exception:
+                logger.debug(
+                    "ZeroCopyFrameSource cam %s capture reset release failed",
+                    self.camera_id,
+                    exc_info=True,
+                )
+        self._iter = None
+        self._capture = None
+        self._pynv_decoder = None
+        self._pynv_demuxer = None
+
     def read_next(
         self,
         *,
