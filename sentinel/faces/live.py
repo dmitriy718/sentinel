@@ -653,9 +653,20 @@ class LiveFaceStage:
                             track=person.track_id,
                         )
                     else:
+                        face_box = getattr(best, "box", None)
+                        face_xyxy = (
+                            (
+                                x1 + float(face_box[0]),
+                                y1 + float(face_box[1]),
+                                x1 + float(face_box[0]) + float(face_box[2]),
+                                y1 + float(face_box[1]) + float(face_box[3]),
+                            )
+                            if face_box is not None and len(face_box) >= 4
+                            else None
+                        )
                         pad_crop = extract_pad_crop(
-                            crop,
-                            getattr(best, "bbox", None),
+                            frame,
+                            face_xyxy,
                             scale=2.7,
                             fallback=aligned,
                         )
@@ -696,9 +707,20 @@ class LiveFaceStage:
                     if not pad_ready:
                         self._bump_funnel(camera_id, "pad_advisory_unavailable")
                     else:
+                        face_box = getattr(best, "box", None)
+                        face_xyxy = (
+                            (
+                                x1 + float(face_box[0]),
+                                y1 + float(face_box[1]),
+                                x1 + float(face_box[0]) + float(face_box[2]),
+                                y1 + float(face_box[1]) + float(face_box[3]),
+                            )
+                            if face_box is not None and len(face_box) >= 4
+                            else None
+                        )
                         pad_crop = extract_pad_crop(
-                            crop,
-                            getattr(best, "bbox", None),
+                            frame,
+                            face_xyxy,
                             scale=2.7,
                             fallback=aligned,
                         )

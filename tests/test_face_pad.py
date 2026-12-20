@@ -182,3 +182,66 @@ def test_pad_prepare_tensor_uses_bgr_0_255_and_extract_pad_crop_scales():
     assert expanded.shape == (270, 270, 3)
     fb = np.ones((112, 112, 3), dtype=np.uint8)
     assert extract_pad_crop(frame, None, fallback=fb) is fb
+
+
+def test_live_face_stage_passes_full_frame_2_7x_crop_from_face_box():
+    """LiveFaceStage must translate Face.box (x, y, w, h) into full-frame 2.7x PAD crops."""
+    import fakeredis
+
+    from sentinel.compliance.gate import GateDecision
+    from sentinel.faces.engine import Face
+    from sentinel.faces.live import LiveFaceStage, PersonBox
+    from sentinel.faces.pad import PADResult
+    from sentinel.inference.trace import InferenceTrace
+
+    received_shapes: list[tuple[int, ...]] = []
+
+    class _SpyPad:
+        healthy = True
+        model_version = "minifasnet-v2-80"
+        model_sha256 = "b" * 64
+        last_health_error = None
+
+        def check_liveness(self, camera_id, crop_bgr, *, tenant_id=None, ir_policy=None):
+            received_shapes.append(tuple(crop_bgr.shape))
+            return PADResult(is_live=True, liveness_score=0.99, spoof_prob=0.01, status="live")
+
+    class _FixedDet:
+        def detect(self, crop):
+            # Face.box is (x, y, w, h) in crop coordinates
+            lm = np.array(
+                [[60.0, 60.0], [100.0, 60.0], [80.0, 82.0], [64.0, 102.0], [96.0, 102.0]],
+                dtype=np.float32,
+            )
+            return [Face(box=(40.0, 30.0, 80.0, 90.0), landmarks=lm, score=0.98)]
+
+    rng = np.random.default_rng(7)
+    frame = rng.integers(30, 220, size=(600, 800, 3), dtype=np.uint8)
+    stage = LiveFaceStage(
+        detector=_FixedDet(),
+        transient=fakeredis.FakeRedis(),
+        pad_gate=_SpyPad(),
+        pad_policy="required",
+    )
+    trace = InferenceTrace(fakeredis.FakeRedis(), 1)
+    stage.set_gate(
+        1,
+        GateDecision(
+            open=True,
+            reason_code="ok",
+            reason_text="ok",
+            unlock_hint="",
+            live_matching_allowed=True,
+            watchlist_allowed=True,
+            unknown_logging_allowed=True,
+        ),
+        trace,
+    )
+    person = PersonBox(track_id=1, x1=300, y1=100, x2=500, y2=550, confidence=0.95)
+    stage.process(1, trace, frame, [person])
+
+    assert len(received_shapes) == 1
+    # 2.7x of 80x90 is ~216x243 (must NOT fall back to 112x112 aligned crop!)
+    h, w, c = received_shapes[0]
+    assert c == 3
+    assert h >= 220 and w >= 200
