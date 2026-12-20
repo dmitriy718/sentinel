@@ -818,7 +818,7 @@ class VRAMLedger:
                     self._last_drift_warn_mb is None
                     or abs(drift_val - self._last_drift_warn_mb) >= 256.0
                 )
-                interval_ok = (now_ts - self._last_drift_warn_ts) >= 60.0
+                interval_ok = (now_ts - self._last_drift_warn_ts) >= 600.0
                 if not self._drift_warn_active or delta_ok or interval_ok:
                     should_warn = True
                     self._drift_warn_active = True

@@ -609,6 +609,13 @@ class GPURoiTensorBus:
         torch = self._torch
         cam = int(camera_id)
         with self._lock:
+            caller_stream = (
+                torch.cuda.current_stream(self.device)
+                if self.p0_stream is not None and hasattr(torch.cuda, "current_stream")
+                else None
+            )
+            if caller_stream is not None and caller_stream != self.p0_stream:
+                self.p0_stream.wait_stream(caller_stream)
             with torch.cuda.stream(self.p0_stream):
                 rgb_chw = dlpack_surface_to_rgb_chw(
                     dlpack_surface, pix_fmt=pix_fmt, height=height, width=width
@@ -616,6 +623,8 @@ class GPURoiTensorBus:
                 if rgb_chw.device != self.device:
                     rgb_chw = rgb_chw.to(device=self.device, non_blocking=True)
                 rgb_chw = self._apply_privacy_mask_unlocked(cam, rgb_chw)
+                if hasattr(rgb_chw, "record_stream") and self.p0_stream is not None:
+                    rgb_chw.record_stream(self.p0_stream)
             next_seq = (
                 int(seq)
                 if seq is not None
@@ -661,7 +670,14 @@ class GPURoiTensorBus:
                     pad_x = (size - nw) // 2
                     canvas[:, pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
                     out.append((canvas / 255.0).clamp_(0.0, 1.0).to(dtype=dtype))
-                return torch.stack(out, dim=0).contiguous()
+                batch = torch.stack(out, dim=0).contiguous()
+            if self.p0_stream is not None and hasattr(torch.cuda, "current_stream"):
+                caller_stream = torch.cuda.current_stream(self.device)
+                if caller_stream != self.p0_stream:
+                    caller_stream.wait_stream(self.p0_stream)
+                    if hasattr(batch, "record_stream"):
+                        batch.record_stream(caller_stream)
+            return batch
 
     def get_frame_rgb_gpu(
         self, camera_id: int, *, expected_seq: int | None = None
