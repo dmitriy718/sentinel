@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from sentinel import API_VERSION as _EXPECTED_VERSION  # noqa: E402
+
+
 
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -193,9 +196,9 @@ def run_all_feature_probes(
 
     _record("health", lambda: ((r := client.get("/api/health")).status_code == 200, f"HTTP {r.status_code}"))
     _record(
-        "version_4_0_0",
+        "version_match",
         lambda: (
-            (r := client.get("/api/system/info")).status_code == 200 and r.json().get("version") == "4.0.0",
+            (r := client.get("/api/system/info")).status_code == 200 and r.json().get("version") == _EXPECTED_VERSION,
             f"version={r.json().get('version') if r.status_code == 200 else r.status_code}",
         ),
     )
@@ -294,7 +297,7 @@ def run_all_feature_probes(
     _record(
         "sdk_v4_stats",
         lambda: (
-            (sr := client.get("/api/sdk/stats")).status_code == 200 and sr.json().get("generator_version") == "4.0.0",
+            (sr := client.get("/api/sdk/stats")).status_code == 200 and sr.json().get("generator_version") == _EXPECTED_VERSION,
             f"sdk={sr.json().get('generator_version') if sr.status_code == 200 else sr.status_code}",
         ),
     )

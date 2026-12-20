@@ -518,7 +518,7 @@ def build_ai_prompt(data: dict[str, Any], user_note: str = "", focus: str = "rou
     err_hits = {k: v for k, v in (data.get("log_error_hits") or {}).items() if v}
 
     lines = [
-        f"Here is my live Sentinel 4.0.0 vitals snapshot from `{data.get('hostname', 'homeserv')}` ({data.get('collected_at', 'now')}):",
+        f"Here is my live Sentinel {api_h.get('version') or '4.5.0'} vitals snapshot from `{data.get('hostname', 'homeserv')}` ({data.get('collected_at', 'now')}):",
         f"- **Focus Mode:** `{focus}`",
         f"- **72h Stress Runner:** alive={data.get('runner_alive')} (PID `{data.get('runner_pid', 'n/a')}`), elapsed={status.get('elapsed_hours', 0)}h / {status.get('target_hours', 72)}h, verdict={verdict_obj.get('verdict', 'UNKNOWN')}",
         f"- **API Health:** ok={api_h.get('ok')} version={api_h.get('version', 'n/a')} latency={api_h.get('latency_ms', 'n/a')}ms | collector RTT={data.get('collector_rtt_ms', 'n/a')}ms",
@@ -587,7 +587,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Sentinel 4.0.0 — Live Node Vitals & 72h Stress Monitor</title>
+  <title>Sentinel 4.5.0 — Live Node Vitals & 72h Stress Monitor</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -1058,7 +1058,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="title-group">
         <h1>
           <span id="conn-pulse" class="pulse"></span>
-          <span>Sentinel 4.0.0 — Node Vitals &amp; 72h Stress Monitor</span>
+          <span>Sentinel 4.5.0 — Node Vitals &amp; 72h Stress Monitor</span>
           <span id="verdict-pill" class="pill ok">LOADING</span>
         </h1>
         <div id="subtitle" class="subtitle">Connecting to collector...</div>
@@ -1143,7 +1143,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     <section class="card">
       <div class="section-head">
-        <h2>Sentinel 4.0.0 All-Subsystem Probe Matrix</h2>
+        <h2>Sentinel 4.5.0 All-Subsystem Probe Matrix</h2>
         <span id="probe-meta" class="kpi-sub">Waiting for probe data...</span>
       </div>
       <div id="probes-grid" class="probes-grid"></div>
