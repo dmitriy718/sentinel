@@ -660,7 +660,7 @@ class GPURoiTensorBus:
                     pad_y = (size - nh) // 2
                     pad_x = (size - nw) // 2
                     canvas[:, pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
-                    out.append((canvas / 255.0).to(dtype=dtype))
+                    out.append((canvas / 255.0).clamp_(0.0, 1.0).to(dtype=dtype))
                 return torch.stack(out, dim=0).contiguous()
 
     def get_frame_rgb_gpu(

@@ -220,6 +220,9 @@ class VRAMLedger:
         self.is_jetson = bool(is_jetson)
         self._clock = clock
         self._lock = threading.RLock()
+        self._last_drift_warn_ts: float = float("-inf")
+        self._last_drift_warn_mb: float | None = None
+        self._drift_warn_active: bool = False
         self.owner_id = (
             str(owner_id).strip()
             if owner_id and str(owner_id).strip()
@@ -805,15 +808,43 @@ class VRAMLedger:
 
             self._last_nvml_reconciliation = record
 
-        if record["untracked_vram_warning"]:
+        now_ts = float(self._clock())
+        should_warn = False
+        should_clear = False
+        with self._lock:
+            if record["untracked_vram_warning"]:
+                drift_val = float(record["drift_mb"])
+                delta_ok = (
+                    self._last_drift_warn_mb is None
+                    or abs(drift_val - self._last_drift_warn_mb) >= 256.0
+                )
+                interval_ok = (now_ts - self._last_drift_warn_ts) >= 60.0
+                if not self._drift_warn_active or delta_ok or interval_ok:
+                    should_warn = True
+                    self._drift_warn_active = True
+                    self._last_drift_warn_ts = now_ts
+                    self._last_drift_warn_mb = drift_val
+            elif self._drift_warn_active:
+                should_clear = True
+                self._drift_warn_active = False
+                self._last_drift_warn_mb = None
+
+        if should_warn:
             logger.warning(
                 "Untracked GPU VRAM drift on device %d: nvml_used=%.1f MB vs ledger=%d MB "
-                "(drift=%.1f MB > warn=%d MB)",
+                "(drift=%.1f MB > warn=%d MB; may include co-resident host GPU processes)",
                 dev_idx,
                 record["nvml_used_mb"],
                 record["ledger_allocated_mb"],
                 record["drift_mb"],
                 record["drift_warn_mb"],
+            )
+        elif should_clear:
+            logger.info(
+                "GPU VRAM drift on device %d cleared (nvml_used=%s MB, ledger=%d MB)",
+                dev_idx,
+                record["nvml_used_mb"],
+                record["ledger_allocated_mb"],
             )
         return dict(record)
 

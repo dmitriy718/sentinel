@@ -472,7 +472,7 @@ class DetectionPipeline:
             pad_x = (size - nw) // 2
             canvas[:, pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
             dtype = torch.float16 if getattr(self, "_use_half", False) else torch.float32
-            return (canvas / 255.0).to(dtype=dtype).unsqueeze(0).contiguous()
+            return (canvas / 255.0).clamp_(0.0, 1.0).to(dtype=dtype).unsqueeze(0).contiguous()
         if hasattr(captured_or_frame, "ensure_cpu_bgr"):
             return captured_or_frame.ensure_cpu_bgr()
         if hasattr(captured_or_frame, "frame"):
