@@ -281,7 +281,7 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
       PYTORCH_CUDA_ALLOC_CONF: "garbage_collection_threshold:0.8,max_split_size_mb:64"
     command: ["python", "scripts/run_all_pipelines.py"]
-    mem_limit: 3g
+    mem_limit: 4g
 
   faces:
     # GPU identity matching (SFace on ONNX Runtime CUDA). Never runs on CPU.
