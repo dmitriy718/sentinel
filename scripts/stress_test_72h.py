@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from sentinel import API_VERSION as _EXPECTED_VERSION  # noqa: E402
+from sentinel.version import __version__ as _EXPECTED_VERSION  # noqa: E402
 
 
 
