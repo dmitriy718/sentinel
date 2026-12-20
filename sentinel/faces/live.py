@@ -30,6 +30,7 @@ from sentinel.faces.pad import (
     PADResult,
     VALID_PAD_IR_POLICIES,
     VALID_PAD_POLICIES,
+    extract_pad_crop,
     get_pad_operational_telemetry,
 )
 
@@ -652,9 +653,15 @@ class LiveFaceStage:
                             track=person.track_id,
                         )
                     else:
+                        pad_crop = extract_pad_crop(
+                            crop,
+                            getattr(best, "bbox", None),
+                            scale=2.7,
+                            fallback=aligned,
+                        )
                         pad_res = self._invoke_pad(
                             camera_id,
-                            aligned,
+                            pad_crop,
                             tenant_id=eff_tenant_id,
                             ir_policy=eff_pad_ir_policy,
                         )
@@ -689,9 +696,15 @@ class LiveFaceStage:
                     if not pad_ready:
                         self._bump_funnel(camera_id, "pad_advisory_unavailable")
                     else:
+                        pad_crop = extract_pad_crop(
+                            crop,
+                            getattr(best, "bbox", None),
+                            scale=2.7,
+                            fallback=aligned,
+                        )
                         pad_res = self._invoke_pad(
                             camera_id,
-                            aligned,
+                            pad_crop,
                             tenant_id=eff_tenant_id,
                             ir_policy=eff_pad_ir_policy,
                         )

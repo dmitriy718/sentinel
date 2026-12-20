@@ -142,3 +142,43 @@ def test_pad_abstains_fail_closed_on_monochrome_ir_crops():
     assert calls == 0
     ledger.on_face_gate_decision(4, False)
     pad.close()
+
+
+def test_pad_prepare_tensor_uses_bgr_0_255_and_extract_pad_crop_scales():
+    from sentinel.faces.pad import extract_pad_crop
+
+    seen: list[np.ndarray] = []
+
+    class _CaptureSess:
+        def get_providers(self):
+            return ["CUDAExecutionProvider"]
+
+        def get_inputs(self):
+            return [type("Inp", (), {"name": "input"})()]
+
+        def run(self, _out, feeds):
+            seen.append(feeds["input"].copy())
+            return [np.array([[-3.0, 6.0, -2.0]], dtype=np.float32)]
+
+    pad = MiniFASNetPAD(session=_CaptureSess())
+    # Distinct B=10, G=120, R=240 pixels (non-monochrome)
+    crop = np.empty((80, 80, 3), dtype=np.uint8)
+    crop[:, :, 0] = 10
+    crop[:, :, 1] = 120
+    crop[:, :, 2] = 240
+    res = pad.check_liveness(7, crop)
+    assert res.is_live is True
+    assert len(seen) == 1
+    tensor = seen[0]
+    assert tensor.shape == (1, 3, 80, 80)
+    assert tensor.dtype == np.float32
+    assert float(tensor[0, 0].mean()) == pytest.approx(10.0, abs=1.0)
+    assert float(tensor[0, 1].mean()) == pytest.approx(120.0, abs=1.0)
+    assert float(tensor[0, 2].mean()) == pytest.approx(240.0, abs=1.0)
+    pad.close()
+
+    frame = np.zeros((400, 400, 3), dtype=np.uint8)
+    expanded = extract_pad_crop(frame, (150, 150, 250, 250), scale=2.7)
+    assert expanded.shape == (270, 270, 3)
+    fb = np.ones((112, 112, 3), dtype=np.uint8)
+    assert extract_pad_crop(frame, None, fallback=fb) is fb

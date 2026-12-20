@@ -120,30 +120,34 @@ PAD_OUTPUT_CONVENTION: dict[str, Any] = {
 
 #: Dedicated registry for Presentation-Attack Detection (PAD) models.
 #: Kept separate from ``FACE_MODELS`` so detector/embedder manifests stay exact.
-#: Upstream Silent-Face-Anti-Spoofing distributes PyTorch checkpoints rather than
-#: a pre-hosted ONNX binary, so ``sha256`` is intentionally left unpinned until
-#: the operator exports/provisions ``minifasnet_v2_80x80.onnx`` and pins its
-#: SHA-256 via ``faces.pad_model_sha256`` (or a site-pinned manifest override).
+#: Upstream weights come from minivision-ai/Silent-Face-Anti-Spoofing
+#: (2.7_80x80_MiniFASNetV2, Apache-2.0), exported to ONNX (opset 17) and hosted
+#: as an immutable GitHub release asset in yakhyo/face-anti-spoofing (Apache-2.0).
+#: Operators may still override the pinned digest via ``faces.pad_model_sha256``
+#: for a site-exported ONNX artifact.
 PAD_MODELS: dict[str, FaceModelSpec] = {
     PAD_MODEL: FaceModelSpec(
         name=PAD_MODEL,
         filename="minifasnet_v2_80x80.onnx",
-        url="",
-        sha256="",
-        size_bytes=0,
+        url="https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx",
+        sha256="b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907",
+        size_bytes=1_743_581,
         spdx="Apache-2.0",
         source=(
-            "minivision-ai/Silent-Face-Anti-Spoofing "
-            "(2.7_80x80_MiniFASNetV2 ONNX export; operator-pinned SHA-256 required)"
+            "minivision-ai/Silent-Face-Anti-Spoofing 2.7_80x80_MiniFASNetV2 "
+            "(ONNX opset 17 release via yakhyo/face-anti-spoofing, Apache-2.0)"
         ),
-        purpose="presentation-attack detection (80x80 RGB liveness classifier, 3-class softmax)",
+        purpose="presentation-attack detection (80x80 BGR [0..255] liveness classifier, 3-class softmax)",
         metadata={
             "live_index": 1,
             "spoof_indices": [0, 2],
             "input_size": [80, 80],
+            "input_color": "bgr",
+            "input_range": [0.0, 255.0],
             "crop_scale": 2.7,
             "upstream_repo": "https://github.com/minivision-ai/Silent-Face-Anti-Spoofing",
             "upstream_artifact": "resources/anti_spoof_models/2.7_80x80_MiniFASNetV2.pth",
+            "onnx_release_repo": "https://github.com/yakhyo/face-anti-spoofing",
             "pin_required_in_production": True,
         },
     ),
@@ -338,18 +342,29 @@ def verify_pad_model(
     if size <= 0:
         raise FaceModelError(f"PAD model {spec.name} is empty: {path}")
 
-    pinned_size = expected_size_bytes if expected_size_bytes is not None else spec.size_bytes
-    if pinned_size and pinned_size > 0 and size != pinned_size:
-        raise FaceModelError(
-            f"PAD model {spec.name} size mismatch: expected {pinned_size}, got {size}"
-        )
-
     env_sha = (
         os.getenv("SENTINEL_FACES__PAD_MODEL_SHA256")
         or os.getenv("SENTINEL_FACES_PAD_MODEL_SHA256")
         or ""
     )
-    pinned_sha = (expected_sha256 or spec.sha256 or env_sha).strip().lower()
+    override_sha = (expected_sha256 or env_sha).strip().lower()
+    spec_sha = (spec.sha256 or "").strip().lower()
+    pinned_sha = override_sha or spec_sha
+
+    if expected_size_bytes is not None:
+        pinned_size = expected_size_bytes
+    elif override_sha and spec_sha and override_sha != spec_sha:
+        # Operator explicitly pinned a custom site-exported ONNX artifact; do not
+        # reject it against the default release asset's byte length.
+        pinned_size = 0
+    else:
+        pinned_size = spec.size_bytes
+
+    if pinned_size and pinned_size > 0 and size != pinned_size:
+        raise FaceModelError(
+            f"PAD model {spec.name} size mismatch: expected {pinned_size}, got {size}"
+        )
+
     if pinned_sha:
         if not _SHA_RE.fullmatch(pinned_sha):
             raise FaceModelError(f"Manifest SHA-256 for PAD model {spec.name} is malformed")

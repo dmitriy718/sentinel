@@ -127,6 +127,9 @@ def test_pad_manifest_preserves_face_models_keys_and_enforces_pinning(
     spec = PAD_MODELS[PAD_MODEL]
     assert spec.filename == "minifasnet_v2_80x80.onnx"
     assert spec.spdx == "Apache-2.0"
+    assert spec.url.startswith("https://github.com/")
+    assert len(spec.sha256) == 64
+    assert spec.size_bytes == 1_743_581
     assert spec.metadata is not None
     assert spec.metadata["live_index"] == PAD_OUTPUT_CONVENTION["live_index"] == 1
     assert spec.metadata["spoof_indices"] == PAD_OUTPUT_CONVENTION["spoof_indices"] == [0, 2]
@@ -142,21 +145,43 @@ def test_pad_manifest_preserves_face_models_keys_and_enforces_pinning(
     with pytest.raises(FaceModelError, match="empty"):
         verify_pad_model(tmp_path)
 
-    # Non-empty file WITHOUT pinned SHA-256 -> rejected by default!
+    # Wrong size / tampered bytes against default code-pinned manifest -> rejected
     payload = b"ONNX-MINIFASNET-V2-TEST-BYTES" * 32
     pad_file.write_bytes(payload)
     good_sha = hashlib.sha256(payload).hexdigest()
-    with pytest.raises(FaceModelError, match="pinned SHA-256"):
+    with pytest.raises(FaceModelError, match="size mismatch"):
         verify_pad_model(tmp_path)
 
+    # Custom unpinned manifest WITHOUT SHA-256 -> rejected by default, dev opt-in only!
+    from sentinel.faces.model_manifest import FaceModelSpec
+
+    unpinned_manifest = {
+        PAD_MODEL: FaceModelSpec(
+            name=PAD_MODEL,
+            filename=spec.filename,
+            url="",
+            sha256="",
+            size_bytes=0,
+            spdx="Apache-2.0",
+            source="test-unpinned",
+            purpose="test",
+            metadata=spec.metadata,
+        )
+    }
+    with pytest.raises(FaceModelError, match="pinned SHA-256"):
+        verify_pad_model(tmp_path, manifest=unpinned_manifest)
+
     # allow_unpinned_dev=True works in non-prod only, NEVER in production
-    assert verify_pad_model(tmp_path, allow_unpinned_dev=True) == pad_file
+    assert (
+        verify_pad_model(tmp_path, manifest=unpinned_manifest, allow_unpinned_dev=True)
+        == pad_file
+    )
     monkeypatch.setenv("SENTINEL_ENV", "production")
     with pytest.raises(FaceModelError, match="pinned SHA-256"):
-        verify_pad_model(tmp_path, allow_unpinned_dev=True)
+        verify_pad_model(tmp_path, manifest=unpinned_manifest, allow_unpinned_dev=True)
     monkeypatch.delenv("SENTINEL_ENV", raising=False)
 
-    # Matching pinned SHA-256 -> accepted
+    # Matching custom operator-pinned SHA-256 override -> accepted
     assert verify_pad_model(tmp_path, expected_sha256=good_sha) == pad_file
 
     # Tampered bytes or wrong SHA-256 -> rejected
@@ -618,7 +643,7 @@ def test_synthetic_attack_dataset_validation_protocol():
     class _DeterministicAttackModelSession:
         """Deterministic CUDA ORT double matching MiniFASNet 3-class convention:
         index 1 = live face, index 0 = print/mask spoof, index 2 = screen replay spoof.
-        Input tensor is NCHW float32 RGB in [0, 1].
+        Input tensor is NCHW float32 BGR in [0, 255] (upstream MiniFASNetV2 spec).
         """
 
         def get_providers(self):
@@ -628,13 +653,13 @@ def test_synthetic_attack_dataset_validation_protocol():
             return [type("Inp", (), {"name": "input"})()]
 
         def run(self, _out, feeds):
-            tensor = next(iter(feeds.values()))  # (1, 3, 80, 80) RGB
-            r_mean = float(np.mean(tensor[0, 0]))
+            tensor = next(iter(feeds.values()))  # (1, 3, 80, 80) BGR [0..255]
+            b_mean = float(np.mean(tensor[0, 0]))
             g_mean = float(np.mean(tensor[0, 1]))
-            b_mean = float(np.mean(tensor[0, 2]))
-            if r_mean > g_mean + 0.12 and r_mean > b_mean + 0.20:
+            r_mean = float(np.mean(tensor[0, 2]))
+            if r_mean > g_mean + 30.0 and r_mean > b_mean + 50.0:
                 return [np.array([[-3.0, 5.5, -2.5]], dtype=np.float32)]  # live (index 1)
-            if g_mean > r_mean + 0.20 and g_mean > b_mean + 0.20:
+            if g_mean > r_mean + 50.0 and g_mean > b_mean + 50.0:
                 return [np.array([[-1.0, -3.5, 5.0]], dtype=np.float32)]  # replay spoof (index 2)
             return [np.array([[5.2, -3.5, -1.0]], dtype=np.float32)]  # print / 3D mask spoof (index 0)
 

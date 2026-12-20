@@ -160,12 +160,19 @@ def provision_pad_model(
     allow_unpinned_dev: bool = False,
     downloader=None,
 ) -> Path:
-    """Verify (and optionally acquire) the pinned PAD model and write provenance."""
+    """Download (when pinned URL is available), verify, and write provenance for the PAD model."""
     spec = PAD_MODELS[name]
     target_dir.mkdir(parents=True, exist_ok=True)
     manager = ModelManager(str(target_dir))
     path = target_dir / spec.filename
     acquisition = "pinned-pad-existing-verified"
+
+    effective_downloader = downloader
+    if effective_downloader is None and spec.url and spec.sha256 and spec.size_bytes > 0:
+        override_sha = (expected_sha256 or "").strip().lower()
+        if not override_sha or override_sha == spec.sha256.strip().lower():
+            effective_downloader = _download_face_model
+
     try:
         path = verify_pad_model(
             target_dir,
@@ -174,9 +181,9 @@ def provision_pad_model(
             allow_unpinned_dev=allow_unpinned_dev,
         )
     except FaceModelError:
-        if downloader is not None:
-            path = downloader(spec, target_dir)
-            acquisition = "pinned-pad-downloaded"
+        if effective_downloader is not None:
+            path = effective_downloader(spec, target_dir)
+            acquisition = "pinned-https-asset"
             path = verify_pad_model(
                 target_dir,
                 name=name,
@@ -204,18 +211,16 @@ def _provision_faces_cli(face_dir: str | None) -> int:
         print(f"Ready: {path}")
         print(f"SHA-256: {ModelManager.calculate_sha256(path)}")
         print(f"Provenance: {ModelManager._provenance_path(path)}")
-    pad_status = inspect_pad_model_status(
-        target,
-        expected_sha256=getattr(config.faces, "pad_model_sha256", None),
-    )
-    if pad_status["ready"]:
-        print(f"PAD Ready: {pad_status['path']}")
-        print(f"PAD SHA-256: {pad_status['sha256']}")
-    else:
+    expected_pad_sha = getattr(config.faces, "pad_model_sha256", None)
+    try:
+        pad_path = provision_pad_model(target, expected_sha256=expected_pad_sha)
+        print(f"PAD Ready: {pad_path}")
+        print(f"PAD SHA-256: {ModelManager.calculate_sha256(pad_path)}")
+        print(f"PAD Provenance: {ModelManager._provenance_path(pad_path)}")
+    except (FaceModelError, OSError, RuntimeError, ValueError) as exc:
         print(
-            f"PAD Status: NOT PROVISIONED ({pad_status['reason']}). "
-            "Export/place minifasnet_v2_80x80.onnx in the face models directory, "
-            "pin faces.pad_model_sha256, and re-verify with --pad."
+            f"PAD Status: NOT PROVISIONED ({exc}). "
+            "Run `python scripts/download_models.py --pad` to download and verify minifasnet_v2_80x80.onnx."
         )
     print("Sentinel runtime will not contact the network to load these models.")
     return 0
@@ -227,8 +232,8 @@ def _provision_pad_cli(face_dir: str | None) -> int:
     expected_sha = getattr(config.faces, "pad_model_sha256", None)
     try:
         path = provision_pad_model(target, expected_sha256=expected_sha)
-    except FaceModelError as exc:
-        print(f"PAD Verification Failed: {exc}", file=sys.stderr)
+    except (FaceModelError, OSError, RuntimeError, ValueError) as exc:
+        print(f"PAD Provisioning Failed: {exc}", file=sys.stderr)
         return 1
     print(f"PAD Ready: {path}")
     print(f"PAD SHA-256: {ModelManager.calculate_sha256(path)}")
@@ -378,12 +383,12 @@ def main() -> int:
     parser.add_argument(
         "--face",
         action="store_true",
-        help="Download and verify the pinned face models (YuNet, SFace) and report PAD status.",
+        help="Download and verify the pinned face models (YuNet, SFace, and MiniFASNet-V2 PAD).",
     )
     parser.add_argument(
         "--pad",
         action="store_true",
-        help="Verify the pinned face PAD model (minifasnet_v2_80x80.onnx) and write provenance.",
+        help="Download and verify the pinned face PAD model (minifasnet_v2_80x80.onnx) and write provenance.",
     )
     parser.add_argument(
         "--face-dir",

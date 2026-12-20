@@ -631,6 +631,47 @@ def is_ir_monochrome(crop_bgr: np.ndarray, *, max_channel_diff: float = 4.0) -> 
     return mean_diff <= max_channel_diff and p95_diff <= max_channel_diff
 
 
+def extract_pad_crop(
+    frame_bgr: np.ndarray,
+    bbox: Sequence[float] | None,
+    *,
+    scale: float = 2.7,
+    fallback: np.ndarray | None = None,
+) -> np.ndarray:
+    """Extract a ``scale``-expanded BGR context crop around *bbox* for MiniFASNet-V2.
+
+    MiniFASNet-V2 (``2.7_80x80``) relies on surrounding background/bezel cues
+    around the face bounding box to distinguish live faces from printed photos
+    or replay screens. Falls back cleanly to *fallback* (or *frame_bgr*) when
+    *bbox* is missing or degenerate.
+    """
+    arr = np.asarray(frame_bgr)
+    if bbox is None or arr.ndim < 2 or arr.shape[0] < 4 or arr.shape[1] < 4:
+        return fallback if fallback is not None else arr
+    try:
+        x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+    except (IndexError, TypeError, ValueError):
+        return fallback if fallback is not None else arr
+    box_w = x2 - x1
+    box_h = y2 - y1
+    if box_w < 4.0 or box_h < 4.0:
+        return fallback if fallback is not None else arr
+    src_h, src_w = arr.shape[:2]
+    eff_scale = min((src_h - 1) / box_h, (src_w - 1) / box_w, float(scale))
+    eff_scale = max(1.0, eff_scale)
+    new_w = box_w * eff_scale
+    new_h = box_h * eff_scale
+    cx = x1 + box_w / 2.0
+    cy = y1 + box_h / 2.0
+    nx1 = max(0, int(round(cx - new_w / 2.0)))
+    ny1 = max(0, int(round(cy - new_h / 2.0)))
+    nx2 = min(src_w, int(round(cx + new_w / 2.0)))
+    ny2 = min(src_h, int(round(cy + new_h / 2.0)))
+    if nx2 - nx1 < 8 or ny2 - ny1 < 8:
+        return fallback if fallback is not None else arr
+    return arr[ny1:ny2, nx1:nx2]
+
+
 def _deterministic_health_probe_bgr() -> np.ndarray:
     """Build a deterministic non-monochrome 80x80 RGB/BGR probe for startup self-testing."""
     y_grad = np.linspace(32, 224, _INPUT_H, dtype=np.uint8)[:, None]
@@ -754,9 +795,10 @@ class MiniFASNetPAD:
         return buf
 
     def _prepare_tensor(self, crop_bgr: np.ndarray, out: np.ndarray) -> np.ndarray:
+        # Upstream minivision-ai/Silent-Face-Anti-Spoofing 2.7_80x80_MiniFASNetV2
+        # expects 80x80 BGR float32 pixels in [0.0, 255.0], NCHW layout.
         resized = cv2.resize(crop_bgr, (_INPUT_W, _INPUT_H), interpolation=cv2.INTER_AREA)
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        out[0, ...] = np.transpose(rgb, (2, 0, 1))
+        out[0, ...] = np.transpose(resized.astype(np.float32), (2, 0, 1))
         return out
 
     def health_check(self) -> bool:

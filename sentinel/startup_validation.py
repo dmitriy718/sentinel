@@ -492,7 +492,7 @@ def validate_startup_config(
                             message=(
                                 f"Pinned PAD model (minifasnet_v2_80x80.onnx) is not ready "
                                 f"under faces.pad_policy={pad_policy!r}: {pad_reason}; "
-                                "run scripts/download_models.py --pad after pinning faces.pad_model_sha256"
+                                "run scripts/download_models.py --pad"
                             ),
                             component="faces",
                         )
