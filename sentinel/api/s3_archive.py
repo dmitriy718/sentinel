@@ -323,6 +323,7 @@ async def test_s3_connection(
         async with create_safe_public_async_client(
             timeout=5.0,
             allow_http=urlsplit(config.endpoint_url).scheme.lower() == "http",
+            reject_redirects=True,
             pinned_ips=pinned_ips,
             client_cls=httpx.AsyncClient,
         ) as client:

@@ -6,8 +6,8 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 from datetime import datetime, timezone
-
 from urllib.parse import urlsplit
 
 import httpx
@@ -18,10 +18,21 @@ from sentinel.utils.network import (
     create_safe_public_async_client,
     pop_validated_ips,
     validate_public_webhook_destination,
+    validate_webhook_url_syntax,
 )
 from sentinel.utils.security import decrypt_with_device_keys
 
 logger = logging.getLogger("sentinel.notifications.webhook")
+
+
+def allow_http_webhooks() -> bool:
+    """Reject plaintext HTTP webhook destinations in production."""
+    env = (
+        os.getenv("SENTINEL_ENVIRONMENT")
+        or os.getenv("SENTINEL_ENV")
+        or "development"
+    ).strip().lower()
+    return env != "production"
 
 
 def sign_payload(payload: bytes, secret: str) -> str:
@@ -47,7 +58,9 @@ async def deliver_webhook_attempt(
         },
         separators=(",", ":"),
     ).encode("utf-8")
+    allow_http = allow_http_webhooks()
     try:
+        validate_webhook_url_syntax(webhook.url, allow_http=allow_http)
         await validate_public_webhook_destination(webhook.url)
     except UnsafeURL:
         return False, None, "destination_rejected"
@@ -73,7 +86,8 @@ async def deliver_webhook_attempt(
     try:
         async with create_safe_public_async_client(
             timeout=httpx.Timeout(10.0, connect=3.0),
-            allow_http=urlsplit(webhook.url).scheme.lower() == "http",
+            allow_http=allow_http and (urlsplit(webhook.url).scheme.lower() == "http"),
+            reject_redirects=True,
             pinned_ips=pinned_ips,
             client_cls=httpx.AsyncClient,
         ) as client:

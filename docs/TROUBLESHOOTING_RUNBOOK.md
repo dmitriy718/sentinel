@@ -1,6 +1,6 @@
-# Sentinel 4.0 Troubleshooting & Operator Recovery Runbook
+# Sentinel 4.5 Troubleshooting & Operator Recovery Runbook
 
-> **Runbook Version:** `4.0.0-r6` · **Applies to:** Sentinel 4.0.x (SQLite WAL & PostgreSQL 17 HA)  
+> **Runbook Version:** `4.5.0` · **Applies to:** Sentinel 4.5.x (SQLite WAL & PostgreSQL 17 HA)  
 > **Ground rules:** Use least-privilege, read-only diagnostics first. Never pass passwords, JWTs, or Redis secrets on a command line, never weaken auth, tenant, or compliance gates to test a camera, and never delete `sentinel.db` or mutate `merkle_audit_blocks` to recover an appliance.
 
 ---

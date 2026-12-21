@@ -126,11 +126,11 @@ def resolve_ota_release_public_key_pem(
             resolved = _normalize_pem_bytes(env_pem)
 
     if resolved is None:
-        env_path = os.getenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH")
-        if not env_path and config is not None:
-            env_path = getattr(config, "ota_release_pubkey_path", None)
-        if env_path and str(env_path).strip():
-            key_path = Path(str(env_path).strip())
+        rel_path = (os.getenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH") or "").strip()
+        pub_file = (os.getenv("SENTINEL_OTA_PUBLIC_KEY_FILE") or "").strip()
+
+        def _read_pubkey_file(path_str: str) -> bytes:
+            key_path = Path(path_str)
             try:
                 content = key_path.read_text(encoding="utf-8").strip()
             except OSError as exc:
@@ -141,14 +141,31 @@ def resolve_ota_release_public_key_pem(
                 raise OTAVerificationError(
                     f"Configured OTA release-authority public key file is empty: {key_path}"
                 )
-            resolved = _normalize_pem_bytes(content)
+            return _normalize_pem_bytes(content)
+
+        rel_pem = _read_pubkey_file(rel_path) if rel_path else None
+        file_pem = _read_pubkey_file(pub_file) if pub_file else None
+        if rel_pem is not None and file_pem is not None:
+            if not hmac.compare_digest(rel_pem, file_pem):
+                raise OTAVerificationError(
+                    "Conflicting SENTINEL_OTA_RELEASE_PUBKEY_PATH and SENTINEL_OTA_PUBLIC_KEY_FILE keys"
+                )
+            resolved = rel_pem
+        elif rel_pem is not None:
+            resolved = rel_pem
+        elif file_pem is not None:
+            resolved = file_pem
+        elif config is not None:
+            cfg_path = getattr(config, "ota_release_pubkey_path", None)
+            if cfg_path and str(cfg_path).strip():
+                resolved = _read_pubkey_file(str(cfg_path).strip())
 
     if env == "production":
         if resolved is None:
             raise OTAVerificationError(
                 "Production OTA verification requires a dedicated release-authority public key "
-                "(configure SENTINEL_OTA_RELEASE_PUBKEY_PATH or SENTINEL_OTA_RELEASE_PUBKEY_PEM); "
-                "refusing local appliance vault key"
+                "(configure SENTINEL_OTA_RELEASE_PUBKEY_PATH, SENTINEL_OTA_PUBLIC_KEY_FILE, "
+                "or SENTINEL_OTA_RELEASE_PUBKEY_PEM); refusing local appliance vault key"
             )
         try:
             local_vault_pem = _normalize_pem_bytes(global_hardware_rot.public_key_pem)

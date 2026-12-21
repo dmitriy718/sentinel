@@ -51,7 +51,10 @@ from sentinel.inference.live import (
 )
 from sentinel.inference.live_nvenc import LiveEncoderManager
 from sentinel.inference.pipeline import DetectionPipeline
-from sentinel.inference.tamper_cuda import TamperForensicsStage
+try:
+    from sentinel.inference.tamper_cuda import TamperForensicsStage
+except ImportError:  # environments without PyTorch (e.g. core unit-test runner)
+    TamperForensicsStage = None  # type: ignore[assignment,misc]
 from sentinel.inference.zero_copy_decode import (
     DecodeCapabilities,
     ZeroCopyFrameSource,
@@ -63,6 +66,7 @@ from sentinel.models.base import get_engine
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.zone import Zone
+from sentinel.startup_validation import validate_startup_config
 from sentinel.utils.camera_source import (
     is_camera_uri_protected,
     redact_camera_uri,
@@ -99,6 +103,10 @@ def build_tamper_stage(config) -> TamperForensicsStage | None:
     tamper_cfg = getattr(config, "tamper", None)
     if tamper_cfg is None or not bool(getattr(tamper_cfg, "enabled", False)):
         return None
+    if TamperForensicsStage is None:
+        from sentinel.inference.tamper_cuda import TamperForensicsStage as _TamperForensicsStage
+
+        return _TamperForensicsStage.from_config(config)
     return TamperForensicsStage.from_config(config)
 
 
@@ -368,6 +376,7 @@ class SharedInferenceRuntime:
         self.last_reconcile = 0.0
         self._cycle = 0
         self._throttle_level: str | None = None
+        self._gpu_paused = False
         self.gpu = None
         self.vram_ledger = get_default_vram_ledger(0)
         self.gpu_coordinator: GPUWorkerCoordinator | None = None
@@ -428,31 +437,126 @@ class SharedInferenceRuntime:
     def stop(self, *_args) -> None:
         self.running = False
 
+    def _validate_startup(self) -> None:
+        """Validate startup configuration for the inference worker; fail closed in production."""
+        report = validate_startup_config(self.config, role="inference")
+        for finding in report.warnings:
+            logger.warning(
+                "Startup validation warning [%s/%s]: %s",
+                finding.component,
+                finding.code,
+                finding.message,
+            )
+        for finding in report.errors:
+            logger.error(
+                "Startup validation error [%s/%s]: %s",
+                finding.component,
+                finding.code,
+                finding.message,
+            )
+        if self.config.environment == "production" and not report.ok:
+            summary = "; ".join(f"{f.code}: {f.message}" for f in report.errors)
+            raise RuntimeError(
+                f"Refusing to start Sentinel inference worker in production with fatal configuration errors: {summary}"
+            )
+
+    def _pause_readers_for_gpu_pause(self) -> None:
+        if getattr(self, "_gpu_paused", False):
+            return
+        self._gpu_paused = True
+        single_reader = getattr(self, "reader", None)
+        if single_reader is not None and callable(getattr(single_reader, "pause", None)):
+            single_reader.pause()
+        for runtime in getattr(self, "cameras", {}).values():
+            reader = getattr(runtime, "reader", None)
+            if reader is not None and callable(getattr(reader, "pause", None)):
+                reader.pause()
+
+    def _resume_readers_from_gpu_pause(self) -> None:
+        if not getattr(self, "_gpu_paused", False):
+            return
+        self._gpu_paused = False
+        if getattr(self, "_throttle_level", None) == "pause":
+            return
+        single_reader = getattr(self, "reader", None)
+        if single_reader is not None and callable(getattr(single_reader, "resume", None)):
+            single_reader.resume()
+        for runtime in getattr(self, "cameras", {}).values():
+            reader = getattr(runtime, "reader", None)
+            if reader is not None and callable(getattr(reader, "resume", None)):
+                reader.resume()
+
     def _drain_gpu_for_pause(self) -> None:
-        """Synchronize active CUDA work before ACKing an exclusive GPU pause request."""
+        """Pause readers, synchronize CUDA work, and empty PyTorch cache before ACKing pause."""
+        self._pause_readers_for_gpu_pause()
         try:
-            import torch  # noqa: PLC0415
+            import torch
 
             if torch.cuda.is_available():
                 if self.gpu is not None:
                     torch.cuda.synchronize(self.gpu.device_index)
                 else:
                     torch.cuda.synchronize()
+                if hasattr(torch.cuda, "empty_cache"):
+                    torch.cuda.empty_cache()
         except Exception:
             logger.debug("CUDA drain sync skipped", exc_info=True)
 
     def _poll_gpu_pause(self) -> bool:
         """Poll coordinator for an active pause request; no-op if Redis is unavailable."""
         if self.gpu_coordinator is None:
+            if getattr(self, "_gpu_paused", False):
+                self._resume_readers_from_gpu_pause()
             return False
         try:
-            return self.gpu_coordinator.ack_pause_if_requested(
-                self._worker_id,
-                drain_fn=self._drain_gpu_for_pause,
+            paused = bool(
+                self.gpu_coordinator.ack_pause_if_requested(
+                    self._worker_id,
+                    drain_fn=self._drain_gpu_for_pause,
+                )
             )
         except Exception:
             logger.debug("GPU pause coordinator poll skipped", exc_info=True)
             return False
+        if paused:
+            self._pause_readers_for_gpu_pause()
+        elif getattr(self, "_gpu_paused", False):
+            self._resume_readers_from_gpu_pause()
+        return paused
+
+    def _release_own_redis_vram_leases(self) -> None:
+        """Release all Redis VRAM leases owned by this inference process on clean shutdown."""
+        if self.vram_ledger is None or self._status_redis is None:
+            return
+        gpu_uuid = (
+            self.gpu_coordinator.gpu_uuid
+            if self.gpu_coordinator is not None
+            else f"gpu-{self.vram_ledger.device_index}"
+        )
+        released: set[tuple[str, str]] = set()
+        try:
+            leases = self.vram_ledger.read_redis_leases(self._status_redis, gpu_uuid=gpu_uuid)
+            for lease in leases.values():
+                if lease.get("owner_id") == self.vram_ledger.owner_id:
+                    slot_name = str(lease.get("slot") or "")
+                    tag = str(lease.get("tag") or "")
+                    if slot_name and tag:
+                        self.vram_ledger.release_redis_slot(
+                            self._status_redis, slot_name, tag, gpu_uuid=gpu_uuid
+                        )
+                        released.add((slot_name, tag))
+        except Exception:
+            logger.debug("Could not enumerate Redis VRAM leases on shutdown", exc_info=True)
+        try:
+            snap = self.vram_ledger.snapshot()
+            for slot_name, slot_data in (snap.get("slots") or {}).items():
+                for tag in list((slot_data.get("allocations") or {}).keys()):
+                    if (slot_name, tag) not in released:
+                        self.vram_ledger.release_redis_slot(
+                            self._status_redis, slot_name, tag, gpu_uuid=gpu_uuid
+                        )
+        except Exception:
+            logger.debug("Could not release local VRAM leases on shutdown", exc_info=True)
 
     def _ensure_model(self) -> None:
         if self.model is not None:
@@ -843,7 +947,7 @@ class SharedInferenceRuntime:
             zero_copy_source=zero_copy_source,
             gpu_bus=self.gpu_bus,
         )
-        if self._throttle_level == "pause":
+        if self._throttle_level == "pause" or self._gpu_paused:
             reader.pause()
         reader.start()
         return reader
@@ -886,6 +990,7 @@ class SharedInferenceRuntime:
         self.live_publisher.write_stats(stats)
 
     def run(self) -> None:
+        self._validate_startup()
         if not self.wait_for_gpu():
             return
         self.live_demand.start()
@@ -983,8 +1088,9 @@ class SharedInferenceRuntime:
                 if self._throttle_level == "pause":
                     if self.tamper_stage is not None:
                         self.tamper_stage.reset_all()
-                    for runtime in self.cameras.values():
-                        runtime.reader.resume()
+                    if not self._gpu_paused:
+                        for runtime in self.cameras.values():
+                            runtime.reader.resume()
                 self._throttle_level = level
                 self._cycle += 1
 
@@ -1294,6 +1400,7 @@ class SharedInferenceRuntime:
                 self._close_camera(runtime)
             self.cameras.clear()
             self.live_demand.stop()
+            self._release_own_redis_vram_leases()
             if self.gpu_coordinator is not None:
                 try:
                     self.gpu_coordinator.unregister_worker(self._worker_id)

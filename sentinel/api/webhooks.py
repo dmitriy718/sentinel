@@ -22,6 +22,7 @@ from sentinel.utils.network import (
 from sentinel.utils.security import encrypt_value, get_device_key
 from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 from sentinel.notifications.webhook import (
+    allow_http_webhooks,
     deliver_webhook_attempt,
     sign_payload as sign_payload,
 )
@@ -103,7 +104,7 @@ async def create_webhook(
         raise HTTPException(status_code=400, detail="At least one event is required")
 
     try:
-        validate_webhook_url_syntax(body.url)
+        validate_webhook_url_syntax(body.url, allow_http=allow_http_webhooks())
     except UnsafeURL as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

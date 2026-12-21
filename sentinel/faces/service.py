@@ -807,6 +807,61 @@ def read_heartbeat(raw, *, now: float | None = None, max_age: float = 30.0) -> d
 # ── process entry point ──────────────────────────────────────────────────
 
 
+def _validate_faces_startup(config) -> None:
+    """Validate startup configuration for the faces worker; fail closed in production."""
+    from sentinel.startup_validation import validate_startup_config
+
+    report = validate_startup_config(config, role="faces")
+    for finding in report.warnings:
+        logger.warning(
+            "Startup validation warning [%s/%s]: %s",
+            finding.component,
+            finding.code,
+            finding.message,
+        )
+    for finding in report.errors:
+        logger.error(
+            "Startup validation error [%s/%s]: %s",
+            finding.component,
+            finding.code,
+            finding.message,
+        )
+    if config.environment == "production" and not report.ok:
+        summary = "; ".join(f"{f.code}: {f.message}" for f in report.errors)
+        raise RuntimeError(
+            f"Refusing to start Sentinel faces worker in production with fatal configuration errors: {summary}"
+        )
+
+
+def _release_faces_redis_vram_leases(vram_ledger, redis_client, gpu_uuid: str | None = None) -> None:
+    """Release own Redis VRAM leases cleanly on faces worker shutdown or retry."""
+    if vram_ledger is None or redis_client is None:
+        return
+    from sentinel.gpu_runtime.vram_ledger import SLOT_FACE_ORT_P2
+    from sentinel.inference.gpu import FACES_VRAM_LEASE_TAG
+
+    uid = gpu_uuid or f"gpu-{vram_ledger.device_index}"
+    released: set[tuple[str, str]] = set()
+    try:
+        leases = vram_ledger.read_redis_leases(redis_client, gpu_uuid=uid)
+        for lease in leases.values():
+            if lease.get("owner_id") == vram_ledger.owner_id:
+                slot_name = str(lease.get("slot") or "")
+                tag = str(lease.get("tag") or "")
+                if slot_name and tag:
+                    vram_ledger.release_redis_slot(redis_client, slot_name, tag, gpu_uuid=uid)
+                    released.add((slot_name, tag))
+    except Exception:
+        logger.debug("Could not enumerate faces Redis VRAM leases on shutdown", exc_info=True)
+    if (SLOT_FACE_ORT_P2, FACES_VRAM_LEASE_TAG) not in released:
+        try:
+            vram_ledger.release_redis_slot(
+                redis_client, SLOT_FACE_ORT_P2, FACES_VRAM_LEASE_TAG, gpu_uuid=uid
+            )
+        except Exception:
+            logger.debug("Could not release faces default Redis VRAM lease", exc_info=True)
+
+
 def main() -> None:  # pragma: no cover - exercised by the Docker E2E
     import threading
 
@@ -825,6 +880,7 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
 
     setup_logging()
     config = load_config()
+    _validate_faces_startup(config)
     stop_requested = False
 
     def _request_stop(*_) -> None:
@@ -849,15 +905,37 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
     from sentinel.faces.model_manifest import FaceModelError  # noqa: PLC0415
     from sentinel.inference.gpu import configure_gpu_vram_ledger  # noqa: PLC0415
 
+    main_redis = redis.Redis.from_url(
+        config.redis.url,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
+
     embedder = None
+    vram_ledger = None
+    gpu = None
     while not stop_requested:
+        vram_ledger = None
         try:
             gpu = require_gpu(0)
-            vram_ledger = configure_gpu_vram_ledger(
-                gpu,
-                role="faces",
-                apply_hardware_caps=False,
-            )
+            try:
+                vram_ledger = configure_gpu_vram_ledger(
+                    gpu,
+                    role="faces",
+                    apply_hardware_caps=False,
+                    redis_client=main_redis,
+                )
+            except Exception:
+                logger.debug(
+                    "Redis VRAM coordination unavailable during faces startup; falling back to local ledger",
+                    exc_info=True,
+                )
+                vram_ledger = configure_gpu_vram_ledger(
+                    gpu,
+                    role="faces",
+                    apply_hardware_caps=False,
+                    redis_client=None,
+                )
             path = resolve_face_models(face_models_dir(config))[EMBEDDER_MODEL]
             embedder = FaceEmbedder(
                 path,
@@ -867,10 +945,16 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
             logger.info("Faces service ready on GPU %s", gpu.name)
             break
         except (GPUUnavailableError, FaceModelError, ImportError, RuntimeError) as exc:
+            _release_faces_redis_vram_leases(vram_ledger, main_redis)
             logger.warning("Faces service standby (%s); re-checking in 30 s", exc)
             _idle_sleep(30.0)
 
-    if stop_requested or embedder is None:
+    if stop_requested or embedder is None or gpu is None:
+        _release_faces_redis_vram_leases(vram_ledger, main_redis)
+        try:
+            main_redis.close()
+        except Exception:
+            logger.debug("Could not close faces Redis client on early exit", exc_info=True)
         return
 
     loop = asyncio.new_event_loop()
@@ -884,11 +968,6 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
                 return await fn(session)
         return loop.run_until_complete(go())
 
-    main_redis = redis.Redis.from_url(
-        config.redis.url,
-        socket_connect_timeout=5,
-        socket_timeout=5,
-    )
     transient = get_transient_redis(config, socket_timeout=5)
     from sentinel.gpu_runtime.coordinator import GPUWorkerCoordinator  # noqa: PLC0415
 
@@ -937,6 +1016,9 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
                 logger.warning("Faces service Redis error (%s); retrying in 2 s", exc)
                 _idle_sleep(2.0)
     finally:
+        _release_faces_redis_vram_leases(
+            vram_ledger, main_redis, gpu_uuid=gpu_coordinator.gpu_uuid
+        )
         try:
             gpu_coordinator.unregister_worker(service.worker_id)
         except Exception:

@@ -500,3 +500,131 @@ async def test_system_jobs_api_tenant_isolation_filtering_and_rbac():
             await viewer_a.aclose()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_disclosure_pack_and_ota_stage_populate_system_jobs_lifecycle(
+    tmp_path, monkeypatch
+):
+    """POST /api/privacy/disclosure-packs and POST /api/fleet/ota/bundles/{id}/stage persist real DurableJob rows visible via GET /api/system/jobs."""
+    import hashlib
+    import numpy as np
+    from sentinel.fleet.ota import build_signed_ota_manifest
+    from sentinel.models.incident import Incident
+    from sentinel.security.hardware_rot import global_hardware_rot
+    from sentinel.services.incident_frames import IncidentFrame
+
+    monkeypatch.setenv("SENTINEL_OTA_STAGING_DIR", str(tmp_path / "ota_stage"))
+    monkeypatch.setenv("SENTINEL_STORAGE__CLIPS_DIR", str(tmp_path / "clips"))
+    monkeypatch.setenv("SENTINEL_STORAGE__EXPORTS_DIR", str(tmp_path / "exports"))
+    (tmp_path / "clips").mkdir(parents=True, exist_ok=True)
+
+    engine = await _setup_db()
+    try:
+        tenant, _owner, _cam = await _seed_base(engine)
+        async for session in get_session(engine):
+            inc = Incident(
+                tenant_id=tenant.id,
+                title="Lobby Disclosure Incident",
+                severity="high",
+                status="open",
+            )
+            session.add(inc)
+            await session.commit()
+            incident_id = inc.id
+
+        client = await _make_client(engine)
+        try:
+            # 1a. Disclosure pack success -> DurableJob completed
+            frame = np.full((64, 64, 3), 128, dtype=np.uint8)
+            fake_frames = [
+                IncidentFrame(
+                    frame_bgr=frame,
+                    alert_id=1,
+                    source_path="frame-0.jpg",
+                    face_boxes=[(8, 8, 32, 32)],
+                )
+            ]
+            with patch(
+                "sentinel.services.incident_frames.load_incident_retained_frames",
+                AsyncMock(return_value=fake_frames),
+            ):
+                pack_ok = await client.post(
+                    "/api/privacy/disclosure-packs",
+                    json={
+                        "incident_id": incident_id,
+                        "legal_basis": "gdpr_subject_access",
+                        "recipient_identifier": "counsel@example.com",
+                    },
+                )
+            assert pack_ok.status_code == 201, pack_ok.text
+            pack_body = pack_ok.json()
+            assert isinstance(pack_body["job_id"], int)
+            assert pack_body["operation"]["status"] == "completed"
+            assert pack_body["operation"]["verified"] is True
+
+            # 1b. Disclosure pack failure (no frames) -> DurableJob failed
+            with patch(
+                "sentinel.services.incident_frames.load_incident_retained_frames",
+                AsyncMock(return_value=[]),
+            ):
+                pack_fail = await client.post(
+                    "/api/privacy/disclosure-packs",
+                    json={
+                        "incident_id": incident_id,
+                        "legal_basis": "foia_request",
+                        "recipient_identifier": "auditor@example.com",
+                    },
+                )
+            assert pack_fail.status_code == 422
+
+            # 2. OTA bundle stage success -> DurableJob completed
+            payload = b"sentinel-ota-verified-binary-payload-v450"
+            bundle = build_signed_ota_manifest(
+                bundle_id="ota-jobs-4.5.0",
+                ota_sequence=1,
+                target_version="4.5.0",
+                artifact_sha256=hashlib.sha256(payload).hexdigest(),
+                rot=global_hardware_rot,
+            )
+            created = await client.post("/api/fleet/ota/bundles", json=bundle)
+            assert created.status_code == 201, created.text
+            uploaded = await client.post(
+                "/api/fleet/ota/bundles/ota-jobs-4.5.0/artifact",
+                files={"file": ("ota.bin", payload, "application/octet-stream")},
+            )
+            assert uploaded.status_code == 200, uploaded.text
+            staged = await client.post("/api/fleet/ota/bundles/ota-jobs-4.5.0/stage")
+            assert staged.status_code == 200, staged.text
+            staged_body = staged.json()
+            assert isinstance(staged_body["job_id"], int)
+            assert staged_body["operation"]["status"] == "completed"
+            assert staged_body["operation"]["verified"] is True
+
+            # Verify GET /api/system/jobs lists all 3 real durable jobs with truthful states
+            jobs_resp = await client.get("/api/system/jobs")
+            assert jobs_resp.status_code == 200
+            jobs_data = jobs_resp.json()
+            assert jobs_data["total"] == 3
+
+            disc_jobs = (
+                await client.get("/api/system/jobs?job_type=privacy.disclosure_pack")
+            ).json()
+            assert disc_jobs["total"] == 2
+            statuses_by_id = {j["id"]: j["status"] for j in disc_jobs["jobs"]}
+            assert statuses_by_id[pack_body["job_id"]] == "completed"
+            assert "failed" in statuses_by_id.values()
+
+            ota_jobs = (
+                await client.get("/api/system/jobs?job_type=fleet.ota_stage")
+            ).json()
+            assert ota_jobs["total"] == 1
+            ota_job = ota_jobs["jobs"][0]
+            assert ota_job["id"] == staged_body["job_id"]
+            assert ota_job["status"] == "completed"
+            assert ota_job["resource_id"] == "ota-jobs-4.5.0"
+            assert ota_job["result"]["verified"] is True
+        finally:
+            await client.aclose()
+    finally:
+        await engine.dispose()

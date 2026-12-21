@@ -356,8 +356,8 @@ async def test_webhook_delivery_pins_dns_and_treats_302_to_imds_as_failure():
         )
 
     assert ok is False
-    assert status_code == 302
-    assert error == "http_302"
+    assert status_code is None
+    assert error == "destination_rejected"
     assert gai_calls == 1
     assert redirect_backend.dialed == [("93.184.216.34", 443)]
     assert redirect_backend.sni_hostnames == ["hooks.example.com"]
@@ -698,4 +698,255 @@ async def test_sso_oidc_pins_dns_and_rejects_redirects():
     assert redirect_backend.dialed == [("93.184.216.34", 443)]
     assert redirect_backend.sni_hostnames == ["idp.example.com"]
     assert b"Host: idp.example.com\r\n" in redirect_backend.written
+
+
+# ---------------------------------------------------------------------------
+# 8. TSA anchoring pinned sync transport, S3/Slack redirect rejection &
+#    production HTTPS-only webhook enforcement (F-06 / Rank 9)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingSyncStream(httpcore.NetworkStream):
+    """Fake sync NetworkStream recording TLS SNI and raw HTTP/1.1 bytes."""
+
+    def __init__(
+        self,
+        *,
+        peer_ip: str,
+        peer_port: int,
+        response_bytes: bytes,
+        records: dict,
+    ) -> None:
+        self._peer = (peer_ip, peer_port)
+        self._response = bytearray(response_bytes)
+        self._records = records
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if not self._response:
+            return b""
+        chunk = bytes(self._response[:max_bytes])
+        del self._response[:max_bytes]
+        return chunk
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._records["written"].extend(buffer)
+
+    def close(self) -> None:
+        return None
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        self._records["sni_hostnames"].append(server_hostname)
+        return self
+
+    def get_extra_info(self, info: str):
+        if info == "server_addr":
+            return self._peer
+        return None
+
+
+class _RecordingSyncBackend(httpcore.NetworkBackend):
+    """Fake sync inner network backend capturing every dialed TCP IP/port."""
+
+    def __init__(self, response_bytes: bytes) -> None:
+        self._response_bytes = response_bytes
+        self.dialed: list[tuple[str, int]] = []
+        self.sni_hostnames: list[str | None] = []
+        self.written = bytearray()
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ) -> httpcore.NetworkStream:
+        self.dialed.append((host, port))
+        return _RecordingSyncStream(
+            peer_ip=host,
+            peer_port=port,
+            response_bytes=self._response_bytes,
+            records={"sni_hostnames": self.sni_hostnames, "written": self.written},
+        )
+
+    def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options=None
+    ) -> httpcore.NetworkStream:
+        raise AssertionError("connect_unix_socket must never be reached")
+
+    def sleep(self, seconds: float) -> None:
+        return None
+
+
+def test_tsa_background_anchor_uses_pinned_sync_transport_and_rejects_ssrf_and_redirects():
+    import hashlib
+
+    from sentinel.provenance.c2pa_tsa import TSABackgroundAnchor
+
+    digest = hashlib.sha256(b"evidence-manifest").digest()
+
+    # 1. Plain HTTP and private/IMDS URLs are rejected with zero TCP dials.
+    blocked_backend = _RecordingSyncBackend(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntok!"
+    )
+    for bad_url in (
+        "http://tsa.example.com/tsr",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1/tsr",
+        "https://[::ffff:127.0.0.1]/tsr",
+    ):
+        with patch("sentinel.utils.network.SyncBackend", return_value=blocked_backend):
+            res = TSABackgroundAnchor(tsa_url=bad_url).anchor_digest_sync(digest)
+        assert res == {"tsa_status": "destination_rejected", "tsa_token_b64": None}
+    assert blocked_backend.dialed == []
+
+    # 2. Public HTTPS TSA pins DNS lookup #1 (defeating DNS rebinding), preserves Host & SNI.
+    gai_calls = 0
+
+    def rebinding_gai(host, port, *args, **kwargs):
+        nonlocal gai_calls
+        gai_calls += 1
+        if gai_calls == 1:
+            return _gai_records("93.184.216.34", port)
+        return _gai_records("127.0.0.1", port)
+
+    ok_backend = _RecordingSyncBackend(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n\x30\x04\x02\x02\x00\x01"
+    )
+    with (
+        patch("socket.getaddrinfo", side_effect=rebinding_gai),
+        patch("sentinel.utils.network.SyncBackend", return_value=ok_backend),
+    ):
+        res_ok = TSABackgroundAnchor(tsa_url="https://tsa.example.com/tsr").anchor_digest_sync(
+            digest
+        )
+    assert res_ok["tsa_status"] == "anchored"
+    assert res_ok["tsa_token_b64"]
+    assert gai_calls == 1
+    assert ok_backend.dialed == [("93.184.216.34", 443)]
+    assert ok_backend.sni_hostnames == ["tsa.example.com"]
+    assert b"Host: tsa.example.com\r\n" in ok_backend.written
+
+    # 3. 302 redirect from TSA is explicitly rejected via reject_redirects=True.
+    redirect_backend = _RecordingSyncBackend(
+        b"HTTP/1.1 302 Found\r\n"
+        b"Location: https://169.254.169.254/latest/meta-data/\r\n"
+        b"Content-Length: 0\r\n\r\n"
+    )
+    with (
+        patch("socket.getaddrinfo", return_value=_gai_records("93.184.216.34", 443)),
+        patch("sentinel.utils.network.SyncBackend", return_value=redirect_backend),
+    ):
+        res_redir = TSABackgroundAnchor(
+            tsa_url="https://tsa.example.com/tsr"
+        ).anchor_digest_sync(digest)
+    assert res_redir == {"tsa_status": "destination_rejected", "tsa_token_b64": None}
+    assert redirect_backend.dialed == [("93.184.216.34", 443)]
+
+
+@pytest.mark.asyncio
+async def test_s3_archive_probe_rejects_3xx_redirects_as_400(authed_client):
+    with patch("socket.getaddrinfo", return_value=_gai_records("93.184.216.34", 443)):
+        upd = await authed_client.put(
+            "/api/s3-archive/config",
+            json={
+                "endpoint_url": "https://s3.example.com",
+                "bucket_name": "sentinel-archive",
+                "region_name": "us-east-1",
+                "access_key_id": "KEY_REAL_2",
+                "secret_access_key": "SECRET_REAL_2",
+            },
+        )
+        assert upd.status_code == 200
+
+    redirect_backend = _RecordingAsyncBackend(
+        b"HTTP/1.1 302 Found\r\n"
+        b"Location: http://169.254.169.254/latest/meta-data/\r\n"
+        b"Content-Length: 0\r\n\r\n"
+    )
+    with (
+        patch("socket.getaddrinfo", return_value=_gai_records("93.184.216.34", 443)),
+        patch("sentinel.utils.network.AnyIOBackend", return_value=redirect_backend),
+    ):
+        res = await authed_client.post("/api/s3-archive/test-connection?probe=true")
+    assert res.status_code == 400
+    assert "Redirects are forbidden" in res.json()["detail"]
+    assert redirect_backend.dialed == [("93.184.216.34", 443)]
+
+
+@pytest.mark.asyncio
+async def test_slack_passes_reject_redirects_true_and_rejects_3xx(caplog):
+    import logging
+
+    redirect_backend = _RecordingAsyncBackend(
+        b"HTTP/1.1 307 Temporary Redirect\r\n"
+        b"Location: https://evil.example.com/steal\r\n"
+        b"Content-Length: 0\r\n\r\n"
+    )
+    with (
+        caplog.at_level(logging.ERROR, logger="sentinel.notifications.slack"),
+        patch("socket.getaddrinfo", return_value=_gai_records("93.184.216.34", 443)),
+        patch("sentinel.utils.network.AnyIOBackend", return_value=redirect_backend),
+    ):
+        ok = await send_slack_alert(
+            webhook_url="https://hooks.slack.com/services/T1/B1/tok",
+            text="Redirect test",
+        )
+    assert ok is False
+    assert any("UnsafeURL" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_production_enforces_https_only_webhooks_in_api_and_delivery(
+    authed_client, monkeypatch
+):
+    # In test/dev environment, http:// webhook creation and delivery remain allowed.
+    monkeypatch.delenv("SENTINEL_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("SENTINEL_ENV", "test")
+    dev_create = await authed_client.post(
+        "/api/webhooks",
+        json={"url": "http://hooks.example.com/dev-hook", "events": ["alert.created"]},
+    )
+    assert dev_create.status_code == 201
+
+    # In production, http:// webhooks are rejected at creation time AND at delivery time.
+    monkeypatch.setenv("SENTINEL_ENV", "production")
+    prod_http_create = await authed_client.post(
+        "/api/webhooks",
+        json={"url": "http://hooks.example.com/prod-hook", "events": ["alert.created"]},
+    )
+    assert prod_http_create.status_code == 400
+    assert "https" in prod_http_create.json()["detail"].lower()
+
+    # HTTPS webhooks are still allowed in production.
+    prod_https_create = await authed_client.post(
+        "/api/webhooks",
+        json={"url": "https://hooks.example.com/prod-hook", "events": ["alert.created"]},
+    )
+    assert prod_https_create.status_code == 201
+
+    # Delivery-time enforcement rejects pre-existing http:// webhooks with zero network dials.
+    http_webhook = SimpleNamespace(
+        id=99,
+        url="http://hooks.example.com/legacy-http",
+        secret="unit-test-secret",
+    )
+    backend = _RecordingAsyncBackend(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    with (
+        patch("socket.getaddrinfo", return_value=_gai_records("93.184.216.34", 80)),
+        patch("sentinel.utils.network.AnyIOBackend", return_value=backend),
+    ):
+        ok, status_code, error = await deliver_webhook_attempt(
+            http_webhook,
+            event="alert.created",
+            data={"alert_id": 1},
+            delivery_id="deliv-prod-http",
+        )
+    assert (ok, status_code, error) == (False, None, "destination_rejected")
+    assert backend.dialed == []
 

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.api.contracts import OperationResult, record_durable_job_transition
 from sentinel.api.deps import get_current_user, get_db_session, require_owner
 from sentinel.config import load_config
 from sentinel.footage.changes import change_request_response, create_change_request
@@ -418,7 +419,7 @@ async def create_disclosure_pack(
     tenant_dir = _tenant_disclosure_dir(cfg, user.tenant_id)
     recipient_sha = hashlib.sha256(body.recipient_identifier.strip().encode("utf-8")).hexdigest()
 
-    # Step 1: persist pending state first so failures always leave a truthful failed audit record.
+    # Step 1: persist pending state + durable job record first so failures always leave a truthful audit trail.
     row = DisclosurePack(
         tenant_id=user.tenant_id,
         incident_id=inc.id,
@@ -428,6 +429,18 @@ async def create_disclosure_pack(
         status="pending",
     )
     session.add(row)
+    await session.flush()
+    durable_job = await record_durable_job_transition(
+        session,
+        tenant_id=user.tenant_id,
+        job_type="privacy.disclosure_pack",
+        resource_type="disclosure_pack",
+        resource_id=str(row.id),
+        status="running",
+        payload={"incident_id": inc.id, "legal_basis": row.legal_basis},
+        detail={"incident_id": inc.id, "stage": "exporting"},
+        increment_attempts=True,
+    )
     await session.commit()
     await session.refresh(row)
 
@@ -544,14 +557,45 @@ async def create_disclosure_pack(
                 "total_redacted_regions": meta["total_redacted_regions"],
             },
         )
+        await record_durable_job_transition(
+            session,
+            tenant_id=user.tenant_id,
+            job_type="privacy.disclosure_pack",
+            resource_type="disclosure_pack",
+            resource_id=str(row.id),
+            status="completed",
+            detail={
+                "incident_id": inc.id,
+                "total_frames": meta["total_frames"],
+                "total_redacted_regions": meta["total_redacted_regions"],
+                "zip_sha256": meta["zip_sha256"],
+                "verified": True,
+            },
+            job=durable_job,
+        )
         await session.commit()
         await session.refresh(row)
         resp = _serialize_disclosure_pack(row)
+        op_result = OperationResult(
+            status="completed",
+            message="Disclosure pack exported and verified",
+            job_id=durable_job.id,
+            resource_type="disclosure_pack",
+            resource_id=str(row.id),
+            verified=True,
+            details={
+                "incident_id": inc.id,
+                "total_frames": meta["total_frames"],
+                "total_redacted_regions": meta["total_redacted_regions"],
+            },
+        )
         resp.update(
             {
+                "job_id": durable_job.id,
                 "total_frames": meta["total_frames"],
                 "total_redacted_regions": meta["total_redacted_regions"],
                 "verified": True,
+                "operation": op_result.model_dump(),
             }
         )
         return resp
@@ -573,6 +617,17 @@ async def create_disclosure_pack(
         row.redacted_sha256 = None
         row.c2pa_manifest_sha256 = None
         row.completed_at = None
+        await record_durable_job_transition(
+            session,
+            tenant_id=user.tenant_id,
+            job_type="privacy.disclosure_pack",
+            resource_type="disclosure_pack",
+            resource_id=str(row.id),
+            status="failed",
+            detail={"incident_id": inc.id, "error": str(exc)[:250]},
+            last_error=str(exc)[:250],
+            job=durable_job,
+        )
         await session.commit()
         if isinstance(exc, _DisclosureExportError):
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

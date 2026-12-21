@@ -20,6 +20,7 @@ from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.plugins.base import PluginManifest, PluginType
 from sentinel.plugins.registry import (
+    CPU_EP,
     PluginCapabilityError,
     PluginNotExecutableError,
     PluginRegistry,
@@ -28,11 +29,13 @@ from sentinel.plugins.registry import (
     SandboxedONNXPluginRunner,
     SignedONNXBundle,
     global_plugin_registry,
+    resolve_trusted_plugin_public_key_pem,
 )
 from sentinel.plugins.sandbox import (
     DEFAULT_SANDBOX_MAX_MEMORY_MB,
     compute_file_sha256,
     sign_onnx_plugin_manifest,
+    verify_signed_onnx_bundle,
 )
 from sentinel.utils.security import hash_password
 from tests.conftest import _make_client, _seed_base, _setup_db
@@ -187,20 +190,22 @@ async def test_signed_onnx_plugin_executes_in_isolated_spawn_subprocess(
     assert reg_body["execution_mode"] == "signed_onnx_sandbox"
     assert reg_body["is_active"] is True
     assert reg_body["status"] == "signed_onnx_sandbox_active"
-    assert reg_body["reserved_vram_mb"] == 96
+    # CPUExecutionProvider sandbox under RLIMIT_AS reserves 0 MB of GPU VRAM.
+    assert reg_body["reserved_vram_mb"] == 0
     assert set(reg_body["capabilities"]) == {"vision_detect", "read_frame_readonly"}
     assert (
         global_plugin_registry.vram_ledger.slot(SLOT_PLUGIN_SANDBOX).allocated_mb
-        == base_vram + 96
+        == base_vram
     )
 
-    # GET /api/plugins and GET /api/plugins/{id} expose truthful execution mode & VRAM.
+    # GET /api/plugins and GET /api/plugins/{id} expose truthful execution mode, provider & VRAM.
     get_res = await authed_client.get(f"/api/plugins/{plugin_id}")
     assert get_res.status_code == 200
     info = get_res.json()
     assert info["execution_mode"] == "signed_onnx_sandbox"
     assert info["is_active"] is True
-    assert info["reserved_vram_mb"] == 96
+    assert info["reserved_vram_mb"] == 0
+    assert info["sandbox"]["execution_provider"] == CPU_EP
 
     # Execute REAL ONNX model in REAL spawn subprocess.
     exec_res = await authed_client.post(
@@ -228,8 +233,9 @@ async def test_signed_onnx_plugin_executes_in_isolated_spawn_subprocess(
     }
     assert telemetry["rlimit_core"] == [0, 0]
     assert telemetry["onnx_sha256_verified"] is True
+    assert telemetry["execution_provider"] == CPU_EP
 
-    # Deactivate frees VRAM and blocks execution; reactivate restores; uninstall cleans up.
+    # Deactivate blocks execution; reactivate restores (still 0 MB GPU VRAM); uninstall cleans up.
     deact = await authed_client.post(f"/api/plugins/{plugin_id}/deactivate")
     assert deact.status_code == 200
     assert deact.json()["is_active"] is False
@@ -242,7 +248,7 @@ async def test_signed_onnx_plugin_executes_in_isolated_spawn_subprocess(
     act = await authed_client.post(f"/api/plugins/{plugin_id}/activate")
     assert act.status_code == 200
     assert act.json()["is_active"] is True
-    assert act.json()["reserved_vram_mb"] == 96
+    assert act.json()["reserved_vram_mb"] == 0
 
     uninst = await authed_client.delete(f"/api/plugins/{plugin_id}")
     assert uninst.status_code == 200
@@ -553,3 +559,108 @@ def test_registry_rejects_python_entrypoint_on_signed_onnx_bundle(tmp_path: Path
     registry.register_manifest(meta_manifest)
     with pytest.raises(PluginNotExecutableError):
         registry.execute_detector("pure-meta", np.zeros((32, 32, 3), dtype=np.uint8))
+
+
+def test_plugin_signing_trust_anchor_enforcement_and_cpu_sandbox_vram(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enforce SENTINEL_PLUGIN_SIGNING_KEY_FILE trust anchor, production fail-closed, and 0 MB CPU VRAM."""
+    monkeypatch.delenv("SENTINEL_PLUGIN_SIGNING_KEY_FILE", raising=False)
+    monkeypatch.delenv("SENTINEL_PLUGIN_SIGNING_KEY_PEM", raising=False)
+    monkeypatch.delenv("SENTINEL_ENVIRONMENT", raising=False)
+
+    model_path = _build_real_onnx_detector_model(tmp_path / "anchored_detector.onnx")
+    trusted_priv, trusted_pub_pem = _generate_signing_keypair()
+    attacker_priv, attacker_pub_pem = _generate_signing_keypair()
+
+    plugin_id = "trust-anchored-onnx-v1"
+    trusted_bundle = _make_signed_bundle_payload(
+        model_path=model_path,
+        priv_key=trusted_priv,
+        pub_pem=trusted_pub_pem,
+        plugin_id=plugin_id,
+    )
+    self_signed_attacker_bundle = _make_signed_bundle_payload(
+        model_path=model_path,
+        priv_key=attacker_priv,
+        pub_pem=attacker_pub_pem,
+        plugin_id=plugin_id,
+    )
+
+    # 1. Production without a configured trust anchor rejects self-signed caller keys.
+    monkeypatch.setenv("SENTINEL_ENV", "production")
+    with pytest.raises(PluginSignatureError, match="trust anchor"):
+        resolve_trusted_plugin_public_key_pem()
+
+    ledger = VRAMLedger()
+    registry = PluginRegistry(vram_ledger=ledger)
+    base_vram = ledger.slot(SLOT_PLUGIN_SANDBOX).allocated_mb
+
+    # Allow tmp_path as plugin root in production mode for this test.
+    monkeypatch.setenv("SENTINEL_PLUGINS_DIR", str(tmp_path))
+
+    attacker_manifest = PluginManifest(
+        plugin_id=plugin_id,
+        name="Self-Signed Attacker Plugin",
+        version="1.0.0",
+        plugin_type=PluginType.VISION_DETECTOR,
+        output_classes=["forklift", "pallet"],
+        runtime_config={"signed_onnx_bundle": self_signed_attacker_bundle, "vram_mb": 128},
+    )
+    with pytest.raises(PluginSignatureError, match="trust anchor"):
+        registry.register_manifest(attacker_manifest)
+    assert ledger.slot(SLOT_PLUGIN_SANDBOX).allocated_mb == base_vram
+
+    # 2. Configuring SENTINEL_PLUGIN_SIGNING_KEY_FILE enforces trust anchor in both dev/test and prod.
+    key_file = tmp_path / "plugin_trust_anchor.pub.pem"
+    key_file.write_text(trusted_pub_pem, encoding="utf-8")
+    monkeypatch.setenv("SENTINEL_PLUGIN_SIGNING_KEY_FILE", str(key_file))
+    assert resolve_trusted_plugin_public_key_pem() is not None
+
+    for env_name in ("test", "production"):
+        monkeypatch.setenv("SENTINEL_ENV", env_name)
+        # Attacker self-signed bundle (valid against attacker's own pubkey, NOT operator anchor) is REJECTED!
+        with pytest.raises(PluginSignatureError, match="Untrusted plugin signing public key"):
+            registry.register_manifest(attacker_manifest)
+        assert ledger.slot(SLOT_PLUGIN_SANDBOX).allocated_mb == base_vram
+
+    # 3. Bundle signed by operator trust anchor succeeds, exposes CPUExecutionProvider, and reserves 0 MB VRAM.
+    trusted_manifest = PluginManifest(
+        plugin_id=plugin_id,
+        name="Trusted Operator ONNX Plugin",
+        version="1.0.0",
+        plugin_type=PluginType.VISION_DETECTOR,
+        output_classes=["forklift", "pallet"],
+        runtime_config={"signed_onnx_bundle": trusted_bundle, "vram_mb": 128},
+    )
+    runner = registry.register_manifest(trusted_manifest)
+    assert isinstance(runner, SandboxedONNXPluginRunner)
+    assert runner.execution_provider == CPU_EP
+
+    state = registry.get_plugin_state(plugin_id)
+    assert state is not None
+    assert state.execution_mode == "signed_onnx_sandbox"
+    assert state.execution_provider == CPU_EP
+    assert state.reserved_vram_mb == 0
+    assert state.vram_mb == 0
+    assert ledger.slot(SLOT_PLUGIN_SANDBOX).allocated_mb == base_vram
+
+    # 4. Direct verify_signed_onnx_bundle also rejects forged signature claiming trusted pubkey.
+    forged_claim = SignedONNXBundle(
+        onnx_model_path=str(model_path),
+        onnx_sha256=trusted_bundle["onnx_sha256"],
+        manifest_signature_b64=self_signed_attacker_bundle["manifest_signature_b64"],
+        signing_public_key_pem=trusted_pub_pem,
+        capabilities=("vision_detect", "read_frame_readonly"),
+        max_memory_mb=DEFAULT_SANDBOX_MAX_MEMORY_MB,
+        timeout_ms=8000,
+    )
+    with pytest.raises(PluginSignatureError, match="Invalid plugin manifest Ed25519 signature"):
+        verify_signed_onnx_bundle(
+            bundle=forged_claim,
+            plugin_id=plugin_id,
+            version="1.0.0",
+            plugin_type="vision_detector",
+            output_classes=["forklift", "pallet"],
+        )

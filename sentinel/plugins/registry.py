@@ -31,6 +31,7 @@ from sentinel.plugins.base import (
 from sentinel.plugins.sandbox import (
     ALLOWED_CAPABILITY_GRANTS,
     BUILTIN_PLUGIN_IDS,
+    CPU_EP,
     DEFAULT_ONNX_CAPABILITIES,
     PluginCapabilityError,
     PluginCapabilityGrant,
@@ -45,6 +46,7 @@ from sentinel.plugins.sandbox import (
     allowed_plugin_roots,
     is_under_allowed_plugin_root,
     parse_signed_onnx_bundle,
+    resolve_trusted_plugin_public_key_pem,
     validate_capabilities,
     verify_signed_onnx_bundle,
 )
@@ -61,6 +63,7 @@ DEFAULT_MAX_SLA_BREACHES = 3
 __all__ = [
     "ALLOWED_CAPABILITY_GRANTS",
     "BUILTIN_PLUGIN_IDS",
+    "CPU_EP",
     "CUDA_EP",
     "DEFAULT_MAX_SLA_BREACHES",
     "DEFAULT_ONNX_CAPABILITIES",
@@ -81,6 +84,7 @@ __all__ = [
     "SandboxedONNXPluginRunner",
     "SignedONNXBundle",
     "global_plugin_registry",
+    "resolve_trusted_plugin_public_key_pem",
     "validate_plugin_ast_no_faces",
 ]
 
@@ -435,6 +439,30 @@ class PluginRegistry:
         max_breaches = max(1, int(cfg.get("max_sla_breaches", self._max_sla_breaches)))
         return vram_mb, sla_ms, provider, max_breaches
 
+    def _validate_cpu_sandbox_manifest(
+        self,
+        manifest: PluginManifest,
+        *,
+        execution_provider: str = CPU_EP,
+    ) -> tuple[int, float, str, int]:
+        """Validate SLA/budget fields for an RLIMIT_AS CPU-sandboxed ONNX plugin (0 MB GPU VRAM)."""
+        cfg = manifest.runtime_config if isinstance(manifest.runtime_config, dict) else {}
+
+        raw_sla = cfg.get(
+            "latency_sla_ms", getattr(manifest, "latency_sla_ms", DEFAULT_PLUGIN_SLA_MS)
+        )
+        try:
+            sla_ms = float(raw_sla)
+        except (TypeError, ValueError) as exc:
+            raise PluginSandboxError(f"Invalid latency_sla_ms={raw_sla!r}") from exc
+        if sla_ms <= 0.0 or sla_ms > MAX_PLUGIN_SLA_MS:
+            raise PluginSandboxError(
+                f"Plugin {manifest.plugin_id!r} rejected: latency_sla_ms must be in (0, {MAX_PLUGIN_SLA_MS}], got {sla_ms}"
+            )
+
+        max_breaches = max(1, int(cfg.get("max_sla_breaches", self._max_sla_breaches)))
+        return 0, sla_ms, execution_provider, max_breaches
+
     def list_loaded_plugins(self, *, tenant_id: int | None = None) -> list[dict[str, Any]]:
         """List registered in-memory plugins with truthful execution mode and VRAM state."""
         items: list[dict[str, Any]] = []
@@ -456,6 +484,9 @@ class PluginRegistry:
                     "plugin_id": m.plugin_id,
                     "tenant_id": entry_tid,
                     "execution_mode": execution_mode,
+                    "execution_provider": (
+                        sandbox_state.execution_provider if sandbox_state is not None else None
+                    ),
                     "is_active": is_active,
                     "capabilities": capabilities,
                     "reserved_vram_mb": reserved_vram_mb,
@@ -593,16 +624,27 @@ class PluginRegistry:
 
         # ── Case A: Built-in vetted plugin (or explicitly injected Python test instance) ──
         if plugin_instance is not None or manifest.plugin_id in BUILTIN_PLUGIN_IDS:
-            vram_mb, sla_ms, provider, max_breaches = self._validate_gpu_manifest(
-                manifest, strict=strict
+            is_cpu_sandbox_runner = (
+                isinstance(plugin_instance, SandboxedONNXPluginRunner)
+                and getattr(plugin_instance, "execution_provider", CPU_EP) != CUDA_EP
             )
-            self._check_tenant_vram_quota(
-                tenant_id=tenant_id, key=key, requested_vram_mb=vram_mb
-            )
-            try:
-                self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, vram_mb)
-            except VRAMAllocationError as exc:
-                raise PluginSandboxError(str(exc)) from exc
+            if is_cpu_sandbox_runner:
+                vram_mb, sla_ms, provider, max_breaches = self._validate_cpu_sandbox_manifest(
+                    manifest,
+                    execution_provider=getattr(plugin_instance, "execution_provider", CPU_EP),
+                )
+                self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
+            else:
+                vram_mb, sla_ms, provider, max_breaches = self._validate_gpu_manifest(
+                    manifest, strict=strict
+                )
+                self._check_tenant_vram_quota(
+                    tenant_id=tenant_id, key=key, requested_vram_mb=vram_mb
+                )
+                try:
+                    self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, vram_mb)
+                except VRAMAllocationError as exc:
+                    raise PluginSandboxError(str(exc)) from exc
 
             if plugin_instance is None:
                 plugin_instance = ExamplePPEDetector(manifest)
@@ -630,7 +672,11 @@ class PluginRegistry:
             self._sandbox[key] = PluginSandboxState(
                 plugin_id=manifest.plugin_id,
                 tenant_id=tenant_id,
-                execution_mode="builtin",
+                execution_mode=(
+                    "signed_onnx_sandbox"
+                    if isinstance(plugin_instance, SandboxedONNXPluginRunner)
+                    else "builtin"
+                ),
                 is_active=True,
                 capabilities=caps,
                 reserved_vram_mb=vram_mb,
@@ -658,22 +704,31 @@ class PluginRegistry:
                 output_classes=manifest.output_classes,
             )
 
-            vram_mb, sla_ms, provider, max_breaches = self._validate_gpu_manifest(
-                manifest, strict=strict
-            )
-            self._check_tenant_vram_quota(
-                tenant_id=tenant_id, key=key, requested_vram_mb=vram_mb
-            )
-            try:
-                self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, vram_mb)
-            except VRAMAllocationError as exc:
-                raise PluginSandboxError(str(exc)) from exc
-
             runner = SandboxedONNXPluginRunner(
                 manifest,
                 bundle=signed_bundle,
                 verified_model_path=verified_model_path,
             )
+            effective_provider = runner.execution_provider
+            if effective_provider == CUDA_EP:
+                vram_mb, sla_ms, provider, max_breaches = self._validate_gpu_manifest(
+                    manifest, strict=strict
+                )
+                self._check_tenant_vram_quota(
+                    tenant_id=tenant_id, key=key, requested_vram_mb=vram_mb
+                )
+                try:
+                    self._vram_ledger.reserve(SLOT_PLUGIN_SANDBOX, key, vram_mb)
+                except VRAMAllocationError as exc:
+                    raise PluginSandboxError(str(exc)) from exc
+            else:
+                # Sandboxed under RLIMIT_AS with CPUExecutionProvider: reserve 0 MB GPU VRAM
+                # so VRAMLedger truthfully matches real GPU memory usage.
+                vram_mb, sla_ms, provider, max_breaches = self._validate_cpu_sandbox_manifest(
+                    manifest, execution_provider=effective_provider
+                )
+                self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
+
             try:
                 runner.initialize(manifest.runtime_config)
             except Exception:

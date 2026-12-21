@@ -19,6 +19,8 @@ logger = logging.getLogger("sentinel.inference.gpu")
 
 STATUS_KEY = "sentinel:inference:status"
 STATUS_TTL_SECONDS = 30
+INFERENCE_VRAM_LEASE_TAG = "ultralytics_yolo"
+FACES_VRAM_LEASE_TAG = "faces:sface_embed"
 
 
 class GPUUnavailableError(RuntimeError):
@@ -120,6 +122,7 @@ def configure_gpu_vram_ledger(
 ):
     """Install and enforce the deterministic 8 GB VRAM ledger for ``gpu``."""
     from sentinel.gpu_runtime.vram_ledger import (
+        SLOT_FACE_ORT_P2,
         SLOT_YOLO_PYTORCH,
         VRAMLedger,
         reset_default_vram_ledger,
@@ -137,8 +140,16 @@ def configure_gpu_vram_ledger(
         ledger.coordinate_redis_slot(
             redis_client,
             SLOT_YOLO_PYTORCH,
-            "ultralytics_yolo",
+            INFERENCE_VRAM_LEASE_TAG,
             ledger.slot_cap_mb(SLOT_YOLO_PYTORCH),
+        )
+    elif redis_client is not None:
+        faces_mb = min(192, max(1, ledger.slot_cap_mb(SLOT_FACE_ORT_P2) // 2))
+        ledger.coordinate_redis_slot(
+            redis_client,
+            SLOT_FACE_ORT_P2,
+            FACES_VRAM_LEASE_TAG,
+            faces_mb,
         )
     reset_default_vram_ledger(ledger)
     return ledger

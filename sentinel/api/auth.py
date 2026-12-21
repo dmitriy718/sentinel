@@ -36,6 +36,7 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 # Compatibility alias for older test fixtures; the limiter itself is shared.
 _login_attempts = _local_attempts
+_LOGIN_IP_LIMIT: tuple[int, int] = (20, 60)
 
 
 class LoginRequest(BaseModel):
@@ -89,7 +90,7 @@ async def login(
     session: AsyncSession = Depends(get_db_session),
 ):
     client_ip = request.client.host if request.client else "unknown"
-    await enforce_rate_limit(request, identity=body.email)
+    await enforce_rate_limit(request, identity=body.email, ip_limit=_LOGIN_IP_LIMIT)
 
     result = await session.execute(select(User).where(User.email == body.email))
     user = result.scalar_one_or_none()

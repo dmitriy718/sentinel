@@ -706,3 +706,63 @@ def test_load_config_supports_storage_data_dir_env(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("SENTINEL_STORAGE__DATA_DIR", str(tmp_path))
     cfg = load_config()
     assert cfg.storage.data_dir == str(tmp_path)
+
+
+def test_probe_key_vault_reports_ok_and_tpm2_active_for_hardware_tpm2(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression test (F-13 / Rank 37): custody_assurance='hardware_tpm2' must report status='ok' and tpm2_active=True."""
+    from sentinel.api import system as system_module
+    from sentinel.security import hardware_rot as rot_module
+
+    class _FakeTPM2RoT:
+        def status(self) -> dict:
+            return {
+                "custody_assurance": "hardware_tpm2",
+                "backend_type": "tpm2_pcr_sealed",
+                "tpm_sealed_active": True,
+                "wrap_key_separated": True,
+            }
+
+    monkeypatch.setattr(rot_module, "HardwareRootOfTrust", _FakeTPM2RoT)
+    tpm_probe = system_module._probe_key_vault()
+    assert tpm_probe["status"] == "ok"
+    assert tpm_probe["ready"] is True
+    assert tpm_probe["custody_assurance"] == "hardware_tpm2"
+    assert tpm_probe["backend_type"] == "tpm2_pcr_sealed"
+    assert tpm_probe["tpm2_active"] is True
+    assert tpm_probe["wrap_key_separated"] is True
+    assert tpm_probe["degraded_reason"] is None
+
+    class _FakeKMSRoT:
+        def status(self) -> dict:
+            return {
+                "custody_assurance": "external_secret_kms",
+                "backend_type": "external_secret_kek",
+                "tpm_sealed_active": False,
+                "wrap_key_separated": True,
+            }
+
+    monkeypatch.setattr(rot_module, "HardwareRootOfTrust", _FakeKMSRoT)
+    kms_probe = system_module._probe_key_vault()
+    assert kms_probe["status"] == "ok"
+    assert kms_probe["ready"] is True
+    assert kms_probe["custody_assurance"] == "external_secret_kms"
+    assert kms_probe["tpm2_active"] is False
+    assert kms_probe["wrap_key_separated"] is True
+
+    class _FakeHostBoundRoT:
+        def status(self) -> dict:
+            return {
+                "custody_assurance": "host_bound_only",
+                "backend_type": "host_bound_software_ratchet",
+                "tpm_sealed_active": False,
+                "wrap_key_separated": False,
+            }
+
+    monkeypatch.setattr(rot_module, "HardwareRootOfTrust", _FakeHostBoundRoT)
+    host_probe = system_module._probe_key_vault()
+    assert host_probe["status"] == "warning"
+    assert host_probe["ready"] is True
+    assert host_probe["custody_assurance"] == "host_bound_only"
+    assert host_probe["tpm2_active"] is False

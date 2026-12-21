@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import os
@@ -26,7 +25,10 @@ from sentinel.mesh.orchestrator import (
     HANDOFF_STATUS_ACTIVE,
     HANDOFF_STATUS_FAILED,
     HANDOFF_STATUS_PENDING,
+    MESH_SIG_HEADER,
+    MESH_TS_HEADER,
     StaleFencingTokenError,
+    compute_mesh_hmac_signature,
     get_tenant_mesh_orchestrator,
     global_mesh_orchestrator,
 )
@@ -36,8 +38,6 @@ from sentinel.utils.security import get_device_key
 
 router = APIRouter(prefix="/api/mesh", tags=["mesh"])
 
-MESH_SIG_HEADER = "X-Sentinel-Mesh-Signature"
-MESH_TS_HEADER = "X-Sentinel-Mesh-Timestamp"
 MESH_TIMESTAMP_SKEW_SECONDS = 60
 _bearer = HTTPBearer(auto_error=False)
 
@@ -57,11 +57,7 @@ def compute_mesh_signature(
 ) -> str:
     """Compute cluster HMAC-SHA256 signature ``HMAC(secret, f"{timestamp}." + body_bytes)``."""
     key = secret if secret is not None else _mesh_shared_secret()
-    return hmac.new(
-        key,
-        timestamp.encode("utf-8") + b"." + body_bytes,
-        hashlib.sha256,
-    ).hexdigest()
+    return compute_mesh_hmac_signature(timestamp, body_bytes, secret=key)
 
 
 class RegisterMeshNodeRequest(BaseModel):
@@ -88,6 +84,12 @@ class MeshVoteRequest(BaseModel):
     candidate_id: str = Field(..., max_length=128)
     term: int = Field(..., ge=1)
     fencing_token: int = Field(0, ge=0)
+
+
+class MeshHandoffAckRequest(BaseModel):
+    target_node_id: str = Field(..., max_length=128)
+    camera_id: int = Field(..., ge=1)
+    fencing_token: int = Field(..., ge=0)
 
 
 class TriggerFailoverRequest(BaseModel):
@@ -352,6 +354,40 @@ async def peer_request_vote(
         "vote_granted": resp.vote_granted,
         "fencing_token": resp.fencing_token,
         "reason": resp.reason,
+    }
+
+
+@router.post("/handoff-ack", summary="Handle peer two-phase stream handoff ACK RPC")
+async def peer_handoff_ack(
+    payload: MeshHandoffAckRequest,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Handle an authenticated phase-2 stream handoff acknowledgement from a peer node."""
+    await _verify_mesh_peer_auth(request, payload, credentials, db)
+    node_row = await db.scalar(
+        select(MeshNode).where(MeshNode.node_id == payload.target_node_id).limit(1)
+    )
+    orch = (
+        get_tenant_mesh_orchestrator(node_row.tenant_id)
+        if node_row is not None
+        else global_mesh_orchestrator
+    )
+    try:
+        orch.validate_fencing_token(orch.fencing_token, payload.fencing_token)
+    except StaleFencingTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    orch.fencing_token = max(orch.fencing_token, int(payload.fencing_token))
+    return {
+        "protocol": orch.protocol,
+        "acknowledged": True,
+        "node_id": orch.node_id,
+        "camera_id": payload.camera_id,
+        "fencing_token": orch.fencing_token,
     }
 
 

@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.api.contracts import OperationResult, record_durable_job_transition
 from sentinel.api.deps import get_current_user, get_db_session, require_owner
 from sentinel.config import load_config
 from sentinel.fleet.ota import (
@@ -538,6 +539,21 @@ async def stage_ota_bundle(
         )
 
     tenant_dir, bundle_dir = _bundle_staging_dir(user.tenant_id, row.bundle_id)
+    durable_job = await record_durable_job_transition(
+        session,
+        tenant_id=user.tenant_id,
+        job_type="fleet.ota_stage",
+        resource_type="fleet_ota_bundle",
+        resource_id=row.bundle_id,
+        status="running",
+        payload={
+            "bundle_id": row.bundle_id,
+            "ota_sequence": row.ota_sequence,
+            "target_version": row.target_version,
+        },
+        detail={"bundle_id": row.bundle_id, "stage": "verifying_artifact"},
+        increment_attempts=True,
+    )
     try:
         matched, actual_sha256, size_bytes = verify_ota_artifact(
             Path(row.artifact_path),
@@ -548,6 +564,17 @@ async def stage_ota_bundle(
     except OTAVerificationError as exc:
         row.artifact_verified = False
         row.status = "failed"
+        await record_durable_job_transition(
+            session,
+            tenant_id=user.tenant_id,
+            job_type="fleet.ota_stage",
+            resource_type="fleet_ota_bundle",
+            resource_id=row.bundle_id,
+            status="failed",
+            detail={"code": "artifact_integrity_check_failed", "error": str(exc)},
+            last_error=str(exc),
+            job=durable_job,
+        )
         await session.commit()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -557,6 +584,21 @@ async def stage_ota_bundle(
     if not matched:
         row.artifact_verified = False
         row.status = "failed"
+        await record_durable_job_transition(
+            session,
+            tenant_id=user.tenant_id,
+            job_type="fleet.ota_stage",
+            resource_type="fleet_ota_bundle",
+            resource_id=row.bundle_id,
+            status="failed",
+            detail={
+                "code": "artifact_sha256_mismatch",
+                "expected_sha256": row.artifact_sha256,
+                "actual_sha256": actual_sha256,
+            },
+            last_error="artifact_sha256_mismatch",
+            job=durable_job,
+        )
         await session.commit()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -585,9 +627,44 @@ async def stage_ota_bundle(
     row.artifact_size_bytes = size_bytes
     row.staged_at = now
     row.status = "installed_staged"
+    await record_durable_job_transition(
+        session,
+        tenant_id=user.tenant_id,
+        job_type="fleet.ota_stage",
+        resource_type="fleet_ota_bundle",
+        resource_id=row.bundle_id,
+        status="completed",
+        detail={
+            "bundle_id": row.bundle_id,
+            "ota_sequence": row.ota_sequence,
+            "target_version": row.target_version,
+            "artifact_sha256": actual_sha256,
+            "artifact_size_bytes": size_bytes,
+            "verified": True,
+        },
+        job=durable_job,
+    )
     await session.commit()
     await session.refresh(row)
-    return _serialize_bundle(row)
+    op_result = OperationResult(
+        status="completed",
+        message="OTA bundle artifact verified and staged",
+        job_id=durable_job.id,
+        resource_type="fleet_ota_bundle",
+        resource_id=row.bundle_id,
+        verified=True,
+        details={
+            "ota_sequence": row.ota_sequence,
+            "target_version": row.target_version,
+            "artifact_sha256": actual_sha256,
+            "artifact_size_bytes": size_bytes,
+        },
+    )
+    return {
+        **_serialize_bundle(row),
+        "job_id": durable_job.id,
+        "operation": op_result.model_dump(),
+    }
 
 
 @router.post("/bundles/{bundle_id}/activate")

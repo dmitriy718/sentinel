@@ -484,9 +484,22 @@ class PatternStage:
             from sentinel.risk.manifest import ENET_FILENAME, enet_model_provisioned, risk_models_dir  # noqa: PLC0415
 
             if enet_model_provisioned(config):
+                enet_pubkey_pem: bytes | None = None
+                enet_pubkey_path_raw = getattr(patterns, "enet_signing_public_key_path", None)
+                enet_require_sig = bool(getattr(patterns, "enet_require_signature", False))
+                if enet_pubkey_path_raw:
+                    try:
+                        enet_pubkey_pem = Path(str(enet_pubkey_path_raw)).read_bytes()
+                    except OSError as key_exc:
+                        raise RuntimeError(
+                            f"E-Net signing public key unreadable: {key_exc}"
+                        ) from key_exc
+                    enet_require_sig = True
                 enet_sess = ENetSession(
                     risk_models_dir(config) / ENET_FILENAME,
                     device_id=device_id,
+                    signing_public_key_pem=enet_pubkey_pem,
+                    require_signature=enet_require_sig,
                     vram_ledger=vram_ledger,
                 )
         except Exception as exc:
@@ -496,7 +509,11 @@ class PatternStage:
         stgcn_forecaster = None
         stgcn_inactive_reason: str | None = "not_provisioned"
         try:
-            from sentinel.patterns.manifest import STGCNManifestError, stgcn_model_provisioned  # noqa: PLC0415
+            from sentinel.patterns.manifest import (  # noqa: PLC0415
+                STGCNManifestError,
+                stgcn_model_provisioned,
+                verify_stgcn_artifact,
+            )
             from sentinel.patterns.stgcn import CausalSTGCNForecaster  # noqa: PLC0415
 
             stgcn_path = stgcn_model_provisioned(config)
@@ -504,6 +521,9 @@ class PatternStage:
                 pubkey_pem: bytes | None = None
                 pubkey_path_raw = getattr(patterns, "stgcn_signing_public_key_path", None)
                 require_sig = bool(getattr(patterns, "stgcn_require_signature", False))
+                require_eval_metrics = bool(getattr(patterns, "stgcn_require_eval_metrics", False))
+                min_val_pr_auc = getattr(patterns, "stgcn_min_val_pr_auc", None)
+                max_shadow_fpr = getattr(patterns, "stgcn_max_shadow_fpr", None)
                 if pubkey_path_raw:
                     try:
                         pubkey_pem = Path(str(pubkey_path_raw)).read_bytes()
@@ -512,6 +532,15 @@ class PatternStage:
                             f"ST-GCN signing public key unreadable: {key_exc}"
                         ) from key_exc
                     require_sig = True
+                if require_eval_metrics or min_val_pr_auc is not None or max_shadow_fpr is not None:
+                    verify_stgcn_artifact(
+                        stgcn_path,
+                        signing_public_key_pem=pubkey_pem,
+                        require_signature=require_sig,
+                        require_eval_metrics=require_eval_metrics,
+                        min_val_pr_auc=min_val_pr_auc,
+                        max_shadow_fpr=max_shadow_fpr,
+                    )
                 stgcn_forecaster = CausalSTGCNForecaster(
                     checkpoint_path=stgcn_path,
                     device_id=device_id,
@@ -530,6 +559,8 @@ class PatternStage:
             elif exc_name == "STGCNManifestError":
                 if any(tok in msg_low for tok in ("signature", "signing", "fingerprint", "public key")):
                     stgcn_inactive_reason = "signature_verification_failed"
+                elif any(tok in msg_low for tok in ("quality gate", "eval_metrics", "val_pr_auc", "shadow_fpr")):
+                    stgcn_inactive_reason = "quality_gate_failed"
                 else:
                     stgcn_inactive_reason = "manifest_verification_failed"
             else:

@@ -37,6 +37,7 @@ from sentinel.notifications.preferences import decrypt_preferences
 from sentinel.notifications.tasks import dispatch_with_tracking
 from sentinel.patterns import notify as pattern_notify
 from sentinel.security.merkle_audit import global_merkle_engine
+from sentinel.startup_validation import validate_startup_config
 
 logger = logging.getLogger("sentinel.alert_worker")
 
@@ -956,6 +957,26 @@ async def _ensure_alert_consumer_group(redis_client) -> None:
 
 async def run_alert_worker(stop_event: asyncio.Event | None = None) -> None:
     config = load_config()
+    report = validate_startup_config(config, role="worker")
+    for finding in report.warnings:
+        logger.warning(
+            "Startup validation warning [%s/%s]: %s",
+            finding.component,
+            finding.code,
+            finding.message,
+        )
+    for finding in report.errors:
+        logger.error(
+            "Startup validation error [%s/%s]: %s",
+            finding.component,
+            finding.code,
+            finding.message,
+        )
+    if config.environment == "production" and not report.ok:
+        summary = "; ".join(f"{f.code}: {f.message}" for f in report.errors)
+        raise RuntimeError(
+            f"Refusing to start Sentinel alert worker in production with fatal configuration errors: {summary}"
+        )
     engine = get_engine(config.database.url)
     redis_client = async_redis.Redis.from_url(
         config.redis.url,

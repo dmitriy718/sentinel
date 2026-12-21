@@ -425,6 +425,37 @@ async def _purge_cameras(
 async def _reclaim_archived(
     session: AsyncSession, request: FootageChangeRequest, config: SentinelConfig
 ) -> dict[str, Any]:
+    from sentinel.footage.executor import current_executor_tx_context
+
+    tx_ctx = current_executor_tx_context()
+    if tx_ctx is not None and tx_ctx.request_id == request.id:
+        # Leave commit and outbox execution to executor.py so DB state,
+        # cleanup outbox items, merkle_append, and EXECUTED_PENDING_FINALIZATION
+        # commit atomically before any local clip file is unlinked.
+        deferred = await global_s3_archiver.reclaim_local_storage(
+            session,
+            request.tenant_id,
+            older_than_days=int(request.params["older_than_days"]),
+            clips_dir=config.storage.clips_dir,
+            action_request_id=request.id,
+            process_outbox=False,
+        )
+        assert isinstance(deferred, dict)
+        queued_count = int(deferred["queued_count"])
+        queued_files = list(deferred["queued_files"])
+        return {
+            "reclaimed_count": queued_count,
+            "reclaimed_files": queued_files[:100],
+            "queued_count": queued_count,
+            "media_cleanup_deferred": True,
+            "media_cleanup_total": queued_count,
+            "media_cleanup_completed": 0,
+            "media_cleanup_pending": queued_count,
+            "media_cleanup_failed": 0,
+            "media_cleanup_dead_letter": 0,
+            "media_removed": queued_count == 0,
+        }
+
     reclaimed = await global_s3_archiver.reclaim_local_storage(
         session,
         request.tenant_id,
@@ -432,6 +463,7 @@ async def _reclaim_archived(
         clips_dir=config.storage.clips_dir,
         action_request_id=request.id,
     )
+    assert isinstance(reclaimed, list)
     summary = (
         await cleanup_summary_for_action(session, request.id)
         if request.id is not None

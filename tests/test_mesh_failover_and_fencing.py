@@ -20,7 +20,10 @@ from sentinel.mesh.orchestrator import (
     MeshClusterOrchestrator,
     MeshRole,
     StaleFencingTokenError,
+    build_authenticated_mesh_handoff_rpc,
+    build_authenticated_mesh_vote_rpc,
     get_tenant_mesh_orchestrator,
+    parse_mesh_peers_env,
     reset_tenant_mesh_orchestrator,
 )
 from sentinel.migrations.runner import (
@@ -815,3 +818,112 @@ def test_no_false_raft_claims_in_mesh_modules():
         assert re.search(r"\braft\b", cleaned, flags=re.IGNORECASE) is None, (
             f"Unexpected Raft claim found in {rel}"
         )
+
+
+@pytest.mark.asyncio
+async def test_sentinel_mesh_peers_populates_membership_quorum_and_authenticated_rpc(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """SENTINEL_MESH_PEERS populates cluster membership, enforces majority quorum, and wires optional HMAC RPCs."""
+    import httpx
+
+    reset_tenant_mesh_orchestrator()
+    try:
+        # 1. Configured peers (without HMAC secret) populate membership and enforce quorum=2 for 3 nodes,
+        # while keeping handoff_rpc=None (preserving fail-closed no_handoff_transport_configured).
+        monkeypatch.setenv(
+            "SENTINEL_MESH_PEERS",
+            "node-b=http://127.0.0.1:8102, node-c=http://127.0.0.1:8103",
+        )
+        monkeypatch.delenv("SENTINEL_MESH_SHARED_SECRET", raising=False)
+
+        ids, urls = parse_mesh_peers_env()
+        assert ids == ["node-b", "node-c"]
+        assert urls == {
+            "node-b": "http://127.0.0.1:8102",
+            "node-c": "http://127.0.0.1:8103",
+        }
+
+        orch = get_tenant_mesh_orchestrator(7)
+        assert {"node-b", "node-c"} <= orch.known_members
+        assert orch.peer_urls == urls
+        assert orch.total_cluster_nodes == 3
+        assert orch.quorum_size == 2
+        assert orch.vote_rpc is None
+        assert orch.handoff_rpc is None
+
+        # Without peer votes, 1 self-vote < quorum 2 -> election MUST fail!
+        won, msg = orch.start_election()
+        assert won is False
+        assert orch.role != MeshRole.LEADER
+        assert "1/2" in msg
+
+        # 2. When SENTINEL_MESH_SHARED_SECRET is ALSO set, authenticated vote_rpc and handoff_rpc are wired.
+        secret = "test-cluster-hmac-secret-34"
+        monkeypatch.setenv("SENTINEL_MESH_SHARED_SECRET", secret)
+        orch_auth = get_tenant_mesh_orchestrator(8)
+        assert orch_auth.total_cluster_nodes == 3
+        assert orch_auth.quorum_size == 2
+        assert orch_auth.vote_rpc is not None
+        assert orch_auth.handoff_rpc is not None
+
+        # 3. Verify authenticated HTTP vote_rpc and handoff_rpc send valid HMAC-SHA256 headers and handle responses.
+        seen_requests: list[tuple[str, str, str, bytes]] = []
+
+        def _mock_handler(request: httpx.Request) -> httpx.Response:
+            ts_hdr = request.headers.get(MESH_TS_HEADER, "")
+            sig_hdr = request.headers.get(MESH_SIG_HEADER, "")
+            expected_sig = compute_mesh_signature(ts_hdr, request.content, secret=secret.encode("utf-8"))
+            assert sig_hdr == expected_sig, "HMAC signature header mismatch"
+            seen_requests.append((request.method, str(request.url), ts_hdr, request.content))
+            if request.url.path == "/api/mesh/request-vote":
+                body = json.loads(request.content.decode("utf-8"))
+                granted = str(request.url).startswith("http://127.0.0.1:8102")
+                return httpx.Response(
+                    200,
+                    json={
+                        "voter_id": "node-b" if granted else "node-c",
+                        "term": body["term"],
+                        "vote_granted": granted,
+                        "fencing_token": body["fencing_token"],
+                        "reason": "vote_granted" if granted else "denied",
+                    },
+                )
+            if request.url.path == "/api/mesh/handoff-ack":
+                body = json.loads(request.content.decode("utf-8"))
+                return httpx.Response(
+                    200,
+                    json={
+                        "acknowledged": True,
+                        "camera_id": body["camera_id"],
+                        "fencing_token": body["fencing_token"],
+                    },
+                )
+            return httpx.Response(404)
+
+        mock_transport = httpx.MockTransport(_mock_handler)
+        vote_rpc = build_authenticated_mesh_vote_rpc(
+            urls, shared_secret=secret, transport=mock_transport
+        )
+        handoff_rpc = build_authenticated_mesh_handoff_rpc(
+            urls,
+            shared_secret=secret,
+            local_node_id=orch_auth.node_id,
+            transport=mock_transport,
+        )
+
+        # node-b grants vote + self vote = 2/2 quorum -> elected LEADER!
+        won_auth, _ = orch_auth.start_election(vote_rpc=vote_rpc)
+        assert won_auth is True
+        assert orch_auth.role == MeshRole.LEADER
+        assert orch_auth.last_election_votes == 2
+        assert orch_auth.fencing_token == 1
+
+        # Authenticated handoff ACK to node-b returns True; unknown peer fails closed (False).
+        assert await handoff_rpc("node-b", 42, 2) is True
+        assert await handoff_rpc(orch_auth.node_id, 42, 2) is True
+        assert await handoff_rpc("unknown-peer", 42, 2) is False
+        assert any(url.endswith("/api/mesh/request-vote") for _, url, _, _ in seen_requests)
+        assert any(url.endswith("/api/mesh/handoff-ack") for _, url, _, _ in seen_requests)
+    finally:
+        reset_tenant_mesh_orchestrator()

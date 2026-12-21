@@ -319,8 +319,14 @@ def generate_release_manifest(
     version: str = __version__,
     source_date_epoch: int | None = None,
     signing_key_pem: bytes | None = None,
+    require_signature: bool = False,
 ) -> dict[str, Path]:
-    """Build CycloneDX SBOM, SHA256SUMS.txt, and optional Ed25519 signature."""
+    """Build CycloneDX SBOM, SHA256SUMS.txt, and optional (or required) Ed25519 signature."""
+    if require_signature and signing_key_pem is None:
+        raise RuntimeError(
+            "Ed25519 release signing key is required (--require-signature) "
+            "but no signing key was provided"
+        )
     sbom_path = write_cyclonedx_sbom(
         dist_dir,
         root=root,
@@ -376,6 +382,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Environment variable containing Ed25519 private key PEM (used if --signing-key omitted).",
     )
     parser.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="Fail closed with non-zero exit status when no Ed25519 signing key is provided.",
+    )
+    parser.add_argument(
         "--verify",
         action="store_true",
         help="Verify SHA256SUMS.txt.sig against SHA256SUMS.txt and SHA256SUMS.txt.pub.",
@@ -405,12 +416,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if env_pem:
             signing_key_pem = env_pem.encode("utf-8")
 
+    if args.require_signature and signing_key_pem is None:
+        print(
+            f"Ed25519 release signing key is required (--require-signature) "
+            f"but neither --signing-key nor {args.signing_key_env} was provided",
+            file=sys.stderr,
+        )
+        return 1
+
     outputs = generate_release_manifest(
         dist_dir,
         root=args.root.resolve(),
         version=args.version,
         source_date_epoch=args.source_date_epoch,
         signing_key_pem=signing_key_pem,
+        require_signature=args.require_signature,
     )
     print(f"Generated release manifest artifacts in {dist_dir}:")
     for label, path in outputs.items():

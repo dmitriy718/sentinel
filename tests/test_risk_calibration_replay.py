@@ -869,3 +869,72 @@ def test_ast_zero_face_imports_in_risk_drift_module():
             assert node.module != "sentinel.services.live_identity"
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             assert "faces:resolved" not in node.value
+
+
+def test_pattern_stage_from_config_passes_enet_signing_key_and_require_signature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """PatternStage.from_config forwards enet_signing_public_key_path and enet_require_signature into ENetSession."""
+    from sentinel.config import SentinelConfig
+
+    _priv_pem, pub_pem = _generate_ed25519_pem_pair()
+    pub_path = tmp_path / "enet_pub.pem"
+    pub_path.write_bytes(pub_pem)
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _FakeENetSession:
+        def __init__(self, model_path, **kwargs) -> None:
+            captured_calls.append({"model_path": Path(model_path), **kwargs})
+
+        def close(self) -> None:
+            pass
+
+    class _FakePoseEngine:
+        provider = "CUDAExecutionProvider"
+
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    cfg = SentinelConfig()
+    cfg.patterns.enabled = True
+    cfg.patterns.enet_signing_public_key_path = str(pub_path)
+    cfg.patterns.enet_require_signature = False  # setting key path implies require_signature=True
+    cfg.storage.models_dir = str(tmp_path / "models")
+    cfg.storage.logs_dir = str(tmp_path / "logs")
+
+    monkeypatch.setattr("sentinel.risk.manifest.enet_model_provisioned", lambda _c: True)
+    monkeypatch.setattr("sentinel.risk.eprocess.ENetSession", _FakeENetSession)
+    monkeypatch.setattr("sentinel.patterns.manifest.stgcn_model_provisioned", lambda _c: None)
+    monkeypatch.setattr("sentinel.patterns.manifest.resolve_pose_model", lambda _d: tmp_path / "pose.onnx")
+    monkeypatch.setattr("sentinel.patterns.pose.PoseEngine", _FakePoseEngine)
+
+    stage = PatternStage.from_config(cfg, start_worker=False)
+    try:
+        assert stage._enet_session is not None
+        assert len(captured_calls) == 1
+        call = captured_calls[0]
+        assert call["signing_public_key_pem"] == pub_pem
+        assert call["require_signature"] is True
+    finally:
+        stage.stop()
+
+    # Unreadable E-Net signing key path fails closed (never instantiates ENetSession without key).
+    captured_calls.clear()
+    cfg_bad = SentinelConfig()
+    cfg_bad.patterns.enabled = True
+    cfg_bad.patterns.enet_signing_public_key_path = str(tmp_path / "missing_enet.pem")
+    cfg_bad.patterns.enet_require_signature = True
+    cfg_bad.storage.models_dir = str(tmp_path / "models")
+    cfg_bad.storage.logs_dir = str(tmp_path / "logs")
+
+    stage_bad = PatternStage.from_config(cfg_bad, start_worker=False)
+    try:
+        assert stage_bad._enet_session is None
+        assert captured_calls == []
+    finally:
+        stage_bad.stop()

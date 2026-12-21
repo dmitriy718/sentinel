@@ -72,13 +72,19 @@ jobs:
       - name: Generate CycloneDX SBOM, SHA256SUMS.txt, and Ed25519 signature
         env:
           SENTINEL_RELEASE_SIGNING_KEY_PEM: ${{ secrets.SENTINEL_RELEASE_SIGNING_KEY_PEM }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
+          SIGN_FLAGS=()
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            SIGN_FLAGS+=(--require-signature)
+          fi
           python scripts/generate_release_manifest.py \
             --dist-dir dist/release \
             --version "${SENTINEL_VERSION}" \
-            --source-date-epoch "${SOURCE_DATE_EPOCH}"
+            --source-date-epoch "${SOURCE_DATE_EPOCH}" \
+            "${SIGN_FLAGS[@]}"
           (cd dist/release && sha256sum -c SHA256SUMS.txt)
-          if [ -f dist/release/SHA256SUMS.txt.sig ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] || [ -f dist/release/SHA256SUMS.txt.sig ]; then
             python scripts/generate_release_manifest.py --dist-dir dist/release --verify
           fi
 

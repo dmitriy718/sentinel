@@ -14,6 +14,8 @@ import logging
 import math
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 from typing import Any
 
@@ -49,6 +51,32 @@ class IncidentFrame:
     source_path: str
     frame_index: int = 0
     face_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
+
+
+@dataclass
+class RawEncodedFrame:
+    """Fallback encoded image bytes when both OpenCV and ffmpeg are unavailable."""
+
+    encoded_bytes: bytes
+    mime_type: str
+    alert_id: int
+    source_path: str
+    frame_index: int = 0
+    face_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
+    frame_bgr: np.ndarray | None = None
+
+
+class IncidentFrameList(list[IncidentFrame | RawEncodedFrame]):
+    """List of retained incident frames with optional ``unavailable_reason`` metadata."""
+
+    def __init__(
+        self,
+        iterable: Sequence[IncidentFrame | RawEncodedFrame] = (),
+        *,
+        unavailable_reason: str | None = None,
+    ) -> None:
+        super().__init__(iterable)
+        self.unavailable_reason: str | None = unavailable_reason
 
 
 @dataclass(frozen=True)
@@ -210,6 +238,110 @@ def _decrypt_media_bytes_if_needed(path: Path, raw_bytes: bytes) -> tuple[bytes,
     return b"", True
 
 
+def _parse_ppm_to_bgr(ppm_bytes: bytes) -> np.ndarray | None:
+    """Parse a binary P6 PPM payload into an HxWx3 uint8 BGR numpy array."""
+    if not ppm_bytes or not ppm_bytes.startswith(b"P6"):
+        return None
+    n = len(ppm_bytes)
+    pos = 0
+    tokens: list[bytes] = []
+    while len(tokens) < 4 and pos < n:
+        ch = ppm_bytes[pos : pos + 1]
+        if ch in b" \t\r\n":
+            pos += 1
+            continue
+        if ch == b"#":
+            nl = ppm_bytes.find(b"\n", pos)
+            if nl == -1:
+                return None
+            pos = nl + 1
+            continue
+        start = pos
+        while pos < n and ppm_bytes[pos : pos + 1] not in b" \t\r\n#":
+            pos += 1
+        tokens.append(ppm_bytes[start:pos])
+    if len(tokens) != 4 or tokens[0] != b"P6":
+        return None
+    try:
+        width = int(tokens[1])
+        height = int(tokens[2])
+        maxval = int(tokens[3])
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0 or maxval != 255:
+        return None
+    # PPM specification requires a single whitespace separator after maxval.
+    if pos >= n or ppm_bytes[pos : pos + 1] not in b" \t\r\n":
+        return None
+    pos += 1
+    expected = width * height * 3
+    if n - pos < expected:
+        return None
+    rgb = np.frombuffer(ppm_bytes, dtype=np.uint8, count=expected, offset=pos).reshape(
+        (height, width, 3)
+    )
+    return rgb[:, :, ::-1].copy()
+
+
+def _decode_image_frame_ffmpeg(data: bytes) -> np.ndarray | None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not data:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "ppm",
+                "pipe:1",
+            ],
+            input=data,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return _parse_ppm_to_bgr(proc.stdout)
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    return None
+
+
+def _load_raw_encoded_image(path: Path) -> tuple[bytes, str] | None:
+    try:
+        size = path.stat().st_size
+        if size <= 0 or size > _MAX_IMAGE_BYTES:
+            return None
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    data, _ = _decrypt_media_bytes_if_needed(path, raw)
+    if not data:
+        return None
+    mime = _sniff_image_mime(data)
+    if mime is None:
+        return None
+    return data, mime
+
+
 def _decode_image_frame(path: Path) -> np.ndarray | None:
     try:
         size = path.stat().st_size
@@ -223,6 +355,9 @@ def _decode_image_frame(path: Path) -> np.ndarray | None:
     if not data:
         return None
 
+    if cv2 is None:
+        return _decode_image_frame_ffmpeg(data)
+
     buf = np.frombuffer(data, dtype=np.uint8)
     frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
     if frame is None and not was_encrypted:
@@ -232,12 +367,69 @@ def _decode_image_frame(path: Path) -> np.ndarray | None:
     return frame
 
 
+def _extract_video_keyframes_ffmpeg(
+    video_path: Path,
+    max_count: int,
+) -> list[tuple[int, np.ndarray]]:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or max_count <= 0:
+        return []
+    cap_frames = min(_MAX_SEQUENTIAL_VIDEO_SCAN, max(max_count * 8, max_count))
+    with tempfile.TemporaryDirectory(prefix="sentinel_vlm_ff_") as tmp_dir:
+        out_pattern = str(Path(tmp_dir) / "frame_%04d.ppm")
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    str(cap_frames),
+                    "-f",
+                    "image2",
+                    out_pattern,
+                ],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if proc.returncode != 0:
+            return []
+        ppm_files = sorted(Path(tmp_dir).glob("frame_*.ppm"))
+        if not ppm_files:
+            return []
+        count = min(max_count, len(ppm_files))
+        if count == 1:
+            picks = [0]
+        else:
+            picks = sorted(
+                {round(i * (len(ppm_files) - 1) / (count - 1)) for i in range(count)}
+            )
+        results: list[tuple[int, np.ndarray]] = []
+        for idx in picks:
+            try:
+                frame = _parse_ppm_to_bgr(ppm_files[idx].read_bytes())
+            except OSError:
+                continue
+            if frame is not None and frame.ndim == 3 and frame.size > 0:
+                results.append((idx, frame))
+        return results
+
+
 def _extract_video_keyframes_from_capture(
     video_path: Path,
     max_count: int,
 ) -> list[tuple[int, np.ndarray]]:
     if max_count <= 0:
         return []
+    if cv2 is None:
+        return _extract_video_keyframes_ffmpeg(video_path, max_count)
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         cap.release()
@@ -327,9 +519,9 @@ def _extract_incident_frames_sync(
     tenant_id: int,
     environment: str,
     max_frames: int,
-) -> list[IncidentFrame]:
+) -> IncidentFrameList:
     if max_frames <= 0 or not specs:
-        return []
+        return IncidentFrameList()
 
     seen_resolved: set[Path] = set()
     resolved_per_alert: list[tuple[_AlertMediaSpec, list[Path]]] = []
@@ -350,10 +542,12 @@ def _extract_incident_frames_sync(
             resolved_per_alert.append((spec, alert_paths))
 
     if not resolved_per_alert:
-        return []
+        return IncidentFrameList()
 
-    collected: list[IncidentFrame] = []
+    collected: list[IncidentFrame | RawEncodedFrame] = []
     total_alerts = len(resolved_per_alert)
+    opencv_blocked = False
+    no_decoder_backend = cv2 is None and shutil.which("ffmpeg") is None
 
     for idx, (spec, paths) in enumerate(resolved_per_alert):
         remaining_total = max_frames - len(collected)
@@ -382,7 +576,27 @@ def _extract_incident_frames_sync(
                         )
                     )
                     alert_collected += 1
+                elif no_decoder_backend:
+                    raw_img = _load_raw_encoded_image(media_path)
+                    if raw_img is not None and not spec.face_boxes:
+                        raw_bytes, mime_type = raw_img
+                        collected.append(
+                            RawEncodedFrame(
+                                encoded_bytes=raw_bytes,
+                                mime_type=mime_type,
+                                alert_id=spec.alert_id,
+                                source_path=str(media_path),
+                                frame_index=0,
+                                face_boxes=[],
+                            )
+                        )
+                        alert_collected += 1
+                    else:
+                        opencv_blocked = True
             elif ext in _VIDEO_EXTENSIONS:
+                if no_decoder_backend:
+                    opencv_blocked = True
+                    continue
                 keyframes = _decode_video_keyframes(media_path, remaining_for_alert)
                 for frame_idx, frame in keyframes:
                     if len(collected) >= max_frames or alert_collected >= alert_quota:
@@ -411,6 +625,23 @@ def _extract_incident_frames_sync(
                         )
                     )
                     alert_collected += 1
+                elif no_decoder_backend:
+                    raw_img = _load_raw_encoded_image(media_path)
+                    if raw_img is not None and not spec.face_boxes:
+                        raw_bytes, mime_type = raw_img
+                        collected.append(
+                            RawEncodedFrame(
+                                encoded_bytes=raw_bytes,
+                                mime_type=mime_type,
+                                alert_id=spec.alert_id,
+                                source_path=str(media_path),
+                                frame_index=0,
+                                face_boxes=[],
+                            )
+                        )
+                        alert_collected += 1
+                    else:
+                        opencv_blocked = True
                 else:
                     keyframes = _decode_video_keyframes(media_path, remaining_for_alert)
                     for frame_idx, vf in keyframes:
@@ -427,7 +658,8 @@ def _extract_incident_frames_sync(
                         )
                         alert_collected += 1
 
-    return collected
+    reason = "opencv_unavailable_in_container" if (not collected and opencv_blocked) else None
+    return IncidentFrameList(collected, unavailable_reason=reason)
 
 
 async def load_incident_retained_frames(
@@ -437,7 +669,7 @@ async def load_incident_retained_frames(
     tenant_id: int,
     max_frames: int = 4,
     config: SentinelConfig | None = None,
-) -> list[IncidentFrame]:
+) -> IncidentFrameList:
     """Load up to ``max_frames`` authorized retained BGR keyframes for ``incident``.
 
     Strictly enforces tenant ownership on both the incident and every linked alert
@@ -447,7 +679,7 @@ async def load_incident_retained_frames(
 
     limit = int(max_frames)
     if limit <= 0:
-        return []
+        return IncidentFrameList()
 
     join_rows = (
         await session.execute(
@@ -469,7 +701,7 @@ async def load_incident_retained_frames(
             candidate_alert_ids.append(aid)
 
     if not candidate_alert_ids:
-        return []
+        return IncidentFrameList()
 
     alerts = (
         await session.execute(
@@ -478,7 +710,7 @@ async def load_incident_retained_frames(
         )
     ).scalars().all()
     if not alerts:
-        return []
+        return IncidentFrameList()
 
     authorized_alert_ids = [int(a.id) for a in alerts]
     clip_rows = (
@@ -510,7 +742,7 @@ async def load_incident_retained_frames(
         )
 
     if not specs:
-        return []
+        return IncidentFrameList()
 
     cfg = config if config is not None else load_config()
     return await asyncio.to_thread(

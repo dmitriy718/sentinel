@@ -452,3 +452,165 @@ def test_faces_service_worker_hook_acks_pause_and_renews_own_leases():
     live_workers = coord.list_live_workers(now=320.0)
     assert len(live_workers) == 1
     assert live_workers[0].expires_at == pytest.approx(350.0)
+
+
+def test_configure_gpu_vram_ledger_faces_role_creates_and_releases_redis_lease():
+    from sentinel.faces.service import _release_faces_redis_vram_leases
+    from sentinel.inference.gpu import (
+        FACES_VRAM_LEASE_TAG,
+        GPUInfo,
+        configure_gpu_vram_ledger,
+    )
+
+    r = fakeredis.FakeRedis()
+    gpu = GPUInfo(
+        name="NVIDIA GeForce RTX 5060",
+        device_index=0,
+        compute_capability="12.0",
+        total_memory_mb=8192,
+        torch_version="2.14.1+cu130",
+        cuda_version="13.0",
+    )
+    try:
+        faces_ledger = configure_gpu_vram_ledger(
+            gpu, role="faces", apply_hardware_caps=False, redis_client=r
+        )
+        assert faces_ledger.slot(SLOT_YOLO_PYTORCH).allocated_mb == 0
+        assert faces_ledger.slot(SLOT_FACE_ORT_P2).allocated_mb == 192
+
+        key = SENTINEL_GPU_RESERVATION_KEY.format(gpu_uuid="gpu-0")
+        exp_key = SENTINEL_GPU_RESERVATION_EXP_KEY.format(gpu_uuid="gpu-0")
+        owners_key = SENTINEL_GPU_RESERVATION_OWNERS_KEY.format(gpu_uuid="gpu-0")
+        field = f"{SLOT_FACE_ORT_P2}|{FACES_VRAM_LEASE_TAG}"
+        assert int(r.hget(key, field)) == 192
+        assert r.zscore(exp_key, field) is not None
+        assert r.hget(owners_key, field).decode() == faces_ledger.owner_id
+
+        _release_faces_redis_vram_leases(faces_ledger, r, gpu_uuid="gpu-0")
+        assert r.hget(key, field) is None
+        assert r.zscore(exp_key, field) is None
+        assert r.hget(owners_key, field) is None
+    finally:
+        reset_default_vram_ledger(None)
+
+
+def test_inference_runtime_gpu_pause_pauses_resumes_readers_and_releases_own_leases(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from scripts.run_all_pipelines import SharedInferenceRuntime
+
+    r = fakeredis.FakeRedis()
+    coord = GPUWorkerCoordinator(r, gpu_uuid="gpu-0")
+    coord.register_worker("inference-99", role="inference", pid=99, ttl_s=60.0)
+
+    own_ledger = VRAMLedger(total_memory_mb=8192, device_index=0, owner_id="inf-owner-1")
+    other_ledger = VRAMLedger(total_memory_mb=8192, device_index=0, owner_id="faces-owner-2")
+    own_ledger.coordinate_redis_slot(r, SLOT_YOLO_PYTORCH, "ultralytics_yolo", 2048)
+    other_ledger.coordinate_redis_slot(r, SLOT_FACE_ORT_P2, "faces:sface_embed", 192)
+
+    class _FakeReader:
+        def __init__(self) -> None:
+            self.paused = False
+            self.pause_calls = 0
+            self.resume_calls = 0
+
+        def pause(self) -> None:
+            self.paused = True
+            self.pause_calls += 1
+
+        def resume(self) -> None:
+            self.paused = False
+            self.resume_calls += 1
+
+    cam_reader = _FakeReader()
+    stub = SimpleNamespace(
+        gpu=SimpleNamespace(device_index=0),
+        gpu_coordinator=coord,
+        _worker_id="inference-99",
+        _gpu_paused=False,
+        _throttle_level=None,
+        cameras={1: SimpleNamespace(reader=cam_reader)},
+        vram_ledger=own_ledger,
+        _status_redis=r,
+    )
+    stub._pause_readers_for_gpu_pause = SharedInferenceRuntime._pause_readers_for_gpu_pause.__get__(stub)
+    stub._resume_readers_from_gpu_pause = SharedInferenceRuntime._resume_readers_from_gpu_pause.__get__(stub)
+    stub._drain_gpu_for_pause = SharedInferenceRuntime._drain_gpu_for_pause.__get__(stub)
+    stub._poll_gpu_pause = SharedInferenceRuntime._poll_gpu_pause.__get__(stub)
+    stub._release_own_redis_vram_leases = SharedInferenceRuntime._release_own_redis_vram_leases.__get__(stub)
+
+    cuda_calls = {"sync": 0, "empty_cache": 0}
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda _idx=None: cuda_calls.__setitem__("sync", cuda_calls["sync"] + 1),
+            empty_cache=lambda: cuda_calls.__setitem__("empty_cache", cuda_calls["empty_cache"] + 1),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    # Trigger active pause request in Redis
+    r.set(
+        GPU_PAUSE_KEY.format(gpu_uuid="gpu-0"),
+        json.dumps(
+            {
+                "request_id": "req-inf-pause",
+                "gpu_uuid": "gpu-0",
+                "requester": "edge-vlm",
+                "reason": "incident_triage",
+                "requested_at": time.time(),
+                "expires_at": time.time() + 60.0,
+            }
+        ),
+    )
+
+    assert stub._poll_gpu_pause() is True
+    assert cam_reader.paused is True
+    assert cam_reader.pause_calls == 1
+    assert cuda_calls["sync"] >= 1
+    assert cuda_calls["empty_cache"] == 1
+
+    # Release pause -> reader resumes cleanly
+    coord.release_pause("req-inf-pause")
+    assert stub._poll_gpu_pause() is False
+    assert cam_reader.paused is False
+    assert cam_reader.resume_calls == 1
+
+    # Clean shutdown releases ONLY own Redis VRAM leases, leaving faces lease untouched
+    stub._release_own_redis_vram_leases()
+    key = SENTINEL_GPU_RESERVATION_KEY.format(gpu_uuid="gpu-0")
+    assert r.hget(key, f"{SLOT_YOLO_PYTORCH}|ultralytics_yolo") is None
+    assert int(r.hget(key, f"{SLOT_FACE_ORT_P2}|faces:sface_embed")) == 192
+
+
+def test_worker_startup_validation_fails_closed_in_production(monkeypatch):
+    from types import SimpleNamespace
+
+    from scripts.run_all_pipelines import SharedInferenceRuntime
+    from sentinel.config import InferenceConfig, SentinelConfig
+    from sentinel.faces.service import _validate_faces_startup
+
+    monkeypatch.delenv("SENTINEL_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("SENTINEL_ENV", "production")
+    bad_prod = SentinelConfig(
+        environment="production",
+        inference=InferenceConfig(hardware_acceleration="cpu"),
+    )
+    assert bad_prod.environment == "production"
+    inf_stub = SimpleNamespace(config=bad_prod)
+    with pytest.raises(RuntimeError, match="CPU_INFERENCE_FORBIDDEN"):
+        SharedInferenceRuntime._validate_startup(inf_stub)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="CPU_INFERENCE_FORBIDDEN"):
+        _validate_faces_startup(bad_prod)
+
+    # In test environment, warnings/errors are logged without raising
+    monkeypatch.setenv("SENTINEL_ENV", "test")
+    bad_test = SentinelConfig(
+        environment="test",
+        inference=InferenceConfig(hardware_acceleration="cpu"),
+    )
+    assert bad_test.environment == "test"
+    SharedInferenceRuntime._validate_startup(SimpleNamespace(config=bad_test))  # type: ignore[arg-type]
+    _validate_faces_startup(bad_test)

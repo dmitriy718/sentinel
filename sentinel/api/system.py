@@ -1140,9 +1140,9 @@ def _probe_key_vault() -> dict:
         rot_status = HardwareRootOfTrust().status()
         custody = str(rot_status.get("custody_assurance") or "host_bound_only")
         backend_type = str(rot_status.get("backend_type") or "unknown")
-        tpm2_active = bool(rot_status.get("tpm_sealed_active", False))
+        tpm2_active = custody == "hardware_tpm2"
         wrap_separated = bool(rot_status.get("wrap_key_separated", False))
-        if custody in {"tpm2_sealed", "external_secret_kms"}:
+        if custody in {"hardware_tpm2", "external_secret_kms"}:
             return {
                 "status": "ok",
                 "ready": True,

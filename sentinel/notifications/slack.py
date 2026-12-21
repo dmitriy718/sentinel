@@ -122,6 +122,7 @@ async def send_slack_alert(
         async with create_safe_public_async_client(
             timeout=httpx.Timeout(10.0, connect=3.0),
             allow_http=False,
+            reject_redirects=True,
             pinned_ips=pinned_ips,
             client_cls=httpx.AsyncClient,
         ) as client:

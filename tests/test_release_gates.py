@@ -316,3 +316,73 @@ def test_generate_release_manifest_deterministic_sbom_checksums_and_ed25519(tmp_
     # Tampering with SHA256SUMS.txt breaks Ed25519 verification.
     (dist_a / "SHA256SUMS.txt").write_text(sums_a + "# tampered\n", encoding="utf-8")
     assert generate_release_manifest.main(["--dist-dir", str(dist_a), "--verify"]) == 1
+
+
+def test_generate_release_manifest_require_signature_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    dist_dir = tmp_path / "dist_req_sig"
+    dist_dir.mkdir()
+    (dist_dir / f"sentinel-{__version__}-py3-none-any.whl").write_bytes(b"wheel-bytes")
+    monkeypatch.delenv("SENTINEL_RELEASE_SIGNING_KEY_PEM", raising=False)
+
+    # CLI fails closed with non-zero exit status when --require-signature is passed without a key
+    rc = generate_release_manifest.main(
+        [
+            "--dist-dir",
+            str(dist_dir),
+            "--version",
+            __version__,
+            "--require-signature",
+        ]
+    )
+    assert rc != 0
+    assert not (dist_dir / "SHA256SUMS.txt").exists()
+
+    # Programmatic API also raises RuntimeError when require_signature=True and signing_key_pem is None
+    with pytest.raises(RuntimeError, match="require-signature"):
+        generate_release_manifest.generate_release_manifest(
+            dist_dir,
+            version=__version__,
+            signing_key_pem=None,
+            require_signature=True,
+        )
+
+    # Setting SENTINEL_RELEASE_SIGNING_KEY_PEM allows --require-signature to succeed and produce .sig
+    priv_pem, _ = generate_release_manifest.generate_ed25519_keypair_pem()
+    monkeypatch.setenv("SENTINEL_RELEASE_SIGNING_KEY_PEM", priv_pem.decode("utf-8"))
+    rc_ok = generate_release_manifest.main(
+        [
+            "--dist-dir",
+            str(dist_dir),
+            "--version",
+            __version__,
+            "--require-signature",
+        ]
+    )
+    assert rc_ok == 0
+    assert (dist_dir / "SHA256SUMS.txt.sig").is_file()
+    assert generate_release_manifest.main(["--dist-dir", str(dist_dir), "--verify"]) == 0
+
+    # Release workflow enforces --require-signature on tag push events
+    release_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert "--require-signature" in release_text
+    assert 'GITHUB_EVENT_NAME' in release_text
+
+
+def test_check_release_catches_troubleshooting_runbook_version_drift(tmp_path: Path):
+    repo = _copy_release_skeleton(tmp_path / "runbook_drift")
+    rb_dst = repo / "docs/TROUBLESHOOTING_RUNBOOK.md"
+    rb_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "docs/TROUBLESHOOTING_RUNBOOK.md", rb_dst)
+
+    # Synchronized runbook passes
+    assert check_release.run_release_checks(repo) == __version__
+
+    # Drifted runbook version fails check_release
+    rb_dst.write_text(
+        rb_dst.read_text(encoding="utf-8").replace(f"`{__version__}`", "`4.0.0-r6`", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="runbook-version"):
+        check_release.run_release_checks(repo)

@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import logging
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
 from cryptography.fernet import InvalidToken
@@ -193,12 +194,17 @@ class S3ArchivalEngine:
         *,
         clips_dir: str,
         action_request_id: int | None = None,
-    ) -> list[str]:
+        process_outbox: bool = True,
+    ) -> list[str] | dict[str, Any]:
         """Remove local copies of archived clips via the durable cleanup outbox.
 
         Only files inside this tenant's clip directory are touched, never
         incident-linked or escalated evidence, and never younger than the
         7-day retention floor. Does not commit; the caller owns the transaction.
+
+        When ``process_outbox=False``, enqueues ``CleanupOutboxItem`` rows inside
+        the active transaction without deleting any files pre-commit and returns
+        a summary dict with ``media_cleanup_deferred=True`` and queued item count.
         """
         from sentinel.footage.policy import RETENTION_MIN_DAYS  # noqa: PLC0415
         from sentinel.footage.protection import protected_evidence_paths  # noqa: PLC0415
@@ -254,6 +260,7 @@ class S3ArchivalEngine:
                 clip.is_local_available = False
                 clip.local_path = None
 
+        enqueued = []
         if outbox_payloads:
             enqueued = await enqueue_cleanup_items(
                 db,
@@ -261,6 +268,14 @@ class S3ArchivalEngine:
                 items=outbox_payloads,
                 action_request_id=action_request_id,
             )
+            if not process_outbox:
+                await db.flush()
+                return {
+                    "media_cleanup_deferred": True,
+                    "queued_count": len(enqueued),
+                    "queued_files": [clip.clip_filename for clip in pending_clips],
+                    "enqueued_item_ids": [row.id for row in enqueued],
+                }
             await process_cleanup_outbox(
                 db,
                 item_ids=[row.id for row in enqueued],
@@ -280,6 +295,13 @@ class S3ArchivalEngine:
                     )
 
         await db.flush()
+        if not process_outbox:
+            return {
+                "media_cleanup_deferred": True,
+                "queued_count": 0,
+                "queued_files": [],
+                "enqueued_item_ids": [],
+            }
         return reclaimed
 
 

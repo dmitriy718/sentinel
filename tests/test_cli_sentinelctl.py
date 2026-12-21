@@ -424,3 +424,251 @@ def test_sentinelctl_help(capsys):
     captured = capsys.readouterr()
     assert "usage:" in captured.out or "sentinelctl" in captured.out
     assert sentinelctl.build_parser().prog == "sentinelctl"
+
+
+def test_sentinelctl_vault_subcommands_status_dry_run_and_verify_recovery(
+    capsys, tmp_path, monkeypatch
+):
+    import secrets
+    import shutil
+
+    monkeypatch.delenv("SENTINEL_VAULT_WRAP_KEY_FILE", raising=False)
+    monkeypatch.delenv("SENTINEL_VAULT_WRAP_KEY", raising=False)
+    monkeypatch.setenv("SENTINEL_VAULT_MACHINE_ID", "sentinelctl-vault-test-host")
+    monkeypatch.setattr("sentinel.provenance.key_vault.probe_tpm2_capability", lambda: (False, False))
+
+    vault_dir = tmp_path / "kv"
+    ext_key = tmp_path / "ext_secrets" / "wrap.key"
+    ext_key.parent.mkdir(parents=True, exist_ok=True)
+    ext_key.write_bytes(secrets.token_bytes(32))
+
+    # 1. vault status initializes/inspects cleanly
+    rc_st = main(["vault", "status", "--key-dir", str(vault_dir), "--json"])
+    assert rc_st == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["ok"] is True
+    assert st["custody_assurance"] == "host_bound_only"
+
+    # 2. vault rewrap --dry-run previews upgrade without mutating sealed state
+    rc_dry = main([
+        "vault",
+        "rewrap",
+        "--key-dir",
+        str(vault_dir),
+        "--new-wrap-key-file",
+        str(ext_key),
+        "--dry-run",
+        "--execution-id",
+        "exec-cli-vault-dry",
+        "--json",
+    ])
+    assert rc_dry == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["status"] == "dry_run"
+    assert dry["execution_id"] == "exec-cli-vault-dry"
+    assert dry["would_rewrap"] is True
+    assert dry["target_custody_assurance"] == "external_secret_kms"
+
+    # 3. vault verify-recovery verifies a staged backup copy
+    backup_dir = tmp_path / "kv_backup"
+    shutil.copytree(vault_dir, backup_dir)
+    rc_ver = main(["vault", "verify-recovery", "--backup-dir", str(backup_dir), "--json"])
+    assert rc_ver == 0
+    ver = json.loads(capsys.readouterr().out)
+    assert ver["ok"] is True
+    assert ver["sign_verify_self_test_ok"] is True
+
+
+def test_sentinelctl_db_repair_and_cameras_repair_execution_id_audit_and_replay(
+    capsys, tmp_path, monkeypatch
+):
+    from sqlalchemy import select
+
+    from sentinel.models.alert import Alert
+    from sentinel.models.audit import AuditLog
+    from sentinel.models.base import get_session
+    from sentinel.models.camera import Camera
+    from sentinel.models.incident import Incident
+    from sentinel.models.tenant import Tenant
+
+    monkeypatch.setenv("SENTINEL_SECURITY_SECRET_DIR", str(tmp_path / "secrets"))
+    db_path = tmp_path / "cli_audit_replay.db"
+    db_url = _create_migrated_sqlite_db(db_path)
+
+    async def _seed_rows() -> None:
+        engine = get_engine(db_url)
+        try:
+            async for session in get_session(engine):
+                tenant = Tenant(id=1, name="AuditTenant", slug="audit-tenant")
+                session.add(tenant)
+                await session.flush()
+                cam1 = Camera(
+                    id=1,
+                    tenant_id=tenant.id,
+                    name="Cam-DB-Repair",
+                    source_type="rtsp",
+                    source_uri="rtsp://user:SecretDbRepair1@10.0.0.11/live",
+                    source_fingerprint=None,
+                )
+                session.add(cam1)
+                await session.flush()
+                session.add(
+                    Alert(
+                        id=10,
+                        tenant_id=tenant.id,
+                        camera_id=cam1.id,
+                        alert_type="intrusion",
+                        severity="high",
+                        confidence=0.9,
+                        status="open",
+                    )
+                )
+                session.add(
+                    Incident(
+                        id=20,
+                        tenant_id=tenant.id,
+                        title="Incident needing 006 backfill",
+                        status="open",
+                        severity="high",
+                        alert_ids=[10],
+                        camera_ids=[1],
+                    )
+                )
+                await session.commit()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_seed_rows())
+
+    # 1. db repair --dry-run includes execution_id and writes no AuditLog
+    rc_db_dry = main([
+        "db",
+        "repair",
+        "--database-url",
+        db_url,
+        "--dry-run",
+        "--execution-id",
+        "exec-db-dry-1",
+        "--json",
+    ])
+    assert rc_db_dry == 0
+    db_dry = json.loads(capsys.readouterr().out)
+    assert db_dry["execution_id"] == "exec-db-dry-1"
+    assert db_dry["audit_log_id"] is None
+    assert db_dry["would_repair"] == 2
+
+    # 2. Live db repair persists AuditLog-linked outcome
+    rc_db_live = main([
+        "db",
+        "repair",
+        "--database-url",
+        db_url,
+        "--execution-id",
+        "exec-db-live-1",
+        "--json",
+    ])
+    assert rc_db_live == 0
+    raw_db_live = capsys.readouterr().out
+    assert "SecretDbRepair1" not in raw_db_live
+    db_live = json.loads(raw_db_live)
+    assert db_live["execution_id"] == "exec-db-live-1"
+    assert db_live["idempotent_replay"] is False
+    assert isinstance(db_live["audit_log_id"], int)
+    assert db_live["postcondition_ok"] is True
+    assert db_live["repaired"] == 2
+
+    # 3. Replaying db repair with identical --execution-id returns cached outcome without duplicate AuditLog
+    rc_db_replay = main([
+        "db",
+        "repair",
+        "--database-url",
+        db_url,
+        "--execution-id",
+        "exec-db-live-1",
+        "--json",
+    ])
+    assert rc_db_replay == 0
+    db_replay = json.loads(capsys.readouterr().out)
+    assert db_replay["idempotent_replay"] is True
+    assert db_replay["audit_log_id"] == db_live["audit_log_id"]
+    assert db_replay["execution_id"] == "exec-db-live-1"
+    assert db_replay["repaired"] == 2
+
+    # 4. Seed a new plaintext RTSP camera and run cameras verify-credentials --repair --execution-id
+    async def _seed_cam2() -> None:
+        engine = get_engine(db_url)
+        try:
+            async for session in get_session(engine):
+                session.add(
+                    Camera(
+                        id=2,
+                        tenant_id=1,
+                        name="Cam-Cred-Repair",
+                        source_type="rtsp",
+                        source_uri="rtsp://admin:SecretCamRepair2@10.0.0.12/live",
+                        source_fingerprint=None,
+                    )
+                )
+                await session.commit()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_seed_cam2())
+
+    rc_cam_live = main([
+        "cameras",
+        "verify-credentials",
+        "--repair",
+        "--database-url",
+        db_url,
+        "--execution-id",
+        "exec-cam-repair-1",
+        "--json",
+    ])
+    assert rc_cam_live == 0
+    raw_cam_live = capsys.readouterr().out
+    assert "SecretCamRepair2" not in raw_cam_live
+    cam_live = json.loads(raw_cam_live)
+    assert cam_live["ok"] is True
+    assert cam_live["repaired"] == 1
+    assert cam_live["execution_id"] == "exec-cam-repair-1"
+    assert cam_live["idempotent_replay"] is False
+    assert isinstance(cam_live["audit_log_id"], int)
+    assert cam_live["postcondition_ok"] is True
+
+    # 5. Replaying cameras verify-credentials --repair with same --execution-id returns cached outcome
+    rc_cam_replay = main([
+        "cameras",
+        "verify-credentials",
+        "--repair",
+        "--database-url",
+        db_url,
+        "--execution-id",
+        "exec-cam-repair-1",
+        "--json",
+    ])
+    assert rc_cam_replay == 0
+    cam_replay = json.loads(capsys.readouterr().out)
+    assert cam_replay["idempotent_replay"] is True
+    assert cam_replay["audit_log_id"] == cam_live["audit_log_id"]
+    assert cam_replay["execution_id"] == "exec-cam-repair-1"
+    assert cam_replay["repaired"] == 1
+
+    # Verify exact AuditLog rows persisted in database (1 per execution_id, zero duplicates)
+    async def _inspect_audits() -> list[AuditLog]:
+        engine = get_engine(db_url)
+        try:
+            async for session in get_session(engine):
+                return list(
+                    (await session.execute(select(AuditLog).order_by(AuditLog.id.asc()))).scalars().all()
+                )
+        finally:
+            await engine.dispose()
+        return []
+
+    audits = asyncio.run(_inspect_audits())
+    assert len(audits) == 2
+    assert audits[0].action == "cli.db.repair"
+    assert audits[0].details["execution_id"] == "exec-db-live-1"
+    assert audits[1].action == "cli.cameras.repair_credentials"
+    assert audits[1].details["execution_id"] == "exec-cam-repair-1"

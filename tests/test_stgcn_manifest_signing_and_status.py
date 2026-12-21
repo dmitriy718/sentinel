@@ -626,3 +626,105 @@ def test_no_face_imports_in_patterns_and_risk_packages():
                         assert not alias.name.startswith("sentinel.faces"), (
                             f"{py_file.relative_to(root)} imports {alias.name}"
                         )
+
+
+def test_stgcn_quality_gate_thresholds_and_stage_config_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """verify_stgcn_artifact and PatternStage.from_config enforce ST-GCN eval_metrics quality gates."""
+    priv_pem, pub_pem = _generate_ed25519_pem_pair()
+    model_dir = tmp_path / "models" / "risk"
+    model_dir.mkdir(parents=True)
+
+    # 1. Empty eval_metrics rejected when require_eval_metrics=True or thresholds are configured.
+    empty_pt = model_dir / "empty_eval.pt"
+    empty_pt.write_bytes(b"fake-stgcn-pt-payload-for-quality-gate")
+    write_stgcn_manifest(
+        empty_pt,
+        format="pt",
+        provenance="clean_commercial",
+        eval_metrics={},
+        signing_private_key_pem=priv_pem,
+    )
+    # Without quality gates enabled, verification succeeds (backward compatible).
+    verify_stgcn_artifact(empty_pt, signing_public_key_pem=pub_pem, require_signature=True)
+
+    with pytest.raises(STGCNManifestError, match="eval_metrics is empty"):
+        verify_stgcn_artifact(
+            empty_pt,
+            signing_public_key_pem=pub_pem,
+            require_signature=True,
+            require_eval_metrics=True,
+        )
+    with pytest.raises(STGCNManifestError, match="eval_metrics is empty"):
+        verify_stgcn_artifact(empty_pt, min_val_pr_auc=0.75)
+
+    # 2. Sub-threshold val_pr_auc and excessive shadow_fpr rejected; passing metrics accepted.
+    gated_pt = model_dir / STGCN_PT_FILENAME
+    gated_pt.write_bytes(b"fake-stgcn-pt-payload-with-metrics")
+    write_stgcn_manifest(
+        gated_pt,
+        format="pt",
+        provenance="clean_commercial",
+        eval_metrics={"val_pr_auc": 0.62, "shadow_fpr": 0.08, "val_ece": 0.04},
+        signing_private_key_pem=priv_pem,
+    )
+    with pytest.raises(STGCNManifestError, match="val_pr_auc"):
+        verify_stgcn_artifact(
+            gated_pt,
+            signing_public_key_pem=pub_pem,
+            require_signature=True,
+            min_val_pr_auc=0.80,
+        )
+    with pytest.raises(STGCNManifestError, match="shadow_fpr"):
+        verify_stgcn_artifact(
+            gated_pt,
+            signing_public_key_pem=pub_pem,
+            require_signature=True,
+            max_shadow_fpr=0.05,
+        )
+
+    passed = verify_stgcn_artifact(
+        gated_pt,
+        signing_public_key_pem=pub_pem,
+        require_signature=True,
+        require_eval_metrics=True,
+        min_val_pr_auc=0.60,
+        max_shadow_fpr=0.10,
+    )
+    assert passed.eval_metrics["val_pr_auc"] == pytest.approx(0.62)
+
+    # 3. PatternStage.from_config enforces PatternsConfig quality gates fail-closed.
+    pub_file = tmp_path / "stgcn_pub.pem"
+    pub_file.write_bytes(pub_pem)
+
+    cfg = SentinelConfig()
+    cfg.patterns.enabled = True
+    cfg.patterns.stgcn_signing_public_key_path = str(pub_file)
+    cfg.patterns.stgcn_require_signature = True
+    cfg.patterns.stgcn_require_eval_metrics = True
+    cfg.patterns.stgcn_min_val_pr_auc = 0.85  # > 0.62 -> must fail closed!
+    cfg.patterns.stgcn_max_shadow_fpr = 0.05  # < 0.08 -> must fail closed!
+    cfg.storage.models_dir = str(tmp_path / "models")
+    cfg.storage.logs_dir = str(tmp_path / "logs")
+
+    class _FakePoseEngine:
+        provider = "CUDAExecutionProvider"
+
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("sentinel.risk.manifest.enet_model_provisioned", lambda _c: False)
+    monkeypatch.setattr("sentinel.patterns.manifest.resolve_pose_model", lambda _d: tmp_path / "pose.onnx")
+    monkeypatch.setattr("sentinel.patterns.pose.PoseEngine", _FakePoseEngine)
+
+    stage = PatternStage.from_config(cfg, start_worker=False)
+    st = stage.status()["stgcn"]
+    assert stage.stgcn_forecaster is None
+    assert st["active"] is False
+    assert st["inactive_reason"] == "quality_gate_failed"
+    stage.stop()

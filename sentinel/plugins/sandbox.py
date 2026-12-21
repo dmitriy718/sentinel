@@ -36,7 +36,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
-from cryptography.hazmat.primitives.serialization import load_pem_public_key
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_public_key,
+)
 
 from sentinel.gpu_runtime.vram_ledger import VRAMAllocationError
 from sentinel.plugins.base import PluginManifest, VisionDetectorPlugin
@@ -52,6 +56,9 @@ DEFAULT_ONNX_CAPABILITIES: tuple[PluginCapabilityGrant, ...] = (
     "read_frame_readonly",
 )
 BUILTIN_PLUGIN_IDS: frozenset[str] = frozenset({"sentinel-ppe-compliance"})
+
+CPU_EP = "CPUExecutionProvider"
+CUDA_EP = "CUDAExecutionProvider"
 
 DEFAULT_SANDBOX_MAX_MEMORY_MB = 2048
 MIN_SANDBOX_MAX_MEMORY_MB = 256
@@ -194,6 +201,78 @@ def _normalize_pem_bytes(pem: bytes | str) -> bytes:
     if "\\n" in text_val and "\n" not in text_val:
         text_val = text_val.replace("\\n", "\n").strip()
     return (text_val + "\n").encode("utf-8")
+
+
+def _active_plugin_environment(environment: str | None = None) -> str:
+    if environment is not None and str(environment).strip():
+        return str(environment).strip().lower()
+    return (
+        os.environ.get("SENTINEL_ENVIRONMENT")
+        or os.environ.get("SENTINEL_ENV")
+        or "development"
+    ).strip().lower()
+
+
+def _load_ed25519_public_key_and_spki(pem: bytes | str) -> tuple[Ed25519PublicKey, bytes]:
+    try:
+        pem_bytes = _normalize_pem_bytes(pem)
+        pub_key = load_pem_public_key(pem_bytes)
+    except Exception as exc:
+        raise PluginSignatureError("Invalid plugin signing Ed25519 public key PEM") from exc
+    if not isinstance(pub_key, Ed25519PublicKey):
+        raise PluginSignatureError("Plugin signing public key must be Ed25519")
+    spki = pub_key.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+    return pub_key, spki
+
+
+def resolve_trusted_plugin_public_key_pem(
+    *,
+    environment: str | None = None,
+) -> bytes | None:
+    """Resolve the operator-configured plugin signing trust anchor PEM.
+
+    Reads ``SENTINEL_PLUGIN_SIGNING_KEY_FILE`` (matching ``sentinel/capabilities.py``)
+    or ``SENTINEL_PLUGIN_SIGNING_KEY_PEM``. In production, an operator-configured
+    trust anchor is mandatory (self-signed caller-supplied keys are refused).
+    In development/test without a configured anchor, returns ``None`` so caller-key
+    verification remains available for local testing.
+    """
+    env = _active_plugin_environment(environment)
+    file_pem: bytes | None = None
+    env_pem: bytes | None = None
+
+    key_file = (os.environ.get("SENTINEL_PLUGIN_SIGNING_KEY_FILE") or "").strip()
+    if key_file:
+        key_path = Path(key_file)
+        try:
+            content = key_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise PluginSignatureError(
+                f"Configured plugin signing public key file is unreadable: {key_path}"
+            ) from exc
+        if not content:
+            raise PluginSignatureError(
+                f"Configured plugin signing public key file is empty: {key_path}"
+            )
+        _pub, file_pem = _load_ed25519_public_key_and_spki(content)
+
+    raw_env_pem = (os.environ.get("SENTINEL_PLUGIN_SIGNING_KEY_PEM") or "").strip()
+    if raw_env_pem:
+        _pub, env_pem = _load_ed25519_public_key_and_spki(raw_env_pem)
+
+    if file_pem is not None and env_pem is not None:
+        if not hmac.compare_digest(file_pem, env_pem):
+            raise PluginSignatureError(
+                "Conflicting SENTINEL_PLUGIN_SIGNING_KEY_FILE and SENTINEL_PLUGIN_SIGNING_KEY_PEM keys"
+            )
+
+    resolved = file_pem or env_pem
+    if resolved is None and env == "production":
+        raise PluginSignatureError(
+            "Production signed ONNX plugin verification requires an operator-configured trust anchor "
+            "(configure SENTINEL_PLUGIN_SIGNING_KEY_FILE or SENTINEL_PLUGIN_SIGNING_KEY_PEM)"
+        )
+    return resolved
 
 
 def validate_sha256_hex(digest: Any, *, label: str = "onnx_sha256") -> str:
@@ -363,6 +442,11 @@ def parse_signed_onnx_bundle(
     else:
         source = dict(runtime_config)
 
+    if not source.get("signing_public_key_pem"):
+        trusted_pem = resolve_trusted_plugin_public_key_pem()
+        if trusted_pem is not None:
+            source["signing_public_key_pem"] = trusted_pem.decode("utf-8").strip()
+
     missing = [
         k
         for k in (
@@ -432,8 +516,15 @@ def verify_signed_onnx_bundle(
     version: str,
     plugin_type: str,
     output_classes: Sequence[str],
+    trusted_public_key_pem: bytes | str | None = None,
+    environment: str | None = None,
 ) -> Path:
     """Verify capability allowlist, Ed25519 manifest signature, and streaming ONNX SHA-256.
+
+    When an operator trust anchor is configured via ``SENTINEL_PLUGIN_SIGNING_KEY_FILE``
+    or ``SENTINEL_PLUGIN_SIGNING_KEY_PEM`` (or whenever ``SENTINEL_ENV == "production"``),
+    the bundle signature MUST verify against that trust anchor and untrusted caller-supplied
+    self-signed keys are rejected.
 
     Returns the validated, resolved ``Path`` to ``model.onnx``.
     """
@@ -453,6 +544,12 @@ def verify_signed_onnx_bundle(
     expected_sha256 = validate_sha256_hex(bundle.onnx_sha256)
     resolved_model_path = validate_onnx_model_path(bundle.onnx_model_path)
 
+    anchor_pem: bytes | None = (
+        _normalize_pem_bytes(trusted_public_key_pem)
+        if trusted_public_key_pem is not None
+        else resolve_trusted_plugin_public_key_pem(environment=environment)
+    )
+
     canonical = canonical_plugin_manifest_bytes(
         plugin_id=plugin_id,
         version=version,
@@ -466,11 +563,23 @@ def verify_signed_onnx_bundle(
 
     try:
         sig_bytes = base64.b64decode(bundle.manifest_signature_b64, validate=True)
-        pem_bytes = _normalize_pem_bytes(bundle.signing_public_key_pem)
-        pub_key = load_pem_public_key(pem_bytes)
-        if not isinstance(pub_key, Ed25519PublicKey):
-            raise PluginSignatureError("Plugin signing public key must be Ed25519")
-        pub_key.verify(sig_bytes, canonical)
+        if anchor_pem is not None:
+            anchor_pub, anchor_spki = _load_ed25519_public_key_and_spki(anchor_pem)
+            if (bundle.signing_public_key_pem or "").strip():
+                _caller_pub, caller_spki = _load_ed25519_public_key_and_spki(
+                    bundle.signing_public_key_pem
+                )
+                if not hmac.compare_digest(caller_spki, anchor_spki):
+                    raise PluginSignatureError(
+                        "Untrusted plugin signing public key: caller-supplied key does not match "
+                        "operator-configured trust anchor"
+                    )
+            anchor_pub.verify(sig_bytes, canonical)
+        else:
+            pub_key, _caller_spki = _load_ed25519_public_key_and_spki(
+                bundle.signing_public_key_pem
+            )
+            pub_key.verify(sig_bytes, canonical)
     except PluginSignatureError:
         raise
     except Exception as exc:
@@ -766,6 +875,7 @@ def _onnx_sandbox_worker(payload: dict[str, Any], conn: Any) -> None:
         )
         telemetry["onnx_sha256_verified"] = True
         telemetry["providers"] = list(session.get_providers())
+        telemetry["execution_provider"] = CPU_EP
         conn.send(
             {
                 "ok": True,
@@ -800,11 +910,13 @@ class SandboxedONNXPluginRunner(VisionDetectorPlugin):
         *,
         bundle: SignedONNXBundle,
         verified_model_path: Path,
+        execution_provider: str = CPU_EP,
         _worker_target: Callable[[dict[str, Any], Any], None] | None = None,
     ) -> None:
         super().__init__(manifest)
         self.bundle = bundle
         self.verified_model_path = verified_model_path
+        self.execution_provider: str = str(execution_provider or CPU_EP)
         self._worker_target = _worker_target or _onnx_sandbox_worker
         self.last_execution_telemetry: dict[str, Any] | None = None
 

@@ -190,13 +190,34 @@ class TSABackgroundAnchor:
         req_der = build_rfc3161_timestamp_req(digest_bytes, nonce=1)
         if not self.tsa_url:
             return {"tsa_status": "pending_offline", "tsa_token_b64": None}
+        from sentinel.utils.network import (
+            PinnedPublicSyncTransport,
+            UnsafeURL,
+            resolve_and_validate_public_ips_sync,
+        )
+
         try:
             if self._transport is not None:
                 resp = self._transport(self.tsa_url, req_der)
-            else:  # pragma: no cover - live network TSA
+            else:
                 import httpx
 
-                with httpx.Client(timeout=2.5) as client:
+                parsed, ips = resolve_and_validate_public_ips_sync(
+                    self.tsa_url, allow_http=False
+                )
+                port = parsed.port or 443
+                host = (parsed.hostname or "").strip().strip("[]").lower()
+                transport = PinnedPublicSyncTransport(
+                    allow_http=False,
+                    reject_redirects=True,
+                    pinned_ips={(host, int(port)): ips},
+                )
+                with httpx.Client(
+                    transport=transport,
+                    follow_redirects=False,
+                    trust_env=False,
+                    timeout=2.5,
+                ) as client:
                     r = client.post(
                         self.tsa_url,
                         content=req_der,
@@ -210,5 +231,7 @@ class TSABackgroundAnchor:
                 "tsa_status": "anchored",
                 "tsa_token_b64": base64.b64encode(resp).decode("ascii"),
             }
+        except UnsafeURL:
+            return {"tsa_status": "destination_rejected", "tsa_token_b64": None}
         except Exception:
             return {"tsa_status": "degraded_offline", "tsa_token_b64": None}

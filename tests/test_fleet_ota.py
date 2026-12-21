@@ -18,6 +18,7 @@ from sentinel.fleet.ota import (
     build_signed_ota_manifest,
     evaluate_canary_rollout,
     evaluate_health_gate,
+    resolve_ota_release_public_key_pem,
     verify_ota_artifact,
     verify_ota_manifest,
 )
@@ -146,6 +147,7 @@ def test_ota_production_refuses_self_signed_local_vault_key_and_requires_release
     tmp_path, monkeypatch
 ):
     monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", raising=False)
+    monkeypatch.delenv("SENTINEL_OTA_PUBLIC_KEY_FILE", raising=False)
     monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PEM", raising=False)
 
     self_signed = build_signed_ota_manifest(
@@ -322,6 +324,7 @@ async def test_fleet_ota_api_owner_only_staged_lifecycle_and_guards(
     # Production environment refuses self-signed local vault key (403)
     monkeypatch.setenv("SENTINEL_ENV", "production")
     monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", raising=False)
+    monkeypatch.delenv("SENTINEL_OTA_PUBLIC_KEY_FILE", raising=False)
     monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PEM", raising=False)
     prod_denied = await authed_client.post("/api/fleet/ota/bundles", json=bundle)
     assert prod_denied.status_code == 403
@@ -740,3 +743,64 @@ async def test_migration_030_ota_anti_rollback_and_staging_idempotent(tmp_path):
             ]
     finally:
         await engine.dispose()
+
+
+def test_ota_public_key_file_env_var_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """SENTINEL_OTA_PUBLIC_KEY_FILE resolves and verifies identically to SENTINEL_OTA_RELEASE_PUBKEY_PATH."""
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", raising=False)
+    monkeypatch.delenv("SENTINEL_OTA_PUBLIC_KEY_FILE", raising=False)
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PEM", raising=False)
+
+    release_priv, release_pub_pem = _generate_release_keypair()
+    other_priv, other_pub_pem = _generate_release_keypair()
+    del other_priv
+
+    pubkey_file = tmp_path / "ota_release.pub.pem"
+    pubkey_file.write_text(release_pub_pem, encoding="utf-8")
+
+    bundle = build_signed_ota_manifest(
+        bundle_id="ota-parity-451",
+        ota_sequence=10,
+        target_version="4.5.1",
+        artifact_sha256="ef" * 32,
+        private_key=release_priv,
+    )
+
+    # 1. Resolve via SENTINEL_OTA_RELEASE_PUBKEY_PATH
+    monkeypatch.setenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", str(pubkey_file))
+    pem_via_path = resolve_ota_release_public_key_pem(environment="production")
+    sha_via_path = verify_ota_manifest(
+        bundle["manifest"],
+        bundle["signature_b64"],
+        current_sequence=9,
+        manifest_sha256=bundle["manifest_sha256"],
+        environment="production",
+    )
+
+    # 2. Resolve identically via SENTINEL_OTA_PUBLIC_KEY_FILE
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", raising=False)
+    monkeypatch.setenv("SENTINEL_OTA_PUBLIC_KEY_FILE", str(pubkey_file))
+    pem_via_file = resolve_ota_release_public_key_pem(environment="production")
+    sha_via_file = verify_ota_manifest(
+        bundle["manifest"],
+        bundle["signature_b64"],
+        current_sequence=9,
+        manifest_sha256=bundle["manifest_sha256"],
+        environment="production",
+    )
+
+    assert pem_via_file == pem_via_path
+    assert sha_via_file == sha_via_path == bundle["manifest_sha256"]
+
+    # 3. Conflicting SENTINEL_OTA_RELEASE_PUBKEY_PATH and SENTINEL_OTA_PUBLIC_KEY_FILE fails closed.
+    other_file = tmp_path / "other_ota.pub.pem"
+    other_file.write_text(other_pub_pem, encoding="utf-8")
+    monkeypatch.setenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", str(other_file))
+    with pytest.raises(OTAVerificationError, match="Conflicting"):
+        resolve_ota_release_public_key_pem(environment="production")
+
+    # 4. Unreadable SENTINEL_OTA_PUBLIC_KEY_FILE fails closed.
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", raising=False)
+    monkeypatch.setenv("SENTINEL_OTA_PUBLIC_KEY_FILE", str(tmp_path / "missing.pem"))
+    with pytest.raises(OTAVerificationError, match="unreadable"):
+        resolve_ota_release_public_key_pem(environment="production")

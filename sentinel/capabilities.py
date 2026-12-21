@@ -232,7 +232,7 @@ def _capability_fixture_mode() -> bool:
 
 
 def _probe_nl_search_capability(config: SentinelConfig) -> tuple[bool, bool, str | None]:
-    """Truthfully probe image/vector dependencies, storage, and local offline VLM weights."""
+    """Truthfully probe image/vector dependencies, storage, CUDA, and paired offline VLM weights."""
     has_cv2 = importlib.util.find_spec("cv2") is not None
     has_numpy = importlib.util.find_spec("numpy") is not None
     missing = [name for name, ok in (("cv2", has_cv2), ("numpy", has_numpy)) if not ok]
@@ -250,21 +250,43 @@ def _probe_nl_search_capability(config: SentinelConfig) -> tuple[bool, bool, str
             f"Clips storage directory is not accessible: {clips_dir}",
         )
     has_torch = importlib.util.find_spec("torch") is not None
-    has_clip_pkg = (
-        importlib.util.find_spec("open_clip") is not None
-        or importlib.util.find_spec("clip") is not None
-    )
-    siglip_path = os.getenv("SENTINEL_SIGLIP_WEIGHTS", "").strip()
-    clip_path = os.getenv("SENTINEL_CLIP_WEIGHTS", "").strip()
-    weights_provisioned = (
-        (bool(siglip_path) and Path(siglip_path).is_file())
-        or (bool(clip_path) and Path(clip_path).is_file())
-    )
-    if not (has_torch and has_clip_pkg and weights_provisioned):
+    if not has_torch:
         return (
             True,
             False,
-            "Requires local offline SigLIP/CLIP weights (SENTINEL_SIGLIP_WEIGHTS or SENTINEL_CLIP_WEIGHTS) and torch/open_clip",
+            "Requires PyTorch with CUDA support and paired offline SigLIP/CLIP weights",
+        )
+    has_open_clip = importlib.util.find_spec("open_clip") is not None
+    has_clip = importlib.util.find_spec("clip") is not None
+    siglip_path = os.getenv("SENTINEL_SIGLIP_WEIGHTS", "").strip()
+    clip_path = os.getenv("SENTINEL_CLIP_WEIGHTS", "").strip()
+    siglip_weights_exist = bool(siglip_path) and Path(siglip_path).is_file()
+    clip_weights_exist = bool(clip_path) and Path(clip_path).is_file()
+
+    siglip_paired = has_open_clip and siglip_weights_exist
+    clip_paired = has_clip and clip_weights_exist
+    if not (siglip_paired or clip_paired):
+        if (siglip_weights_exist and not has_open_clip) or (clip_weights_exist and not has_clip):
+            return (
+                True,
+                False,
+                "Configured SigLIP/CLIP weights do not match installed backend package "
+                "(SENTINEL_SIGLIP_WEIGHTS requires open_clip; SENTINEL_CLIP_WEIGHTS requires clip)",
+            )
+        return (
+            True,
+            False,
+            "Requires paired local offline weights and runtime package "
+            "(open_clip + SENTINEL_SIGLIP_WEIGHTS, or clip + SENTINEL_CLIP_WEIGHTS)",
+        )
+
+    import torch  # noqa: PLC0415
+
+    if not torch.cuda.is_available():
+        return (
+            True,
+            False,
+            "NL search vision-language model requires a CUDA GPU (torch.cuda.is_available() is False; CPU fallback disabled)",
         )
     return (True, True, None)
 
@@ -375,13 +397,18 @@ def _probe_postgres_ha_capability(config: SentinelConfig) -> tuple[bool, bool, s
 
 
 def _probe_ota_capability() -> tuple[bool, bool, str | None]:
-    key_file = os.getenv("SENTINEL_OTA_PUBLIC_KEY_FILE", "").strip()
-    if key_file and Path(key_file).is_file():
+    pubkey_pem = os.getenv("SENTINEL_OTA_RELEASE_PUBKEY_PEM", "").strip()
+    if pubkey_pem:
         return (True, True, None)
+    for env_name in ("SENTINEL_OTA_RELEASE_PUBKEY_PATH", "SENTINEL_OTA_PUBLIC_KEY_FILE"):
+        key_file = os.getenv(env_name, "").strip()
+        if key_file and Path(key_file).is_file():
+            return (True, True, None)
     return (
         True,
         False,
-        "OTA release-authority public key is not configured (SENTINEL_OTA_PUBLIC_KEY_FILE)",
+        "OTA release-authority public key is not configured "
+        "(SENTINEL_OTA_RELEASE_PUBKEY_PATH, SENTINEL_OTA_RELEASE_PUBKEY_PEM, or SENTINEL_OTA_PUBLIC_KEY_FILE)",
     )
 
 

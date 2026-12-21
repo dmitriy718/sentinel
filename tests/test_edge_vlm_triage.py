@@ -288,9 +288,27 @@ def test_edge_vlm_enforces_8gb_exclusivity_and_privacy_isolation():
     assert skipped["frames_evaluated"] == 0
     assert ledger_8g.allocated_mb == 512  # undisturbed
 
-    # Suspended mode after freeing YOLO runs cleanly and releases VLM VRAM
+    # Suspended mode without GPUWorkerCoordinator MUST fail closed
     ledger_8g.release(SLOT_YOLO_PYTORCH, "yolo")
-    ok_susp = svc.triage_incident(
+    denied_no_coord = svc.triage_incident(
+        incident_id=10,
+        frames=[np.zeros((32, 32, 3), dtype=np.uint8)],
+        suspend_mode=True,
+    )
+    assert denied_no_coord["status"] == "skipped_vram_exclusive"
+    assert denied_no_coord["reason"] == "gpu_coordinator_required_for_suspend"
+    assert denied_no_coord["frames_evaluated"] == 0
+    assert denied_no_coord["vram_exclusive"] is True
+
+    # Suspended mode with an active GPUWorkerCoordinator runs cleanly and releases VLM VRAM
+    coord_8g = GPUWorkerCoordinator(_FakeRedisCoordinatorStore(), gpu_uuid="gpu-0")
+    svc_with_coord = EdgeVLMTriageService(
+        vram_ledger=ledger_8g,
+        gpu_coordinator=coord_8g,
+        vram_budget_mb=2048,
+        inference_fn=lambda img, prompt: {"summary": "Two people near doorway.", "severity_hint": "medium"},
+    )
+    ok_susp = svc_with_coord.triage_incident(
         incident_id=10,
         frames=[np.zeros((32, 32, 3), dtype=np.uint8)],
         suspend_mode=True,
@@ -852,5 +870,398 @@ async def test_incident_vlm_triage_cross_tenant_returns_404(tmp_path):
             assert inc_row is not None
             assert inc_row.vlm_summary_json is None
     finally:
+        app.dependency_overrides.pop(get_db_session, None)
+        await engine.dispose()
+
+
+def test_edge_vlm_suspend_mode_fails_closed_without_coordinator_and_coordinates_redis_leases():
+    import fakeredis
+
+    from sentinel.gpu_runtime.vram_ledger import SENTINEL_GPU_RESERVATION_KEY
+
+    called = {"n": 0}
+
+    def _infer(img, prompt):
+        called["n"] += 1
+        return {"summary": "Person near gate.", "severity_hint": "low"}
+
+    # Even with no vram_ledger, suspend_mode=True without gpu_coordinator MUST fail closed
+    svc_no_coord = EdgeVLMTriageService(
+        vram_ledger=None,
+        gpu_coordinator=None,
+        inference_fn=_infer,
+    )
+    res = svc_no_coord.triage_incident(
+        incident_id=91,
+        frames=[np.zeros((32, 32, 3), dtype=np.uint8)],
+        suspend_mode=True,
+    )
+    assert res["status"] == "skipped_vram_exclusive"
+    assert res["reason"] == "gpu_coordinator_required_for_suspend"
+    assert res["frames_evaluated"] == 0
+    assert called["n"] == 0
+
+    # With fakeredis coordinator, Redis leases are cleared during exclusive run and restored after
+    r = fakeredis.FakeRedis()
+    ledger = VRAMLedger(total_memory_mb=8192, device_index=0)
+    ledger.coordinate_redis_slot(r, SLOT_YOLO_PYTORCH, "ultralytics_yolo", 2048)
+    coord = GPUWorkerCoordinator(r, gpu_uuid="gpu-0")
+    key = SENTINEL_GPU_RESERVATION_KEY.format(gpu_uuid="gpu-0")
+    field = f"{SLOT_YOLO_PYTORCH}|ultralytics_yolo"
+    assert int(r.hget(key, field)) == 2048
+
+    observed_during_vlm: dict[str, Any] = {}
+
+    def _infer_inspect(img, prompt):
+        observed_during_vlm["redis_lease_during"] = r.hget(key, field)
+        observed_during_vlm["slot_mb_during"] = ledger.slot(SLOT_YOLO_PYTORCH).allocated_mb
+        return {"summary": "Delivery van parked.", "severity_hint": "info"}
+
+    svc = EdgeVLMTriageService(
+        vram_ledger=ledger,
+        gpu_coordinator=coord,
+        vram_budget_mb=2048,
+        inference_fn=_infer_inspect,
+    )
+    ok = svc.triage_incident(
+        incident_id=92,
+        frames=[np.zeros((32, 32, 3), dtype=np.uint8)],
+        suspend_mode=True,
+    )
+    assert ok["status"] == "completed"
+    assert ok["frames_evaluated"] == 1
+    assert observed_during_vlm["redis_lease_during"] is None
+    assert observed_during_vlm["slot_mb_during"] == 0
+    # Restored in both local ledger and Redis after exit
+    assert ledger.slot(SLOT_YOLO_PYTORCH).allocated_mb == 2048
+    assert int(r.hget(key, field)) == 2048
+
+
+@pytest.mark.asyncio
+async def test_opencv_less_container_incident_frames_and_edge_vlm_safety(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    from sentinel.services import edge_vlm as edge_vlm_mod
+    from sentinel.services import incident_frames as incident_frames_mod
+    from sentinel.services.incident_frames import RawEncodedFrame
+
+    clips_dir = tmp_path / "clips"
+    cfg = SentinelConfig(environment="test")
+    cfg.storage.clips_dir = str(clips_dir)
+
+    snap_plain = clips_dir / "1" / "plain.jpg"
+    snap_masked = clips_dir / "1" / "masked.jpg"
+    video_path = clips_dir / "1" / "clip.avi"
+    _write_test_jpeg(snap_plain, (200, 180, 160))
+    _write_test_jpeg(snap_masked, (210, 190, 170))
+    _write_test_video(video_path, frame_count=6)
+
+    engine = get_engine("sqlite+aiosqlite:///")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    try:
+        async for session in get_session(engine):
+            t1 = Tenant(name="T1", slug="t1")
+            session.add(t1)
+            await session.flush()
+            cam1 = Camera(tenant_id=t1.id, name="C1", source_type="usb", source_uri="/dev/video0")
+            session.add(cam1)
+            await session.flush()
+
+            a_video = Alert(
+                tenant_id=t1.id,
+                camera_id=cam1.id,
+                alert_type="intrusion",
+                severity="high",
+                confidence=0.9,
+            )
+            a_plain = Alert(
+                tenant_id=t1.id,
+                camera_id=cam1.id,
+                alert_type="person",
+                severity="medium",
+                confidence=0.85,
+            )
+            a_masked = Alert(
+                tenant_id=t1.id,
+                camera_id=cam1.id,
+                alert_type="person",
+                severity="medium",
+                confidence=0.85,
+                metadata_={"face_boxes": [[10, 10, 30, 30]]},
+            )
+            session.add_all([a_video, a_plain, a_masked])
+            await session.flush()
+            session.add_all(
+                [
+                    AlertClip(
+                        alert_id=a_video.id,
+                        file_path=str(video_path),
+                        duration_s=1.2,
+                        size_bytes=video_path.stat().st_size,
+                        recording_status="ready",
+                    ),
+                    AlertClip(
+                        alert_id=a_plain.id,
+                        file_path=str(snap_plain),
+                        thumbnail_path=str(snap_plain),
+                        duration_s=1.0,
+                        size_bytes=snap_plain.stat().st_size,
+                        recording_status="ready",
+                    ),
+                    AlertClip(
+                        alert_id=a_masked.id,
+                        file_path=str(snap_masked),
+                        thumbnail_path=str(snap_masked),
+                        duration_s=1.0,
+                        size_bytes=snap_masked.stat().st_size,
+                        recording_status="ready",
+                    ),
+                ]
+            )
+            inc_video = Incident(tenant_id=t1.id, title="Video Only", alert_ids=[a_video.id])
+            inc_plain = Incident(tenant_id=t1.id, title="Plain Image", alert_ids=[a_plain.id])
+            inc_masked = Incident(tenant_id=t1.id, title="Masked Image", alert_ids=[a_masked.id])
+            session.add_all([inc_video, inc_plain, inc_masked])
+            await session.flush()
+            session.add_all(
+                [
+                    IncidentAlert(incident_id=inc_video.id, alert_id=a_video.id),
+                    IncidentAlert(incident_id=inc_plain.id, alert_id=a_plain.id),
+                    IncidentAlert(incident_id=inc_masked.id, alert_id=a_masked.id),
+                ]
+            )
+            await session.commit()
+
+            # Simulate sentinel-core container: OpenCV absent in both modules
+            monkeypatch.setattr(incident_frames_mod, "cv2", None)
+            monkeypatch.setattr(edge_vlm_mod, "cv2", None)
+
+            # 1. With ffmpeg available on PATH (sentinel-core image): image + video decode & HTTP encode succeed
+            if incident_frames_mod.shutil.which("ffmpeg") is not None:
+                vid_frames = await load_incident_retained_frames(
+                    session, inc_video, tenant_id=t1.id, max_frames=2, config=cfg
+                )
+                assert len(vid_frames) == 2
+                assert all(isinstance(f.frame_bgr, np.ndarray) for f in vid_frames)
+
+                masked_frames = await load_incident_retained_frames(
+                    session, inc_masked, tenant_id=t1.id, max_frames=2, config=cfg
+                )
+                assert len(masked_frames) == 1
+                assert isinstance(masked_frames[0].frame_bgr, np.ndarray)
+
+                captured_payloads: list[dict[str, Any]] = []
+
+                def _mock_http(
+                    req: httpx.Request, _out: list[dict[str, Any]] = captured_payloads
+                ) -> httpx.Response:
+                    _out.append(json.loads(req.content.decode("utf-8")))
+                    return httpx.Response(
+                        200,
+                        json={"summary": "Vehicle entered bay.", "severity_hint": "low"},
+                    )
+
+                svc_ff = EdgeVLMTriageService(
+                    local_endpoint="http://127.0.0.1:8090/v1/triage",
+                    http_transport=httpx.MockTransport(_mock_http),
+                )
+                res_ff = svc_ff.triage_incident(incident_id=inc_masked.id, frames=masked_frames)
+                assert res_ff["status"] == "completed"
+                assert res_ff["frames_evaluated"] == 1
+                assert res_ff["anonymized_faces"] is True
+                assert len(captured_payloads[-1]["images_b64"]) == 1
+
+            # 2. With BOTH cv2=None AND ffmpeg unavailable: zero AttributeError, clean degradation
+            monkeypatch.setattr(incident_frames_mod.shutil, "which", lambda _name: None)
+            monkeypatch.setattr(edge_vlm_mod.shutil, "which", lambda _name: None)
+
+            # Video clip -> clean empty list with unavailable_reason="opencv_unavailable_in_container"
+            vid_no_backend = await load_incident_retained_frames(
+                session, inc_video, tenant_id=t1.id, max_frames=2, config=cfg
+            )
+            assert len(vid_no_backend) == 0
+            assert vid_no_backend.unavailable_reason == "opencv_unavailable_in_container"
+
+            # Masked image -> refuses unmasked passthrough, sets unavailable_reason
+            masked_no_backend = await load_incident_retained_frames(
+                session, inc_masked, tenant_id=t1.id, max_frames=2, config=cfg
+            )
+            assert len(masked_no_backend) == 0
+            assert masked_no_backend.unavailable_reason == "opencv_unavailable_in_container"
+
+            # Unmasked JPEG -> RawEncodedFrame passthrough works over local HTTP without cv2/ffmpeg
+            plain_no_backend = await load_incident_retained_frames(
+                session, inc_plain, tenant_id=t1.id, max_frames=2, config=cfg
+            )
+            assert len(plain_no_backend) == 1
+            assert isinstance(plain_no_backend[0], RawEncodedFrame)
+
+            passthrough_transport = httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, json={"summary": "Door remained closed.", "severity_hint": "info"}
+                )
+            )
+            svc_no_cv = EdgeVLMTriageService(
+                local_endpoint="http://127.0.0.1:8090/v1/triage",
+                http_transport=passthrough_transport,
+            )
+            res_raw = svc_no_cv.triage_incident(incident_id=inc_plain.id, frames=plain_no_backend)
+            assert res_raw["status"] == "completed"
+            assert res_raw["frames_evaluated"] == 1
+
+            # RawEncodedFrame WITH caller-supplied face_boxes fails closed (never leaks unmasked face)
+            res_raw_masked = svc_no_cv.triage_incident(
+                incident_id=inc_plain.id,
+                frames=plain_no_backend,
+                face_boxes=[(5, 5, 20, 20)],
+            )
+            assert res_raw_masked["status"] == "failed"
+            assert res_raw_masked["reason"] == "opencv_unavailable_for_frame_encoding"
+            assert res_raw_masked["frames_evaluated"] == 0
+
+            # Numpy array frames with cv2=None and no ffmpeg -> fails cleanly, no AttributeError
+            res_np = svc_no_cv.triage_incident(
+                incident_id=99,
+                frames=[np.full((32, 32, 3), 120, dtype=np.uint8)],
+            )
+            assert res_np["status"] == "failed"
+            assert res_np["reason"] == "opencv_unavailable_for_frame_encoding"
+            assert res_np["frames_evaluated"] == 0
+
+            # Empty list carrying unavailable_reason surfaces it cleanly
+            res_unavail = svc_no_cv.triage_incident(incident_id=inc_video.id, frames=vid_no_backend)
+            assert res_unavail["status"] == "unavailable"
+            assert res_unavail["reason"] == "opencv_unavailable_in_container"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_incident_vlm_triage_api_wires_redis_coordinator_and_host_vram_ledger(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    import fakeredis
+
+    from sentinel.api.deps import get_db_session
+    from sentinel.main import app
+    from tests.conftest import _make_client, _seed_alerts, _seed_base, _setup_db
+
+    fake_r = fakeredis.FakeRedis()
+
+    class _KeepOpenRedisProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def close(self) -> None:
+            return None
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    # Simulate an 8 GB host GPU with active YOLO reservation published to Redis
+    host_ledger = VRAMLedger(total_memory_mb=8192, device_index=0)
+    host_ledger.coordinate_redis_slot(fake_r, SLOT_YOLO_PYTORCH, "ultralytics_yolo", 2048)
+    host_ledger.publish(fake_r)
+
+    host_coord = GPUWorkerCoordinator(fake_r, gpu_uuid="gpu-0")
+    host_coord.register_worker("inference-1", role="inference", pid=9999, ttl_s=60.0)
+
+    def _handle_vlm(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return 200, {
+            "summary": "Person walked across courtyard.",
+            "severity_hint": "low",
+            "model_id": "qwen2-vl-local",
+        }
+
+    server, thread, endpoint_url = _start_loopback_vlm_server(_handle_vlm)
+    engine = await _setup_db()
+    # Intentionally set API process local ledger to 16 GB to prove Redis 8 GB host ledger takes precedence!
+    reset_default_vram_ledger(VRAMLedger(total_memory_mb=16384, device_index=0))
+
+    try:
+        tenant, _user, camera = await _seed_base(engine)
+        alerts = await _seed_alerts(engine, tenant.id, camera.id, count=1)
+
+        clips_dir = tmp_path / "clips"
+        snap = clips_dir / str(tenant.id) / "snap.jpg"
+        _write_test_jpeg(snap, (180, 170, 160))
+
+        async for session in get_session(engine):
+            session.add(
+                AlertClip(
+                    alert_id=alerts[0].id,
+                    file_path=str(snap),
+                    thumbnail_path=str(snap),
+                    duration_s=1.0,
+                    size_bytes=snap.stat().st_size,
+                    recording_status="ready",
+                )
+            )
+            await session.commit()
+
+        cfg = SentinelConfig(
+            environment="test",
+            vlm=VLMConfig(
+                enabled=True,
+                local_endpoint=endpoint_url,
+                model_id="qwen2-vl-local",
+                max_frames=2,
+                timeout_s=5.0,
+                vram_budget_mb=2048,
+            ),
+        )
+        cfg.storage.clips_dir = str(clips_dir)
+        monkeypatch.setattr(incidents_mod, "load_config", lambda: cfg)
+        monkeypatch.setattr(incidents_mod, "_connect_vlm_redis", lambda _c: _KeepOpenRedisProxy(fake_r))
+
+        client = await _make_client(engine)
+        try:
+            create_resp = await client.post(
+                "/api/incidents",
+                json={"title": "8GB host coordination test", "alert_ids": [alerts[0].id]},
+            )
+            assert create_resp.status_code == 201
+            inc_id = create_resp.json()["id"]
+
+            # 1. suspend_mode=False respects 8 GB host budget from Redis and refuses co-residency
+            res_co = await client.post(f"/api/incidents/{inc_id}/vlm-triage")
+            assert res_co.status_code == 200
+            assert res_co.json()["triage"]["status"] == "skipped_vram_exclusive"
+            assert res_co.json()["triage"]["frames_evaluated"] == 0
+
+            # 2. suspend_mode=True pauses live worker via Redis coordinator and succeeds when worker ACKs
+            stop_ack = threading.Event()
+
+            def _worker_ack_loop() -> None:
+                wc = GPUWorkerCoordinator(fake_r, gpu_uuid="gpu-0")
+                while not stop_ack.is_set():
+                    wc.ack_pause_if_requested("inference-1")
+                    stop_ack.wait(0.01)
+
+            ack_thread = threading.Thread(target=_worker_ack_loop, daemon=True)
+            ack_thread.start()
+            try:
+                res_susp = await client.post(
+                    f"/api/incidents/{inc_id}/vlm-triage",
+                    params={"suspend_mode": "true"},
+                )
+                assert res_susp.status_code == 200
+                triage = res_susp.json()["triage"]
+                assert triage["status"] == "completed"
+                assert triage["frames_evaluated"] == 1
+                assert triage["vram_exclusive"] is True
+                assert host_coord.active_pause_request() is None
+            finally:
+                stop_ack.set()
+                ack_thread.join(timeout=2.0)
+        finally:
+            await client.aclose()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+        reset_default_vram_ledger(None)
         app.dependency_overrides.pop(get_db_session, None)
         await engine.dispose()

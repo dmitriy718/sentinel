@@ -128,6 +128,35 @@ def _rate_key(
 _last_redis_failure: float = 0.0
 _REDIS_COOLDOWN_SEC: float = 2.0
 _shared_redis_clients: dict[tuple[str, int], redis_async.Redis] = {}
+_pending_close_tasks: set[asyncio.Task] = set()
+
+
+def _on_close_task_done(task: asyncio.Task) -> None:
+    _pending_close_tasks.discard(task)
+    try:
+        task.exception()
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+def _schedule_redis_close(client: redis_async.Redis) -> None:
+    """Close an evicted async Redis client cleanly without leaking connections."""
+    close_fn = getattr(client, "aclose", None)
+    if close_fn is None:
+        return
+    try:
+        coro = close_fn()
+    except Exception:
+        return
+    if not asyncio.iscoroutine(coro):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(coro)
+        _pending_close_tasks.add(task)
+        task.add_done_callback(_on_close_task_done)
+    except RuntimeError:
+        coro.close()
 
 
 def _get_rate_limit_redis(url: str) -> redis_async.Redis:
@@ -136,7 +165,10 @@ def _get_rate_limit_redis(url: str) -> redis_async.Redis:
     client = _shared_redis_clients.get(key)
     if client is None:
         if len(_shared_redis_clients) > 16:
+            evicted = list(_shared_redis_clients.values())
             _shared_redis_clients.clear()
+            for stale in evicted:
+                _schedule_redis_close(stale)
         client = redis_async.from_url(
             url,
             socket_connect_timeout=0.2,
@@ -146,15 +178,68 @@ def _get_rate_limit_redis(url: str) -> redis_async.Redis:
     return client
 
 
+async def _increment_bucket(
+    key: str,
+    local_key: str,
+    maximum: int,
+    window: int,
+) -> tuple[int, int, int]:
+    """Increment one rate-limit counter in Redis with bounded local outage fallback."""
+    global _last_redis_failure
+    now = time.monotonic()
+    if now - _last_redis_failure < _REDIS_COOLDOWN_SEC:
+        return _local_enforce(local_key, maximum, window)
+
+    url = load_config().redis.url
+    client = _get_rate_limit_redis(url)
+    try:
+        current = await client.incr(key)
+        if current == 1:
+            await client.expire(key, window + 1)
+        remaining = max(0, maximum - current)
+        retry_after = max(1, window - (int(time.time()) % window))
+        return current, remaining, retry_after
+    except Exception:
+        _last_redis_failure = time.monotonic()
+        evicted = _shared_redis_clients.pop((url, id(asyncio.get_running_loop())), None)
+        target = evicted or client
+        try:
+            await target.aclose()
+        except Exception:
+            pass
+        # Authentication must remain protected during a Redis outage. Other
+        # paths also receive the bounded local fallback, preserving appliance
+        # availability without becoming unlimited.
+        logger.warning("Redis rate limiter unavailable; using local fallback")
+        return _local_enforce(local_key, maximum, window)
+
+
+def _raise_rate_limited(maximum: int, retry_after: int) -> None:
+    raise HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Too many requests. Please retry shortly.",
+        headers={
+            "Retry-After": str(retry_after),
+            "X-RateLimit-Limit": str(maximum),
+            "X-RateLimit-Remaining": "0",
+        },
+    )
+
+
 async def enforce_rate_limit(
     request: Request,
     *,
     identity: str | None = None,
     group_override: str | None = None,
     limit_override: tuple[int, int] | None = None,
+    ip_limit: tuple[int, int] | None = None,
 ) -> tuple[int, int, int]:
-    """Count a request and return (limit, remaining, retry_after)."""
-    global _last_redis_failure
+    """Count a request and return (limit, remaining, retry_after).
+
+    When ``identity`` is supplied (e.g. login email), enforces BOTH a per-``(ip, identity)``
+    bucket and an email-independent IP-only aggregate bucket so a single IP cannot spray
+    passwords across distinct identities.
+    """
     if limit_override is not None:
         maximum, window = limit_override
         group = group_override or request.url.path
@@ -162,40 +247,28 @@ async def enforce_rate_limit(
         group, maximum, window = _get_limit_for_path(request.url.path)
         if group_override is not None:
             group = group_override
-    key, local_key = _rate_key(request, group, window, identity)
 
-    now = time.monotonic()
-    if now - _last_redis_failure < _REDIS_COOLDOWN_SEC:
-        current, remaining, retry_after = _local_enforce(local_key, maximum, window)
-    else:
-        url = load_config().redis.url
-        client = _get_rate_limit_redis(url)
-        try:
-            current = await client.incr(key)
-            if current == 1:
-                await client.expire(key, window + 1)
-            remaining = max(0, maximum - current)
-            retry_after = max(1, window - (int(time.time()) % window))
-        except Exception:
-            _last_redis_failure = time.monotonic()
-            _shared_redis_clients.pop((url, id(asyncio.get_running_loop())), None)
-            try:
-                await client.aclose()
-            except Exception:
-                pass
-            # Authentication must remain protected during a Redis outage. Other
-            # paths also receive the bounded local fallback, preserving appliance
-            # availability without becoming unlimited.
-            current, remaining, retry_after = _local_enforce(local_key, maximum, window)
-            logger.warning("Redis rate limiter unavailable; using local fallback")
-
-    if current > maximum:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many requests. Please retry shortly.",
-            headers={"Retry-After": str(retry_after)},
+    ip_remaining: int | None = None
+    if identity is not None:
+        ip_maximum, ip_window = ip_limit or (max(maximum * 3, 20), window)
+        ip_key, ip_local_key = _rate_key(request, f"{group}:ip", ip_window, None)
+        ip_current, ip_remaining, ip_retry_after = await _increment_bucket(
+            ip_key, ip_local_key, ip_maximum, ip_window
         )
-    return maximum, remaining, retry_after
+        if ip_current > ip_maximum:
+            _raise_rate_limited(ip_maximum, ip_retry_after)
+
+    key, local_key = _rate_key(request, group, window, identity)
+    current, remaining, retry_after = await _increment_bucket(
+        key, local_key, maximum, window
+    )
+    if current > maximum:
+        _raise_rate_limited(maximum, retry_after)
+
+    effective_remaining = (
+        min(remaining, ip_remaining) if ip_remaining is not None else remaining
+    )
+    return maximum, effective_remaining, retry_after
 
 
 async def auth_limiter(
@@ -203,6 +276,7 @@ async def auth_limiter(
     *,
     identity: str | None = None,
     limit_override: tuple[int, int] | None = None,
+    ip_limit: tuple[int, int] | None = None,
 ) -> tuple[int, int, int]:
     """Strict 5-per-minute throttle for authentication, password, SSO, and lead-capture routes."""
     return await enforce_rate_limit(
@@ -210,6 +284,7 @@ async def auth_limiter(
         identity=identity,
         group_override=f"auth:{request.url.path}",
         limit_override=limit_override or _AUTH_LIMIT,
+        ip_limit=ip_limit,
     )
 
 
@@ -218,14 +293,22 @@ async def clear_rate_limit(request: Request, *, identity: str) -> None:
     group, _maximum, window = _get_limit_for_path(request.url.path)
     key, local_key = _rate_key(request, group, window, identity)
     _local_attempts.pop(local_key, None)
-    _, auth_local_key = _rate_key(request, f"auth:{request.url.path}", window, identity)
+    auth_key, auth_local_key = _rate_key(
+        request, f"auth:{request.url.path}", window, identity
+    )
     _local_attempts.pop(auth_local_key, None)
     url = load_config().redis.url
     client = _get_rate_limit_redis(url)
+    keys_to_delete = (key,) if key == auth_key else (key, auth_key)
     try:
-        await client.delete(key)
+        await client.delete(*keys_to_delete)
     except Exception:
-        _shared_redis_clients.pop((url, id(asyncio.get_running_loop())), None)
+        evicted = _shared_redis_clients.pop((url, id(asyncio.get_running_loop())), None)
+        target = evicted or client
+        try:
+            await target.aclose()
+        except Exception:
+            pass
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -245,10 +328,14 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     request
                 )
             except HTTPException as exc:
+                _group, default_max, _window = _get_limit_for_path(path)
+                headers = dict(exc.headers or {})
+                headers.setdefault("X-RateLimit-Limit", str(default_max))
+                headers.setdefault("X-RateLimit-Remaining", "0")
                 return JSONResponse(
                     status_code=exc.status_code,
                     content={"detail": exc.detail},
-                    headers=exc.headers,
+                    headers=headers,
                 )
             response = await call_next(request)
             response.headers["X-RateLimit-Limit"] = str(maximum)

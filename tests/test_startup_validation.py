@@ -338,6 +338,8 @@ def test_capability_manifest_is_truthful_for_nl_search_and_4x_subsystems(
     monkeypatch.delenv("SENTINEL_SIGLIP_WEIGHTS", raising=False)
     monkeypatch.delenv("SENTINEL_CLIP_WEIGHTS", raising=False)
     monkeypatch.delenv("SENTINEL_OTA_PUBLIC_KEY_FILE", raising=False)
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", raising=False)
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PEM", raising=False)
     monkeypatch.setenv("SENTINEL_ENV", "production")
 
     cfg = _valid_prod_config(tmp_path)
@@ -505,3 +507,106 @@ async def test_capabilities_status_and_ready_endpoints(
     assert "startup_validation" in readiness_body
     sv_check = next(c for c in readiness_body["checks"] if c["key"] == "startup_validation")
     assert sv_check["ready"] is True
+
+
+# ── F-25 & OTA alias capability probes + worker/faces startup gates ─────────
+
+
+def test_nl_search_capability_requires_cuda_and_matching_package_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import importlib.util
+    import sys
+    import types
+    from sentinel.capabilities import _probe_nl_search_capability, _probe_ota_capability
+
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    siglip_weights = tmp_path / "siglip.pt"
+    siglip_weights.write_bytes(b"siglip-weights")
+    clip_weights = tmp_path / "clip.pt"
+    clip_weights.write_bytes(b"clip-weights")
+    cfg = _valid_prod_config(tmp_path, storage={"models_dir": str(tmp_path / "models"), "clips_dir": str(clips_dir), "retention_days": 30})
+
+    def _fake_find_spec(present: set[str]):
+        return lambda name: object() if name in present else None
+
+    def _fake_torch(cuda_ok: bool):
+        mod = types.ModuleType("torch")
+        cuda_ns = types.SimpleNamespace(is_available=lambda: cuda_ok)
+        mod.cuda = cuda_ns  # type: ignore[attr-defined]
+        return mod
+
+    # Case 1: open_clip installed + CLIP weights only (mismatched package/weights) -> not ready
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec({"cv2", "numpy", "torch", "open_clip"}))
+    monkeypatch.delenv("SENTINEL_SIGLIP_WEIGHTS", raising=False)
+    monkeypatch.setenv("SENTINEL_CLIP_WEIGHTS", str(clip_weights))
+    monkeypatch.setitem(sys.modules, "torch", _fake_torch(True))
+    avail, ready, reason = _probe_nl_search_capability(cfg)
+    assert avail is True
+    assert ready is False
+    assert reason and "do not match" in reason
+
+    # Case 2: open_clip + SigLIP weights properly paired, but CUDA unavailable -> not ready
+    monkeypatch.setenv("SENTINEL_SIGLIP_WEIGHTS", str(siglip_weights))
+    monkeypatch.delenv("SENTINEL_CLIP_WEIGHTS", raising=False)
+    monkeypatch.setitem(sys.modules, "torch", _fake_torch(False))
+    avail, ready, reason = _probe_nl_search_capability(cfg)
+    assert avail is True
+    assert ready is False
+    assert reason and "CUDA" in reason
+
+    # Case 3: open_clip + SigLIP weights properly paired ON CUDA -> ready=True
+    monkeypatch.setitem(sys.modules, "torch", _fake_torch(True))
+    avail, ready, reason = _probe_nl_search_capability(cfg)
+    assert (avail, ready, reason) == (True, True, None)
+
+    # Case 4: clip + CLIP weights properly paired ON CUDA -> ready=True
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec({"cv2", "numpy", "torch", "clip"}))
+    monkeypatch.delenv("SENTINEL_SIGLIP_WEIGHTS", raising=False)
+    monkeypatch.setenv("SENTINEL_CLIP_WEIGHTS", str(clip_weights))
+    avail, ready, reason = _probe_nl_search_capability(cfg)
+    assert (avail, ready, reason) == (True, True, None)
+
+    # OTA capability honors all three release-authority env vars
+    monkeypatch.delenv("SENTINEL_OTA_PUBLIC_KEY_FILE", raising=False)
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", raising=False)
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PEM", raising=False)
+    assert _probe_ota_capability()[1] is False
+
+    pub_file = tmp_path / "ota_rel.pub"
+    pub_file.write_text("-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n", encoding="utf-8")
+    monkeypatch.setenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", str(pub_file))
+    assert _probe_ota_capability() == (True, True, None)
+
+    monkeypatch.delenv("SENTINEL_OTA_RELEASE_PUBKEY_PATH", raising=False)
+    monkeypatch.setenv("SENTINEL_OTA_RELEASE_PUBKEY_PEM", "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----")
+    assert _probe_ota_capability() == (True, True, None)
+
+
+@pytest.mark.asyncio
+async def test_alert_worker_and_faces_entrypoint_fail_closed_in_production(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from scripts import run_faces_service
+    from sentinel import alert_worker
+
+    monkeypatch.delenv("SENTINEL_ENV", raising=False)
+    monkeypatch.delenv("SENTINEL_ENVIRONMENT", raising=False)
+
+    bad_worker_cfg = _valid_prod_config(
+        tmp_path,
+        debug=True,
+        database={"url": f"sqlite+aiosqlite:///{tmp_path / 'worker.db'}"},
+    )
+    monkeypatch.setattr(alert_worker, "load_config", lambda: bad_worker_cfg)
+    with pytest.raises(RuntimeError, match="PROD_DEBUG_ENABLED"):
+        await alert_worker.run_alert_worker()
+
+    bad_faces_cfg = _valid_prod_config(
+        tmp_path,
+        database={"url": f"sqlite+aiosqlite:///{tmp_path / 'faces.db'}"},
+    )
+    monkeypatch.setattr(run_faces_service, "load_config", lambda: bad_faces_cfg)
+    with pytest.raises(RuntimeError, match="FACE_MODELS_NOT_PROVISIONED"):
+        run_faces_service.main()

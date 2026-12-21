@@ -694,3 +694,107 @@ async def test_stuck_executing_detection_and_api_health_tenant_isolation(caplog)
 
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_s3_reclaim_rollback_never_unlinks_local_clip_pre_commit(tmp_path, monkeypatch):
+    from sentinel.footage import executor as executor_mod
+    from sentinel.models.s3_archive import ArchivedClipMetadata
+    from sentinel.storage.s3_archiver import global_s3_archiver
+
+    engine = await _setup_db()
+    try:
+        tenant_id, users, _cam_id = await seed_tenant(
+            engine,
+            "r17-reclaim-rb",
+            [("o1@reclaim.test", "owner"), ("o2@reclaim.test", "owner")],
+        )
+        config = SentinelConfig()
+        config.storage.clips_dir = str(tmp_path / "clips")
+        config.storage.faces_dir = str(tmp_path / "faces")
+
+        clip_file = Path(config.storage.clips_dir) / str(tenant_id) / "archived_rollback.mp4"
+        clip_file.parent.mkdir(parents=True, exist_ok=True)
+        clip_file.write_bytes(b"EVIDENCE_CLIP_BYTES" * 16)
+
+        async for session in get_session(engine):
+            meta = await global_s3_archiver.record_archived_clip(session, tenant_id, clip_file)
+            meta.uploaded_at = datetime.now(timezone.utc) - timedelta(days=14)
+            await session.commit()
+            meta_id = meta.id
+
+        o1 = await load_user(engine, users["o1@reclaim.test"])
+        o2 = await load_user(engine, users["o2@reclaim.test"])
+        t0 = utcnow()
+        async for session in get_session(engine):
+            req = await create_change_request(
+                session, o1, "storage.reclaim_archived", {"older_than_days": 7}, now=t0
+            )
+            await approve_change_request(session, o2, req.id, now=t0)
+            await session.commit()
+            failed_req_id = req.id
+
+        # Inject a failure right after _reclaim_archived returns (before DB commit)
+        # so the executor rolls back the transaction.
+        orig_stage = executor_mod._stage_pending_finalization
+        fail_stage = True
+
+        async def boom_stage(tx_session, request_id, result):
+            if fail_stage and request_id == failed_req_id:
+                assert result["media_cleanup_deferred"] is True
+                assert result["queued_count"] == 1
+                assert clip_file.exists(), "Local clip must NOT be unlinked before DB commit"
+                raise RuntimeError("simulated pre-commit DB failure")
+            return await orig_stage(tx_session, request_id, result)
+
+        monkeypatch.setattr(executor_mod, "_stage_pending_finalization", boom_stage)
+
+        assert await run_due_footage_changes(engine, config, now=t0) == 0
+
+        # Critical invariant: on transaction rollback, the local clip on disk is intact,
+        # no cleanup outbox rows were committed, and ArchivedClipMetadata still shows local copy.
+        assert clip_file.is_file()
+        async for session in get_session(engine):
+            stored_req = await session.get(FootageChangeRequest, failed_req_id)
+            assert stored_req is not None
+            assert stored_req.status == "failed"
+            stored_meta = await session.get(ArchivedClipMetadata, meta_id)
+            assert stored_meta is not None
+            assert stored_meta.is_local_available is True
+            assert stored_meta.local_path == str(clip_file)
+            outbox_rows = (
+                await session.execute(
+                    select(CleanupOutboxItem).where(
+                        CleanupOutboxItem.action_request_id == failed_req_id
+                    )
+                )
+            ).scalars().all()
+            assert outbox_rows == []
+
+        # Now run a normal approved reclaim request without rollback -> post-commit finalization
+        # unlinks the clip, updates metadata, appends Merkle block, and transitions to EXECUTED.
+        fail_stage = False
+        async for session in get_session(engine):
+            req2 = await create_change_request(
+                session, o1, "storage.reclaim_archived", {"older_than_days": 7}, now=t0
+            )
+            await approve_change_request(session, o2, req2.id, now=t0)
+            await session.commit()
+            ok_req_id = req2.id
+
+        assert await run_due_footage_changes(engine, config, now=t0) == 1
+        assert not clip_file.exists()
+
+        async for session in get_session(engine):
+            stored_req2 = await session.get(FootageChangeRequest, ok_req_id)
+            assert stored_req2 is not None
+            assert stored_req2.status == EXECUTED
+            assert stored_req2.result["finalization_verified"] is True
+            assert stored_req2.result["media_removed"] is True
+            assert stored_req2.result["media_cleanup_completed"] == 1
+            stored_meta = await session.get(ArchivedClipMetadata, meta_id)
+            assert stored_meta is not None
+            assert stored_meta.is_local_available is False
+            assert stored_meta.local_path is None
+    finally:
+        await engine.dispose()

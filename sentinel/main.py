@@ -391,21 +391,16 @@ class APIVersionMiddleware(BaseHTTPMiddleware):
         return response
 
 
-# Middleware execution order: last added = outermost (runs first on request)
-# 1. GlobalErrorHandler — outermost, catches all exceptions
-# 2. SecurityHeaders — adds defensive HTTP headers to every response
-# 3. APIVersion — stamps X-API-Version on every response
-# 4. RequestID — assigns unique ID to each request for tracing
-# 5. CORS — handles cross-origin requests
-
-# Global error handler — catches all unhandled exceptions, logs, and notifies
-app.add_middleware(GlobalErrorHandler)
-
-# Security headers — X-Content-Type-Options, X-Frame-Options, HSTS, etc.
-app.add_middleware(SecurityHeadersMiddleware)
-
-# API version header — sourced from sentinel.version.API_VERSION
-app.add_middleware(APIVersionMiddleware)
+# Registration order is innermost -> outermost because Starlette executes
+# add_middleware in LIFO order (last added = outermost, runs first on request).
+# Effective request execution order (outermost -> innermost):
+# 1. SecurityHeadersMiddleware — outermost; attaches defensive headers to EVERY response (incl. 403/429/500)
+# 2. APIVersionMiddleware — attaches X-API-Version to EVERY response (incl. 403/429/500)
+# 3. RequestIDMiddleware — assigns request.state.request_id before downstream handlers & attaches X-Request-ID to EVERY response
+# 4. GlobalErrorHandler — catches unhandled exceptions from CORS, CSRF, RateLimit, and routes
+# 5. CORSMiddleware — handles preflight OPTIONS and attaches CORS headers to normal & CSRF/RateLimit responses
+# 6. CSRFOriginMiddleware — rejects bad origins with 403 (flows out through CORS, RequestID, APIVersion, SecurityHeaders)
+# 7. RateLimitMiddleware — innermost middleware before routes (429 rejections flow out through CSRF, CORS, RequestID, APIVersion, SecurityHeaders)
 
 def _configured_cors_origins() -> list[str]:
     cfg = load_config()
@@ -485,12 +480,12 @@ class CSRFOriginMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-# Request ID tracking — UUID per request, X-Request-ID header
-app.add_middleware(RequestIDMiddleware)
+# Register innermost -> outermost (LIFO):
+# 7. Rate limit (innermost before routes)
 app.add_middleware(RateLimitMiddleware)
+# 6. CSRF Origin check (403 responses flow back through CORS, RequestID, APIVersion, SecurityHeaders)
 app.add_middleware(CSRFOriginMiddleware)
-
-# CORS: explicit configured origins + localhost dev servers in non-production (never broad LAN regex)
+# 5. CORS: explicit configured origins + localhost dev servers in non-production (never broad LAN regex)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_configured_cors_origins(),
@@ -506,6 +501,14 @@ app.add_middleware(
     ],
     expose_headers=["X-Request-ID", "X-API-Version"],
 )
+# 4. Global error handler — catches unhandled exceptions from CORS, CSRF, RateLimit, and routes
+app.add_middleware(GlobalErrorHandler)
+# 3. Request ID tracking — assigns request.state.request_id & stamps X-Request-ID on every response
+app.add_middleware(RequestIDMiddleware)
+# 2. API version header — sourced from sentinel.version.API_VERSION
+app.add_middleware(APIVersionMiddleware)
+# 1. Security headers (outermost) — X-Content-Type-Options, X-Frame-Options, HSTS, etc.
+app.add_middleware(SecurityHeadersMiddleware)
 
 app.include_router(acoustic_router)
 app.include_router(admin_router)

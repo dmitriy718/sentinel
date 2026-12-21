@@ -8,6 +8,8 @@ import contextlib
 import inspect
 import ipaddress
 import re
+import shutil
+import subprocess
 from typing import Any
 from urllib.parse import urlparse
 
@@ -124,14 +126,139 @@ def _is_batch_inference_fn(fn: Callable[..., dict[str, Any]]) -> bool:
     return "Sequence" in ann or "list[" in ann.lower()
 
 
-def _encode_frames_jpeg_b64(frames: Sequence[np.ndarray]) -> list[str]:
+def _encode_bgr_ffmpeg_jpeg(frame: np.ndarray) -> bytes | None:
+    """Encode an HxWx3 uint8 BGR array to JPEG via ffmpeg when OpenCV is absent."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    if frame.ndim != 3 or frame.shape[2] != 3 or frame.shape[0] <= 0 or frame.shape[1] <= 0:
+        return None
+    arr = np.ascontiguousarray(frame, dtype=np.uint8)
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{w}x{h}",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "4",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ],
+            input=arr.tobytes(),
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout or not proc.stdout.startswith(b"\xff\xd8\xff"):
+        return None
+    return proc.stdout
+
+
+def _encode_raw_bytes_ffmpeg_jpeg(raw_bytes: bytes) -> bytes | None:
+    """Transcode non-JPEG image bytes (e.g. PNG) to JPEG via ffmpeg when OpenCV is absent."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not raw_bytes:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "4",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ],
+            input=raw_bytes,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout or not proc.stdout.startswith(b"\xff\xd8\xff"):
+        return None
+    return proc.stdout
+
+
+def _encode_frames_jpeg_b64_checked(frames: Sequence[Any]) -> tuple[list[str], str | None]:
     encoded: list[str] = []
-    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 85]
+    opencv_missing = False
+    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 85] if cv2 is not None else None
+
     for frame in frames:
-        ok, buf = cv2.imencode(".jpg", frame, encode_params)
-        if not ok or buf is None or buf.size == 0:
+        if isinstance(frame, (bytes, bytearray)):
+            raw = bytes(frame)
+            if raw.startswith(b"\xff\xd8\xff"):
+                encoded.append(base64.b64encode(raw).decode("ascii"))
+                continue
+            if cv2 is not None and encode_params is not None:
+                arr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if arr is not None and arr.size > 0:
+                    ok, buf = cv2.imencode(".jpg", arr, encode_params)
+                    if ok and buf is not None and buf.size > 0:
+                        encoded.append(base64.b64encode(buf.tobytes()).decode("ascii"))
+                continue
+            jpg = _encode_raw_bytes_ffmpeg_jpeg(raw)
+            if jpg:
+                encoded.append(base64.b64encode(jpg).decode("ascii"))
+            else:
+                opencv_missing = True
             continue
-        encoded.append(base64.b64encode(buf.tobytes()).decode("ascii"))
+
+        if not isinstance(frame, np.ndarray) or frame.ndim < 2 or frame.size == 0:
+            continue
+
+        if cv2 is not None and encode_params is not None:
+            ok, buf = cv2.imencode(".jpg", frame, encode_params)
+            if not ok or buf is None or buf.size == 0:
+                continue
+            encoded.append(base64.b64encode(buf.tobytes()).decode("ascii"))
+        else:
+            jpg = _encode_bgr_ffmpeg_jpeg(frame)
+            if jpg:
+                encoded.append(base64.b64encode(jpg).decode("ascii"))
+            else:
+                opencv_missing = True
+
+    if encoded:
+        return encoded, None
+    if opencv_missing:
+        return [], "opencv_unavailable_for_frame_encoding"
+    return [], "frame_encoding_failed"
+
+
+def _encode_frames_jpeg_b64(frames: Sequence[Any]) -> list[str]:
+    encoded, _err = _encode_frames_jpeg_b64_checked(frames)
     return encoded
 
 
@@ -177,30 +304,44 @@ class EdgeVLMTriageService:
         *,
         face_boxes: Sequence[tuple[int, int, int, int]] | None = None,
         per_frame_face_boxes: Sequence[Sequence[tuple[int, int, int, int]] | None] | None = None,
-    ) -> tuple[list[np.ndarray], bool]:
-        masked: list[np.ndarray] = []
+    ) -> tuple[list[Any], bool, bool]:
+        masked: list[Any] = []
         any_masked = False
+        unmaskable_raw = False
         global_boxes = list(face_boxes or ())
         for idx, item in enumerate(frames):
             if len(masked) >= self.max_frames:
                 break
             item_boxes: list[tuple[int, int, int, int]] = []
-            if hasattr(item, "frame_bgr"):
-                arr = item.frame_bgr
+            raw_bytes: bytes | None = None
+            arr: Any = None
+            if hasattr(item, "frame_bgr") or hasattr(item, "encoded_bytes"):
+                arr = getattr(item, "frame_bgr", None)
+                maybe_raw = getattr(item, "encoded_bytes", None)
+                if isinstance(maybe_raw, (bytes, bytearray)) and maybe_raw:
+                    raw_bytes = bytes(maybe_raw)
                 raw_item_boxes = getattr(item, "face_boxes", None)
                 if raw_item_boxes:
                     item_boxes.extend(raw_item_boxes)
+            elif isinstance(item, (bytes, bytearray)):
+                raw_bytes = bytes(item) if item else None
             else:
                 arr = item
-            if not isinstance(arr, np.ndarray) or arr.ndim < 2 or arr.size == 0:
-                continue
             if per_frame_face_boxes and idx < len(per_frame_face_boxes) and per_frame_face_boxes[idx]:
                 item_boxes.extend(per_frame_face_boxes[idx] or ())
             if global_boxes:
                 item_boxes.extend(global_boxes)
-            masked.append(mask_face_boxes(arr, item_boxes or None))
-            any_masked = any_masked or bool(item_boxes)
-        return masked, any_masked
+
+            if isinstance(arr, np.ndarray) and arr.ndim >= 2 and arr.size > 0:
+                masked.append(mask_face_boxes(arr, item_boxes or None))
+                any_masked = any_masked or bool(item_boxes)
+            elif raw_bytes is not None:
+                if item_boxes:
+                    # Privacy fail-closed: never forward unmasked raw bytes when face boxes exist.
+                    unmaskable_raw = True
+                    continue
+                masked.append(raw_bytes)
+        return masked, any_masked, unmaskable_raw
 
     def _run_callable_inference(
         self,
@@ -238,12 +379,12 @@ class EdgeVLMTriageService:
         self,
         incident_id: int,
         endpoint: str,
-        masked_frames: Sequence[np.ndarray],
+        masked_frames: Sequence[Any],
         prompt: str,
     ) -> tuple[dict[str, Any] | None, str | None, int]:
-        encoded_images = _encode_frames_jpeg_b64(masked_frames)
+        encoded_images, encode_error = _encode_frames_jpeg_b64_checked(masked_frames)
         if not encoded_images:
-            return None, "frame_encoding_failed", 0
+            return None, encode_error or "frame_encoding_failed", 0
 
         payload = {
             "incident_id": int(incident_id),
@@ -305,15 +446,24 @@ class EdgeVLMTriageService:
         pause_deadline_s: float = 5.0,
     ) -> dict[str, Any]:
         """Run isolated post-incident VLM triage if VRAM policy allows."""
-        masked_frames, any_masked = self._prepare_masked_frames(
+        masked_frames, any_masked, unmaskable_raw = self._prepare_masked_frames(
             frames,
             face_boxes=face_boxes,
             per_frame_face_boxes=per_frame_face_boxes,
         )
         if not masked_frames:
+            if unmaskable_raw:
+                return {
+                    "status": "failed",
+                    "reason": "opencv_unavailable_for_frame_encoding",
+                    "incident_id": int(incident_id),
+                    "frames_evaluated": 0,
+                    "model_id": self.model_id,
+                    "vram_exclusive": bool(suspend_mode),
+                }
             return {
                 "status": "unavailable",
-                "reason": "no_frames",
+                "reason": getattr(frames, "unavailable_reason", None) or "no_frames",
                 "incident_id": int(incident_id),
                 "frames_evaluated": 0,
                 "model_id": self.model_id,
@@ -335,16 +485,28 @@ class EdgeVLMTriageService:
             assert self.local_endpoint is not None
             validated_endpoint = validate_local_vlm_endpoint(self.local_endpoint)
 
+        if suspend_mode and self.gpu_coordinator is None:
+            return {
+                "status": "skipped_vram_exclusive",
+                "reason": "gpu_coordinator_required_for_suspend",
+                "incident_id": int(incident_id),
+                "frames_evaluated": 0,
+                "model_id": self.model_id,
+                "vram_exclusive": True,
+            }
+
         with contextlib.ExitStack() as stack:
             if self.vram_ledger is not None:
                 try:
-                    if suspend_mode and self.gpu_coordinator is not None:
+                    if suspend_mode:
                         stack.enter_context(
                             self.vram_ledger.suspend_for_exclusive(
                                 self.gpu_coordinator,
                                 requester=f"edge-vlm-incident-{int(incident_id)}",
                                 reason=f"incident_{int(incident_id)}_vlm_triage",
                                 deadline_s=pause_deadline_s,
+                                redis_client=getattr(self.gpu_coordinator, "redis", None),
+                                gpu_uuid=getattr(self.gpu_coordinator, "gpu_uuid", None),
                             )
                         )
                     self.vram_ledger.allocate_vlm(

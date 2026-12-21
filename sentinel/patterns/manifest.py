@@ -596,8 +596,17 @@ def verify_stgcn_artifact(
     required_provenance: str = STGCN_REQUIRED_PROVENANCE,
     signing_public_key_pem: bytes | str | Ed25519PublicKey | None = None,
     require_signature: bool = False,
+    require_eval_metrics: bool = False,
+    min_val_pr_auc: float | None = None,
+    max_shadow_fpr: float | None = None,
 ) -> STGCNManifest:
-    """Verify ST-GCN artifact bounds (<= 16 MB), provenance, SHA-256, and optional Ed25519 signature."""
+    """Verify ST-GCN artifact bounds (<= 16 MB), provenance, SHA-256, optional Ed25519 signature, and quality gates."""
+    if min_val_pr_auc is not None:
+        if isinstance(min_val_pr_auc, bool) or not math.isfinite(float(min_val_pr_auc)) or not (0.0 <= float(min_val_pr_auc) <= 1.0):
+            raise STGCNManifestError("ST-GCN quality gate min_val_pr_auc must be finite and in [0.0, 1.0]")
+    if max_shadow_fpr is not None:
+        if isinstance(max_shadow_fpr, bool) or not math.isfinite(float(max_shadow_fpr)) or not (0.0 <= float(max_shadow_fpr) <= 1.0):
+            raise STGCNManifestError("ST-GCN quality gate max_shadow_fpr must be finite and in [0.0, 1.0]")
     path = Path(artifact_path)
     if not path.is_file():
         raise STGCNManifestError(f"ST-GCN artifact is missing: {path.name}")
@@ -637,6 +646,45 @@ def verify_stgcn_artifact(
     actual_sha = sha256_file(path)
     if not hmac.compare_digest(actual_sha, resolved.sha256):
         raise STGCNManifestError(f"ST-GCN artifact {path.name} SHA-256 mismatch")
+
+    if require_eval_metrics or min_val_pr_auc is not None or max_shadow_fpr is not None:
+        metrics = resolved.eval_metrics
+        if not metrics:
+            raise STGCNManifestError(
+                "ST-GCN quality gate failed: manifest eval_metrics is empty or missing"
+            )
+        if min_val_pr_auc is not None:
+            raw_pr_auc = metrics.get("val_pr_auc")
+            if (
+                raw_pr_auc is None
+                or isinstance(raw_pr_auc, bool)
+                or not isinstance(raw_pr_auc, (int, float))
+                or not math.isfinite(float(raw_pr_auc))
+            ):
+                raise STGCNManifestError(
+                    "ST-GCN quality gate failed: manifest eval_metrics missing valid numeric 'val_pr_auc'"
+                )
+            if float(raw_pr_auc) < float(min_val_pr_auc):
+                raise STGCNManifestError(
+                    f"ST-GCN quality gate failed: val_pr_auc={float(raw_pr_auc):.4f} "
+                    f"< min_val_pr_auc={float(min_val_pr_auc):.4f}"
+                )
+        if max_shadow_fpr is not None:
+            raw_fpr = metrics.get("shadow_fpr")
+            if (
+                raw_fpr is None
+                or isinstance(raw_fpr, bool)
+                or not isinstance(raw_fpr, (int, float))
+                or not math.isfinite(float(raw_fpr))
+            ):
+                raise STGCNManifestError(
+                    "ST-GCN quality gate failed: manifest eval_metrics missing valid numeric 'shadow_fpr'"
+                )
+            if float(raw_fpr) > float(max_shadow_fpr):
+                raise STGCNManifestError(
+                    f"ST-GCN quality gate failed: shadow_fpr={float(raw_fpr):.4f} "
+                    f"> max_shadow_fpr={float(max_shadow_fpr):.4f}"
+                )
     return resolved
 
 
@@ -645,6 +693,9 @@ def resolve_stgcn_model(
     *,
     signing_public_key_pem: bytes | str | Ed25519PublicKey | None = None,
     require_signature: bool = False,
+    require_eval_metrics: bool = False,
+    min_val_pr_auc: float | None = None,
+    max_shadow_fpr: float | None = None,
 ) -> tuple[Path, STGCNManifest] | None:
     """Prefer verified ONNX over verified PyTorch ST-GCN checkpoint in *models_dir*."""
     base = Path(models_dir)
@@ -655,6 +706,9 @@ def resolve_stgcn_model(
                 candidate,
                 signing_public_key_pem=signing_public_key_pem,
                 require_signature=require_signature,
+                require_eval_metrics=require_eval_metrics,
+                min_val_pr_auc=min_val_pr_auc,
+                max_shadow_fpr=max_shadow_fpr,
             )
     return None
 

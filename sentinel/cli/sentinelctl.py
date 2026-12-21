@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import sys
 import time
 from typing import Any
 from urllib.parse import urlsplit
+import uuid
 
 try:
     import cv2
@@ -844,6 +846,593 @@ def _resolve_database_url(args: argparse.Namespace) -> str:
     return load_config().database.url
 
 
+def _resolve_optional_audit_db_url(args: argparse.Namespace) -> str | None:
+    """Resolve DB URL for CLI audit logging without creating a stray SQLite file."""
+    explicit = getattr(args, "database_url", None)
+    if explicit:
+        return str(explicit)
+    env_url = os.environ.get("SENTINEL_DATABASE_URL")
+    if env_url:
+        return env_url
+    env_path = os.environ.get("SENTINEL_DB_PATH")
+    if env_path:
+        if "://" in env_path:
+            return env_path
+        return f"sqlite+aiosqlite:///{Path(env_path).expanduser().resolve().as_posix()}"
+    try:
+        from sentinel.config import load_config
+
+        cfg_url = load_config().database.url
+    except Exception:  # noqa: BLE001
+        return None
+    if cfg_url.startswith("sqlite"):
+        if ":memory:" in cfg_url or cfg_url.endswith(":///"):
+            return None
+        db_file = Path(cfg_url.split("sqlite+aiosqlite:///")[-1].split("sqlite:///")[-1])
+        if not db_file.is_file():
+            return None
+    return cfg_url
+
+
+async def _find_cli_idempotent_audit(
+    engine: Any,
+    *,
+    action: str,
+    command: str,
+    execution_id: str,
+) -> dict[str, Any] | None:
+    """Look up a previously committed AuditLog outcome for (action, command, execution_id)."""
+    from sqlalchemy import select
+
+    from sentinel.models.audit import AuditLog
+    from sentinel.models.base import get_session
+
+    try:
+        async for session in get_session(engine):
+            result = await session.execute(
+                select(AuditLog)
+                .where(AuditLog.action == action)
+                .order_by(AuditLog.id.desc())
+                .limit(500)
+            )
+            for row in result.scalars().all():
+                details = row.details if isinstance(row.details, dict) else None
+                if (
+                    details is not None
+                    and details.get("execution_id") == execution_id
+                    and details.get("command") == command
+                    and isinstance(details.get("outcome"), dict)
+                ):
+                    cached = dict(details["outcome"])
+                    cached["audit_log_id"] = row.id
+                    cached["execution_id"] = execution_id
+                    cached["idempotent_replay"] = True
+                    return cached
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+async def _record_cli_audit_outcome(
+    engine: Any,
+    *,
+    action: str,
+    resource_type: str,
+    resource_id: str | None,
+    command: str,
+    execution_id: str,
+    outcome: dict[str, Any],
+    postcondition_ok: bool,
+) -> tuple[int | None, str | None]:
+    """Persist an AuditLog-linked operator CLI outcome; returns (audit_log_id, warning)."""
+    from sqlalchemy import text
+
+    from sentinel.models.audit import AuditLog
+    from sentinel.models.base import get_session
+
+    try:
+        async for session in get_session(engine):
+            tenant_row = (
+                await session.execute(text("SELECT id FROM tenants ORDER BY id ASC LIMIT 1"))
+            ).first()
+            if tenant_row is None:
+                return None, "No tenant row exists in database; skipped AuditLog persistence"
+            tenant_id = int(tenant_row[0])
+
+            base_details: dict[str, Any] = {
+                "command": command,
+                "execution_id": execution_id,
+                "postcondition_ok": bool(postcondition_ok),
+            }
+            entry = AuditLog(
+                tenant_id=tenant_id,
+                user_id=None,
+                action=action,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                details=base_details,
+                timestamp=datetime.now(UTC),
+            )
+            session.add(entry)
+            await session.flush()
+
+            persisted_outcome = dict(outcome)
+            persisted_outcome["execution_id"] = execution_id
+            persisted_outcome["audit_log_id"] = entry.id
+            persisted_outcome["idempotent_replay"] = False
+            persisted_outcome["postcondition_ok"] = bool(postcondition_ok)
+
+            entry.details = {**base_details, "outcome": persisted_outcome}
+            await session.commit()
+            return entry.id, None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"AuditLog persistence skipped: {exc}"
+    return None, None
+
+
+def _parse_pcr_indices(raw: str | None) -> tuple[int, ...]:
+    if not raw:
+        return (0, 7)
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts:
+        raise ValueError("PCR indices must contain at least one integer (e.g. '0,7')")
+    indices = tuple(int(part) for part in parts)
+    if any(idx < 0 or idx > 23 for idx in indices):
+        raise ValueError(f"TPM 2.0 PCR indices must be in [0, 23], got {indices}")
+    return indices
+
+
+def _peek_sealed_vault_metadata(key_dir: Path) -> dict[str, Any] | None:
+    from sentinel.provenance.key_vault import SEALED_STATE_FILENAME
+
+    sealed_path = key_dir / SEALED_STATE_FILENAME
+    if not sealed_path.is_file():
+        return None
+    try:
+        data = json.loads(sealed_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _resolve_current_wrap_provider(
+    key_dir: Path,
+    *,
+    current_wrap_key_file: str | None = None,
+    current_provider: str = "auto",
+    pcr_indices: tuple[int, ...] = (0, 7),
+    bind_machine_id: bool | None = None,
+) -> Any:
+    from sentinel.provenance.key_vault import (
+        ExternalSecretWrapProvider,
+        HostBoundSoftwareWrapProvider,
+        TPM2WrapProvider,
+        select_default_wrap_provider,
+    )
+
+    if current_wrap_key_file:
+        return ExternalSecretWrapProvider(
+            key_file=current_wrap_key_file,
+            bind_machine_id=bind_machine_id,
+            vault_dir=key_dir,
+        )
+    if current_provider == "host-bound":
+        return HostBoundSoftwareWrapProvider()
+    if current_provider == "tpm2":
+        return TPM2WrapProvider(pcr_indices=pcr_indices)
+    if current_provider == "external":
+        return ExternalSecretWrapProvider(
+            bind_machine_id=bind_machine_id,
+            vault_dir=key_dir,
+        )
+
+    sealed = _peek_sealed_vault_metadata(key_dir)
+    if sealed is not None:
+        wb = str(sealed.get("wrap_backend") or sealed.get("backend_type") or "")
+        if wb in {"host_bound_software_ratchet", "software_forward_ratchet"}:
+            return HostBoundSoftwareWrapProvider()
+        if wb == "tpm2_pcr_sealed":
+            raw_pcrs = sealed.get("pcr_indices")
+            eff_pcrs = (
+                tuple(int(i) for i in raw_pcrs)
+                if isinstance(raw_pcrs, list) and raw_pcrs
+                else pcr_indices
+            )
+            return TPM2WrapProvider(pcr_indices=eff_pcrs)
+        if wb == "external_secret_kek":
+            mb = sealed.get("machine_bound") if bind_machine_id is None else bind_machine_id
+            return ExternalSecretWrapProvider(
+                bind_machine_id=mb,
+                vault_dir=key_dir,
+            )
+    return select_default_wrap_provider(vault_dir=key_dir)
+
+
+def _resolve_target_wrap_provider(
+    key_dir: Path,
+    *,
+    new_wrap_key_file: str | None = None,
+    target_provider: str = "auto",
+    pcr_indices: tuple[int, ...] = (0, 7),
+    bind_machine_id: bool | None = None,
+) -> Any:
+    from sentinel.provenance.key_vault import (
+        ExternalSecretWrapProvider,
+        HostBoundSoftwareWrapProvider,
+        TPM2WrapProvider,
+        select_default_wrap_provider,
+    )
+
+    env_mode = (
+        os.environ.get("SENTINEL_ENVIRONMENT") or os.environ.get("SENTINEL_ENV") or ""
+    ).strip().lower()
+    if new_wrap_key_file:
+        return ExternalSecretWrapProvider(
+            key_file=new_wrap_key_file,
+            bind_machine_id=bind_machine_id,
+            vault_dir=key_dir,
+            environment=env_mode,
+        )
+    if target_provider == "host-bound":
+        return HostBoundSoftwareWrapProvider()
+    if target_provider == "tpm2":
+        return TPM2WrapProvider(pcr_indices=pcr_indices)
+    if target_provider == "external":
+        return ExternalSecretWrapProvider(
+            bind_machine_id=bind_machine_id,
+            vault_dir=key_dir,
+            environment=env_mode,
+        )
+    return select_default_wrap_provider(vault_dir=key_dir, environment=env_mode)
+
+
+def _resolve_recovery_wrap_provider(
+    backup_dir: Path,
+    *,
+    wrap_key_file: str | None = None,
+    provider: str = "auto",
+    pcr_indices: tuple[int, ...] = (0, 7),
+    bind_machine_id: bool | None = None,
+) -> Any:
+    from sentinel.provenance.key_vault import (
+        ExternalSecretWrapProvider,
+        HostBoundSoftwareWrapProvider,
+        TPM2WrapProvider,
+        select_default_wrap_provider,
+    )
+
+    if wrap_key_file:
+        return ExternalSecretWrapProvider(
+            key_file=wrap_key_file,
+            bind_machine_id=bind_machine_id,
+        )
+    if provider == "host-bound":
+        return HostBoundSoftwareWrapProvider()
+    if provider == "tpm2":
+        return TPM2WrapProvider(pcr_indices=pcr_indices)
+    if provider == "external":
+        return ExternalSecretWrapProvider(bind_machine_id=bind_machine_id)
+
+    sealed = _peek_sealed_vault_metadata(backup_dir)
+    env_file = (os.environ.get("SENTINEL_VAULT_WRAP_KEY_FILE") or "").strip()
+    env_key = os.environ.get("SENTINEL_VAULT_WRAP_KEY") or ""
+    if env_file or env_key:
+        mb = (
+            sealed.get("machine_bound")
+            if (bind_machine_id is None and isinstance(sealed, dict) and "machine_bound" in sealed)
+            else bind_machine_id
+        )
+        return ExternalSecretWrapProvider(bind_machine_id=mb)
+
+    if sealed is not None:
+        wb = str(sealed.get("wrap_backend") or sealed.get("backend_type") or "")
+        if wb in {"host_bound_software_ratchet", "software_forward_ratchet"}:
+            return HostBoundSoftwareWrapProvider()
+        if wb == "tpm2_pcr_sealed":
+            raw_pcrs = sealed.get("pcr_indices")
+            eff_pcrs = (
+                tuple(int(i) for i in raw_pcrs)
+                if isinstance(raw_pcrs, list) and raw_pcrs
+                else pcr_indices
+            )
+            return TPM2WrapProvider(pcr_indices=eff_pcrs)
+        if wb == "external_secret_kek":
+            return ExternalSecretWrapProvider(bind_machine_id=bind_machine_id)
+    return select_default_wrap_provider()
+
+
+def cmd_vault_status(args: argparse.Namespace) -> int:
+    """Inspect live KeyVault / HardwareRootOfTrust custody tier and epoch status."""
+    from sentinel.provenance.key_vault import default_key_vault_dir
+    from sentinel.security.hardware_rot import HardwareRootOfTrust
+
+    as_json = bool(getattr(args, "json", False))
+    key_dir_arg = getattr(args, "key_dir", None)
+    key_dir = Path(key_dir_arg).expanduser() if key_dir_arg else default_key_vault_dir()
+
+    rot = None
+    try:
+        rot = HardwareRootOfTrust(key_dir=key_dir)
+        kv_status = rot.vault.status()
+        rot_status = rot.status()
+        epochs = rot.vault.list_epochs()
+        payload: dict[str, Any] = {
+            "ok": True,
+            "available": True,
+            "key_dir": str(key_dir),
+            "vault_id": kv_status["vault_id"],
+            "epoch_count": len(epochs),
+            "mlocked": bool(kv_status["mlocked"]),
+            "persistent": bool(kv_status["persistent"]),
+            **rot_status,
+        }
+    except Exception as exc:  # noqa: BLE001
+        err_payload = {
+            "ok": False,
+            "available": False,
+            "key_dir": str(key_dir),
+            "custody_assurance": "unavailable",
+            "backend_type": "unavailable",
+            "tpm_sealed_active": False,
+            "wrap_key_separated": False,
+            "error": str(exc),
+        }
+        if as_json:
+            print(json.dumps(err_payload, indent=2))
+        else:
+            print(f"KeyVault status: UNAVAILABLE ({exc})")
+        return 1
+    finally:
+        if rot is not None:
+            rot.vault.close()
+
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"KeyVault status: OK (vault_id={payload['vault_id']}, "
+            f"custody_assurance={payload['custody_assurance']}, "
+            f"backend={payload['backend_type']}, "
+            f"tpm_sealed={payload['tpm_sealed_active']}, "
+            f"wrap_key_separated={payload['wrap_key_separated']}, "
+            f"epoch_id={payload['epoch_id']}, epochs={payload['epoch_count']})"
+        )
+    return 0
+
+
+def cmd_vault_rewrap(args: argparse.Namespace) -> int:
+    """Atomically re-seal KeyVault state under a target wrap provider with postcondition verification."""
+    from sentinel.models.base import get_engine
+    from sentinel.provenance.key_vault import (
+        KeyVault,
+        KeyVaultError,
+        TPM2WrapProvider,
+        default_key_vault_dir,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    explicit_key = (getattr(args, "execution_id", None) or "").strip() or None
+    exec_id = explicit_key or f"vault_rewrap_{uuid.uuid4().hex[:16]}"
+    key_dir_arg = getattr(args, "key_dir", None)
+    key_dir = Path(key_dir_arg).expanduser() if key_dir_arg else default_key_vault_dir()
+    bind_machine_id: bool | None = (
+        False if getattr(args, "no_bind_machine_id", False) else None
+    )
+
+    action = "cli.vault.rewrap"
+    command = "sentinelctl vault rewrap"
+    audit_db_url = _resolve_optional_audit_db_url(args)
+
+    # Check idempotent replay before touching the vault when an explicit --execution-id is provided
+    if not dry_run and explicit_key is not None and audit_db_url:
+        async def _check_replay():
+            engine = get_engine(audit_db_url)
+            try:
+                return await _find_cli_idempotent_audit(
+                    engine,
+                    action=action,
+                    command=command,
+                    execution_id=exec_id,
+                )
+            finally:
+                await engine.dispose()
+
+        cached = _run_async(_check_replay())
+        if cached is not None:
+            if as_json:
+                print(json.dumps(cached, indent=2))
+            else:
+                print(
+                    f"KeyVault rewrap [IDEMPOTENT REPLAY] [{exec_id}]: "
+                    f"{cached.get('previous_backend')} -> {cached.get('new_backend')} "
+                    f"(audit_log_id={cached.get('audit_log_id')})"
+                )
+            return 0 if cached.get("ok") else 1
+
+    vault: KeyVault | None = None
+    try:
+        pcr_indices = _parse_pcr_indices(getattr(args, "pcr_indices", None))
+        current_provider = _resolve_current_wrap_provider(
+            key_dir,
+            current_wrap_key_file=getattr(args, "current_wrap_key_file", None),
+            current_provider=str(getattr(args, "current_provider", "auto") or "auto"),
+            pcr_indices=pcr_indices,
+            bind_machine_id=bind_machine_id,
+        )
+        target_provider = _resolve_target_wrap_provider(
+            key_dir,
+            new_wrap_key_file=getattr(args, "new_wrap_key_file", None),
+            target_provider=str(getattr(args, "target_provider", "auto") or "auto"),
+            pcr_indices=pcr_indices,
+            bind_machine_id=bind_machine_id,
+        )
+        if isinstance(target_provider, TPM2WrapProvider) and not target_provider.is_available:
+            raise KeyVaultError(
+                "Target TPM 2.0 ESAPI backend is unavailable (requires /dev/tpmrm0 + tpm2_pytss)"
+            )
+
+        vault = KeyVault(key_dir=key_dir, wrap_provider=current_provider)
+
+        if dry_run:
+            target_status = target_provider.status()
+            payload: dict[str, Any] = {
+                "ok": True,
+                "status": "dry_run",
+                "dry_run": True,
+                "execution_id": exec_id,
+                "audit_log_id": None,
+                "idempotent_replay": False,
+                "key_dir": str(key_dir),
+                "vault_id": vault.vault_id,
+                "epoch_id": vault.current_epoch_id,
+                "epochs_preserved": len(vault.list_epochs()),
+                "current_backend": vault.backend_type,
+                "current_custody_assurance": vault.custody_assurance,
+                "target_backend": target_provider.backend_type,
+                "target_custody_assurance": target_provider.custody_assurance,
+                "target_wrap_key_separated": bool(target_status.get("wrap_key_separated", False)),
+                "would_rewrap": True,
+                "postcondition_ok": True,
+            }
+            if as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"KeyVault rewrap [DRY-RUN] [{exec_id}]: would rewrap vault {vault.vault_id} "
+                    f"({vault.backend_type} -> {target_provider.backend_type}, "
+                    f"epochs={payload['epochs_preserved']}; no files modified)"
+                )
+            return 0
+
+        rewrap_res = vault.rewrap_sealed_state(target_provider)
+        vault_id = vault.vault_id
+        vault.close()
+        vault = None
+
+        # Postcondition check: fresh non-destructive recovery verification against persisted vault dir
+        recovery_report = KeyVault.verify_recovery(key_dir, target_provider)
+        postcondition_ok = bool(
+            rewrap_res.get("ok")
+            and rewrap_res.get("roundtrip_verified")
+            and recovery_report.get("ok")
+        )
+
+        outcome: dict[str, Any] = {
+            **rewrap_res,
+            "ok": postcondition_ok,
+            "status": "rewrapped" if postcondition_ok else "rewrapped_with_postcondition_failure",
+            "dry_run": False,
+            "execution_id": exec_id,
+            "key_dir": str(key_dir),
+            "postcondition_ok": postcondition_ok,
+            "postcondition_recovery": recovery_report,
+            "audit_log_id": None,
+            "idempotent_replay": False,
+        }
+
+        audit_warning: str | None = None
+        if audit_db_url:
+            async def _persist_audit():
+                engine = get_engine(audit_db_url)
+                try:
+                    return await _record_cli_audit_outcome(
+                        engine,
+                        action=action,
+                        resource_type="key_vault",
+                        resource_id=vault_id,
+                        command=command,
+                        execution_id=exec_id,
+                        outcome=outcome,
+                        postcondition_ok=postcondition_ok,
+                    )
+                finally:
+                    await engine.dispose()
+
+            audit_id, audit_warning = _run_async(_persist_audit())
+            outcome["audit_log_id"] = audit_id
+            if audit_warning:
+                outcome["audit_warning"] = audit_warning
+
+        if as_json:
+            print(json.dumps(outcome, indent=2))
+        else:
+            print(
+                f"KeyVault rewrap [APPLIED] [{exec_id}]: "
+                f"{outcome['previous_backend']} -> {outcome['new_backend']} "
+                f"(custody={outcome['new_custody_assurance']}, "
+                f"epochs_preserved={outcome['epochs_preserved']}, "
+                f"postcondition={'PASS' if postcondition_ok else 'FAIL'}, "
+                f"audit_log_id={outcome['audit_log_id']})"
+            )
+        return 0 if postcondition_ok else 1
+    except Exception as exc:  # noqa: BLE001
+        err_payload = {
+            "ok": False,
+            "status": "failed",
+            "dry_run": dry_run,
+            "execution_id": exec_id,
+            "key_dir": str(key_dir),
+            "postcondition_ok": False,
+            "audit_log_id": None,
+            "idempotent_replay": False,
+            "error": str(exc),
+        }
+        if as_json:
+            print(json.dumps(err_payload, indent=2))
+        else:
+            print(f"KeyVault rewrap failed [{exec_id}]: {exc}")
+        return 1
+    finally:
+        if vault is not None:
+            vault.close()
+
+
+def cmd_vault_verify_recovery(args: argparse.Namespace) -> int:
+    """Verify a backed-up KeyVault directory unseals and passes sign/verify self-tests."""
+    from sentinel.provenance.key_vault import KeyVault
+
+    as_json = bool(getattr(args, "json", False))
+    backup_dir = Path(str(args.backup_dir)).expanduser()
+    bind_machine_id: bool | None = (
+        False if getattr(args, "no_bind_machine_id", False) else None
+    )
+
+    try:
+        pcr_indices = _parse_pcr_indices(getattr(args, "pcr_indices", None))
+        provider = _resolve_recovery_wrap_provider(
+            backup_dir,
+            wrap_key_file=getattr(args, "wrap_key_file", None),
+            provider=str(getattr(args, "provider", "auto") or "auto"),
+            pcr_indices=pcr_indices,
+            bind_machine_id=bind_machine_id,
+        )
+        report = KeyVault.verify_recovery(backup_dir, provider)
+    except Exception as exc:  # noqa: BLE001
+        err_payload = {
+            "ok": False,
+            "backup_dir": str(backup_dir),
+            "error": str(exc),
+        }
+        if as_json:
+            print(json.dumps(err_payload, indent=2))
+        else:
+            print(f"KeyVault recovery verification: FAIL ({exc})")
+        return 1
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"KeyVault recovery verification: PASS (vault_id={report['vault_id']}, "
+            f"custody_assurance={report['custody_assurance']}, "
+            f"backend={report['backend_type']}, "
+            f"epoch_id={report['current_epoch_id']}, "
+            f"epochs_verified={len(report['epochs_verified'])})"
+        )
+    return 0
+
+
 def cmd_cameras_verify_credentials(args: argparse.Namespace) -> int:
     """Audit camera credential encryption/decryptability and optionally repair plaintext RTSP rows."""
     from sentinel.migrations.postconditions import (  # noqa: PLC0415
@@ -854,15 +1443,53 @@ def cmd_cameras_verify_credentials(args: argparse.Namespace) -> int:
     db_url = _resolve_database_url(args)
     repair = bool(getattr(args, "repair", False))
     dry_run = bool(getattr(args, "dry_run", False))
+    explicit_key = (getattr(args, "execution_id", None) or "").strip() or None
+    exec_id = explicit_key or f"cam_cred_repair_{uuid.uuid4().hex[:16]}"
+    action = "cli.cameras.repair_credentials"
+    command = "sentinelctl cameras verify-credentials --repair"
 
     async def _run():
         engine = get_engine(db_url)
         try:
-            return await verify_and_repair_camera_credentials(
+            if repair and not dry_run and explicit_key is not None:
+                cached = await _find_cli_idempotent_audit(
+                    engine,
+                    action=action,
+                    command=command,
+                    execution_id=exec_id,
+                )
+                if cached is not None:
+                    return cached
+
+            res = await verify_and_repair_camera_credentials(
                 engine,
                 repair=repair,
                 dry_run=dry_run,
             )
+            if repair:
+                res["execution_id"] = exec_id
+                res["idempotent_replay"] = False
+                if dry_run:
+                    res["audit_log_id"] = None
+                else:
+                    postcondition_ok = bool(res.get("ok", False))
+                    res["postcondition_ok"] = postcondition_ok
+                    audit_id, audit_warning = await _record_cli_audit_outcome(
+                        engine,
+                        action=action,
+                        resource_type="camera_credentials",
+                        resource_id="all",
+                        command=command,
+                        execution_id=exec_id,
+                        outcome=res,
+                        postcondition_ok=postcondition_ok,
+                    )
+                    res["audit_log_id"] = audit_id
+                    if audit_warning:
+                        res["audit_warning"] = audit_warning
+            elif explicit_key is not None:
+                res["execution_id"] = explicit_key
+            return res
         finally:
             await engine.dispose()
 
@@ -870,12 +1497,22 @@ def cmd_cameras_verify_credentials(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(result, indent=2))
     else:
-        if repair and dry_run:
-            header = f"Camera credentials repair [DRY-RUN]: would_repair={result['would_repair']}"
+        if repair and result.get("idempotent_replay"):
+            header = (
+                f"Camera credentials repair [IDEMPOTENT REPLAY] [{result.get('execution_id')}]: "
+                f"repaired={result['repaired']}, unresolved={result['unresolved_count']}, "
+                f"audit_log_id={result.get('audit_log_id')}"
+            )
+        elif repair and dry_run:
+            header = (
+                f"Camera credentials repair [DRY-RUN] [{result.get('execution_id')}]: "
+                f"would_repair={result['would_repair']}"
+            )
         elif repair:
             header = (
-                f"Camera credentials repair [APPLIED]: repaired={result['repaired']}, "
-                f"unresolved={result['unresolved_count']}"
+                f"Camera credentials repair [APPLIED] [{result.get('execution_id')}]: "
+                f"repaired={result['repaired']}, unresolved={result['unresolved_count']}, "
+                f"audit_log_id={result.get('audit_log_id')}"
             )
         else:
             header = (
@@ -938,11 +1575,47 @@ def cmd_db_repair(args: argparse.Namespace) -> int:
 
     db_url = _resolve_database_url(args)
     dry_run = bool(getattr(args, "dry_run", False))
+    explicit_key = (getattr(args, "execution_id", None) or "").strip() or None
+    exec_id = explicit_key or f"db_repair_{uuid.uuid4().hex[:16]}"
+    action = "cli.db.repair"
+    command = "sentinelctl db repair"
 
     async def _run():
         engine = get_engine(db_url)
         try:
-            return await repair_migration_backfills(engine, dry_run=dry_run)
+            if not dry_run and explicit_key is not None:
+                cached = await _find_cli_idempotent_audit(
+                    engine,
+                    action=action,
+                    command=command,
+                    execution_id=exec_id,
+                )
+                if cached is not None:
+                    return cached
+
+            res = await repair_migration_backfills(engine, dry_run=dry_run)
+            res["execution_id"] = exec_id
+            res["idempotent_replay"] = False
+            if dry_run:
+                res["audit_log_id"] = None
+            else:
+                after = res.get("postconditions_after") or {}
+                postcondition_ok = bool(after.get("ok", False))
+                res["postcondition_ok"] = postcondition_ok
+                audit_id, audit_warning = await _record_cli_audit_outcome(
+                    engine,
+                    action=action,
+                    resource_type="database",
+                    resource_id="migrations",
+                    command=command,
+                    execution_id=exec_id,
+                    outcome=res,
+                    postcondition_ok=postcondition_ok,
+                )
+                res["audit_log_id"] = audit_id
+                if audit_warning:
+                    res["audit_warning"] = audit_warning
+            return res
         finally:
             await engine.dispose()
 
@@ -950,10 +1623,14 @@ def cmd_db_repair(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(result, indent=2))
     else:
-        mode = "DRY-RUN" if dry_run else "APPLIED"
+        if result.get("idempotent_replay"):
+            mode = "IDEMPOTENT REPLAY"
+        else:
+            mode = "DRY-RUN" if dry_run else "APPLIED"
         print(
-            f"Database backfill repair [{mode}]: "
-            f"would_repair={result['would_repair']}, repaired={result['repaired']}"
+            f"Database backfill repair [{mode}] [{result.get('execution_id')}]: "
+            f"would_repair={result['would_repair']}, repaired={result['repaired']}, "
+            f"audit_log_id={result.get('audit_log_id')}"
         )
         m006 = result["migration_006"]
         m007 = result["migration_007"]
@@ -1130,6 +1807,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preview repair counts without mutating the database",
     )
     cams_verify_parser.add_argument(
+        "--execution-id",
+        type=str,
+        default=None,
+        help="Operator execution identifier for audit-linked repair outcome and idempotent replay",
+    )
+    cams_verify_parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output",
@@ -1175,9 +1858,144 @@ def build_parser() -> argparse.ArgumentParser:
         help="Report exact would-repair counts without mutating the database",
     )
     db_repair_parser.add_argument(
+        "--execution-id",
+        type=str,
+        default=None,
+        help="Operator execution identifier for audit-linked outcome and idempotent replay",
+    )
+    db_repair_parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output",
+    )
+
+    # vault
+    vault_parser = subparsers.add_parser(
+        "vault", help="KeyVault custody inspection, wrap-key rotation, and recovery drills"
+    )
+    vault_sub = vault_parser.add_subparsers(dest="vault_action", help="KeyVault action")
+
+    vault_status_parser = vault_sub.add_parser(
+        "status", help="Inspect live KeyVault custody tier, backend, and epoch status"
+    )
+    vault_status_parser.add_argument(
+        "--key-dir",
+        type=str,
+        default=None,
+        help="KeyVault directory path (defaults to SENTINEL_KEY_VAULT_DIR)",
+    )
+    vault_status_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON KeyVault status",
+    )
+
+    vault_rewrap_parser = vault_sub.add_parser(
+        "rewrap", help="Atomically re-seal KeyVault state under a new wrap provider"
+    )
+    vault_rewrap_parser.add_argument(
+        "--key-dir",
+        type=str,
+        default=None,
+        help="KeyVault directory path (defaults to SENTINEL_KEY_VAULT_DIR)",
+    )
+    vault_rewrap_parser.add_argument(
+        "--current-wrap-key-file",
+        type=str,
+        default=None,
+        help="Path to the currently active external wrap key file (for key-to-key rotation)",
+    )
+    vault_rewrap_parser.add_argument(
+        "--current-provider",
+        choices=("auto", "external", "tpm2", "host-bound"),
+        default="auto",
+        help="Wrap provider used to unseal current vault state (default: auto)",
+    )
+    vault_rewrap_parser.add_argument(
+        "--new-wrap-key-file",
+        "--wrap-key-file",
+        dest="new_wrap_key_file",
+        type=str,
+        default=None,
+        help="Path to the target external wrap key file (must be outside sentinel-data)",
+    )
+    vault_rewrap_parser.add_argument(
+        "--target-provider",
+        choices=("auto", "external", "tpm2", "host-bound"),
+        default="auto",
+        help="Target wrap provider to re-seal vault state under (default: auto)",
+    )
+    vault_rewrap_parser.add_argument(
+        "--pcr-indices",
+        type=str,
+        default="0,7",
+        help="Comma-separated TPM 2.0 PCR indices when targeting tpm2 (default: 0,7)",
+    )
+    vault_rewrap_parser.add_argument(
+        "--no-bind-machine-id",
+        action="store_true",
+        help="Disable host machine-id mixing for portable KMS/external wrap keys",
+    )
+    vault_rewrap_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate unseal and target custody provider without mutating sealed vault state",
+    )
+    vault_rewrap_parser.add_argument(
+        "--execution-id",
+        type=str,
+        default=None,
+        help="Operator execution identifier for audit-linked outcome and idempotent replay",
+    )
+    vault_rewrap_parser.add_argument(
+        "--database-url",
+        type=str,
+        default=None,
+        help="Optional SQLAlchemy database URL for AuditLog outcome persistence",
+    )
+    vault_rewrap_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON rewrap outcome",
+    )
+
+    vault_verify_parser = vault_sub.add_parser(
+        "verify-recovery",
+        help="Non-destructively verify a backed-up KeyVault directory unseals and signs cleanly",
+    )
+    vault_verify_parser.add_argument(
+        "--backup-dir",
+        type=str,
+        required=True,
+        help="Path to the backed-up KeyVault directory to verify",
+    )
+    vault_verify_parser.add_argument(
+        "--wrap-key-file",
+        type=str,
+        default=None,
+        help="Path to external wrap key file used to unseal the backup",
+    )
+    vault_verify_parser.add_argument(
+        "--provider",
+        choices=("auto", "external", "tpm2", "host-bound"),
+        default="auto",
+        help="Wrap provider to verify recovery under (default: auto)",
+    )
+    vault_verify_parser.add_argument(
+        "--pcr-indices",
+        type=str,
+        default="0,7",
+        help="Comma-separated TPM 2.0 PCR indices when verifying tpm2 backups (default: 0,7)",
+    )
+    vault_verify_parser.add_argument(
+        "--no-bind-machine-id",
+        action="store_true",
+        help="Verify portable KMS/external backup without host machine-id mixing",
+    )
+    vault_verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON recovery verification report",
     )
 
     # evidence
@@ -1250,6 +2068,19 @@ def main(argv: list[str] | None = None) -> int:
         if ev_action == "verify":
             return cmd_evidence_verify(args)
         print("Usage: sentinelctl evidence verify <bundle_path> [--pubkey <pem>] [--json]")
+        return 1
+    elif args.subcommand == "vault":
+        vault_action = getattr(args, "vault_action", None)
+        if vault_action == "status":
+            return cmd_vault_status(args)
+        if vault_action == "rewrap":
+            return cmd_vault_rewrap(args)
+        if vault_action == "verify-recovery":
+            return cmd_vault_verify_recovery(args)
+        print(
+            "Usage: sentinelctl vault {status|rewrap|verify-recovery} "
+            "[--key-dir DIR] [--dry-run] [--execution-id ID] [--json]"
+        )
         return 1
     else:
         parser.print_help()

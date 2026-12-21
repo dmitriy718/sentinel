@@ -62,6 +62,32 @@ def _capability_matrix_header_version(root: Path, path: str = "docs/CAPABILITY_M
     return match.group(1)
 
 
+def _troubleshooting_runbook_versions(
+    root: Path, path: str = "docs/TROUBLESHOOTING_RUNBOOK.md"
+) -> tuple[str, str, str]:
+    text = (root / path).read_text(encoding="utf-8")
+    title_match = re.search(
+        r"^#\s+Sentinel\s+(\d+\.\d+)\s+Troubleshooting\s+&\s+Operator\s+Recovery\s+Runbook",
+        text,
+        re.MULTILINE,
+    )
+    if not title_match:
+        raise RuntimeError(f"Sentinel version title header is missing from {path}")
+    ver_match = re.search(
+        r"\*\*Runbook Version:\*\*\s*`?([^\s`·]+)`?",
+        text,
+    )
+    if not ver_match:
+        raise RuntimeError(f"Runbook Version is missing from {path}")
+    applies_match = re.search(
+        r"\*\*Applies to:\*\*\s*Sentinel\s+(\d+\.\d+)\.x",
+        text,
+    )
+    if not applies_match:
+        raise RuntimeError(f"Applies to version is missing from {path}")
+    return title_match.group(1), ver_match.group(1), applies_match.group(1)
+
+
 def _run_deployment_surface_audit(root: Path) -> None:
     auditor = root / "scripts" / "audit_deployment_surface.py"
     if not auditor.is_file():
@@ -138,6 +164,13 @@ def run_release_checks(
     if not setup_py_match:
         raise RuntimeError("python_requires is missing from setup.py")
     versions["setup-python"] = (setup_py_match.group(1), ">=3.12")
+
+    runbook_path = root / "docs/TROUBLESHOOTING_RUNBOOK.md"
+    if runbook_path.is_file() or root.resolve() == ROOT.resolve():
+        rb_title, rb_version, rb_applies = _troubleshooting_runbook_versions(root)
+        versions["runbook-header"] = (rb_title, api_ver)
+        versions["runbook-version"] = (rb_version, ver)
+        versions["runbook-applies-to"] = (rb_applies, api_ver)
 
     for df in ("Dockerfile", "Dockerfile.inference", "Dockerfile.jetson"):
         versions[df] = (_dockerfile_version(root, df), ver)

@@ -6,6 +6,7 @@ import asyncio
 import csv
 import io
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -19,7 +20,14 @@ from sentinel.config import load_config
 from sentinel.footage.changes import change_request_response, create_change_request
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.api.alerts import _media_url
-from sentinel.gpu_runtime.vram_ledger import get_default_vram_ledger
+from sentinel.gpu_runtime.coordinator import GPUWorkerCoordinator
+from sentinel.gpu_runtime.vram_ledger import (
+    LEDGER_REDIS_KEY,
+    VRAMAllocationError,
+    VRAMLedger,
+    get_default_vram_ledger,
+)
+from sentinel.inference.gpu import STATUS_KEY
 from sentinel.models.alert import Alert, AlertClip
 from sentinel.models.camera import Camera
 from sentinel.models.incident import Incident, IncidentAlert
@@ -29,6 +37,7 @@ from sentinel.services.incident_frames import load_incident_retained_frames
 from sentinel.utils.export import csv_safe
 from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 
+logger = logging.getLogger("sentinel.api.incidents")
 router = APIRouter(prefix="/api/incidents", tags=["incidents"])
 _EXPORT_LIMIT = 5_000
 
@@ -415,6 +424,154 @@ def _parse_vlm_summary(raw: Any) -> dict[str, Any] | None:
     return None
 
 
+def _connect_vlm_redis(config: Any) -> Any | None:
+    """Connect a short-timeout sync Redis client for cross-process GPU coordination."""
+    redis_url = getattr(getattr(config, "redis", None), "url", None)
+    if not redis_url:
+        return None
+    try:
+        import redis as redis_sync
+
+        client = redis_sync.Redis.from_url(
+            str(redis_url),
+            socket_connect_timeout=0.5,
+            socket_timeout=1.0,
+        )
+        client.ping()
+        return client
+    except Exception:
+        return None
+
+
+def _build_cross_process_vram_ledger(
+    base_ledger: VRAMLedger,
+    redis_client: Any | None,
+) -> tuple[VRAMLedger, str, int]:
+    """Hydrate a VRAMLedger reflecting host GPU total memory and cross-process Redis leases."""
+    device_index = int(getattr(base_ledger, "device_index", 0))
+    gpu_uuid = f"gpu-{device_index}"
+    if redis_client is None:
+        return base_ledger, gpu_uuid, device_index
+
+    published_snap: dict[str, Any] | None = None
+    try:
+        raw_snap = redis_client.get(LEDGER_REDIS_KEY)
+        if raw_snap:
+            parsed = json.loads(
+                raw_snap.decode("utf-8") if isinstance(raw_snap, bytes) else raw_snap
+            )
+            if isinstance(parsed, dict):
+                published_snap = parsed
+    except Exception:
+        published_snap = None
+
+    status_gpu: dict[str, Any] | None = None
+    if published_snap is None:
+        try:
+            raw_status = redis_client.get(STATUS_KEY)
+            if raw_status:
+                parsed_status = json.loads(
+                    raw_status.decode("utf-8") if isinstance(raw_status, bytes) else raw_status
+                )
+                if isinstance(parsed_status, dict) and isinstance(parsed_status.get("gpu"), dict):
+                    status_gpu = parsed_status["gpu"]
+        except Exception:
+            status_gpu = None
+
+    if published_snap is not None and published_snap.get("device_index") is not None:
+        try:
+            device_index = int(published_snap["device_index"])
+        except (TypeError, ValueError):
+            pass
+    elif status_gpu is not None and status_gpu.get("device_index") is not None:
+        try:
+            device_index = int(status_gpu["device_index"])
+        except (TypeError, ValueError):
+            pass
+    gpu_uuid = f"gpu-{device_index}"
+
+    live_leases: dict[str, dict[str, Any]] = {}
+    try:
+        live_leases = base_ledger.read_redis_leases(redis_client, gpu_uuid=gpu_uuid)
+    except Exception:
+        live_leases = {}
+
+    if published_snap is None and status_gpu is None and not live_leases:
+        return base_ledger, gpu_uuid, device_index
+
+    total_mb = int(base_ledger.total_memory_mb)
+    if published_snap is not None and published_snap.get("total_memory_mb") is not None:
+        try:
+            total_mb = int(published_snap["total_memory_mb"])
+        except (TypeError, ValueError):
+            pass
+    elif status_gpu is not None and status_gpu.get("total_memory_mb") is not None:
+        try:
+            total_mb = int(status_gpu["total_memory_mb"])
+        except (TypeError, ValueError):
+            pass
+
+    owner_id = (
+        str(published_snap["owner_id"])
+        if published_snap is not None and isinstance(published_snap.get("owner_id"), str)
+        else None
+    )
+    hydrated = VRAMLedger(
+        total_memory_mb=total_mb,
+        device_index=device_index,
+        is_jetson=bool(getattr(base_ledger, "is_jetson", False)),
+        apply_hardware_caps=False,
+        owner_id=owner_id,
+    )
+
+    for lease in live_leases.values():
+        slot_name = str(lease.get("slot") or "")
+        tag = str(lease.get("tag") or "").strip()
+        try:
+            mb = int(lease.get("mb") or 0)
+        except (TypeError, ValueError):
+            mb = 0
+        if not slot_name or not tag or mb <= 0:
+            continue
+        try:
+            slot_obj = hydrated.slot(slot_name)
+        except KeyError:
+            continue
+        clamped = min(mb, slot_obj.free_mb)
+        if clamped > 0:
+            try:
+                hydrated.reserve(slot_name, tag, clamped)
+            except VRAMAllocationError:
+                pass
+
+    if published_snap is not None and isinstance(published_snap.get("slots"), dict):
+        for slot_name, slot_data in published_snap["slots"].items():
+            if not isinstance(slot_data, dict):
+                continue
+            try:
+                slot_obj = hydrated.slot(str(slot_name))
+            except KeyError:
+                continue
+            allocs = slot_data.get("allocations")
+            if isinstance(allocs, dict):
+                for tag, raw_mb in allocs.items():
+                    tag_str = str(tag or "").strip()
+                    if not tag_str or tag_str in slot_obj.allocations:
+                        continue
+                    try:
+                        mb = int(raw_mb)
+                    except (TypeError, ValueError):
+                        continue
+                    clamped = min(mb, slot_obj.free_mb)
+                    if clamped > 0:
+                        try:
+                            hydrated.reserve(str(slot_name), tag_str, clamped)
+                        except VRAMAllocationError:
+                            pass
+
+    return hydrated, gpu_uuid, device_index
+
+
 @router.post("/{incident_id}/vlm-triage")
 async def triage_incident_vlm(
     incident_id: int,
@@ -446,25 +603,48 @@ async def triage_incident_vlm(
     )
 
     svc = vlm_service
-    if svc is None:
-        try:
-            svc = EdgeVLMTriageService(
-                vram_ledger=get_default_vram_ledger(),
-                vram_budget_mb=config.vlm.vram_budget_mb,
-                local_endpoint=config.vlm.local_endpoint if config.vlm.enabled else None,
-                model_id=config.vlm.model_id,
-                max_frames=config.vlm.max_frames,
-                timeout_s=config.vlm.timeout_s,
+    vlm_redis: Any | None = None
+    try:
+        if svc is None:
+            vlm_redis = _connect_vlm_redis(config)
+            vram_ledger, gpu_uuid, device_index = _build_cross_process_vram_ledger(
+                get_default_vram_ledger(),
+                vlm_redis,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            gpu_coordinator = (
+                GPUWorkerCoordinator(
+                    vlm_redis,
+                    gpu_uuid=gpu_uuid,
+                    device_index=device_index,
+                )
+                if vlm_redis is not None
+                else None
+            )
+            try:
+                svc = EdgeVLMTriageService(
+                    vram_ledger=vram_ledger,
+                    gpu_coordinator=gpu_coordinator,
+                    vram_budget_mb=config.vlm.vram_budget_mb,
+                    local_endpoint=config.vlm.local_endpoint if config.vlm.enabled else None,
+                    model_id=config.vlm.model_id,
+                    max_frames=config.vlm.max_frames,
+                    timeout_s=config.vlm.timeout_s,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    result = await asyncio.to_thread(
-        svc.triage_incident,
-        incident.id,
-        frames=retained_frames,
-        suspend_mode=suspend_mode,
-    )
+        result = await asyncio.to_thread(
+            svc.triage_incident,
+            incident.id,
+            frames=retained_frames,
+            suspend_mode=suspend_mode,
+        )
+    finally:
+        if vlm_redis is not None:
+            try:
+                vlm_redis.close()
+            except Exception:
+                logger.debug("Could not close VLM Redis client", exc_info=True)
     if (
         result.get("status") == "completed"
         and int(result.get("frames_evaluated") or 0) > 0

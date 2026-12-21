@@ -845,3 +845,158 @@ def test_resolve_tenant_clip_path_rejects_flat_fallback_in_production(tmp_path, 
         )
         is None
     )
+
+
+# ── 7. Retention & emergency clip cleanup durable outbox + failure visibility ──
+
+
+@pytest.mark.asyncio
+async def test_retention_cleanup_enqueues_outbox_and_surfaces_oserror_failures(
+    tmp_path, monkeypatch
+):
+    import os
+    import time
+
+    from sentinel.maintenance import enforce_tenant_retention
+    from sentinel.watchdog.recovery import (
+        cleanup_old_clips,
+        cleanup_old_clips_async,
+        emergency_cleanup,
+    )
+
+    engine = await _setup_db()
+    try:
+        tenant, _, camera = await _seed_base(engine)
+        config = SentinelConfig()
+        clips_root = tmp_path / "clips"
+        config.storage.clips_dir = str(clips_root)
+        config.storage.faces_dir = str(tmp_path / "faces")
+
+        day = (datetime.now(timezone.utc) - timedelta(days=60)).strftime("%Y-%m-%d")
+        day_dir = clips_root / str(tenant.id) / str(camera.id) / day
+        day_dir.mkdir(parents=True)
+        old_ok = day_dir / "old_ok.mp4"
+        old_locked = day_dir / "old_locked.mp4"
+        old_ts = time.time() - (60 * 86400)
+        for p in (old_ok, old_locked):
+            p.write_bytes(b"expired-clip-bytes")
+            os.utime(p, (old_ts, old_ts))
+
+        orig_unlink = Path.unlink
+        block_locked = True
+
+        def flaky_unlink(self: Path, *args, **kwargs):
+            if block_locked and self.resolve() == old_locked.resolve():
+                raise PermissionError("EACCES retention lock")
+            return orig_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", flaky_unlink)
+
+        # Scheduled maintenance retention routes through cleanup_outbox, deletes old_ok,
+        # records old_locked as a retryable failed outbox item, and logs failure in Merkle audit.
+        deleted = await enforce_tenant_retention(engine, config)
+        assert deleted == 1
+        assert not old_ok.exists()
+        assert old_locked.exists()
+
+        async for session in get_session(engine):
+            rows = (
+                await session.execute(
+                    select(CleanupOutboxItem)
+                    .where(
+                        CleanupOutboxItem.tenant_id == tenant.id,
+                        CleanupOutboxItem.media_kind == "clip",
+                    )
+                    .order_by(CleanupOutboxItem.id.asc())
+                )
+            ).scalars().all()
+            assert len(rows) == 2
+            by_name = {Path(r.target_ref).name: r for r in rows}
+            assert by_name["old_ok.mp4"].status == STATUS_COMPLETED
+            assert by_name["old_locked.mp4"].status == STATUS_FAILED
+            assert "PermissionError" in (by_name["old_locked.mp4"].last_error or "")
+            assert by_name["old_locked.mp4"].next_attempt_at is not None
+
+            merkle_row = (
+                await session.execute(
+                    select(MerkleAuditBlock).where(
+                        MerkleAuditBlock.tenant_id == tenant.id,
+                        MerkleAuditBlock.action == "retention.run",
+                    )
+                )
+            ).scalars().first()
+            assert merkle_row is not None
+            assert merkle_row.payload_json["files_deleted"] == 1
+            assert merkle_row.payload_json["files_enqueued"] == 2
+            assert merkle_row.payload_json["failed_count"] == 1
+            assert any(
+                "old_locked.mp4" in entry["path"]
+                for entry in merkle_row.payload_json["failed_files"]
+            )
+
+        # Once permission error clears, outbox retry deletes old_locked cleanly.
+        block_locked = False
+        async for session in get_session(engine):
+            retried = await process_cleanup_outbox(
+                session,
+                config=config,
+                now=datetime.now(timezone.utc) + timedelta(minutes=2),
+            )
+            await session.commit()
+            assert retried == {"processed": 1, "completed": 1, "failed": 0, "dead_letter": 0}
+        assert not old_locked.exists()
+
+        # Direct call to cleanup_old_clips_async with session_factory also surfaces failures.
+        old_locked2 = day_dir / "old_locked2.mp4"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        old_locked2.write_bytes(b"expired-clip-2")
+        os.utime(old_locked2, (old_ts, old_ts))
+        monkeypatch.setattr(
+            Path,
+            "unlink",
+            lambda self, *a, **kw: (
+                (_ for _ in ()).throw(PermissionError("EACCES second"))
+                if self.resolve() == old_locked2.resolve()
+                else orig_unlink(self, *a, **kw)
+            ),
+        )
+        res = await cleanup_old_clips_async(
+            str(clips_root / str(tenant.id)),
+            retention_days=30,
+            session_factory=lambda: get_session(engine),
+            tenant_id=tenant.id,
+            clips_root=str(clips_root),
+            config=config,
+        )
+        assert res["used_outbox"] is True
+        assert res["enqueued"] == 1
+        assert res["deleted"] == 0
+        assert res["failed_count"] == 1
+        assert res["failed_files"][0]["path"] == str(old_locked2.resolve())
+        assert "PermissionError" in res["failed_files"][0]["error"]
+
+        # Direct fallback without DB session still reports failed_files / failed_count (never drops OSError).
+        direct_res = cleanup_old_clips(
+            str(clips_root / str(tenant.id)),
+            retention_days=30,
+            return_details=True,
+        )
+        assert isinstance(direct_res, dict)
+        assert direct_res["used_outbox"] is False
+        assert direct_res["deleted"] == 0
+        assert direct_res["failed_count"] == 1
+        assert direct_res["failed_files"][0]["path"] == str(old_locked2)
+
+        # Emergency cleanup without DB fallback also returns failed_files / failed_count.
+        from types import SimpleNamespace
+
+        import psutil
+
+        monkeypatch.setattr(psutil, "disk_usage", lambda _p: SimpleNamespace(percent=95.0))
+        emerg_res = emergency_cleanup(str(clips_root / str(tenant.id)), target_free_percent=20.0)
+        assert emerg_res["used_outbox"] is False
+        assert emerg_res["deleted"] == 0
+        assert emerg_res["failed_count"] == 1
+        assert "PermissionError" in emerg_res["failed_files"][0]["error"]
+    finally:
+        await engine.dispose()

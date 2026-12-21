@@ -34,7 +34,7 @@ from sentinel.services.heatmap import (
 from sentinel.security.merkle_audit import global_merkle_engine
 from sentinel.services.scheduler import check_schedules
 from sentinel.storage.cleanup_outbox import reconcile_cleanup_outbox
-from sentinel.watchdog.recovery import cleanup_old_clips
+from sentinel.watchdog.recovery import cleanup_old_clips_async
 
 logger = logging.getLogger("sentinel.maintenance")
 
@@ -181,16 +181,22 @@ async def flush_heatmaps(
     return stored
 
 
-async def _enforce_one_tenant(session, clips_root: Path, tenant_id: int, retention_days) -> int:
+async def _enforce_one_tenant(
+    session, clips_root: Path, tenant_id: int, retention_days, config: SentinelConfig | None = None
+) -> int:
     effective_days = max(int(retention_days or 0), RETENTION_MIN_DAYS)
     protected_paths = await protected_evidence_paths(session, tenant_id)
-    tenant_deleted = await asyncio.to_thread(
-        cleanup_old_clips,
+    cleanup_result = await cleanup_old_clips_async(
         str(clips_root / str(tenant_id)),
         effective_days,
-        True,
-        protected_paths,
+        preserve_escalated=True,
+        protected_paths=protected_paths,
+        db_session=session,
+        tenant_id=tenant_id,
+        clips_root=str(clips_root),
+        config=config,
     )
+    tenant_deleted = int(cleanup_result["deleted"])
     await global_merkle_engine.append_block(
         session,
         tenant_id=tenant_id,
@@ -199,6 +205,9 @@ async def _enforce_one_tenant(session, clips_root: Path, tenant_id: int, retenti
             "configured_days": retention_days,
             "effective_days": effective_days,
             "files_deleted": tenant_deleted,
+            "files_enqueued": int(cleanup_result["enqueued"]),
+            "failed_count": int(cleanup_result["failed_count"]),
+            "failed_files": cleanup_result["failed_files"][:50],
             "protected_files": len(protected_paths),
         },
         commit=True,
@@ -261,7 +270,7 @@ async def enforce_tenant_retention(
         for tenant_id, retention_days in result.all():
             try:
                 deleted += await _enforce_one_tenant(
-                    session, clips_root, tenant_id, retention_days
+                    session, clips_root, tenant_id, retention_days, config=config
                 )
             except Exception:
                 # One tenant's failure must not skip retention for the rest.

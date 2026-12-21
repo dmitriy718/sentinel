@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import enum
+import hashlib
+import hmac
 import inspect
+import ipaddress
+import json
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -13,6 +19,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +33,290 @@ MESH_PROTOCOL_NAME = "quorum_fenced_lease"
 HANDOFF_STATUS_ACTIVE = "active"
 HANDOFF_STATUS_PENDING = "pending_handoff"
 HANDOFF_STATUS_FAILED = "handoff_failed"
+MESH_SIG_HEADER = "X-Sentinel-Mesh-Signature"
+MESH_TS_HEADER = "X-Sentinel-Mesh-Timestamp"
+
+
+def compute_mesh_hmac_signature(
+    timestamp: str,
+    body_bytes: bytes,
+    *,
+    secret: bytes | str,
+) -> str:
+    """Compute cluster HMAC-SHA256 signature ``HMAC(secret, f"{timestamp}." + body_bytes)``."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    return hmac.new(
+        key,
+        timestamp.encode("utf-8") + b"." + body_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def parse_mesh_peers_env(raw: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """Parse ``SENTINEL_MESH_PEERS`` into ``(member_ids, peer_urls)``.
+
+    Accepts comma-separated entries in any of these forms:
+    - ``node-b=https://10.0.0.2:8000`` (explicit ``node_id=base_url``)
+    - ``https://10.0.0.2:8000`` (base URL; ``netloc`` becomes the peer member ID)
+    - ``node-b`` (bare peer member ID without HTTP transport URL)
+    """
+    value = os.environ.get("SENTINEL_MESH_PEERS", "") if raw is None else raw
+    member_ids: list[str] = []
+    seen: set[str] = set()
+    peer_urls: dict[str, str] = {}
+
+    for part in str(value).split(","):
+        token = part.strip()
+        if not token:
+            continue
+        peer_id = ""
+        peer_url: str | None = None
+        if "=" in token and "://" in token.split("=", 1)[1]:
+            lhs, rhs = token.split("=", 1)
+            cand_id = lhs.strip()
+            cand_url = rhs.strip().rstrip("/")
+            parsed = urlsplit(cand_url)
+            if cand_id and parsed.scheme.lower() in {"http", "https"} and parsed.hostname:
+                peer_id = cand_id
+                peer_url = cand_url
+        elif token.lower().startswith(("http://", "https://")):
+            cand_url = token.rstrip("/")
+            parsed = urlsplit(cand_url)
+            if parsed.scheme.lower() in {"http", "https"} and parsed.hostname:
+                peer_id = parsed.netloc
+                peer_url = cand_url
+        else:
+            peer_id = token
+
+        if not peer_id:
+            continue
+        if peer_id not in seen:
+            seen.add(peer_id)
+            member_ids.append(peer_id)
+        if peer_url is not None:
+            peer_urls[peer_id] = peer_url
+
+    return member_ids, peer_urls
+
+
+def _is_internal_mesh_host(hostname: str) -> bool:
+    """Return True for loopback or RFC1918 private LAN peers (excluding link-local metadata IPs)."""
+    clean = hostname.strip().lower().strip("[]")
+    if clean == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    return bool(ip.is_loopback or ip.is_private)
+
+
+def _create_mesh_peer_async_client(
+    base_url: str,
+    *,
+    timeout_sec: float,
+    transport: Any | None = None,
+) -> Any:
+    """Build a hardened ``httpx.AsyncClient`` for authenticated mesh peer RPCs.
+
+    Public peer endpoints use ``create_safe_public_async_client`` (SSRF + DNS-pinning);
+    explicit loopback/RFC1918 LAN peers use an isolated ``httpx.AsyncClient`` with
+    ``follow_redirects=False`` and ``trust_env=False`` while rejecting link-local metadata IPs.
+    """
+    import httpx  # noqa: PLC0415
+
+    if transport is not None:
+        return httpx.AsyncClient(
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+            timeout=timeout_sec,
+        )
+
+    parsed = urlsplit(base_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Invalid mesh peer URL: {base_url!r}")
+
+    host = parsed.hostname.strip().lower().strip("[]")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ValueError(f"Disallowed link-local/metadata mesh peer IP: {host!r}")
+    except ValueError as exc:
+        if "Disallowed" in str(exc):
+            raise
+
+    if _is_internal_mesh_host(host):
+        return httpx.AsyncClient(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=timeout_sec,
+        )
+
+    from sentinel.utils.network import create_safe_public_async_client  # noqa: PLC0415
+
+    return create_safe_public_async_client(
+        timeout=timeout_sec,
+        allow_http=(scheme == "http"),
+        reject_redirects=True,
+    )
+
+
+def _run_coro_sync(coro: Awaitable[Any], *, timeout_sec: float) -> Any:
+    """Execute an async peer RPC safely whether or not an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(asyncio.run, coro)
+        return future.result(timeout=max(0.5, float(timeout_sec) + 1.0))
+
+
+def build_authenticated_mesh_vote_rpc(
+    peer_urls: dict[str, str],
+    *,
+    shared_secret: bytes | str,
+    timeout_sec: float = 3.0,
+    transport: Any | None = None,
+) -> VoteRPC:
+    """Build an optional HMAC-authenticated HTTP ``VoteRPC`` targeting ``POST /api/mesh/request-vote``."""
+    urls = {str(k): str(v).rstrip("/") for k, v in peer_urls.items() if str(v).strip()}
+    secret_bytes = (
+        shared_secret.encode("utf-8")
+        if isinstance(shared_secret, str)
+        else bytes(shared_secret)
+    )
+
+    def _vote_rpc(
+        peer_id: str,
+        candidate_id: str,
+        term: int,
+        fencing_token: int,
+    ) -> VoteResponse:
+        base_url = urls.get(peer_id)
+        if not base_url:
+            return VoteResponse(
+                voter_id=peer_id,
+                term=term,
+                vote_granted=False,
+                reason="no_peer_url_configured",
+            )
+        body_bytes = json.dumps(
+            {
+                "candidate_id": candidate_id,
+                "fencing_token": int(fencing_token),
+                "term": int(term),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        ts_str = str(int(time.time()))
+        sig = compute_mesh_hmac_signature(ts_str, body_bytes, secret=secret_bytes)
+        headers = {
+            "Content-Type": "application/json",
+            MESH_TS_HEADER: ts_str,
+            MESH_SIG_HEADER: sig,
+        }
+
+        async def _send() -> VoteResponse:
+            async with _create_mesh_peer_async_client(
+                base_url, timeout_sec=timeout_sec, transport=transport
+            ) as client:
+                resp = await client.post(
+                    f"{base_url}/api/mesh/request-vote",
+                    content=body_bytes,
+                    headers=headers,
+                )
+            if resp.status_code != 200:
+                return VoteResponse(
+                    voter_id=peer_id,
+                    term=term,
+                    vote_granted=False,
+                    reason=f"vote_rpc_http_{resp.status_code}",
+                )
+            data = resp.json()
+            return VoteResponse(
+                voter_id=str(data.get("voter_id", peer_id)),
+                term=int(data.get("term", term)),
+                vote_granted=bool(data.get("vote_granted", False)),
+                fencing_token=int(data.get("fencing_token", 0)),
+                reason=str(data.get("reason", "")),
+            )
+
+        try:
+            return _run_coro_sync(_send(), timeout_sec=timeout_sec)
+        except Exception as exc:
+            logger.debug("Authenticated mesh vote RPC to %s failed: %s", peer_id, exc)
+            return VoteResponse(
+                voter_id=peer_id,
+                term=term,
+                vote_granted=False,
+                reason=f"vote_rpc_error:{type(exc).__name__}",
+            )
+
+    return _vote_rpc
+
+
+def build_authenticated_mesh_handoff_rpc(
+    peer_urls: dict[str, str],
+    *,
+    shared_secret: bytes | str,
+    local_node_id: str | None = None,
+    timeout_sec: float = 5.0,
+    transport: Any | None = None,
+) -> HandoffRPC:
+    """Build an optional HMAC-authenticated HTTP ``HandoffRPC`` targeting ``POST /api/mesh/handoff-ack``."""
+    urls = {str(k): str(v).rstrip("/") for k, v in peer_urls.items() if str(v).strip()}
+    secret_bytes = (
+        shared_secret.encode("utf-8")
+        if isinstance(shared_secret, str)
+        else bytes(shared_secret)
+    )
+
+    async def _handoff_rpc(
+        target_node_id: str,
+        camera_id: int,
+        fencing_token: int,
+    ) -> bool:
+        if local_node_id is not None and target_node_id == local_node_id:
+            return True
+        base_url = urls.get(target_node_id)
+        if not base_url:
+            return False
+        body_bytes = json.dumps(
+            {
+                "camera_id": int(camera_id),
+                "fencing_token": int(fencing_token),
+                "target_node_id": target_node_id,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        ts_str = str(int(time.time()))
+        sig = compute_mesh_hmac_signature(ts_str, body_bytes, secret=secret_bytes)
+        headers = {
+            "Content-Type": "application/json",
+            MESH_TS_HEADER: ts_str,
+            MESH_SIG_HEADER: sig,
+        }
+        async with _create_mesh_peer_async_client(
+            base_url, timeout_sec=timeout_sec, transport=transport
+        ) as client:
+            resp = await client.post(
+                f"{base_url}/api/mesh/handoff-ack",
+                content=body_bytes,
+                headers=headers,
+            )
+        if resp.status_code != 200:
+            return False
+        data = resp.json()
+        return bool(data.get("acknowledged", False))
+
+    return _handoff_rpc
 
 
 class MeshRole(str, enum.Enum):
@@ -100,6 +391,7 @@ class MeshClusterOrchestrator:
         node_id: str = "sentinel-local-node-01",
         *,
         cluster_members: Iterable[str] | None = None,
+        peer_urls: dict[str, str] | None = None,
         expected_cluster_size: int | None = None,
         vote_rpc: VoteRPC | None = None,
         handoff_rpc: HandoffRPC | None = None,
@@ -113,9 +405,15 @@ class MeshClusterOrchestrator:
         self.leader_id: str | None = None
         self.fencing_token: int = 0
         self.peers: dict[str, dict[str, Any]] = {}
+        self.peer_urls: dict[str, str] = {
+            str(k): str(v).rstrip("/")
+            for k, v in (peer_urls or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
         self.known_members: set[str] = {node_id}
         if cluster_members is not None:
             self.known_members.update(cluster_members)
+        self.known_members.update(self.peer_urls.keys())
         self._configured_cluster_size: int | None = (
             int(expected_cluster_size) if expected_cluster_size is not None else None
         )
@@ -128,6 +426,15 @@ class MeshClusterOrchestrator:
         """Register configured cluster member IDs so quorum never shrinks under partitions."""
         self.known_members.update(member_ids)
         self.known_members.add(self.node_id)
+
+    def register_peer_url(self, peer_id: str, base_url: str) -> None:
+        """Register a peer's HTTP base URL and ensure it is tracked in cluster membership."""
+        clean_id = str(peer_id).strip()
+        clean_url = str(base_url).strip().rstrip("/")
+        if clean_id:
+            self.known_members.add(clean_id)
+            if clean_url:
+                self.peer_urls[clean_id] = clean_url
 
     @property
     def total_cluster_nodes(self) -> int:
@@ -804,14 +1111,41 @@ MAX_TENANT_ORCHESTRATORS = 256
 
 
 def get_tenant_mesh_orchestrator(tenant_id: int) -> MeshClusterOrchestrator:
-    """Return an isolated ``MeshClusterOrchestrator`` scoped strictly to ``tenant_id``."""
+    """Return an isolated ``MeshClusterOrchestrator`` scoped strictly to ``tenant_id``.
+
+    Populates initial cluster membership from ``SENTINEL_MESH_PEERS`` (matching
+    ``sentinel/capabilities.py``). When peer HTTP URLs AND ``SENTINEL_MESH_SHARED_SECRET``
+    are configured, wires HMAC-authenticated HTTP ``vote_rpc`` and ``handoff_rpc`` helpers;
+    otherwise leaves transport unset (fail-closed ``no_handoff_transport_configured``).
+    """
     tid = int(tenant_id)
     with _ORCHESTRATOR_LOCK:
         orch = _TENANT_ORCHESTRATORS.get(tid)
         if orch is None:
             while len(_TENANT_ORCHESTRATORS) >= MAX_TENANT_ORCHESTRATORS:
                 _TENANT_ORCHESTRATORS.popitem(last=False)
-            orch = MeshClusterOrchestrator(node_id=f"sentinel-t{tid}-node-01")
+            node_id = f"sentinel-t{tid}-node-01"
+            peer_ids, peer_urls = parse_mesh_peers_env()
+            shared_secret = (os.environ.get("SENTINEL_MESH_SHARED_SECRET") or "").strip()
+            vote_rpc: VoteRPC | None = None
+            handoff_rpc: HandoffRPC | None = None
+            if peer_urls and shared_secret:
+                vote_rpc = build_authenticated_mesh_vote_rpc(
+                    peer_urls,
+                    shared_secret=shared_secret,
+                )
+                handoff_rpc = build_authenticated_mesh_handoff_rpc(
+                    peer_urls,
+                    shared_secret=shared_secret,
+                    local_node_id=node_id,
+                )
+            orch = MeshClusterOrchestrator(
+                node_id=node_id,
+                cluster_members=peer_ids,
+                peer_urls=peer_urls,
+                vote_rpc=vote_rpc,
+                handoff_rpc=handoff_rpc,
+            )
             _TENANT_ORCHESTRATORS[tid] = orch
         else:
             _TENANT_ORCHESTRATORS.move_to_end(tid)

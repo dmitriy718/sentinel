@@ -10,24 +10,24 @@ PAD models live in the dedicated `PAD_MODELS` registry in [`sentinel/faces/model
 | --- | --- |
 | Model ID (`PAD_MODEL`) | `minifasnet-v2-80` |
 | Artifact filename | `minifasnet_v2_80x80.onnx` |
-| Upstream source | `minivision-ai/Silent-Face-Anti-Spoofing` (`resources/anti_spoof_models/2.7_80x80_MiniFASNetV2.pth` ONNX export) |
+| Upstream source | `minivision-ai/Silent-Face-Anti-Spoofing` (`2.7_80x80_MiniFASNetV2.pth`, opset 17 ONNX release via `yakhyo/face-anti-spoofing`) |
 | License (SPDX) | `Apache-2.0` |
-| Input tensor | `1 x 3 x 80 x 80` float32 RGB normalized to `[0, 1]` |
+| Pinned SHA-256 (`PAD_MODELS`) | `b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907` (`1,743,581` bytes) |
+| Input tensor | `1 x 3 x 80 x 80` float32 `BGR [0..255]` (`NCHW`), extracted via `2.7x` full-frame context crop (`extract_pad_crop(..., scale=2.7)`) |
 | Output-class convention | 3-class softmax logits: `live_index = 1`, `spoof_indices = [0, 2]` |
 | Runtime execution provider | `CUDAExecutionProvider` only (`disable_cpu_ep_fallback = "1"`, `SLOT_FACE_ORT_P2` VRAM budget + `p2_minifasnet_80` zeroization on gate close) |
-| Integrity pinning | Operator-pinned SHA-256 required in production (`faces.pad_model_sha256` / `SENTINEL_FACES__PAD_MODEL_SHA256` or pinned `PAD_MODELS` digest) |
+| Integrity pinning | Code-pinned SHA-256 in `PAD_MODELS` (`b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907`); operators may override with a site-exported digest via `faces.pad_model_sha256` / `SENTINEL_FACES__PAD_MODEL_SHA256` |
 
 ### Provisioning & Verification
 
-Because upstream `Silent-Face-Anti-Spoofing` distributes PyTorch `.pth` weights rather than a pre-hosted ONNX binary, Sentinel never fabricates or trusts an unverified digest:
+`PAD_MODELS["minifasnet-v2-80"]` in [`sentinel/faces/model_manifest.py`](../sentinel/faces/model_manifest.py) pins the immutable opset-17 ONNX release (`minifasnet_v2_80x80.onnx`, `1,743,581` bytes, SHA-256 `b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907`), and Sentinel refuses unverified or tampered weights at runtime:
 
-1. Export or provision `minifasnet_v2_80x80.onnx` into `<models_dir>/face/` (or `storage.face_models_dir`).
-2. Record its SHA-256 digest in `faces.pad_model_sha256` (or `SENTINEL_FACES__PAD_MODEL_SHA256`).
-3. Verify offline and write provenance metadata:
+1. Download, verify against the code-pinned SHA-256, and write provenance metadata into `<models_dir>/face/` (or `storage.face_models_dir`):
    ```bash
    python scripts/download_models.py --pad
    ```
-   Running `python scripts/download_models.py --face` also reports PAD verification status without touching the network for PAD.
+   Running `python scripts/download_models.py --face` also downloads and verifies YuNet, SFace, and `minifasnet_v2_80x80.onnx` together.
+2. For air-gapped or site-exported ONNX weights, place `minifasnet_v2_80x80.onnx` in `<models_dir>/face/`, set `faces.pad_model_sha256` (or `SENTINEL_FACES__PAD_MODEL_SHA256`) to its 64-hex SHA-256 digest, and run `python scripts/download_models.py --pad` to verify offline and write provenance metadata.
 
 ---
 
@@ -96,12 +96,26 @@ This validates:
 4. Runtime ORT inference error fail-closed blocking (`status="error"`, `skip_pad_error`).
 5. Deterministic synthetic attack-dataset evaluation across bona-fide RGB, print attack, screen replay, 3D mask, and monochrome/IR fixtures through both `MiniFASNetPAD` and `LiveFaceStage`.
 
-### B. Operator GPU Benchmark with Real Pinned ONNX Weights
+### B. Live RTX 5060 Operational Commissioning Observation (Unlabeled — NOT ISO/IEC 30107-3 Certification)
 
-> **Honesty boundary:** CI synthetic fixtures verify policy enforcement, preprocessing, class-index mapping, IR abstention, and fail-closed gating without GPU hardware or external datasets. Real biometric spoof-detection accuracy (`APCER` / `BPCER` / `ACER`) MUST be measured on target CUDA hardware using the operator's pinned `minifasnet_v2_80x80.onnx` weights before production commissioning.
+> **Strict evidence boundary:** Operational commissioning telemetry (`telemetry_kind="operational_unlabeled"`, `not_certification_evidence=True`) confirms end-to-end CUDA runtime execution, preprocessing parity (`BGR [0..255]`, `2.7x` full-frame context crop), and fail-closed gating stability on live camera feeds. Because live traffic lacks ground-truth bona-fide/attack labels across print, screen-replay, and 3D-mask PAIs, this observation is **operational commissioning evidence only** and MUST NOT be interpreted as ISO/IEC 30107-3 `APCER` / `BPCER` / `ACER` or biometric spoof-certification evidence.
+
+| Commissioning Field | Observed Value |
+| --- | --- |
+| Hardware / Runtime | NVIDIA GeForce RTX 5060 (`CUDAExecutionProvider`, `disable_cpu_ep_fallback = "1"`) |
+| Pinned Artifact | `minifasnet_v2_80x80.onnx` (`SHA-256: b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907`) |
+| Preprocessing | `80x80` float32 `BGR [0..255]`, `2.7x` full-frame context crop (`extract_pad_crop`) |
+| Policy Configuration | `pad_policy="required"`, `pad_ir_policy="abstain_block"` |
+| Observed Live Pass Rate | `83 / 90` (`92.2%`) live pass under `pad_policy="required"` |
+| Runtime PAD Errors | `0` (`skip_pad_error = 0`) |
+| Evidence Classification | Unlabeled operational commissioning evidence (`not_certification_evidence=True`; distinct from labeled ISO/IEC 30107-3 attack benchmarks) |
+
+### C. Operator GPU Benchmark with Real Pinned ONNX Weights (Labeled ISO/IEC 30107-3 Evaluation)
+
+> **Honesty boundary:** CI synthetic fixtures verify policy enforcement, preprocessing, class-index mapping, IR abstention, and fail-closed gating without GPU hardware or external datasets, and live RTX 5060 commissioning counters verify operational runtime health only. True biometric spoof-detection accuracy (`APCER`, `BPCER`, `ACER`, and exact 95% Wilson confidence intervals) MUST be measured on target CUDA hardware against a ground-truth labeled corpus using `evaluate_labeled_pad_dataset(...)` with the pinned `minifasnet_v2_80x80.onnx` weights before making site-level ISO/IEC 30107-3 accuracy claims.
 
 Recommended site commissioning benchmark steps:
-1. Provision and SHA-256-pin `minifasnet_v2_80x80.onnx` (`python scripts/download_models.py --pad`).
-2. Assemble an authorized benchmark corpus covering bona-fide RGB captures from target site cameras plus print, screen-replay, 3D-mask, and night-IR captures (or licensed academic benchmarks such as OULU-NPU, Replay-Attack, or CelebA-Spoof).
-3. Run `MiniFASNetPAD.from_models_dir(...)` over the corpus at the target `liveness_threshold` (default `0.75`), recording per-PAI `APCER`, `BPCER`, `ACER`, and p95 CUDA latency.
+1. Provision and verify the pinned `minifasnet_v2_80x80.onnx` artifact (`python scripts/download_models.py --pad`, SHA-256 `b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907`).
+2. Assemble an authorized ground-truth labeled benchmark corpus covering bona-fide RGB captures from target site cameras plus print (PAI-1), screen-replay (PAI-2), 3D-mask (PAI-3), and night-IR captures (or licensed academic benchmarks such as OULU-NPU, Replay-Attack, or CelebA-Spoof).
+3. Run `evaluate_labeled_pad_dataset(...)` with `MiniFASNetPAD.from_models_dir(...)` over `2.7x` full-frame BGR context crops at the target `liveness_threshold` (default `0.75`), recording per-PAI `APCER`, `BPCER`, `ACER`, 95% Wilson CIs, and p95 CUDA latency.
 4. Confirm `APCER <= 0.05` across print/replay PAIs, `BPCER <= 0.05` on bona-fide site RGB captures, and `100%` IR abstention blocking under `pad_ir_policy="abstain_block"` before opening live compliance gates.

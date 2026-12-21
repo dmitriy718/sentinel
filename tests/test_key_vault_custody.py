@@ -549,3 +549,210 @@ def test_host_bound_honest_status_legacy_v1_compat_and_prod_warning(
     )
     dev_report = validate_startup_config(dev_cfg, role="api", check_models=False)
     assert "VAULT_HOST_BOUND_ONLY" not in {f.code for f in dev_report.findings}
+
+
+# ---------------------------------------------------------------------------
+# 5. sentinelctl vault status / rewrap / verify-recovery CLI Workflows
+# ---------------------------------------------------------------------------
+
+
+def test_sentinelctl_vault_cli_status_rewrap_audit_replay_and_verify_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import asyncio
+
+    from sqlalchemy import select
+
+    from sentinel.cli.sentinelctl import main as sentinelctl_main
+    from sentinel.migrations.runner import run_migrations
+    from sentinel.models.audit import AuditLog
+    from sentinel.models.base import Base, get_engine, get_session
+    from sentinel.models.tenant import Tenant
+
+    monkeypatch.delenv("SENTINEL_VAULT_WRAP_KEY_FILE", raising=False)
+    monkeypatch.delenv("SENTINEL_VAULT_WRAP_KEY", raising=False)
+    monkeypatch.setenv("SENTINEL_VAULT_MACHINE_ID", "cli-vault-host-id-99")
+    monkeypatch.setattr("sentinel.provenance.key_vault.probe_tpm2_capability", lambda: (False, False))
+
+    vault_dir = tmp_path / "sentinel-data" / "secrets" / "key_vault"
+    ext_key_1 = tmp_path / "run_secrets" / "vault_wrap_v1.key"
+    wrong_key = tmp_path / "run_secrets" / "vault_wrap_wrong.key"
+    _write_external_key_file(ext_key_1)
+    _write_external_key_file(wrong_key)
+
+    # Seed a migrated SQLite DB with a tenant to verify AuditLog-linked rewrap & replay
+    db_path = tmp_path / "vault_audit.db"
+    db_url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+
+    async def _seed_db() -> None:
+        engine = get_engine(db_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            await run_migrations(engine)
+            async for session in get_session(engine):
+                session.add(Tenant(id=1, name="VaultOps", slug="vault-ops"))
+                await session.commit()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_seed_db())
+
+    # 1. Initialize vault in host_bound_only mode and inspect via `sentinelctl vault status --json`
+    init_vault = KeyVault(key_dir=vault_dir, wrap_provider=HostBoundSoftwareWrapProvider())
+    init_vault.rotate_epoch()
+    init_vault.close()
+
+    rc_status = sentinelctl_main(["vault", "status", "--key-dir", str(vault_dir), "--json"])
+    assert rc_status == 0
+    st_payload = json.loads(capsys.readouterr().out)
+    assert st_payload["ok"] is True
+    assert st_payload["custody_assurance"] == "host_bound_only"
+    assert st_payload["backend_type"] == "host_bound_software_ratchet"
+    assert st_payload["epoch_id"] == 1
+    assert st_payload["epoch_count"] == 2
+
+    sealed_before = (vault_dir / SEALED_STATE_FILENAME).read_bytes()
+
+    # 2. `sentinelctl vault rewrap --dry-run` validates target without modifying sealed file
+    rc_dry = sentinelctl_main([
+        "vault",
+        "rewrap",
+        "--key-dir",
+        str(vault_dir),
+        "--new-wrap-key-file",
+        str(ext_key_1),
+        "--dry-run",
+        "--execution-id",
+        "exec-vault-dry-1",
+        "--database-url",
+        db_url,
+        "--json",
+    ])
+    assert rc_dry == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True
+    assert dry_payload["status"] == "dry_run"
+    assert dry_payload["dry_run"] is True
+    assert dry_payload["execution_id"] == "exec-vault-dry-1"
+    assert dry_payload["audit_log_id"] is None
+    assert dry_payload["current_custody_assurance"] == "host_bound_only"
+    assert dry_payload["target_custody_assurance"] == "external_secret_kms"
+    assert dry_payload["target_wrap_key_separated"] is True
+    assert dry_payload["would_rewrap"] is True
+    assert (vault_dir / SEALED_STATE_FILENAME).read_bytes() == sealed_before
+
+    # 3. Live `sentinelctl vault rewrap` atomically upgrades custody, runs postcondition check & logs AuditLog
+    rc_live = sentinelctl_main([
+        "vault",
+        "rewrap",
+        "--key-dir",
+        str(vault_dir),
+        "--new-wrap-key-file",
+        str(ext_key_1),
+        "--execution-id",
+        "exec-vault-live-1",
+        "--database-url",
+        db_url,
+        "--json",
+    ])
+    assert rc_live == 0
+    live_payload = json.loads(capsys.readouterr().out)
+    assert live_payload["ok"] is True
+    assert live_payload["status"] == "rewrapped"
+    assert live_payload["dry_run"] is False
+    assert live_payload["execution_id"] == "exec-vault-live-1"
+    assert live_payload["idempotent_replay"] is False
+    assert isinstance(live_payload["audit_log_id"], int)
+    assert live_payload["previous_custody_assurance"] == "host_bound_only"
+    assert live_payload["new_custody_assurance"] == "external_secret_kms"
+    assert live_payload["postcondition_ok"] is True
+    assert live_payload["postcondition_recovery"]["ok"] is True
+    assert live_payload["epochs_preserved"] == 2
+    sealed_after = (vault_dir / SEALED_STATE_FILENAME).read_bytes()
+    assert sealed_after != sealed_before
+
+    # 4. Replay with same --execution-id returns cached AuditLog outcome without mutating vault
+    rc_replay = sentinelctl_main([
+        "vault",
+        "rewrap",
+        "--key-dir",
+        str(vault_dir),
+        "--new-wrap-key-file",
+        str(wrong_key),
+        "--execution-id",
+        "exec-vault-live-1",
+        "--database-url",
+        db_url,
+        "--json",
+    ])
+    assert rc_replay == 0
+    replay_payload = json.loads(capsys.readouterr().out)
+    assert replay_payload["idempotent_replay"] is True
+    assert replay_payload["audit_log_id"] == live_payload["audit_log_id"]
+    assert replay_payload["execution_id"] == "exec-vault-live-1"
+    assert (vault_dir / SEALED_STATE_FILENAME).read_bytes() == sealed_after
+
+    async def _count_audits() -> int:
+        engine = get_engine(db_url)
+        try:
+            async for session in get_session(engine):
+                rows = (
+                    await session.execute(
+                        select(AuditLog).where(AuditLog.action == "cli.vault.rewrap")
+                    )
+                ).scalars().all()
+                return len(rows)
+        finally:
+            await engine.dispose()
+        return 0
+
+    assert asyncio.run(_count_audits()) == 1
+
+    # 5. Stage a backup copy and run `sentinelctl vault verify-recovery` (positive & negative proofs)
+    backup_dir = tmp_path / "vault_backup_copy"
+    shutil.copytree(vault_dir, backup_dir)
+
+    rc_verify_ok = sentinelctl_main([
+        "vault",
+        "verify-recovery",
+        "--backup-dir",
+        str(backup_dir),
+        "--wrap-key-file",
+        str(ext_key_1),
+        "--json",
+    ])
+    assert rc_verify_ok == 0
+    verify_ok = json.loads(capsys.readouterr().out)
+    assert verify_ok["ok"] is True
+    assert verify_ok["custody_assurance"] == "external_secret_kms"
+    assert verify_ok["epochs_verified"] == [0, 1]
+    assert verify_ok["sign_verify_self_test_ok"] is True
+
+    # Negative check: host-bound provider MUST fail closed on externally-wrapped backup
+    rc_verify_host_fail = sentinelctl_main([
+        "vault",
+        "verify-recovery",
+        "--backup-dir",
+        str(backup_dir),
+        "--provider",
+        "host-bound",
+        "--json",
+    ])
+    assert rc_verify_host_fail == 1
+    verify_fail = json.loads(capsys.readouterr().out)
+    assert verify_fail["ok"] is False
+
+    # Negative check: wrong wrap key file MUST fail closed
+    rc_verify_wrong_fail = sentinelctl_main([
+        "vault",
+        "verify-recovery",
+        "--backup-dir",
+        str(backup_dir),
+        "--wrap-key-file",
+        str(wrong_key),
+        "--json",
+    ])
+    assert rc_verify_wrong_fail == 1
+    verify_wrong = json.loads(capsys.readouterr().out)
+    assert verify_wrong["ok"] is False

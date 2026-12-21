@@ -348,6 +348,14 @@ class PatternsConfig(BaseModel):
     stgcn_signing_public_key_path: str | None = None
     # Require a valid Ed25519 signature on the ST-GCN manifest (fail closed when missing or invalid).
     stgcn_require_signature: bool = False
+    # Optional ST-GCN evaluation quality-gate thresholds (enforced during artifact verification when set).
+    stgcn_require_eval_metrics: bool = False
+    stgcn_min_val_pr_auc: float | None = Field(default=None, ge=0.0, le=1.0)
+    stgcn_max_shadow_fpr: float | None = Field(default=None, ge=0.0, le=1.0)
+    # Optional path to a pinned Ed25519 public key PEM for cryptographic E-Net manifest verification.
+    enet_signing_public_key_path: str | None = None
+    # Require a valid Ed25519 signature on the E-Net manifest (fail closed when missing or invalid).
+    enet_require_signature: bool = False
 
 
 class VLMConfig(BaseModel):
