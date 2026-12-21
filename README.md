@@ -6,12 +6,13 @@
 
 **Local-First, GPU-Only AI Security & NVR — Real-Time Multi-Model CUDA Vision, Fail-Closed Anti-Spoofing, Optical Tamper Forensics & Cryptographic Evidence Custody**
 
+[![CI](https://github.com/dmitriy718/sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/dmitriy718/sentinel/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/badge/release-v4.5.0-0ea5e9?style=flat-square)](docs/releases/4.5.0.md)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-22c55e?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12-3776ab?style=flat-square)](pyproject.toml)
 [![CUDA](https://img.shields.io/badge/CUDA-13.0%20%7C%20JetPack%206.1-76b900?style=flat-square)](docs/ARM64_JETSON_DEPLOYMENT.md)
-[![Tests](https://img.shields.io/badge/tests-1%2C900%2B%20passing-10b981?style=flat-square)](docs/DEVELOPMENT.md)
-[![Audit](https://img.shields.io/badge/40--subsystem%20audit-8.90%2F10-6366f1?style=flat-square)](docs/CAPABILITY_MATRIX.md)
+[![Tests](https://img.shields.io/badge/tests-1%2C978%20passing-10b981?style=flat-square)](docs/DEVELOPMENT.md)
+[![Audit](https://img.shields.io/badge/40--subsystem%20audit-9.09%2F10-6366f1?style=flat-square)](docs/CAPABILITY_MATRIX.md)
 
 [Quick Start (3 min)](#quick-start-linux--nvidia-gpu) · [Live Hardware Benchmarks](#verified-hardware-benchmarks) · [How Sentinel Compares](#how-sentinel-compares) · [Architecture](#architecture-at-a-glance) · [Evolution (`v0.1` → `v4.5`)](#from-v010-to-v450) · [Capability Matrix](docs/CAPABILITY_MATRIX.md) · [Contributing](CONTRIBUTING.md)
 
@@ -43,7 +44,7 @@ Measured live on an **8 GB `NVIDIA GeForce RTX 5060 Laptop GPU`** running `v4.5.
 | Metric | Measured Result (`v4.5.0`) | Notes |
 |---|---|---|
 | **Total Sentinel GPU VRAM** | **`1,364 MiB`** (`1,110` inference + `254` faces) | Leaves `> 6.7 GiB` free on an 8 GB GPU (co-ran safely alongside `llama-server` peaking at `93%` host VRAM) |
-| **Long-Run VRAM Drift** | **`0.0 MiB`** | Flat across continuous multi-hour soak (`VRAMLedger` + NVML reconciliation) |
+| **Long-Run VRAM Drift** | **`0.0 MiB`** | Flat across `85+` cumulative soak hours (`18h+` continuous on `v4.5.0`, live soak ongoing; `VRAMLedger` + NVML reconciliation) |
 | **Pose Inference (`RTMPose-t`)** | **`4.5 – 5.3 ms` p50** | CUDA stream `P1`, dynamic ROI bucketing |
 | **Optical Tamper Forensics** | **`1.0 – 2.2 ms`** | CUDA stream `P3` (`spray_blur`, `blackout`, `redirect`) |
 | **Live Anti-Spoofing (`MiniFASNet-V2`)** | **`92.2%` live pass (`83/90`)** | Full-frame `2.7×` crop, `pad_policy="required"`, `0` errors / `0` abstentions |
@@ -112,7 +113,7 @@ Sentinel has an uninterrupted, documented progression from initial commit throug
 | **`v3.0.0`** | GPU-Only & Early Warning | CUDA 13.0 / JetPack 6.1 strict GPU runtime, sub-100 ms WS AI Vision + Thought Trace, front-line compliance Face Recognition, identity-isolated `RTMPose-t` Early Warning + `ByteTrack` + E-Process Conformal Risk | [3.0.0 Release Notes](docs/releases/3.0.0.md) |
 | **`v4.0.0`** | Autonomous Multi-Modal & Crypto Edge | Zero-copy DLPack & WHEP SEI sync, optical tamper, clean-room COCO `RTMPose-t`, causal ST-GCN, metric 3D zones, co-resident-safe Edge VLM, `CrossCamPredictor`, mmWave radar, thermal + ONVIF PTZ, MiniFASNet PAD, GCC-PHAT DOA, C2PA + TSA + PQ/TPM2, DP-FedAvg, E2EE Shamir, TUF OTA, GPU `PrivacyRedactor`, 3D Twin & Replay Wall, PostgreSQL 17 HA & SDKs | [4.0.0 Release Notes](docs/releases/4.0.0.md) |
 | **`v4.1.0 – v4.4.0`** | 40-Subsystem Audit Hardening (Phases 1–4) | Evenly paced `0.1.0` releases closing `F-01`–`F-18` & `F-22`: SSRF IP pinning, media cleanup outbox, versioned 128/512-D embeddings, NVML VRAM leases, fail-closed WS/MJPEG revalidation, offline Merkle verifier, dual-owner footage outbox, camera credential migration gates, real-frame VLM runner, live OpenAPI Python/TS/Go SDKs, lazy D2H instrumentation, verifiable v2.0 redaction, ISO 30107-3 PAD telemetry | [Changelog](CHANGELOG.md) |
-| **`v4.5.0`** | Production Hardened & Pinned PAD | Closes `F-13`, `F-14`, `F-19`–`F-21` (40/40 subsystems audited `5.65 → 8.90/10`), Migrations `024`–`030`, transactional site-signed DP-FedAvg, quorum-fenced mesh handoff, signed streaming OTA, sandboxed ONNX plugins, TPM2/external-KEK `KeyVault`, 6-axis `integration_hardening` suite, out-of-the-box pinned `MiniFASNet-V2` PAD (`BGR [0..255]` + `2.7×` crop), synchronized CUDA `p0_stream` YOLO handoff | [4.5.0 Release Notes](docs/releases/4.5.0.md) |
+| **`v4.5.0`** | Production Hardened & Pinned PAD | Closes all `23/23` findings (`F-01`–`F-25`, 40/40 subsystems audited `5.55 → 9.09/10`, `1,978` passing tests), Migrations `024`–`030`, transactional site-signed DP-FedAvg, quorum-fenced mesh handoff, signed streaming OTA, sandboxed ONNX plugins, TPM2/external-KEK `KeyVault`, 6-axis `integration_hardening` suite, out-of-the-box pinned `MiniFASNet-V2` PAD (`BGR [0..255]` + `2.7×` crop), synchronized CUDA `p0_stream` YOLO handoff, LIFO middleware & IP anti-spray auth hardening | [4.5.0 Release Notes](docs/releases/4.5.0.md) |
 
 ---
 
