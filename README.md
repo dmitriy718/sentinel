@@ -6,8 +6,7 @@
 
 **Local-First, GPU-Only AI Security & NVR — Real-Time Multi-Model CUDA Vision, Fail-Closed Anti-Spoofing, Optical Tamper Forensics & Cryptographic Evidence Custody**
 
-[![CI](https://github.com/dmitriy718/sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/dmitriy718/sentinel/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v4.5.0-0ea5e9?style=flat-square)](docs/releases/4.5.0.md)
+[![Release](https://img.shields.io/badge/release-v4.5.0-0ea5e9?style=flat-square)](https://github.com/dmitriy718/sentinel/releases/tag/v4.5.0)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-22c55e?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12-3776ab?style=flat-square)](pyproject.toml)
 [![CUDA](https://img.shields.io/badge/CUDA-13.0%20%7C%20JetPack%206.1-76b900?style=flat-square)](docs/ARM64_JETSON_DEPLOYMENT.md)
