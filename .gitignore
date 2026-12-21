@@ -11,6 +11,7 @@ venv/
 !.env.example
 *.engine
 .superpowers/
+.worktrees/
 node_modules/
 .pytest_cache/
 .ruff_cache/
@@ -21,9 +22,39 @@ htmlcov/
 /data/
 /models/
 docker-compose.override.yml
+compose.gpu-e2e.yml
 nginx/ssl/
 frontend/playwright-report/
 frontend/test-results/
+
+# Local runtime state, databases, logs, and soak artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.part
+*.bak
+stress-72h/
+stress-72h-archive-*/
+scratch/
+
+# Downloaded binary model weights & release archives
+*.onnx
+*.pt
+*.pth
+*.trt
+*.provenance.json
+*.tar.gz
+
+# Private launch / review / audit working notes
+launch_kit.md
+LAUNCH_KIT.md
+docs/LAUNCH_KIT.md
+rankings.md
+rankings_scoreboard.md
+sentinelocreview.md
 
 # Secrets & certificates — never commit private keys
 *.key
@@ -46,5 +77,3 @@ config/sentinel.yaml
 # OS
 .DS_Store
 Thumbs.db
-.superpowers/
-.worktrees/
