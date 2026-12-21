@@ -37,6 +37,9 @@ FIRST_PARTY_IMAGE_PREFIXES = (
     "sentinel-core:",
     "sentinel-inference:",
     "sentinel-inference-jetson:",
+    "ghcr.io/dmitriy718/sentinel-core:",
+    "ghcr.io/dmitriy718/sentinel-inference:",
+    "ghcr.io/dmitriy718/sentinel-inference-jetson:",
 )
 
 ALLOWED_INIT_INFRA_CAPS: dict[str, frozenset[str]] = {

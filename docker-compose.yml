@@ -1,7 +1,7 @@
 name: sentinel
 
 x-core-service: &core-service
-  image: sentinel-core:4.5.0
+  image: ${SENTINEL_IMAGE_REGISTRY:-ghcr.io/dmitriy718}/sentinel-core:4.5.0
   build:
     context: .
     dockerfile: Dockerfile
@@ -47,7 +47,7 @@ x-core-service: &core-service
 
 services:
   data-init:
-    image: sentinel-core:4.5.0
+    image: ${SENTINEL_IMAGE_REGISTRY:-ghcr.io/dmitriy718}/sentinel-core:4.5.0
     build:
       context: .
       dockerfile: Dockerfile
@@ -246,7 +246,7 @@ services:
     mem_limit: 512m
 
   inference:
-    image: sentinel-inference:4.5.0
+    image: ${SENTINEL_IMAGE_REGISTRY:-ghcr.io/dmitriy718}/sentinel-inference:4.5.0
     build:
       context: .
       dockerfile: Dockerfile.inference
@@ -285,7 +285,7 @@ services:
 
   faces:
     # GPU identity matching (SFace on ONNX Runtime CUDA). Never runs on CPU.
-    image: sentinel-inference:4.5.0
+    image: ${SENTINEL_IMAGE_REGISTRY:-ghcr.io/dmitriy718}/sentinel-inference:4.5.0
     restart: unless-stopped
     runtime: nvidia
     init: true

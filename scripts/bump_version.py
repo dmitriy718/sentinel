@@ -134,7 +134,7 @@ def _update_dockerfile(text: str, version: str, rel_path: str) -> str:
 def _update_compose_main(text: str, version: str, rel_path: str) -> str:
     for image in ("sentinel-core", "sentinel-inference"):
         text = _sub_required(
-            rf"(image:\s*{re.escape(image)}:)[^\s]+",
+            rf"(image:\s*(?:[^\s]+/)?{re.escape(image)}:)[^\s]+",
             rf"\g<1>{version}",
             text,
             rel_path=rel_path,
@@ -145,7 +145,7 @@ def _update_compose_main(text: str, version: str, rel_path: str) -> str:
 
 def _update_compose_postgres(text: str, version: str, rel_path: str) -> str:
     return _sub_required(
-        r"(image:\s*sentinel-core:)[^\s]+",
+        r"(image:\s*(?:[^\s]+/)?sentinel-core:)[^\s]+",
         rf"\g<1>{version}",
         text,
         rel_path=rel_path,

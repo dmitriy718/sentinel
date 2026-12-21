@@ -176,14 +176,14 @@ def run_release_checks(
         versions[df] = (_dockerfile_version(root, df), ver)
 
     for image in ("sentinel-core", "sentinel-inference"):
-        matches = re.findall(rf"image:\s*{re.escape(image)}:([^\s]+)", compose)
+        matches = re.findall(rf"image:\s*(?:[^\s]+/)?{re.escape(image)}:([^\s]+)", compose)
         if not matches:
             raise RuntimeError(f"{image} release tag is missing from Compose")
         for idx, tag in enumerate(matches):
             key = image if idx == 0 else f"{image}[{idx}]"
             versions[key] = (tag, ver)
 
-    pg_matches = re.findall(r"image:\s*sentinel-core:([^\s]+)", postgres_compose)
+    pg_matches = re.findall(r"image:\s*(?:[^\s]+/)?sentinel-core:([^\s]+)", postgres_compose)
     if not pg_matches:
         raise RuntimeError("sentinel-core release tag is missing from docker-compose.postgres.yml")
     for idx, tag in enumerate(pg_matches):

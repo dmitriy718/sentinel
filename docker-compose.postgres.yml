@@ -17,7 +17,7 @@ x-postgres-client: &postgres-client
 
 services:
   postgres-init:
-    image: sentinel-core:4.5.0
+    image: ${SENTINEL_IMAGE_REGISTRY:-ghcr.io/dmitriy718}/sentinel-core:4.5.0
     build:
       context: .
       dockerfile: Dockerfile

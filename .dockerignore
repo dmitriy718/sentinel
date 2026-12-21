@@ -1,6 +1,12 @@
 .git
 .github
 .claude
+.worktrees
+scratch
+stress-72h*
+*.db
+*.db-wal
+*.db-shm
 __pycache__
 *.pyc
 *.pyo

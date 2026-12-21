@@ -102,12 +102,12 @@ def test_bump_version_dry_run_and_full_round_trip(tmp_path: Path):
         assert "ARG SENTINEL_VERSION=4.2.5" in (repo / df).read_text(encoding="utf-8")
 
     compose_main = (repo / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "image: sentinel-core:4.2.5" in compose_main
-    assert "image: sentinel-inference:4.2.5" in compose_main
+    assert "/sentinel-core:4.2.5" in compose_main
+    assert "/sentinel-inference:4.2.5" in compose_main
     assert "4.0.0" not in compose_main
 
     compose_pg = (repo / "docker-compose.postgres.yml").read_text(encoding="utf-8")
-    assert "image: sentinel-core:4.2.5" in compose_pg
+    assert "/sentinel-core:4.2.5" in compose_pg
 
     compose_jetson = (repo / "docker-compose.jetson.yml").read_text(encoding="utf-8")
     assert "image: sentinel-inference-jetson:4.2.5-jp61" in compose_jetson

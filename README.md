@@ -121,9 +121,9 @@ Sentinel has an uninterrupted, documented progression from initial commit throug
 Prerequisites: Docker Engine 26+ with Compose v2, NVIDIA Driver `580+`, and the NVIDIA Container Toolkit.
 
 ```bash
-# 1. Configure & build 4.5.0 containers (or pull pre-built images from GHCR once published)
+# 1. Configure & pull pre-built 4.5.0 images from GHCR (or run `docker compose build` to build locally)
 cp config/sentinel.yaml.example config/sentinel.yaml
-docker compose build
+docker compose pull
 
 # 2. Bootstrap initial admin & download pinned offline models (Detector + YuNet + SFace + MiniFASNet-V2 PAD + RTMPose-t)
 read -rsp "Administrator password: " SENTINEL_BOOTSTRAP_PASSWORD && echo
