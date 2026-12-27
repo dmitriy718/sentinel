@@ -316,7 +316,39 @@ class PluginRegistry:
         self._instances: dict[str, BasePlugin] = {}
         self._manifests: dict[str, PluginManifest] = {}
         self._sandbox: dict[str, PluginSandboxState] = {}
+        self._tenant_breakers: dict[tuple[int | None, str], PluginSandboxState] = {}
         self._register_builtins()
+
+    def _get_or_create_breaker_state(
+        self,
+        key: str,
+        plugin_id: str,
+        tenant_id: int | None,
+    ) -> PluginSandboxState | None:
+        base_state = self._sandbox.get(key)
+        if base_state is None:
+            return None
+        if tenant_id is None or base_state.tenant_id == int(tenant_id):
+            return base_state
+        # Shared built-in plugin: isolate circuit-breaker state per (tenant_id, plugin_id)
+        tb_key = (int(tenant_id), plugin_id)
+        state = self._tenant_breakers.get(tb_key)
+        if state is None:
+            state = PluginSandboxState(
+                plugin_id=base_state.plugin_id,
+                tenant_id=int(tenant_id),
+                execution_mode=base_state.execution_mode,
+                is_active=base_state.is_active,
+                capabilities=base_state.capabilities,
+                reserved_vram_mb=base_state.reserved_vram_mb,
+                declared_vram_mb=base_state.declared_vram_mb,
+                vram_mb=base_state.vram_mb,
+                latency_sla_ms=base_state.latency_sla_ms,
+                execution_provider=base_state.execution_provider,
+                max_sla_breaches=base_state.max_sla_breaches,
+            )
+            self._tenant_breakers[tb_key] = state
+        return state
 
     @property
     def vram_ledger(self) -> VRAMLedger:
@@ -500,9 +532,9 @@ class PluginRegistry:
     def get_plugin_state(
         self, plugin_id: str, *, tenant_id: int | None = None
     ) -> PluginSandboxState | None:
-        """Return the ``PluginSandboxState`` for ``plugin_id`` if registered."""
+        """Return the ``PluginSandboxState`` for ``(tenant_id, plugin_id)`` if registered."""
         key = self._resolve_key(plugin_id, tenant_id)
-        return self._sandbox.get(key)
+        return self._get_or_create_breaker_state(key, plugin_id, tenant_id)
 
     def get_last_execution_telemetry(
         self, plugin_id: str, *, tenant_id: int | None = None
@@ -518,7 +550,7 @@ class PluginRegistry:
         self, plugin_id: str, *, tenant_id: int | None = None
     ) -> dict[str, Any]:
         key = self._resolve_key(plugin_id, tenant_id)
-        state = self._sandbox.get(key)
+        state = self._get_or_create_breaker_state(key, plugin_id, tenant_id)
         if state is None:
             raise KeyError(f"Plugin '{plugin_id}' not found")
         return state.to_dict()
@@ -527,7 +559,7 @@ class PluginRegistry:
         self, plugin_id: str, *, tenant_id: int | None = None
     ) -> None:
         key = self._resolve_key(plugin_id, tenant_id)
-        state = self._sandbox.get(key)
+        state = self._get_or_create_breaker_state(key, plugin_id, tenant_id)
         if state is None:
             raise KeyError(f"Plugin '{plugin_id}' not found")
         state.reset()
@@ -558,6 +590,8 @@ class PluginRegistry:
                     pass
             had_manifest = self._manifests.pop(key, None) is not None
             self._sandbox.pop(key, None)
+            for tb_key in [k for k in self._tenant_breakers if k[1] == plugin_id and (tenant_id is None or k[0] == int(tenant_id))]:
+                self._tenant_breakers.pop(tb_key, None)
             freed = self._vram_ledger.release(SLOT_PLUGIN_SANDBOX, key)
             removed_any = removed_any or had_manifest or inst is not None or freed > 0
         return removed_any
@@ -817,7 +851,7 @@ class PluginRegistry:
     ) -> list[dict[str, Any]]:
         """Invoke an active builtin or signed ONNX vision detector behind the SLA circuit breaker."""
         key = self._resolve_key(plugin_id, tenant_id)
-        state = self._sandbox.get(key)
+        state = self._get_or_create_breaker_state(key, plugin_id, tenant_id)
         if state is not None and state.execution_mode == "metadata_only":
             raise PluginNotExecutableError("plugin_not_executable_metadata_only")
 

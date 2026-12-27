@@ -33,7 +33,7 @@ from sentinel.footage.changes import (
 from sentinel.footage.inline import respond_after_approval
 from sentinel.footage.policy import RETENTION_MAX_DAYS, RETENTION_MIN_DAYS
 from sentinel.inference.recommendation import SUPPORTED_DETECTORS
-from sentinel.middleware.rate_limit import auth_limiter
+from sentinel.middleware.rate_limit import auth_limiter, enforce_rate_limit
 from sentinel.models.auth_session import AuthSession
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
@@ -42,6 +42,7 @@ from sentinel.notifications.preferences import (
     decrypt_preferences,
     encrypt_preferences,
 )
+from sentinel.services.session_revocation import publish_revocations_async
 from sentinel.utils.audit import log_audit
 from sentinel.utils.config_file import update_config_file
 from sentinel.utils.runtime_flags import get_runtime_flags, set_runtime_flag
@@ -113,6 +114,10 @@ def _decrypt_secrets(prefs: dict) -> dict:
     return decrypt_preferences(prefs)
 
 
+def _masked_secret_sentinel(value: str) -> str:
+    return value[:4] + "****" + value[-4:] if len(value) > 8 else "****"
+
+
 def _mask_secrets(prefs: dict | None) -> dict:
     """Return prefs with sensitive fields masked for display."""
     if not prefs:
@@ -126,7 +131,7 @@ def _mask_secrets(prefs: dict | None) -> dict:
         channel_masked = {}
         for k, v in config.items():
             if k in _SECRET_KEYS and v:
-                channel_masked[k] = str(v)[:4] + "****" + str(v)[-4:] if len(str(v)) > 8 else "****"
+                channel_masked[k] = _masked_secret_sentinel(str(v))
             else:
                 channel_masked[k] = v
         masked[channel] = channel_masked
@@ -163,8 +168,12 @@ async def update_notification_prefs(
             continue
         existing_channel = current_prefs.get(channel, {})
         for key, value in config.items():
-            if key in _SECRET_KEYS and isinstance(value, str) and "****" in value:
-                continue  # Skip masked values — keep existing secret
+            if key in _SECRET_KEYS and isinstance(value, str):
+                existing_secret = existing_channel.get(key)
+                if existing_secret and value == _masked_secret_sentinel(str(existing_secret)):
+                    continue  # Skip exact masked sentinel — keep existing secret
+                if not existing_secret and value == "****":
+                    continue
             if value is not None:
                 existing_channel[key] = value
         current_prefs[channel] = existing_channel
@@ -187,10 +196,17 @@ async def update_notification_prefs(
 @router.post("/notifications/test/{channel}")
 async def test_notification_channel(
     channel: str,
+    request: Request,
     user: User = Depends(get_current_user),
 ):
     """Send a test notification through a specific channel."""
     require_write_access(user)
+    await enforce_rate_limit(
+        request,
+        identity=f"tenant:{user.tenant_id}:user:{user.id}",
+        group_override="settings:notifications_test",
+        limit_override=(10, 60),
+    )
 
     prefs = _decrypt_secrets(user.notification_prefs or {})
     channel_config = prefs.get(channel)
@@ -222,6 +238,7 @@ async def test_notification_channel(
 
 @router.post("/notifications/test")
 async def test_all_notification_channels(
+    request: Request,
     user: User = Depends(get_current_user),
 ):
     """Send a test notification through ALL configured and enabled channels.
@@ -231,6 +248,12 @@ async def test_all_notification_channels(
     and their delivery status.
     """
     require_write_access(user)
+    await enforce_rate_limit(
+        request,
+        identity=f"tenant:{user.tenant_id}:user:{user.id}",
+        group_override="settings:notifications_test",
+        limit_override=(10, 60),
+    )
 
     prefs = _decrypt_secrets(user.notification_prefs or {})
     _KNOWN_CHANNELS = {"email", "telegram", "sms", "whatsapp", "slack"}
@@ -264,7 +287,13 @@ async def test_all_notification_channels(
             max_retries=1,  # Only 1 retry for test notifications to keep it fast
             base_delay=1.0,
         )
-        results.append(result)
+        results.append(
+            {
+                "channel": result.get("channel", channel_name),
+                "delivery_status": result.get("delivery_status", "failed"),
+                "retry_count": int(result.get("retry_count") or 0),
+            }
+        )
 
     return {
         "status": "completed",
@@ -558,6 +587,14 @@ async def toggle_detect_all(
     require_write_access(user)
     config = load_config()
     await set_runtime_flag(config, user.tenant_id, "detect_all", enabled)
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="settings.detect_all_enabled",
+        resource_type="settings",
+    )
+    await session.commit()
     _send_audit_notification(user.email, "Detect-all toggled",
                              f"Detect-all mode {'enabled' if enabled else 'disabled'}")
     return {"detect_all": enabled}
@@ -683,6 +720,7 @@ async def change_password(
         details={"email": user.email},
     )
     await session.commit()
+    await publish_revocations_async([user.id])
     response.delete_cookie("sentinel_access", path="/api")
     response.delete_cookie("sentinel_refresh", path="/api/auth")
 

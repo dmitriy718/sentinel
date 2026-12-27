@@ -209,3 +209,84 @@ describe('Settings unsaved-change protection', () => {
     link.remove()
   })
 })
+
+describe('Settings tab non-401 error states', () => {
+  it('renders an alert and Retry button instead of infinite loading in System, Account, and Preferences tabs', async () => {
+    let failSystem = true
+    let failAccount = true
+    let failPrefs = true
+    server.use(
+      http.get('/api/settings/system', () =>
+        failSystem
+          ? HttpResponse.json({ detail: 'System unavailable' }, { status: 500 })
+          : HttpResponse.json({
+              confidence_threshold: 0.4,
+              retention_days: 30,
+              storage_quota_gb: 100,
+              model_name: 'yolov8s',
+              precision: 'fp16',
+              input_size: 640,
+              resource_mode: 'balanced',
+              timezone: 'UTC',
+              clip_saving: true,
+              detect_all: false,
+              can_manage_appliance: true,
+            }),
+      ),
+      http.get('/api/settings/account', () =>
+        failAccount
+          ? HttpResponse.json({ detail: 'Account unavailable' }, { status: 500 })
+          : HttpResponse.json({
+              tenant_name: 'Acme',
+              subscription_tier: 'standard',
+              storage_quota_gb: 100,
+              user_email: 'owner@acme.test',
+              user_role: 'owner',
+              support_contact: 'support@horizonsvc.com',
+              support_phone: '864-555-0100',
+            }),
+      ),
+      http.get('/api/settings/notification-types', () =>
+        failPrefs
+          ? HttpResponse.json({ detail: 'Prefs unavailable' }, { status: 500 })
+          : HttpResponse.json({
+              alert_critical: true,
+              alert_high: true,
+              alert_medium: false,
+              alert_low: false,
+              alert_info: false,
+              camera_online: false,
+              camera_offline: true,
+              system_error: true,
+              system_warning: false,
+              disk_space_low: true,
+              gpu_temp_high: true,
+              password_changed: true,
+              settings_changed: false,
+              login_from_new_ip: true,
+            }),
+      ),
+    )
+
+    const user = userEvent.setup()
+    renderSettings()
+
+    await user.click(screen.getByRole('tab', { name: 'System' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('System unavailable')
+    failSystem = false
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('AI inference and storage configuration')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('tab', { name: 'Account' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Account unavailable')
+    failAccount = false
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Account Information')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('tab', { name: 'Alerts' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Prefs unavailable')
+    failPrefs = false
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Security Alerts')).toBeInTheDocument()
+  })
+})

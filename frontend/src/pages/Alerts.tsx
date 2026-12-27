@@ -142,6 +142,8 @@ export default function Alerts() {
     return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
   });
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [videoFailedId, setVideoFailedId] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<EvidenceReceipt | null>(null);
   const [receiptLoading, setReceiptLoading] = useState(false);
   const [cameraSiteMap, setCameraSiteMap] = useState<Record<number, number>>({});
@@ -159,6 +161,10 @@ export default function Alerts() {
     try {
       const { data } = await alertsApi.list(params);
       setAlertList(data);
+      setError(null);
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(detail || 'Failed to load alerts.');
     } finally {
       setLoading(false);
     }
@@ -207,10 +213,16 @@ export default function Alerts() {
   }, [fetchAlerts]);
 
   const handleStatusUpdate = async (alertId: number, status: string) => {
-    await alertsApi.updateStatus(alertId, status);
-    fetchAlerts();
-    if (selectedAlert?.id === alertId) {
-      setSelectedAlert({ ...selectedAlert, status });
+    setError(null);
+    try {
+      await alertsApi.updateStatus(alertId, status);
+      void fetchAlerts();
+      if (selectedAlert?.id === alertId) {
+        setSelectedAlert({ ...selectedAlert, status });
+      }
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(detail || 'Failed to update alert status.');
     }
   };
 
@@ -238,9 +250,13 @@ export default function Alerts() {
   const verifyEvidence = async () => {
     if (!selectedAlert) return;
     setReceiptLoading(true);
+    setError(null);
     try {
       const { data } = await alertsApi.receipt(selectedAlert.id);
       setReceipt(data);
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(detail || 'Failed to verify evidence receipt.');
     } finally {
       setReceiptLoading(false);
     }
@@ -277,6 +293,7 @@ export default function Alerts() {
 
           {/* Camera Filter */}
           <select
+            aria-label="Filter alerts by camera"
             value={cameraFilter ?? ''}
             onChange={(e) => setCameraFilter(e.target.value ? Number(e.target.value) : undefined)}
             className="input-field w-auto text-xs py-1.5"
@@ -288,6 +305,16 @@ export default function Alerts() {
           </select>
         </div>
       </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {/* Content */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
@@ -312,7 +339,11 @@ export default function Alerts() {
                 onSelect={() => {
                   setReceipt(null);
                   setAttachMessage(null);
-                  alertsApi.get(alert.id).then(({ data }) => setSelectedAlert(data));
+                  setVideoFailedId(null);
+                  setError(null);
+                  alertsApi.get(alert.id)
+                    .then(({ data }) => setSelectedAlert(data))
+                    .catch(() => setError('Failed to load alert details.'));
                 }}
                 getCameraName={getCameraName}
                 index={i}
@@ -327,12 +358,14 @@ export default function Alerts() {
             <div className="glass-card overflow-hidden sticky top-6 animate-slide-in-right">
               {/* Video/Image */}
               <div className="aspect-video bg-slate-800/80 flex items-center justify-center overflow-hidden relative">
-                {selectedAlert.clip_path ? (
+                {selectedAlert.clip_path && videoFailedId !== selectedAlert.id ? (
                   <video
                     src={selectedAlert.clip_path}
                     controls
                     autoPlay
+                    muted
                     playsInline
+                    onError={() => setVideoFailedId(selectedAlert.id)}
                     className="w-full h-full object-contain"
                   />
                 ) : selectedAlert.thumbnail_path ? (

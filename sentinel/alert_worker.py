@@ -17,7 +17,7 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from redis.exceptions import RedisError
 import redis.asyncio as async_redis
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -169,6 +169,11 @@ async def persist_alert(
                 "simulation": event.simulation,
             }
         )
+        event_ts = (
+            event.timestamp
+            if event.timestamp.tzinfo is not None
+            else event.timestamp.replace(tzinfo=timezone.utc)
+        )
         alert = Alert(
             source_event_id=event_id,
             tenant_id=event.tenant_id,
@@ -179,7 +184,7 @@ async def persist_alert(
             confidence=event.confidence,
             bbox=event.bbox,
             metadata_=alert_metadata,
-            created_at=event.timestamp.astimezone(timezone.utc),
+            created_at=event_ts.astimezone(timezone.utc),
         )
         session.add(alert)
         try:
@@ -292,6 +297,7 @@ async def persist_alert(
                     budget = (
                         configured_budget
                         if isinstance(configured_budget, int)
+                        and not isinstance(configured_budget, bool)
                         else 60
                     )
                     if (
@@ -383,10 +389,13 @@ async def finalize_clip(
                     f"Parent Alert for source_event_id={event.source_event_id} not yet committed"
                 )
             return False
+        if clip.recording_status != "pending":
+            return clip.recording_status == "ready"
         output = Path(clip_path)
         ready = (
             event.error is None
             and event.size_bytes > 0
+            and not output.is_symlink()
             and output.is_file()
             and output.stat().st_size == event.size_bytes
         )
@@ -473,19 +482,23 @@ async def deliver_pending_notifications(
     now = datetime.now(timezone.utc)
     dispatcher = NotificationDispatcher()
     delivered_count = 0
+    pending_clip_exists = (
+        select(AlertClip.id)
+        .where(
+            AlertClip.alert_id == Alert.id,
+            AlertClip.recording_status == "pending",
+        )
+        .exists()
+    )
     async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-        result = await session.execute(
-            select(AlertNotification, Alert, User, Camera, AlertClip)
+        stmt = (
+            select(AlertNotification.id)
             .join(Alert, Alert.id == AlertNotification.alert_id)
             .join(User, User.id == AlertNotification.user_id)
-            .outerjoin(Camera, Camera.id == Alert.camera_id)
-            .outerjoin(AlertClip, AlertClip.alert_id == Alert.id)
             .where(
                 AlertNotification.delivery_status == "pending",
-                or_(
-                    AlertClip.id.is_(None),
-                    AlertClip.recording_status.in_(("ready", "failed")),
-                ),
+                User.is_active.is_(True),
+                ~pending_clip_exists,
                 or_(
                     AlertNotification.next_attempt_at.is_(None),
                     AlertNotification.next_attempt_at <= now,
@@ -494,14 +507,65 @@ async def deliver_pending_notifications(
             .order_by(AlertNotification.id)
             .limit(limit)
         )
-        rows = result.all()
-        for notification, alert, user, camera, clip in rows:
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update(skip_locked=True, of=AlertNotification)
+        candidate_ids = list((await session.execute(stmt)).scalars().all())
+        await session.commit()
+
+        for notif_id in candidate_ids:
+            claimed = await session.execute(
+                update(AlertNotification)
+                .where(
+                    AlertNotification.id == notif_id,
+                    AlertNotification.delivery_status == "pending",
+                )
+                .values(delivery_status="sending", status="sending")
+            )
+            await session.commit()
+            if claimed.rowcount != 1:
+                continue
+
+            row = (
+                await session.execute(
+                    select(AlertNotification, Alert, User, Camera)
+                    .join(Alert, Alert.id == AlertNotification.alert_id)
+                    .join(User, User.id == AlertNotification.user_id)
+                    .outerjoin(Camera, Camera.id == Alert.camera_id)
+                    .where(AlertNotification.id == notif_id)
+                )
+            ).one_or_none()
+            if row is None:
+                continue
+            notification, alert, user, camera = row
+            if not user.is_active:
+                notification.delivery_status = "failed"
+                notification.status = "failed"
+                notification.last_error = "Recipient user is inactive"
+                notification.next_attempt_at = None
+                await session.commit()
+                continue
+
+            clip = await session.scalar(
+                select(AlertClip)
+                .where(
+                    AlertClip.alert_id == alert.id,
+                    AlertClip.recording_status.in_(("ready", "failed")),
+                )
+                .order_by(
+                    (AlertClip.recording_status == "ready").desc(),
+                    AlertClip.id.desc(),
+                )
+                .limit(1)
+            )
             preferences = decrypt_preferences(user.notification_prefs or {})
             channel_config = preferences.get(notification.channel)
             if not isinstance(channel_config, dict) or not channel_config.get("enabled"):
                 notification.delivery_status = "failed"
                 notification.status = "failed"
                 notification.last_error = "Notification channel is disabled or invalid"
+                notification.next_attempt_at = None
+                await session.commit()
                 continue
 
             if pattern_notify.handles(alert.alert_type):
@@ -531,15 +595,22 @@ async def deliver_pending_notifications(
                         "alert-thumbnail" if clip and clip.thumbnail_path else None
                     ),
                 )
-            outcome = await dispatch_with_tracking(
-                channel=notification.channel,
-                message=message,
-                channel_config=channel_config,
-                thumbnail_path=clip.thumbnail_path if clip else None,
-                clip_path=clip.file_path if clip else None,
-                html_body=html if notification.channel == "email" else None,
-                max_retries=0,
-            )
+            try:
+                outcome = await dispatch_with_tracking(
+                    channel=notification.channel,
+                    message=message,
+                    channel_config=channel_config,
+                    thumbnail_path=clip.thumbnail_path if clip else None,
+                    clip_path=clip.file_path if clip else None,
+                    html_body=html if notification.channel == "email" else None,
+                    max_retries=0,
+                    tenant_id=alert.tenant_id,
+                )
+            except Exception as exc:
+                outcome = {
+                    "delivery_status": "failed",
+                    "last_error": f"provider_error:{type(exc).__name__}",
+                }
             if outcome["delivery_status"] == "delivered":
                 notification.delivery_status = "delivered"
                 notification.status = "sent"
@@ -556,13 +627,13 @@ async def deliver_pending_notifications(
                 else:
                     notification.delivery_status = "pending"
                     notification.status = "queued"
-                    notification.next_attempt_at = now + timedelta(
+                    notification.next_attempt_at = datetime.now(timezone.utc) + timedelta(
                         seconds=min(
                             300,
                             2 ** notification.retry_count * 5,
                         )
                     )
-        await session.commit()
+            await session.commit()
     return delivered_count
 
 
@@ -758,8 +829,10 @@ async def reconcile_pending_clips(
     engine: AsyncEngine,
     *,
     limit: int = 16,
+    config: SentinelConfig | None = None,
 ) -> int:
     """Recover finalization events lost to a process crash without blocking."""
+    cfg = config or load_config()
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=30)
     failed_cutoff = now - timedelta(minutes=2)
@@ -767,7 +840,8 @@ async def reconcile_pending_clips(
     to_seal: list[tuple[int, AlertClip]] = []
     async with async_sessionmaker(engine, expire_on_commit=False)() as session:
         result = await session.execute(
-            select(AlertClip)
+            select(AlertClip, Alert.tenant_id, Alert.camera_id)
+            .join(Alert, Alert.id == AlertClip.alert_id)
             .where(
                 AlertClip.recording_status == "pending",
                 AlertClip.created_at <= cutoff,
@@ -775,11 +849,35 @@ async def reconcile_pending_clips(
             .order_by(AlertClip.id)
             .limit(limit)
         )
-        for clip in result.scalars():
-            path = Path(clip.file_path)
+        for clip, tenant_id, camera_id in result.all():
+            created_at = clip.created_at
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            raw_path = Path(clip.file_path)
+            if raw_path.is_symlink() or camera_id is None:
+                clip.recording_status = "failed"
+                clip.failure_reason = "Clip path rejected during reconciliation"
+                clip.finalized_at = now
+                updated += 1
+                continue
+            try:
+                safe_path_str = _safe_media_path(
+                    clip.file_path, cfg, int(tenant_id), int(camera_id)
+                )
+            except ValueError:
+                clip.recording_status = "failed"
+                clip.failure_reason = "Clip path outside camera storage directory"
+                clip.finalized_at = now
+                updated += 1
+                continue
+            if not safe_path_str:
+                continue
+            path = Path(safe_path_str)
             stat = await asyncio.to_thread(
                 lambda candidate=path: (
-                    candidate.stat() if candidate.is_file() else None
+                    candidate.stat()
+                    if not candidate.is_symlink() and candidate.is_file()
+                    else None
                 )
             )
             if stat is not None and stat.st_size > 0:
@@ -790,19 +888,15 @@ async def reconcile_pending_clips(
                     path,
                 )
                 clip.finalized_at = now
-                tenant_id = await session.scalar(
-                    select(Alert.tenant_id).where(Alert.id == clip.alert_id)
-                )
-                if tenant_id is not None:
-                    to_seal.append((tenant_id, clip))
+                to_seal.append((int(tenant_id), clip))
                 updated += 1
-            else:
-                created_at = clip.created_at
-                if created_at.tzinfo is None:
-                    created_at = created_at.replace(tzinfo=timezone.utc)
-            if stat is None and created_at <= failed_cutoff:
+            elif created_at <= failed_cutoff:
                 clip.recording_status = "failed"
-                clip.failure_reason = "Recording did not finalize before timeout"
+                clip.failure_reason = (
+                    "Clip file was empty before timeout"
+                    if stat is not None
+                    else "Recording did not finalize before timeout"
+                )
                 clip.finalized_at = now
                 updated += 1
         if updated:
@@ -1021,6 +1115,9 @@ async def run_alert_worker(stop_event: asyncio.Event | None = None) -> None:
                     pass
                 backoff_s = min(10.0, backoff_s * 2.0)
 
+        if own_stop_event.is_set():
+            return
+
         logger.info(
             "Durable alert worker started (stream=%s consumer=%s)",
             STREAM_NAME,
@@ -1050,6 +1147,13 @@ async def run_alert_worker(stop_event: asyncio.Event | None = None) -> None:
         )
         last_reclaim_at = 0.0
         backoff_s = 0.5
+        subtask_started_at = {
+            "delivery": loop.time(),
+            "face": loop.time(),
+            "pattern": loop.time(),
+        }
+        subtask_backoff_s = {"delivery": 1.0, "face": 1.0, "pattern": 1.0}
+        subtask_next_restart_at = {"delivery": 0.0, "face": 0.0, "pattern": 0.0}
 
         while not own_stop_event.is_set():
             try:
@@ -1097,15 +1201,34 @@ async def run_alert_worker(stop_event: asyncio.Event | None = None) -> None:
                 backoff_s = min(10.0, backoff_s * 2.0)
                 continue
 
-            await reconcile_pending_clips(engine)
+            try:
+                await reconcile_pending_clips(engine, config=config)
+            except Exception:
+                logger.exception("Pending clip reconciliation failed")
+            now_mono = loop.time()
             for name, task_ref in (
                 ("delivery", delivery_task),
                 ("face", face_task),
                 ("pattern", pattern_task),
             ):
                 if task_ref.done() and not own_stop_event.is_set():
+                    if now_mono < subtask_next_restart_at[name]:
+                        continue
                     exc = task_ref.exception() if not task_ref.cancelled() else None
-                    logger.error("Alert worker subtask %s exited unexpectedly: %r", name, exc)
+                    alive_s = now_mono - subtask_started_at[name]
+                    if alive_s >= 60.0:
+                        subtask_backoff_s[name] = 1.0
+                    delay = subtask_backoff_s[name]
+                    logger.error(
+                        "Alert worker subtask %s exited unexpectedly after %.1fs: %r (restarting with %.1fs backoff)",
+                        name,
+                        alive_s,
+                        exc,
+                        delay,
+                    )
+                    subtask_next_restart_at[name] = now_mono + delay
+                    subtask_backoff_s[name] = min(60.0, delay * 2.0)
+                    subtask_started_at[name] = now_mono
                     if name == "delivery":
                         delivery_task = asyncio.create_task(_delivery_loop(engine), name="sentinel-outbound-delivery")
                     elif name == "face":

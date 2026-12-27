@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -14,12 +14,15 @@ class MeshNode(Base):
     """Cluster peer node in the decentralized edge mesh."""
 
     __tablename__ = "mesh_nodes"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "node_id", name="uq_mesh_nodes_tenant_node"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("tenants.id"), nullable=False, index=True
     )
-    node_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    node_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     hostname: Mapped[str] = mapped_column(String(100), nullable=False)
     ip_address: Mapped[str] = mapped_column(String(45), nullable=False)
     port: Mapped[int] = mapped_column(Integer, default=8000, nullable=False)
@@ -30,10 +33,10 @@ class MeshNode(Base):
     capacity_streams: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_heartbeat_at: Mapped[datetime] = mapped_column(
-        DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
 
@@ -41,6 +44,9 @@ class MeshStreamLease(Base):
     """Distributed camera stream lease assigned to an edge node."""
 
     __tablename__ = "mesh_stream_leases"
+    __table_args__ = (
+        UniqueConstraint("camera_id", name="uq_mesh_stream_leases_camera"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[int] = mapped_column(
@@ -59,5 +65,5 @@ class MeshStreamLease(Base):
         DateTime(timezone=True), nullable=True
     )
     lease_updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )

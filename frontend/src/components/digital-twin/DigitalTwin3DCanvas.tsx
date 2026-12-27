@@ -2,7 +2,7 @@
  * Interactive 3D Digital Twin Facility Canvas (F4.19) using React Three Fiber v9.
  * Gracefully degrades to a crisp architectural SVG/ARIA schematic when WebGL is absent.
  */
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { Canvas } from '@react-three/fiber';
 
 export interface TwinCameraMarker {
@@ -49,6 +49,18 @@ export const DigitalTwin3DCanvas: React.FC<DigitalTwin3DCanvasProps> = ({
   onSelectCamera,
 }) => {
   const webglReady = useMemo(() => hasWebGLSupport(), []);
+  const glRef = useRef<{ getContext: () => WebGLRenderingContext | WebGL2RenderingContext } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        glRef.current?.getContext()?.getExtension('WEBGL_lose_context')?.loseContext();
+      } catch {
+        // Ignore context loss errors during unmount.
+      }
+      glRef.current = null;
+    };
+  }, []);
 
   return (
     <div
@@ -57,7 +69,12 @@ export const DigitalTwin3DCanvas: React.FC<DigitalTwin3DCanvasProps> = ({
       aria-label="3D Digital Twin facility view"
     >
       {webglReady ? (
-        <Canvas camera={{ position: [0, 18, 24], fov: 45 }}>
+        <Canvas
+          camera={{ position: [0, 18, 24], fov: 45 }}
+          onCreated={({ gl }) => {
+            glRef.current = gl;
+          }}
+        >
           <ambientLight intensity={0.75} />
           <directionalLight position={[10, 20, 10]} intensity={0.9} />
           <mesh rotation={[-Math.PI / 2, 0, 0]}>

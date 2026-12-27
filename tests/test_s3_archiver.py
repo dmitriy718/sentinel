@@ -67,8 +67,19 @@ async def test_s3_archiver_record_and_reclaim(tmp_path):
         rogue.uploaded_at = meta.uploaded_at
         await session.commit()
 
-        reclaimed = await engine.reclaim_local_storage(
+        deferred = await engine.reclaim_local_storage(
             session, tenant_id=tenant.id, older_than_days=7, clips_dir=str(clips_dir)
+        )
+        assert isinstance(deferred, dict)
+        assert deferred["media_cleanup_deferred"] is True
+        assert clip_file.exists()
+
+        reclaimed = await engine.reclaim_local_storage(
+            session,
+            tenant_id=tenant.id,
+            older_than_days=7,
+            clips_dir=str(clips_dir),
+            process_outbox=True,
         )
         await session.commit()
         assert "alert_test_001.mp4" in reclaimed

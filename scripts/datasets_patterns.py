@@ -1002,6 +1002,53 @@ def _load_clip_annotation(annotation_dir: Path, stem: str) -> np.ndarray | None:
     return None
 
 
+_ALLOWED_UNPICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("builtins", "dict"),
+        ("builtins", "list"),
+        ("builtins", "tuple"),
+        ("builtins", "set"),
+        ("builtins", "frozenset"),
+        ("builtins", "int"),
+        ("builtins", "float"),
+        ("builtins", "str"),
+        ("builtins", "bytes"),
+        ("builtins", "bool"),
+        ("builtins", "complex"),
+        ("builtins", "slice"),
+        ("builtins", "object"),
+        ("numpy", "ndarray"),
+        ("numpy", "dtype"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "scalar"),
+        ("numpy.core.numeric", "_frombuffer"),
+        ("numpy._core.numeric", "_frombuffer"),
+        ("_codecs", "encode"),
+    }
+)
+
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    """Strict unpickler allowlisting only safe NumPy/builtin reconstruction globals."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) not in _ALLOWED_UNPICKLE_GLOBALS:
+            raise pickle.UnpicklingError(
+                f"Forbidden pickle global blocked: {module}.{name}"
+            )
+        if module == "_codecs" and name == "encode":
+            import _codecs
+
+            return _codecs.encode
+        return super().find_class(module, name)
+
+
+def _safe_load_poselift_pickle(handle: Any) -> Any:
+    return _RestrictedUnpickler(handle).load()
+
+
 def import_poselift_byod(
     pkl_dir: Path | str,
     annotation_dir: Path | str,
@@ -1042,8 +1089,8 @@ def import_poselift_byod(
 
     for pkl_path in pkl_files:
         with pkl_path.open("rb") as handle:
-            # Isolated user-supplied local BYOD pickle; never called in production inference.
-            payload = pickle.load(handle)
+            # Isolated user-supplied local BYOD pickle loaded via strict allowlist unpickler.
+            payload = _safe_load_poselift_pickle(handle)
         actors = _parse_poselift_pickle(payload)
         ann = _load_clip_annotation(ann_root, pkl_path.stem)
 

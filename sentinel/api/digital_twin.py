@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import (
@@ -19,11 +21,16 @@ from sentinel.api.deps import (
 from sentinel.models.camera import Camera
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.sensor import DigitalTwinAsset
+from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.services.digital_twin import HomographyCalibrator, global_digital_twin_service
 from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/digital-twin", tags=["digital-twin"])
+
+_MAX_TWIN_ASSETS_PER_TENANT = 50
+_MAX_TWIN_ASSET_BYTES = 12 * 1024 * 1024
+_MAX_TWIN_TOTAL_BYTES_PER_TENANT = 100 * 1024 * 1024
 
 
 class CreateFloorPlanRequest(BaseModel):
@@ -66,19 +73,57 @@ class ProjectPointsRequest(BaseModel):
     points: list[list[float]] | None = Field(None, max_length=256)
     bboxes: list[list[float]] | None = Field(None, max_length=256)
 
+    @field_validator("points")
+    @classmethod
+    def validate_points(cls, value: list[list[float]] | None) -> list[list[float]] | None:
+        if value is None:
+            return None
+        for idx, pt in enumerate(value):
+            if len(pt) != 2 or not all(math.isfinite(float(v)) for v in pt):
+                raise ValueError(f"points[{idx}] must be a finite [u, v] pair")
+        return value
+
+    @field_validator("bboxes")
+    @classmethod
+    def validate_bboxes(cls, value: list[list[float]] | None) -> list[list[float]] | None:
+        if value is None:
+            return None
+        for idx, bbox in enumerate(value):
+            if len(bbox) != 4 or not all(math.isfinite(float(v)) for v in bbox):
+                raise ValueError(
+                    f"bboxes[{idx}] must be a finite [x_min, y_min, x_max, y_max] tuple"
+                )
+        return value
+
 
 @router.get("/floor-plans", summary="List all floor plans")
 async def list_floor_plans(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """List facility floor plans / blueprints for tenant."""
+    total = int(
+        (
+            await db.scalar(
+                select(func.count(FloorPlan.id)).where(
+                    FloorPlan.tenant_id == current_user.tenant_id
+                )
+            )
+        )
+        or 0
+    )
     res = await db.execute(
-        select(FloorPlan).where(FloorPlan.tenant_id == current_user.tenant_id)
+        select(FloorPlan)
+        .where(FloorPlan.tenant_id == current_user.tenant_id)
+        .order_by(FloorPlan.id.asc())
+        .limit(limit)
+        .offset(offset)
     )
     fps = res.scalars().all()
     return {
-        "total_floor_plans": len(fps),
+        "total_floor_plans": total,
         "floor_plans": [fp.to_dict() for fp in fps],
     }
 
@@ -300,8 +345,23 @@ class CalibrateDepthRequest(BaseModel):
     fy: float = Field(..., gt=10.0)
     cx: float = Field(..., ge=0.0)
     cy: float = Field(..., ge=0.0)
-    relative_depths: list[float] = Field(..., min_length=2)
-    metric_ground_truths_m: list[float] = Field(..., min_length=2)
+    relative_depths: list[float] = Field(..., min_length=2, max_length=512)
+    metric_ground_truths_m: list[float] = Field(..., min_length=2, max_length=512)
+
+    @field_validator("fx", "fy", "cx", "cy")
+    @classmethod
+    def validate_intrinsics_finite(cls, value: float) -> float:
+        if not math.isfinite(float(value)):
+            raise ValueError("Camera intrinsics must be finite")
+        return float(value)
+
+    @field_validator("relative_depths", "metric_ground_truths_m")
+    @classmethod
+    def validate_depths_finite(cls, value: list[float]) -> list[float]:
+        for idx, sample in enumerate(value):
+            if not math.isfinite(float(sample)):
+                raise ValueError(f"Depth sample at index {idx} must be finite")
+        return [float(s) for s in value]
 
 
 @router.post("/calibrate-depth", summary="Calibrate affine metric depth & intrinsics (F4.06)")
@@ -318,6 +378,16 @@ async def calibrate_depth(
     require_write_access(current_user)
     require_owner(current_user)
 
+    cam_res = await db.execute(
+        select(Camera.id).where(
+            Camera.tenant_id == current_user.tenant_id,
+            Camera.id == payload.camera_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    if cam_res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+
     res = await db.execute(
         select(CameraCalibration).where(
             CameraCalibration.tenant_id == current_user.tenant_id,
@@ -331,7 +401,8 @@ async def calibrate_depth(
 
     if len(payload.relative_depths) != len(payload.metric_ground_truths_m):
         raise HTTPException(status_code=422, detail="Depth sample lengths must match")
-    scale_a, scale_b, rmse_m = fit_affine_metric_scale(
+    scale_a, scale_b, rmse_m = await asyncio.to_thread(
+        fit_affine_metric_scale,
         np.asarray(payload.relative_depths, dtype=np.float64),
         np.asarray(payload.metric_ground_truths_m, dtype=np.float64),
     )
@@ -379,16 +450,55 @@ async def upload_twin_asset(
 
     require_write_access(current_user)
     require_owner(current_user)
+    if len(body.payload_base64) > ((_MAX_TWIN_ASSET_BYTES + 2) // 3) * 4:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Digital twin asset exceeds maximum size limit",
+        )
     try:
         raw = base64.b64decode(body.payload_base64, validate=True)
     except Exception as exc:
         raise HTTPException(status_code=422, detail="Invalid base64 payload") from exc
+    if len(raw) > _MAX_TWIN_ASSET_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Digital twin asset exceeds maximum size limit",
+        )
 
     media_type = _detect_safe_twin_media_type(raw)
     if media_type is None:
         raise HTTPException(
             status_code=415,
             detail="Only verified binary GLB (glTF v2), PNG, or JPEG assets are permitted",
+        )
+    bind = db.bind
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    if is_pg:
+        await db.execute(
+            select(Tenant.id).where(Tenant.id == current_user.tenant_id).with_for_update()
+        )
+    size_expr = (
+        func.octet_length(DigitalTwinAsset.payload)
+        if is_pg
+        else func.length(DigitalTwinAsset.payload)
+    )
+    count_val, bytes_val = (
+        await db.execute(
+            select(
+                func.count(DigitalTwinAsset.id),
+                func.coalesce(func.sum(size_expr), 0),
+            ).where(DigitalTwinAsset.tenant_id == current_user.tenant_id)
+        )
+    ).one()
+    if int(count_val or 0) >= _MAX_TWIN_ASSETS_PER_TENANT:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Maximum of {_MAX_TWIN_ASSETS_PER_TENANT} digital twin assets per tenant reached",
+        )
+    if int(bytes_val or 0) + len(raw) > _MAX_TWIN_TOTAL_BYTES_PER_TENANT:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Tenant digital twin asset storage quota exceeded",
         )
     safe_name = PurePosixPath(body.filename).name[:120] or "asset.bin"
     row = DigitalTwinAsset(

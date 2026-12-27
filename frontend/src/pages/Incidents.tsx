@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Activity, FileStack, Plus, ChevronRight, AlertTriangle, Clock, X, Link2 } from 'lucide-react';
+import { Activity, FileStack, Plus, ChevronRight, AlertTriangle, Clock, X, Link2, Download } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import StageBadge from '@/components/patterns/StageBadge';
@@ -38,6 +38,7 @@ export default function Incidents() {
   const [candidateAlerts, setCandidateAlerts] = useState<Alert[]>([]);
   const [selectedAlertIds, setSelectedAlertIds] = useState<number[]>([]);
   const [attaching, setAttaching] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const loadIncidents = useCallback(async () => {
     setLoading(true);
@@ -90,8 +91,31 @@ export default function Incidents() {
     try {
       const { data } = await alertsApi.list({ limit: 50 });
       setCandidateAlerts(data);
-    } catch {
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to load alerts', 'error');
       setCandidateAlerts([]);
+    }
+  }
+
+  async function handleExportCsv() {
+    setExporting(true);
+    try {
+      const { data } = await incidentsApi.exportCsv();
+      const blob = data instanceof Blob ? data : new Blob([data], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `incidents_export_${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      addToast(e.response?.data?.detail || e.message || 'Failed to export incidents CSV', 'error');
+    } finally {
+      setExporting(false);
     }
   }
 
@@ -136,13 +160,14 @@ export default function Incidents() {
 
   return (
     <div className="space-y-6 animate-fade-in">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-white">Incidents</h1>
           <p className="text-sm text-slate-400 mt-1">Group related alerts into investigation timelines</p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <select
+            aria-label="Filter incidents by status"
             value={statusFilter}
             onChange={e => setStatusFilter(e.target.value)}
             className="bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
@@ -153,10 +178,20 @@ export default function Incidents() {
             <option value="closed">Closed</option>
           </select>
           <button
-            onClick={() => setShowForm(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-horizon-500 text-white rounded-lg hover:bg-horizon-600 transition-colors text-sm font-medium"
+            type="button"
+            disabled={exporting}
+            onClick={() => void handleExportCsv()}
+            className="btn-secondary flex items-center gap-2 py-2 text-sm disabled:opacity-50"
           >
-            <Plus className="w-4 h-4" />
+            <Download className="w-4 h-4" aria-hidden="true" />
+            {exporting ? 'Exporting…' : 'Export CSV'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowForm(true)}
+            className="flex items-center gap-2 px-4 py-2 bg-horizon-500 text-slate-950 rounded-lg hover:bg-horizon-400 transition-colors text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+          >
+            <Plus className="w-4 h-4" aria-hidden="true" />
             New Incident
           </button>
         </div>
@@ -172,19 +207,25 @@ export default function Incidents() {
             <div className="space-y-3">
               <input
                 type="text"
+                aria-label="Incident title"
                 placeholder="Incident title..."
                 value={newTitle}
                 onChange={e => setNewTitle(e.target.value)}
                 className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
               />
               <textarea
+                aria-label="Incident description"
                 placeholder="Description (optional)..."
                 value={newDescription}
                 onChange={e => setNewDescription(e.target.value)}
                 className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700 h-20 resize-none"
               />
               <div className="flex gap-3">
-                <button onClick={handleCreate} className="px-4 py-2 bg-horizon-500 text-white rounded-lg text-sm font-medium hover:bg-horizon-600">
+                <button
+                  type="button"
+                  onClick={handleCreate}
+                  className="px-4 py-2 bg-horizon-500 text-slate-950 rounded-lg text-sm font-semibold hover:bg-horizon-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+                >
                   Create
                 </button>
                 <button onClick={() => setShowForm(false)} className="px-4 py-2 bg-slate-700 text-slate-300 rounded-lg text-sm hover:bg-slate-600">
@@ -248,10 +289,12 @@ export default function Incidents() {
                 <div className="flex items-center justify-between">
                   <CardTitle className="text-base">{selectedIncident.title}</CardTitle>
                   <button
+                    type="button"
+                    aria-label="Close incident details"
                     onClick={() => setSelectedIncident(null)}
                     className="p-1 rounded hover:bg-slate-700"
                   >
-                    <X className="w-4 h-4 text-slate-500" />
+                    <X className="w-4 h-4 text-slate-500" aria-hidden="true" />
                   </button>
                 </div>
               </CardHeader>

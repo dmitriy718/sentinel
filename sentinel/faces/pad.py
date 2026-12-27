@@ -852,6 +852,7 @@ class MiniFASNetPAD:
         *,
         tenant_id: int | None = None,
         ir_policy: PADIRPolicy | None = None,
+        ir_mode_verified: bool = False,
     ) -> PADResult:
         """Run MiniFASNet-V2 PAD over an 80x80 face crop while P2 biometric gate is open."""
         started = time.perf_counter()
@@ -866,7 +867,9 @@ class MiniFASNetPAD:
         if is_ir_monochrome(crop_bgr, max_channel_diff=self.max_ir_channel_diff):
             latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
             self._record_operational_outcome(tenant_id, "ir_abstain")
-            if eff_ir_policy == "allow_ir_exempt":
+            # Never let monochrome pixels alone bypass PAD under allow_ir_exempt;
+            # require explicit verified camera IR-mode metadata.
+            if eff_ir_policy == "allow_ir_exempt" and ir_mode_verified is True:
                 return PADResult(
                     is_live=True,
                     liveness_score=0.0,
@@ -878,11 +881,16 @@ class MiniFASNetPAD:
                     model_sha256=self.model_sha256,
                     latency_ms=latency_ms,
                 )
+            reason = (
+                "pad_ir_unverified_abstain"
+                if eff_ir_policy == "allow_ir_exempt"
+                else "pad_ir_abstain"
+            )
             return PADResult(
                 is_live=False,
                 liveness_score=0.0,
                 spoof_prob=0.0,
-                reason="pad_ir_abstain",
+                reason=reason,
                 status="ir_abstain",
                 is_ir_abstain=True,
                 model_version=self.model_version,

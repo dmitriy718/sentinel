@@ -33,6 +33,15 @@ from sentinel.gpu_runtime.vram_ledger import VRAMAllocationError
 
 logger = logging.getLogger("sentinel.gpu_runtime.coordinator")
 
+
+def _watch_error_types() -> tuple[type[BaseException], ...]:
+    try:
+        from redis.exceptions import WatchError  # noqa: PLC0415
+
+        return (WatchError,)
+    except Exception:
+        return ()
+
 GPU_WORKERS_KEY = "sentinel:gpu:workers:{gpu_uuid}"
 GPU_WORKERS_EXP_KEY = "sentinel:gpu:workers:{gpu_uuid}:exp"
 GPU_PAUSE_KEY = "sentinel:gpu:pause:{gpu_uuid}"
@@ -260,7 +269,7 @@ class GPUWorkerCoordinator:
                     pipe.zrem(self.workers_exp_key, *expired)
                     pipe.execute()
                     return len(expired)
-            except Exception:
+            except _watch_error_types():
                 if _attempt == 7:
                     raise
         return 0
@@ -403,7 +412,7 @@ class GPUWorkerCoordinator:
                     break
             except VRAMAllocationError:
                 raise
-            except Exception:
+            except _watch_error_types():
                 if _attempt == 7:
                     raise
 
@@ -509,15 +518,20 @@ class GPUWorkerCoordinator:
                     try:
                         parsed = json.loads(_decode_str(raw))
                     except (TypeError, ValueError):
-                        parsed = None
-                    if isinstance(parsed, dict) and parsed.get("request_id") not in (None, req_id):
+                        pipe.unwatch()
+                        logger.warning(
+                            "Refusing to delete corrupt GPU pause payload at %s",
+                            self.pause_key,
+                        )
+                        return False
+                    if not isinstance(parsed, dict) or parsed.get("request_id") != req_id:
                         pipe.unwatch()
                         return False
                     pipe.multi()
                     pipe.delete(self.pause_key)
                     res = pipe.execute()
                     return bool(res and int(res[0]) > 0)
-            except Exception:
+            except _watch_error_types():
                 if _attempt == 7:
                     raise
         return False

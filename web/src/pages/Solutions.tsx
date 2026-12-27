@@ -51,7 +51,7 @@ const verticals = [
       { icon: Users, text: 'Occupancy and traffic analytics for space planning' },
       { icon: Search, text: 'Structured investigation search with tenant isolation' },
       { icon: FileText, text: 'Scheduled summaries through configured channels' },
-      { icon: Eye, text: 'Privacy zones and operator-managed evidence retention' },
+      { icon: Eye, text: 'GPU-pipeline/API privacy masking and operator-managed evidence retention' },
     ],
     emphasis: { value: 'Explicit', label: 'Local and optional external data paths' },
   },

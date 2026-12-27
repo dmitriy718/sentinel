@@ -40,6 +40,15 @@ from sentinel.gpu_runtime.nvml_governor import probe_nvidia_gpu
 
 logger = logging.getLogger("sentinel.gpu_runtime.vram_ledger")
 
+
+def _watch_error_types() -> tuple[type[BaseException], ...]:
+    try:
+        from redis.exceptions import WatchError  # noqa: PLC0415
+
+        return (WatchError,)
+    except Exception:
+        return ()
+
 LEDGER_REDIS_KEY = "sentinel:gpu_runtime:ledger"
 LEDGER_REDIS_TTL_S = 15
 SENTINEL_GPU_RESERVATION_KEY = "sentinel:gpu:ledger:{gpu_uuid}"
@@ -242,6 +251,7 @@ class VRAMLedger:
         self.pytorch_memory_fraction: float | None = None
         self._last_nvml_reconciliation: dict[str, Any] | None = None
         self._exclusive_suspend_active = False
+        self._suspended_slots: set[str] = set()
 
         # P2 biometric gate & buffer tracking (fail-closed by default).
         self._p2_gates: dict[int, bool] = {}
@@ -330,6 +340,10 @@ class VRAMLedger:
     ) -> dict[str, str]:
         """Return deterministic ORT ``CUDAExecutionProvider`` options for ``slot``."""
         with self._lock:
+            if self._exclusive_suspend_active and slot in self._suspended_slots:
+                raise VRAMAllocationError(
+                    f"VRAM ledger slot {slot!r} is suspended for exclusive GPU execution"
+                )
             target = self.slot(slot)
             effective_mb = int(target.cap_mb if limit_mb is None else limit_mb)
             if effective_mb <= 0:
@@ -354,6 +368,10 @@ class VRAMLedger:
             raise VRAMAllocationError("Reservation tag must be non-empty")
 
         with self._lock:
+            if self._exclusive_suspend_active and slot in self._suspended_slots:
+                raise VRAMAllocationError(
+                    f"VRAM ledger slot {slot!r} is suspended for exclusive GPU execution"
+                )
             target = self.slot(slot)
             existing = target.allocations.get(tag, 0)
             new_slot_total = target.allocated_mb - existing + requested
@@ -377,6 +395,10 @@ class VRAMLedger:
     def release(self, slot: str, tag: str) -> int:
         """Release a prior reservation; returns freed MB (0 if absent)."""
         with self._lock:
+            if self._exclusive_suspend_active and slot in self._suspended_slots:
+                raise VRAMAllocationError(
+                    f"VRAM ledger slot {slot!r} is suspended for exclusive GPU execution"
+                )
             target = self.slot(slot)
             return int(target.allocations.pop(tag, 0))
 
@@ -435,7 +457,7 @@ class VRAMLedger:
                                 if f_slot in self._slots:
                                     self._slots[f_slot].allocations.pop(f_tag, None)
                         return len(expired_fields)
-                except Exception:
+                except _watch_error_types():
                     if _attempt == 7:
                         raise
         return 0
@@ -531,7 +553,7 @@ class VRAMLedger:
                             pipe.zadd(exp_key, {fld: new_expiry for fld in own_live})
                         pipe.execute()
                         return len(own_live)
-                except Exception:
+                except _watch_error_types():
                     if _attempt == 7:
                         raise
         return 0
@@ -628,8 +650,8 @@ class VRAMLedger:
                         return requested
                 except VRAMAllocationError:
                     raise
-                except Exception:
-                    # Retry on WatchError race; let unexpected errors bubble after last attempt.
+                except _watch_error_types():
+                    # Retry on WatchError race; let unexpected errors bubble immediately.
                     if _attempt == 7:
                         raise
             raise VRAMAllocationError(f"Failed to coordinate Redis VRAM lease for {field}")
@@ -691,15 +713,18 @@ class VRAMLedger:
         )
 
         saved_allocations: list[tuple[str, str, int]] = []
+        suspended_names: set[str] = set()
         with self._lock:
             for slot_name in slots:
                 if slot_name not in self._slots:
                     continue
+                suspended_names.add(slot_name)
                 slot_obj = self._slots[slot_name]
                 for tag, mb in list(slot_obj.allocations.items()):
                     saved_allocations.append((slot_name, tag, int(mb)))
                 slot_obj.allocations.clear()
             self._exclusive_suspend_active = True
+            self._suspended_slots.update(suspended_names)
 
         if redis_client is not None and saved_allocations:
             key, exp_key, owners_key = self._redis_lease_keys(gpu_uuid)
@@ -711,7 +736,7 @@ class VRAMLedger:
                 pipe.hdel(owners_key, *fields)
                 pipe.execute()
             except Exception:
-                logger.debug("Could not temporarily clear suspended Redis leases", exc_info=True)
+                logger.warning("Could not temporarily clear suspended Redis leases", exc_info=True)
 
         try:
             yield grant
@@ -719,9 +744,27 @@ class VRAMLedger:
             try:
                 with self._lock:
                     for slot_name, tag, mb in saved_allocations:
-                        if slot_name in self._slots:
-                            self._slots[slot_name].allocations[tag] = mb
-                    self._exclusive_suspend_active = False
+                        if slot_name not in self._slots:
+                            continue
+                        slot_obj = self._slots[slot_name]
+                        existing = slot_obj.allocations.get(tag, 0)
+                        new_slot_total = slot_obj.allocated_mb - existing + mb
+                        new_global_total = self.allocated_mb - existing + mb
+                        if new_slot_total > slot_obj.cap_mb or new_global_total > self.max_allocatable_mb:
+                            logger.error(
+                                "Cannot restore suspended VRAM allocation %s|%s (%d MB): exceeds cap (%d/%d slot, %d/%d global)",
+                                slot_name,
+                                tag,
+                                mb,
+                                new_slot_total,
+                                slot_obj.cap_mb,
+                                new_global_total,
+                                self.max_allocatable_mb,
+                            )
+                            continue
+                        slot_obj.allocations[tag] = mb
+                    self._suspended_slots.difference_update(suspended_names)
+                    self._exclusive_suspend_active = bool(self._suspended_slots)
                 if redis_client is not None and saved_allocations:
                     for slot_name, tag, mb in saved_allocations:
                         try:
@@ -733,7 +776,7 @@ class VRAMLedger:
                                 gpu_uuid=gpu_uuid,
                             )
                         except Exception:
-                            logger.debug(
+                            logger.warning(
                                 "Could not restore suspended Redis lease %s|%s",
                                 slot_name,
                                 tag,

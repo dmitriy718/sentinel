@@ -296,6 +296,16 @@ export function ContactForm() {
             name="consent_contact"
             value="yes"
             required
+            onChange={(e) => {
+              setTouched((prev) => ({ ...prev, consent_contact: true }));
+              if (e.target.checked) {
+                setFieldErrors((prev) => {
+                  const next = { ...prev };
+                  delete next['consent_contact'];
+                  return next;
+                });
+              }
+            }}
             className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
           />
           <span className="text-xs text-slate-600 leading-relaxed">

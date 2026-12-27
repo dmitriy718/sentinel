@@ -11,7 +11,7 @@ import asyncio
 import base64
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,10 +23,13 @@ from sentinel.api.deps import (
     require_strict_owner,
 )
 from sentinel.footage.policy import require_footage_owner
+from sentinel.middleware.rate_limit import enforce_rate_limit
 from sentinel.models.audit_chain import MerkleAuditBlock, MerkleEpochSeal
 from sentinel.models.camera import Camera
 from sentinel.models.user import User
 from sentinel.security.merkle_audit import (
+    GENESIS_PREV_HASH,
+    compute_block_hash,
     global_merkle_engine,
 )
 from sentinel.security.sei_watermark import global_sei_watermarker
@@ -50,26 +53,108 @@ class VerifyWatermarkRequest(BaseModel):
     )
 
 
+_VERIFY_BATCH_SIZE = 500
+
+
+def _verify_chain_batch(
+    blocks: list[MerkleAuditBlock],
+    expected_seq: int,
+    prev_hash: str,
+) -> tuple[bool, int | None, str, int, str]:
+    for b in blocks:
+        if b.sequence_number != expected_seq:
+            return (
+                False,
+                expected_seq,
+                f"Missing audit block: expected sequence {expected_seq}, found {b.sequence_number}",
+                expected_seq,
+                prev_hash,
+            )
+        if b.prev_hash != prev_hash:
+            return (
+                False,
+                b.sequence_number,
+                f"Chain break at sequence {b.sequence_number}: expected prev_hash {prev_hash}, got {b.prev_hash}",
+                expected_seq,
+                prev_hash,
+            )
+        ts_str = getattr(b, "timestamp_iso", None) or b.created_at.isoformat()
+        expected_hash = compute_block_hash(
+            sequence_number=b.sequence_number,
+            prev_hash=b.prev_hash,
+            created_at_iso=ts_str,
+            tenant_id=b.tenant_id,
+            actor_id=b.actor_id,
+            action=b.action,
+            payload_json=b.payload_json,
+        )
+        if b.block_hash != expected_hash:
+            return (
+                False,
+                b.sequence_number,
+                f"Tampered block hash at sequence {b.sequence_number}: expected {expected_hash}, recorded {b.block_hash}",
+                expected_seq,
+                prev_hash,
+            )
+        prev_hash = b.block_hash
+        expected_seq += 1
+    return True, None, "", expected_seq, prev_hash
+
+
 @router.get("/verify", summary="Verify complete Merkle audit chain integrity")
 async def verify_audit_chain(
+    request: Request,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Verify contiguous cryptographic hash links across all audit blocks."""
-    res = await db.execute(
-        tenant_select(MerkleAuditBlock, current_user.tenant_id)
-        .order_by(MerkleAuditBlock.sequence_number.asc())
+    """Verify contiguous cryptographic hash links across all audit blocks in bounded batches."""
+    await enforce_rate_limit(
+        request,
+        identity=f"tenant:{current_user.tenant_id}:user:{current_user.id}",
+        group_override="audit_chain:verify",
+        limit_override=(10, 60),
     )
-    blocks = list(res.scalars().all())
+    last_seq = 0
+    expected_seq = 1
+    prev_hash = GENESIS_PREV_HASH
+    total_blocks = 0
+    while True:
+        res = await db.execute(
+            tenant_select(
+                MerkleAuditBlock,
+                current_user.tenant_id,
+                MerkleAuditBlock.sequence_number > last_seq,
+            )
+            .order_by(MerkleAuditBlock.sequence_number.asc())
+            .limit(_VERIFY_BATCH_SIZE)
+        )
+        batch = list(res.scalars().all())
+        if not batch:
+            break
+        valid, bad_seq, message, expected_seq, prev_hash = await asyncio.to_thread(
+            _verify_chain_batch, batch, expected_seq, prev_hash
+        )
+        total_blocks += len(batch)
+        if not valid:
+            return {
+                "valid": False,
+                "total_blocks": total_blocks,
+                "corrupted_sequence_number": bad_seq,
+                "message": message,
+            }
+        last_seq = int(batch[-1].sequence_number)
+        if len(batch) < _VERIFY_BATCH_SIZE:
+            break
 
-    valid, bad_seq, message = await asyncio.to_thread(
-        global_merkle_engine.verify_chain_integrity, blocks
-    )
     return {
-        "valid": valid,
-        "total_blocks": len(blocks),
-        "corrupted_sequence_number": bad_seq,
-        "message": message,
+        "valid": True,
+        "total_blocks": total_blocks,
+        "corrupted_sequence_number": None,
+        "message": (
+            "Empty audit chain"
+            if total_blocks == 0
+            else f"Audit chain verified successfully across {total_blocks} blocks"
+        ),
     }
 
 
@@ -234,7 +319,7 @@ async def get_inclusion_proof(
 
 
 def _decode_and_verify_watermarks_sync(video_b64: str) -> list[dict[str, Any]]:
-    video_bytes = base64.b64decode(video_b64)
+    video_bytes = base64.b64decode(video_b64, validate=True)
     watermarks = global_sei_watermarker.extract_watermarks(video_bytes)
     results: list[dict[str, Any]] = []
     for wm in watermarks:
@@ -272,14 +357,39 @@ async def verify_video_watermark(
     for res_item in results:
         manifest = res_item.get("manifest") or {}
         wm_tid = manifest.get("tenant_id")
-        if wm_tid is not None and int(wm_tid) != int(current_user.tenant_id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Watermark belongs to another tenant",
-            )
+        if wm_tid is not None:
+            if isinstance(wm_tid, bool):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Invalid watermark tenant_id",
+                )
+            try:
+                parsed_tid = int(wm_tid)
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Invalid watermark tenant_id",
+                ) from exc
+            if parsed_tid != int(current_user.tenant_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Watermark belongs to another tenant",
+                )
         wm_cam = manifest.get("camera_id")
         if wm_cam is not None:
-            referenced_cameras.add(int(wm_cam))
+            if isinstance(wm_cam, bool):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Invalid watermark camera_id",
+                )
+            try:
+                parsed_cam = int(wm_cam)
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Invalid watermark camera_id",
+                ) from exc
+            referenced_cameras.add(parsed_cam)
     if referenced_cameras:
         owned_rows = await db.execute(
             tenant_select(

@@ -11,7 +11,8 @@ import logging
 import os
 from pathlib import Path
 import secrets
-from typing import Any
+import threading
+from typing import Any, Callable, TypeVar
 
 from sentinel.provenance.key_vault import (
     EpochPublicRecord,
@@ -139,7 +140,7 @@ class EvidenceSigner:
     """
 
     def __init__(self, rot: HardwareRootOfTrust | None = None) -> None:
-        self.rot = rot or HardwareRootOfTrust()
+        self.rot = rot if rot is not None else get_hardware_rot()
 
     def create_evidence_manifest(
         self,
@@ -278,6 +279,72 @@ class EvidenceSigner:
             return False, f"Verification failed with error: {str(e)}"
 
 
-# Singleton instance
-global_hardware_rot = HardwareRootOfTrust()
-global_evidence_signer = EvidenceSigner(global_hardware_rot)
+_T = TypeVar("_T")
+
+
+class _LazyProxy:
+    """Thread-safe lazy proxy deferring KeyVault initialization until first attribute access."""
+
+    def __init__(self, factory: Callable[[], _T]) -> None:
+        object.__setattr__(self, "_factory", factory)
+        object.__setattr__(self, "_instance", None)
+        object.__setattr__(self, "_lock", threading.RLock())
+
+    def _get(self) -> _T:
+        inst = object.__getattribute__(self, "_instance")
+        if inst is None:
+            lock = object.__getattribute__(self, "_lock")
+            with lock:
+                inst = object.__getattribute__(self, "_instance")
+                if inst is None:
+                    inst = object.__getattribute__(self, "_factory")()
+                    object.__setattr__(self, "_instance", inst)
+        return inst
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._get(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._get(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(self._get(), name)
+
+    def __repr__(self) -> str:
+        inst = object.__getattribute__(self, "_instance")
+        if inst is None:
+            return f"<LazyProxy uninitialized factory={object.__getattribute__(self, '_factory').__name__}>"
+        return repr(inst)
+
+
+_singleton_lock = threading.RLock()
+_global_hardware_rot: HardwareRootOfTrust | None = None
+_global_evidence_signer: EvidenceSigner | None = None
+
+
+def get_hardware_rot() -> HardwareRootOfTrust:
+    """Return the lazily initialized process-wide :class:`HardwareRootOfTrust` singleton."""
+    global _global_hardware_rot
+    if _global_hardware_rot is None:
+        with _singleton_lock:
+            if _global_hardware_rot is None:
+                _global_hardware_rot = HardwareRootOfTrust()
+    return _global_hardware_rot
+
+
+def get_evidence_signer() -> EvidenceSigner:
+    """Return the lazily initialized process-wide :class:`EvidenceSigner` singleton."""
+    global _global_evidence_signer
+    if _global_evidence_signer is None:
+        with _singleton_lock:
+            if _global_evidence_signer is None:
+                _global_evidence_signer = EvidenceSigner(get_hardware_rot())
+    return _global_evidence_signer
+
+
+# Backward-compatible lazy singleton proxies (no import-time KeyVault filesystem side effects)
+global_hardware_rot: HardwareRootOfTrust = _LazyProxy(get_hardware_rot)  # type: ignore[assignment]
+global_evidence_signer: EvidenceSigner = _LazyProxy(get_evidence_signer)  # type: ignore[assignment]

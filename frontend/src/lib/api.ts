@@ -396,7 +396,7 @@ export const alerts = {
     api.get<Alert[]>('/alerts', { params }),
   get: (id: number) => api.get<Alert>(`/alerts/${id}`),
   updateStatus: (id: number, status: string) =>
-    api.patch(`/alerts/${id}/status?new_status=${status}`),
+    api.patch(`/alerts/${id}/status`, null, { params: { new_status: status } }),
   receipt: (id: number) => api.get<EvidenceReceipt>(`/alerts/${id}/receipt`),
   exportCsv: (params?: { format?: 'csv'; start?: string; end?: string }) =>
     api.get<Blob>('/alerts/export', {
@@ -821,6 +821,11 @@ export const incidents = {
     api.patch<Incident>(`/incidents/${id}`, data),
   addAlerts: (id: number, alertIds: number[]) =>
     api.post<Incident>(`/incidents/${id}/alerts`, { alert_ids: alertIds }),
+  exportCsv: (params?: { format?: 'csv'; start?: string; end?: string }) =>
+    api.get<Blob>('/incidents/export', {
+      params: { format: 'csv', ...params },
+      responseType: 'blob',
+    }),
   delete: (id: number) => api.delete(`/incidents/${id}`),
 };
 

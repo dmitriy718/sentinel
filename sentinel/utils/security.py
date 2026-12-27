@@ -55,7 +55,7 @@ def get_or_create_secret(name: str, length: int = 48) -> bytes:
     if not name or any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-_." for char in name):
         raise ValueError("Invalid secret name")
     directory = _default_secret_dir()
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     if os.name != "nt":
         directory.chmod(0o700)
     path = directory / name
@@ -64,7 +64,8 @@ def get_or_create_secret(name: str, length: int = 48) -> bytes:
     except FileNotFoundError:
         value = secrets.token_urlsafe(length).encode("ascii")
         try:
-            with path.open("xb") as secret_file:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as secret_file:
                 secret_file.write(value)
                 secret_file.flush()
                 os.fsync(secret_file.fileno())
@@ -85,12 +86,13 @@ def get_device_key() -> bytes:
         Fernet(key)  # validate before returning
         return key
     directory = key_path.parent
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     if os.name != "nt":
         directory.chmod(0o700)
     key = Fernet.generate_key()
     try:
-        with key_path.open("xb") as key_file:
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as key_file:
             key_file.write(key)
             key_file.flush()
             os.fsync(key_file.fileno())

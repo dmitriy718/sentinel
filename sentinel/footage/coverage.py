@@ -42,6 +42,7 @@ class CoverageOp:
 
 
 COVERAGE_OPS: dict[str, CoverageOp] = {
+    "zone.create": CoverageOp("sentinel.api.zones", "create_zone", "ZoneCreate", response_model="ZoneResponse", success_status=201),
     "zone.update": CoverageOp("sentinel.api.zones", "update_zone", "ZoneUpdate", response_model="ZoneResponse"),
     "zone.delete": CoverageOp("sentinel.api.zones", "delete_zone", success_status=204),
     "profile.update": CoverageOp("sentinel.api.profiles", "update_profile", "ProfileUpdate", response_model="ProfileResponse"),

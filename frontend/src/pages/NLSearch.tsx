@@ -28,17 +28,18 @@ export default function NLSearch() {
   const [brokenThumbs, setBrokenThumbs] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
-    camerasApi.list().then(({ data }) => setCameraList(data));
+    camerasApi.list().then(({ data }) => setCameraList(data)).catch(() => {});
   }, []);
 
   async function handleSearch() {
-    if (!query.trim() || query.length < 3) return;
+    const trimmed = query.trim();
+    if (trimmed.length < 3) return;
     setSearching(true);
     setHasSearched(true);
     setSearchError(null);
     setBrokenThumbs({});
     try {
-      const res = await nlSearch.search(query, {
+      const res = await nlSearch.search(trimmed, {
         camera_id: selectedCamera,
         hours,
       });
@@ -82,6 +83,7 @@ export default function NLSearch() {
               <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
               <input
                 type="text"
+                aria-label="Natural language video search query"
                 placeholder="Describe what you're looking for..."
                 value={query}
                 onChange={e => setQuery(e.target.value)}
@@ -91,6 +93,7 @@ export default function NLSearch() {
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <select
+                aria-label="Filter by camera"
                 value={selectedCamera ?? ''}
                 onChange={e => setSelectedCamera(e.target.value ? Number(e.target.value) : undefined)}
                 className="bg-slate-800 text-slate-300 rounded-lg px-3 py-1.5 text-xs border border-slate-700"
@@ -99,6 +102,7 @@ export default function NLSearch() {
                 {cameraList.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
               <select
+                aria-label="Filter by time range"
                 value={hours}
                 onChange={e => setHours(Number(e.target.value))}
                 className="bg-slate-800 text-slate-300 rounded-lg px-3 py-1.5 text-xs border border-slate-700"
@@ -109,8 +113,9 @@ export default function NLSearch() {
                 <option value={168}>Last 7 days</option>
               </select>
               <button
+                type="button"
                 onClick={handleSearch}
-                disabled={searching || query.length < 3}
+                disabled={searching || query.trim().length < 3}
                 className="px-4 py-1.5 bg-violet-500 text-white rounded-lg text-xs font-medium hover:bg-violet-600 transition-colors disabled:opacity-50"
               >
                 {searching ? 'Searching...' : 'Search'}

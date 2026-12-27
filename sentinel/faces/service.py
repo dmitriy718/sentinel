@@ -69,7 +69,10 @@ def service_funnel_key(camera_id: int) -> str:
     return f"{SERVICE_FUNNEL_KEY_PREFIX}{int(camera_id)}"
 CROP_MAX_AGE_S = 2.0
 RESOLVED_TTL_S = 5  # resolved tracks are re-verified every 5 s
-CONTEXT_TTL_S = 5.0
+CONTEXT_TTL_S = 1.0
+MAX_ALIGNED_BYTES = 2 * 1024 * 1024
+MAX_ALIGNED_SIDE = 512
+MAX_ALIGNED_PIXELS = 512 * 512
 GALLERY_POLL_S = 5.0
 PROVISIONAL_GALLERY_POLL_S = 0.5
 HEARTBEAT_EVERY_S = 10.0
@@ -83,6 +86,7 @@ RECOGNIZED_REPEAT_S = 5.0
 class _Cached:
     value: object
     at: float
+    version: int | None = None
 
 
 class FacesService:
@@ -171,11 +175,28 @@ class FacesService:
             if "BUSYGROUP" not in str(exc):
                 raise
 
+    def _redis_context_version(self, camera_id: int) -> int | None:
+        try:
+            raw = self.main.get(f"sentinel:faces:context_version:{int(camera_id)}")
+        except Exception:
+            return None
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
     def context(self, camera_id: int):
         cached = self._contexts.get(camera_id)
         now = self._clock()
-        if cached is None or now - cached.at > CONTEXT_TTL_S:
-            cached = _Cached(self._load_context(camera_id), now)
+        remote_version = self._redis_context_version(camera_id)
+        if (
+            cached is None
+            or now - cached.at > CONTEXT_TTL_S
+            or (remote_version is not None and cached.version != remote_version)
+        ):
+            cached = _Cached(self._load_context(camera_id), now, version=remote_version)
             self._contexts[camera_id] = cached
         return cached.value
 
@@ -358,7 +379,21 @@ class FacesService:
 
         import cv2  # noqa: PLC0415
 
-        aligned = cv2.imdecode(np.frombuffer(base64.b64decode(payload["aligned"]), np.uint8), cv2.IMREAD_COLOR)
+        from sentinel.faces.engine import ImageDecodeError, image_dimensions  # noqa: PLC0415
+
+        try:
+            aligned_bytes = base64.b64decode(payload["aligned"], validate=True)
+            if not aligned_bytes or len(aligned_bytes) > MAX_ALIGNED_BYTES:
+                raise ImageDecodeError("Aligned crop exceeds byte limit")
+            aw, ah = image_dimensions(aligned_bytes)
+            if aw < 1 or ah < 1 or aw > MAX_ALIGNED_SIDE or ah > MAX_ALIGNED_SIDE or aw * ah > MAX_ALIGNED_PIXELS:
+                raise ImageDecodeError("Aligned crop dimensions exceed limit")
+        except (KeyError, TypeError, ValueError, ImageDecodeError):
+            self.metrics["crops_rejected"] += 1
+            self._bump_camera_funnel(camera_id, "drop_rejected")
+            return
+
+        aligned = cv2.imdecode(np.frombuffer(aligned_bytes, np.uint8), cv2.IMREAD_COLOR)
         if aligned is None or aligned.shape[:2] != (112, 112):
             self.metrics["crops_rejected"] += 1
             self._bump_camera_funnel(camera_id, "drop_rejected")
@@ -926,7 +961,13 @@ def main() -> None:  # pragma: no cover - exercised by the Docker E2E
                     redis_client=main_redis,
                 )
             except Exception:
-                logger.debug(
+                if config.environment == "production":
+                    logger.error(
+                        "Redis VRAM coordination failed in production; refusing uncoordinated fallback",
+                        exc_info=True,
+                    )
+                    raise
+                logger.warning(
                     "Redis VRAM coordination unavailable during faces startup; falling back to local ledger",
                     exc_info=True,
                 )

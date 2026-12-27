@@ -7,6 +7,7 @@ import secrets
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Float,
@@ -35,12 +36,15 @@ class FleetOTABundle(Base):
     """Signed TUF-style OTA bundle state anchored by monotonic anti-rollback sequence."""
 
     __tablename__ = "fleet_ota_bundles"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "bundle_id", name="uq_fleet_ota_bundles_tenant_bundle"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("tenants.id"), nullable=False, index=True
     )
-    bundle_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    bundle_id: Mapped[str] = mapped_column(String(64), nullable=False)
     ota_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     target_version: Mapped[str] = mapped_column(String(32), nullable=False)
     manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -51,7 +55,7 @@ class FleetOTABundle(Base):
     )
     artifact_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     artifact_path: Mapped[str | None] = mapped_column(Text, nullable=True)
-    artifact_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    artifact_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     artifact_verified: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()
     )

@@ -38,7 +38,7 @@ export function Logo({ size = 'md', className, dark }: LogoProps) {
         <span className={cn(
           'font-heading font-semibold leading-none tracking-[0.15em] uppercase block -mt-0.5',
           subSizes[size],
-          'text-accent-blue',
+          dark ? 'text-blue-400' : 'text-accent-blue',
         )}>
           by Horizon
         </span>

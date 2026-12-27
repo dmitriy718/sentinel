@@ -162,10 +162,15 @@ async def index_alert_keyframe(
     if not embedding_bytes:
         raise HTTPException(status_code=500, detail="Failed to compute frame embedding")
 
+    if alert.camera_id is None:
+        raise HTTPException(
+            status_code=422, detail="Alert has no associated camera_id"
+        )
+
     api_thumb_url = f"/api/alerts/{alert_id}/thumbnail"
     record = FrameEmbedding(
         tenant_id=user.tenant_id,
-        camera_id=alert.camera_id or 1,
+        camera_id=alert.camera_id,
         embedding=embedding_bytes,
         thumbnail_path=api_thumb_url,
         detected_objects=[alert.alert_type],

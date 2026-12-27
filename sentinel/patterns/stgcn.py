@@ -8,6 +8,7 @@ left-padded causal temporal convolutions so frame ``t`` never sees ``t + k``.
 from __future__ import annotations
 
 import math
+import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -558,6 +559,16 @@ class CausalSTGCNForecaster:
         self._vram_slot: str = (
             SLOT_RISK_FORENSIC_ORT if self.backend == "onnx" else SLOT_YOLO_PYTORCH
         )
+
+        active_env = (
+            os.getenv("SENTINEL_ENVIRONMENT") or os.getenv("SENTINEL_ENV") or ""
+        ).strip().lower()
+        if active_env == "production" and (
+            not require_cuda or (device is not None and str(device).strip().lower() == "cpu")
+        ):
+            raise GPUUnavailableError(
+                "ST-GCN CPU execution is forbidden in production; CUDA GPU is required"
+            )
 
         target_idx = _parse_device_index(device, 0 if device_id is None else int(device_id))
         if device is None:

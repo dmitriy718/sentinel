@@ -108,6 +108,7 @@ async def send_email_alert(
     thumbnail_path: str | None = None,
     body_html: str | None = None,
     use_tls: bool = True,
+    tenant_id: int | None = None,
 ) -> bool:
     """Send an alert email with HTML body and optional inline thumbnail.
 
@@ -129,6 +130,10 @@ async def send_email_alert(
             logger.error("Email %s address is invalid", label)
             return False
 
+    if "\r" in subject or "\n" in subject:
+        logger.error("Email subject contains disallowed control characters")
+        return False
+
     msg = MIMEMultipart("related")
     msg["From"] = from_email
     msg["To"] = to_email
@@ -142,17 +147,28 @@ async def send_email_alert(
     msg.attach(alt)
 
     # Attach thumbnail as inline image
-    thumbnail = resolve_attachment(
-        thumbnail_path,
-        max_bytes=5 * 1024 * 1024,
-        suffixes={".jpg", ".jpeg", ".png", ".webp"},
+    thumbnail = (
+        resolve_attachment(
+            thumbnail_path,
+            tenant_id=tenant_id,
+            max_bytes=5 * 1024 * 1024,
+            suffixes={".jpg", ".jpeg", ".png", ".webp"},
+        )
+        if tenant_id is not None
+        else None
     )
     if thumbnail:
-        with thumbnail.open("rb") as f:
-            img = MIMEImage(f.read())
-            img.add_header("Content-ID", "<alert-thumbnail>")
-            img.add_header("Content-Disposition", "inline", filename="alert.jpg")
-            msg.attach(img)
+        image_bytes = await asyncio.to_thread(thumbnail.read_bytes)
+        suffix = thumbnail.suffix.lower()
+        subtype = "webp" if suffix == ".webp" else None
+        img = MIMEImage(image_bytes, _subtype=subtype)
+        img.add_header("Content-ID", "<alert-thumbnail>")
+        img.add_header(
+            "Content-Disposition",
+            "inline",
+            filename=f"alert{suffix or '.jpg'}",
+        )
+        msg.attach(img)
 
     try:
         clean_host, pinned_ips = await resolve_and_validate_smtp_ips(
@@ -187,7 +203,7 @@ async def send_email_alert(
         logger.error("Email SMTP peer rejected before delivery: %s", exc)
         return False
     except Exception as exc:
-        logger.error("Email send failed: %s", exc)
+        logger.error("Email send failed: %s", type(exc).__name__)
         return False
     finally:
         if client is not None:

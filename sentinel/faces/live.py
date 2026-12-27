@@ -18,6 +18,7 @@ import inspect
 import logging
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Sequence
 
@@ -52,6 +53,20 @@ CROPS_PER_CAMERA_PER_SECOND = 6
 CROPS_STREAM = "sentinel:faces:crops"
 CROPS_STREAM_MAXLEN = 256
 THUMB_MAX_SIDE = 160
+_PAD_POLICY_RANK: dict[str, int] = {"disabled": 0, "advisory": 1, "required": 2}
+_PAD_IR_POLICY_RANK: dict[str, int] = {"allow_ir_exempt": 0, "abstain_block": 1}
+
+
+def _strictest_pad_policy(floor: str, override: str | None) -> str:
+    if override not in _PAD_POLICY_RANK:
+        return floor
+    return override if _PAD_POLICY_RANK[override] >= _PAD_POLICY_RANK[floor] else floor
+
+
+def _strictest_pad_ir_policy(floor: str, override: str | None) -> str:
+    if override not in _PAD_IR_POLICY_RANK:
+        return floor
+    return override if _PAD_IR_POLICY_RANK[override] >= _PAD_IR_POLICY_RANK[floor] else floor
 
 
 @dataclass(frozen=True)
@@ -143,8 +158,8 @@ class LiveFaceStage:
             )
         else:
             self.pad_unavailable_reason = None
-        self._last_box: dict[tuple[int, int], PersonBox] = {}
-        self._last_crop: dict[tuple[int, int], float] = {}
+        self._last_box: OrderedDict[tuple[int, int], PersonBox] = OrderedDict()
+        self._last_crop: OrderedDict[tuple[int, int], float] = OrderedDict()
         self._camera_crops: dict[int, list[float]] = {}
         self.sent_crops = 0
         self.dropped_crops = 0
@@ -156,10 +171,11 @@ class LiveFaceStage:
         self._camera_overrides: dict[int, tuple[float | None, float | None, float | None]] = {}
         self._camera_tenants: dict[int, int] = {}
         self._camera_pad_overrides: dict[int, tuple[str | None, str | None]] = {}
+        self._camera_ir_verified: dict[int, bool] = {}
         self._funnel: dict[int, dict[str, int]] = {}
         self._gate_announced: dict[int, tuple[float, str]] = {}
         self._last_run: dict[int, float] = {}
-        self._no_face: dict[tuple[int, int | None], float] = {}
+        self._no_face: OrderedDict[tuple[int, int | None], float] = OrderedDict()
         self._lock = threading.RLock()
 
     @classmethod
@@ -292,6 +308,7 @@ class LiveFaceStage:
         *,
         tenant_id: int | None = None,
         ir_policy: str,
+        ir_mode_verified: bool = False,
     ) -> PADResult:
         """Invoke ``self.pad_gate.check_liveness`` with fail-closed error handling."""
         fn = self.pad_gate.check_liveness
@@ -306,6 +323,8 @@ class LiveFaceStage:
                 kwargs["tenant_id"] = eff_tenant
             if has_var_kw or "ir_policy" in sig.parameters:
                 kwargs["ir_policy"] = ir_policy
+            if has_var_kw or "ir_mode_verified" in sig.parameters:
+                kwargs["ir_mode_verified"] = bool(ir_mode_verified)
         except (TypeError, ValueError):
             pass
         try:
@@ -441,11 +460,19 @@ class LiveFaceStage:
             ctx_pad_ir = getattr(context, "pad_ir_policy", None) if context is not None else None
             if ctx_pad_policy in VALID_PAD_POLICIES or ctx_pad_ir in VALID_PAD_IR_POLICIES:
                 self._camera_pad_overrides[camera_id] = (
-                    ctx_pad_policy if ctx_pad_policy in VALID_PAD_POLICIES else None,
-                    ctx_pad_ir if ctx_pad_ir in VALID_PAD_IR_POLICIES else None,
+                    _strictest_pad_policy(self.pad_policy, ctx_pad_policy)
+                    if ctx_pad_policy in VALID_PAD_POLICIES
+                    else None,
+                    _strictest_pad_ir_policy(self.pad_ir_policy, ctx_pad_ir)
+                    if ctx_pad_ir in VALID_PAD_IR_POLICIES
+                    else None,
                 )
             else:
                 self._camera_pad_overrides.pop(camera_id, None)
+            if context is not None and getattr(context, "ir_mode_verified", False) is True:
+                self._camera_ir_verified[camera_id] = True
+            else:
+                self._camera_ir_verified.pop(camera_id, None)
             self._announce(camera_id, trace, force=False)
 
     def forget(self, camera_id: int) -> None:
@@ -454,6 +481,7 @@ class LiveFaceStage:
             self._camera_overrides.pop(camera_id, None)
             self._camera_tenants.pop(camera_id, None)
             self._camera_pad_overrides.pop(camera_id, None)
+            self._camera_ir_verified.pop(camera_id, None)
             self._funnel.pop(camera_id, None)
             self._camera_crops.pop(camera_id, None)
             self._gate_announced.pop(camera_id, None)
@@ -593,8 +621,9 @@ class LiveFaceStage:
                 key = (camera_id, person.track_id)
                 if now - self._no_face.get(key, float("-inf")) >= NO_FACE_REPEAT_SECONDS:
                     self._no_face[key] = now
-                    if len(self._no_face) > 2048:
-                        self._no_face.clear()
+                    self._no_face.move_to_end(key)
+                    while len(self._no_face) > 2048:
+                        self._no_face.popitem(last=False)
                     trace.emit("face", f"face: {who}: {why} · {ms:.1f} ms GPU", track=person.track_id)
                 continue
             self._bump_funnel(camera_id, "faces_detected")
@@ -614,8 +643,9 @@ class LiveFaceStage:
             if q.passed_live:
                 self._bump_funnel(camera_id, "quality_passed")
                 cam_pad_policy, cam_pad_ir = self._camera_pad_overrides.get(camera_id, (None, None))
-                eff_pad_policy = cam_pad_policy or self.pad_policy
-                eff_pad_ir_policy = cam_pad_ir or self.pad_ir_policy
+                eff_pad_policy = _strictest_pad_policy(self.pad_policy, cam_pad_policy)
+                eff_pad_ir_policy = _strictest_pad_ir_policy(self.pad_ir_policy, cam_pad_ir)
+                ir_verified = self._camera_ir_verified.get(camera_id, False)
                 pad_ready = (
                     self.pad_gate is not None
                     and bool(getattr(self.pad_gate, "healthy", False))
@@ -675,6 +705,7 @@ class LiveFaceStage:
                             pad_crop,
                             tenant_id=eff_tenant_id,
                             ir_policy=eff_pad_ir_policy,
+                            ir_mode_verified=ir_verified,
                         )
                         if getattr(pad_res, "is_ir_abstain", False) and not pad_res.is_live:
                             pad_ok = False
@@ -729,6 +760,7 @@ class LiveFaceStage:
                             pad_crop,
                             tenant_id=eff_tenant_id,
                             ir_policy=eff_pad_ir_policy,
+                            ir_mode_verified=ir_verified,
                         )
                         if getattr(pad_res, "is_ir_abstain", False) and not pad_res.is_live:
                             self._bump_funnel(camera_id, "pad_advisory_ir_abstain")
@@ -799,8 +831,9 @@ class LiveFaceStage:
         key = (camera_id, person.track_id)
         previous = self._last_box.get(key)
         self._last_box[key] = person
-        if len(self._last_box) > 4096:
-            self._last_box.clear()
+        self._last_box.move_to_end(key)
+        while len(self._last_box) > 4096:
+            self._last_box.popitem(last=False)
         if previous is None:
             return False
         pw = max(previous.x2 - previous.x1, 1.0)
@@ -832,8 +865,9 @@ class LiveFaceStage:
         window.append(now)
         self._camera_crops[camera_id] = window
         self._last_crop[key] = now
-        if len(self._last_crop) > 4096:
-            self._last_crop.clear()
+        self._last_crop.move_to_end(key)
+        while len(self._last_crop) > 4096:
+            self._last_crop.popitem(last=False)
         return True
 
     def _send_crop(

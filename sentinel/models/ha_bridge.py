@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String
+from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -22,7 +22,7 @@ class HABridgeConfig(Base):
     mqtt_broker_host: Mapped[str] = mapped_column(String(255), default="localhost", nullable=False)
     mqtt_broker_port: Mapped[int] = mapped_column(Integer, default=1883, nullable=False)
     mqtt_username: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    mqtt_password_enc: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    mqtt_password_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     discovery_prefix: Mapped[str] = mapped_column(String(64), default="homeassistant", nullable=False)
     topic_prefix: Mapped[str] = mapped_column(String(64), default="sentinel", nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

@@ -5,18 +5,24 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_owner
 from sentinel.models.user import User
 from sentinel.services.onboarding import global_onboarding_service
+from sentinel.utils.json_data import validate_json_data
 
 router = APIRouter(prefix="/api/onboarding", tags=["onboarding"])
 
 
 class StepPayload(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_data_bounds(self) -> StepPayload:
+        validate_json_data(self.data)
+        return self
 
 
 @router.get("/status", summary="Get onboarding wizard status and current step")

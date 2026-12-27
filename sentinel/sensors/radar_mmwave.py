@@ -5,21 +5,35 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import ipaddress
+import re
 import threading
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from sentinel.services.quiet_coalescer import QuietCoalescer
 
 _OPTICAL_KEYS = frozenset({"frame", "thumbnail", "thumbnail_path", "crop", "video", "snapshot", "face_id"})
+_SERIAL_DEVICE_RE = re.compile(r"^serial:///dev/tty[A-Za-z0-9._-]+$")
 
 
 def validate_radar_endpoint(uri: str) -> str:
     """Allow local serial/MQTT/UDP/TCP hardware endpoints only; block SSRF & public IPs."""
     raw = str(uri or "").strip()
-    if raw.startswith("serial:///dev/") and ".." not in raw:
-        return raw
+    decoded = raw
+    for _ in range(3):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in decoded):
+        raise ValueError(f"Radar endpoint blocked (control characters prohibited): {uri!r}")
+    if ".." in decoded or "\\" in decoded:
+        raise ValueError(f"Radar endpoint blocked (path traversal prohibited): {uri!r}")
+    if raw.startswith("serial://"):
+        if _SERIAL_DEVICE_RE.fullmatch(raw) and _SERIAL_DEVICE_RE.fullmatch(decoded):
+            return raw
+        raise ValueError(f"Radar endpoint blocked (only /dev/tty* serial nodes allowed): {uri!r}")
     parsed = urlparse(raw)
     scheme = parsed.scheme.lower()
     if scheme not in {"mqtt", "tcp", "udp", "ws"} or not parsed.hostname:
@@ -42,11 +56,21 @@ def validate_radar_endpoint(uri: str) -> str:
     raise ValueError(f"Radar endpoint blocked (external or metadata IP prohibited): {uri!r}")
 
 
+def _scrub_optical(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _scrub_optical(v) for k, v in value.items() if k not in _OPTICAL_KEYS}
+    if isinstance(value, list):
+        return [_scrub_optical(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_optical(item) for item in value)
+    return value
+
+
 def sanitize_radar_alert_payload(payload: dict[str, Any], *, privacy_only: bool) -> dict[str, Any]:
-    """Strip any optical/image fields when ``privacy_only`` is active."""
+    """Recursively strip any optical/image fields (including inside lists/dicts) when ``privacy_only`` is active."""
     if not privacy_only:
         return dict(payload)
-    return {k: v for k, v in payload.items() if k not in _OPTICAL_KEYS}
+    return _scrub_optical(payload)
 
 
 @dataclass(frozen=True)

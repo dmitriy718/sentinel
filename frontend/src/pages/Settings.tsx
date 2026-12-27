@@ -348,7 +348,7 @@ function CamerasTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
         <div className="rounded-lg px-4 py-3 text-sm text-red-400 animate-slide-in-up flex items-center justify-between"
              style={{ background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.15)' }}>
           <span>{deleteError}</span>
-          <button onClick={() => setDeleteError(null)} className="text-red-400 hover:text-red-300 ml-2"><X className="w-4 h-4" /></button>
+          <button type="button" aria-label="Dismiss error" onClick={() => setDeleteError(null)} className="text-red-400 hover:text-red-300 ml-2"><X className="w-4 h-4" aria-hidden="true" /></button>
         </div>
       )}
 
@@ -514,14 +514,14 @@ function CamerasTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
               <form onSubmit={handleAddCamera} className="space-y-3">
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>
-                    <label className="section-label mb-1.5 block">Name</label>
-                    <input type="text" value={newCamera.name}
+                    <label htmlFor="manual-cam-name" className="section-label mb-1.5 block">Name</label>
+                    <input id="manual-cam-name" type="text" value={newCamera.name}
                       onChange={(e) => setNewCamera({ ...newCamera, name: e.target.value })}
                       placeholder="Front Door" className="input-field" required />
                   </div>
                   <div>
-                    <label className="section-label mb-1.5 block">Type</label>
-                    <select value={newCamera.source_type}
+                    <label htmlFor="manual-cam-type" className="section-label mb-1.5 block">Type</label>
+                    <select id="manual-cam-type" value={newCamera.source_type}
                       onChange={(e) => setNewCamera({ ...newCamera, source_type: e.target.value })}
                       className="input-field">
                       <option value="usb">USB</option>
@@ -530,8 +530,8 @@ function CamerasTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
                     </select>
                   </div>
                   <div>
-                    <label className="section-label mb-1.5 block">Source URI</label>
-                    <input type="text" value={newCamera.source_uri}
+                    <label htmlFor="manual-cam-uri" className="section-label mb-1.5 block">Source URI</label>
+                    <input id="manual-cam-uri" type="text" value={newCamera.source_uri}
                       onChange={(e) => setNewCamera({ ...newCamera, source_uri: e.target.value })}
                       placeholder={newCamera.source_type === 'rtsp' ? 'rtsp://192.168.1.100:554/stream' : '0 or /dev/video0'}
                       className="input-field" required />
@@ -910,25 +910,30 @@ function NotificationsTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler
 
                   {/* Channel-specific fields */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {channel.fields.map((field) => (
-                      <div key={field.key}>
-                        <label className="section-label mb-1.5 block">{field.label}</label>
-                        <input
-                          type={field.type}
-                          value={String(channelPrefs[field.key] || '')}
-                          onChange={(e) => updateChannel(channel.key, field.key, field.type === 'number' ? Number(e.target.value) : e.target.value)}
-                          placeholder={field.placeholder}
-                          className="input-field"
-                        />
-                      </div>
-                    ))}
+                    {channel.fields.map((field) => {
+                      const fieldId = `notify-${channel.key}-${field.key}`;
+                      return (
+                        <div key={field.key}>
+                          <label htmlFor={fieldId} className="section-label mb-1.5 block">{field.label}</label>
+                          <input
+                            id={fieldId}
+                            type={field.type}
+                            value={String(channelPrefs[field.key] ?? '')}
+                            onChange={(e) => updateChannel(channel.key, field.key, field.type === 'number' ? Number(e.target.value) : e.target.value)}
+                            placeholder={field.placeholder}
+                            className="input-field"
+                          />
+                        </div>
+                      );
+                    })}
                     <div>
-                      <label className="section-label mb-1.5 block">Alert Budget / Hour</label>
+                      <label htmlFor={`notify-${channel.key}-hourly-budget`} className="section-label mb-1.5 block">Alert Budget / Hour</label>
                       <input
+                        id={`notify-${channel.key}-hourly-budget`}
                         type="number"
                         min={1}
                         max={1000}
-                        value={String(channelPrefs.hourly_budget || 60)}
+                        value={String(channelPrefs.hourly_budget ?? 60)}
                         onChange={(event) => updateChannel(
                           channel.key,
                           'hourly_budget',
@@ -979,6 +984,7 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
   const { addToast } = useToast();
   const [config, setConfig] = useState<SystemConfig | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [localConfig, setLocalConfig] = useState<Partial<SystemConfig>>({});
   const [readiness, setReadiness] = useState<Awaited<ReturnType<typeof systemApi.readiness>>['data'] | null>(null);
@@ -1008,7 +1014,11 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
       .catch(() => setModelRecommendation(null));
   }, []);
 
-  useEffect(() => {
+  const loadSystem = useCallback((resetState = true) => {
+    if (resetState) {
+      setLoading(true);
+      setLoadError(null);
+    }
     settings.getSystem().then(({ data }) => {
       setConfig(data);
       setLocalConfig({
@@ -1021,13 +1031,44 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
         timezone: data.timezone,
       });
       setLoading(false);
-    }).catch(() => setLoading(false));
+    }).catch((err: unknown) => {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      setLoadError(e.response?.data?.detail || e.message || 'Could not load system configuration.');
+      setLoading(false);
+    });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    settings.getSystem().then(({ data }) => {
+      if (!active) return;
+      setConfig(data);
+      setLocalConfig({
+        confidence_threshold: data.confidence_threshold,
+        retention_days: data.retention_days,
+        model_name: data.model_name,
+        precision: data.precision,
+        input_size: data.input_size,
+        resource_mode: data.resource_mode,
+        timezone: data.timezone,
+      });
+      setLoading(false);
+    }).catch((err: unknown) => {
+      if (!active) return;
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      setLoadError(e.response?.data?.detail || e.message || 'Could not load system configuration.');
+      setLoading(false);
+    });
     refreshReadiness();
+    return () => {
+      active = false;
+    };
   }, [refreshReadiness]);
 
   const handleSave = async () => {
     if (!config) return;
     setSaving(true);
+    let inferenceSaved = false;
     try {
       const tenantUpdate: Partial<SystemConfig> = {};
       if (localConfig.retention_days !== config.retention_days) {
@@ -1060,6 +1101,7 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
       const tenantChanged = Object.keys(tenantUpdate).length > 0;
       if (inferenceChanged) {
         await settings.updateSystem(inferenceUpdate);
+        inferenceSaved = true;
       }
       let retentionPending = false;
       if (tenantChanged) {
@@ -1090,7 +1132,25 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
       );
     } catch (err: unknown) {
       const e = err as { response?: { data?: { detail?: string } }; message?: string };
-      addToast(e.response?.data?.detail || e.message || 'Failed to save system settings', 'error');
+      const detail = e.response?.data?.detail || e.message || 'Unknown error';
+      if (inferenceSaved) {
+        // Refresh baseline so UI reflects the AI settings that already persisted.
+        settings.getSystem().then(({ data }) => {
+          setConfig(data);
+          setLocalConfig({
+            confidence_threshold: data.confidence_threshold,
+            retention_days: data.retention_days,
+            model_name: data.model_name,
+            precision: data.precision,
+            input_size: data.input_size,
+            resource_mode: data.resource_mode,
+            timezone: data.timezone,
+          });
+        }).catch(() => {});
+        addToast(`AI inference settings were saved, but tenant settings failed: ${detail}`, 'error');
+      } else {
+        addToast(detail || 'Failed to save system settings', 'error');
+      }
     } finally {
       setSaving(false);
     }
@@ -1165,8 +1225,19 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
     }
   };
 
-  if (loading || !config) {
+  if (loading) {
     return <div className="glass-card p-8 text-center text-slate-500">Loading system configuration...</div>;
+  }
+
+  if (loadError || !config) {
+    return (
+      <div role="alert" className="glass-card p-8 text-center space-y-3">
+        <p className="text-sm text-red-400">{loadError || 'Could not load system configuration.'}</p>
+        <button type="button" onClick={() => loadSystem()} className="btn-secondary text-xs">
+          Retry
+        </button>
+      </div>
+    );
   }
 
   return (
@@ -1456,7 +1527,7 @@ function SystemTab({ onDirtyChange }: { onDirtyChange: DirtyChangeHandler }) {
               <p className="text-xs text-slate-500 mt-1">Clips older than this are automatically deleted (minimum 7). Shortening it needs owner approval.</p>
             </div>
             <div>
-              <label className="section-label mb-1.5 block">Storage Quota</label>
+              <p className="section-label mb-1.5">Storage Quota</p>
               <div className="input-field flex items-center gap-2 cursor-not-allowed opacity-60">
                 <Lock className="w-3.5 h-3.5 text-slate-500" />
                 <span>{config.storage_quota_gb} GB</span>
@@ -1494,22 +1565,61 @@ function AccountTab() {
   const [currentUser, setCurrentUser] = useState<AuthenticatedUser | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadAccount = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     settings.getAccount().then(({ data }) => {
       setAccount(data);
       setLoading(false);
-    }).catch(() => setLoading(false));
-    auth.me().then(({ data }) => {
-      setCurrentUser(data);
-    }).catch(() => setCurrentUser(null));
-    systemApi.info().then(({ data }) => {
-      setSystemInfo(data);
-    }).catch(() => setSystemInfo(null));
+    }).catch((err: unknown) => {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      setLoadError(e.response?.data?.detail || e.message || 'Could not load account information.');
+      setLoading(false);
+    });
   }, []);
 
-  if (loading || !account) {
+  useEffect(() => {
+    let active = true;
+    settings.getAccount().then(({ data }) => {
+      if (!active) return;
+      setAccount(data);
+      setLoading(false);
+    }).catch((err: unknown) => {
+      if (!active) return;
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      setLoadError(e.response?.data?.detail || e.message || 'Could not load account information.');
+      setLoading(false);
+    });
+    auth.me().then(({ data }) => {
+      if (active) setCurrentUser(data);
+    }).catch(() => {
+      if (active) setCurrentUser(null);
+    });
+    systemApi.info().then(({ data }) => {
+      if (active) setSystemInfo(data);
+    }).catch(() => {
+      if (active) setSystemInfo(null);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (loading) {
     return <div className="glass-card p-8 text-center text-slate-500">Loading account information...</div>;
+  }
+
+  if (loadError || !account) {
+    return (
+      <div role="alert" className="glass-card p-8 text-center space-y-3">
+        <p className="text-sm text-red-400">{loadError || 'Could not load account information.'}</p>
+        <button type="button" onClick={loadAccount} className="btn-secondary text-xs">
+          Retry
+        </button>
+      </div>
+    );
   }
 
   const canManageTeam = Boolean(
@@ -2086,14 +2196,39 @@ function NotificationPreferencesTab({ onDirtyChange }: { onDirtyChange: DirtyCha
   const [prefs, setPrefs] = useState<NotificationTypePrefs | null>(null);
   const [savedPrefs, setSavedPrefs] = useState<NotificationTypePrefs | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
+  const loadPrefs = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     settings.getNotificationTypes().then(({ data }) => {
       setPrefs(data);
       setSavedPrefs(data);
       setLoading(false);
-    }).catch(() => setLoading(false));
+    }).catch((err: unknown) => {
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      setLoadError(e.response?.data?.detail || e.message || 'Could not load notification preferences.');
+      setLoading(false);
+    });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    settings.getNotificationTypes().then(({ data }) => {
+      if (!active) return;
+      setPrefs(data);
+      setSavedPrefs(data);
+      setLoading(false);
+    }).catch((err: unknown) => {
+      if (!active) return;
+      const e = err as { response?: { data?: { detail?: string } }; message?: string };
+      setLoadError(e.response?.data?.detail || e.message || 'Could not load notification preferences.');
+      setLoading(false);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const isDirty = (
@@ -2125,8 +2260,19 @@ function NotificationPreferencesTab({ onDirtyChange }: { onDirtyChange: DirtyCha
     setPrefs({ ...prefs, [key]: !prefs[key] });
   };
 
-  if (loading || !prefs) {
+  if (loading) {
     return <div className="glass-card p-8 text-center text-slate-500">Loading preferences...</div>;
+  }
+
+  if (loadError || !prefs) {
+    return (
+      <div role="alert" className="glass-card p-8 text-center space-y-3">
+        <p className="text-sm text-red-400">{loadError || 'Could not load notification preferences.'}</p>
+        <button type="button" onClick={loadPrefs} className="btn-secondary text-xs">
+          Retry
+        </button>
+      </div>
+    );
   }
 
   const sections = [
@@ -2210,7 +2356,7 @@ function NotificationPreferencesTab({ onDirtyChange }: { onDirtyChange: DirtyCha
 function ReadOnlyField({ label, value }: { label: string; value: string }) {
   return (
     <div>
-      <label className="section-label mb-1.5 block">{label}</label>
+      <p className="section-label mb-1.5">{label}</p>
       <div className="input-field flex items-center gap-2 cursor-not-allowed opacity-60">
         <Lock className="w-3 h-3 text-slate-500 flex-shrink-0" />
         <span className="truncate">{value}</span>

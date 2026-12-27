@@ -274,6 +274,7 @@ async def test_escalation_protection_is_sticky(org):
         alert_id = alert.id
     c = org["c"]
     assert (await c["admin@a.test"].patch(f"/api/alerts/{alert_id}/status?new_status=escalated")).status_code == 200
-    assert (await c["admin@a.test"].patch(f"/api/alerts/{alert_id}/status?new_status=reviewed")).status_code == 200
+    assert (await c["admin@a.test"].patch(f"/api/alerts/{alert_id}/status?new_status=reviewed")).status_code == 403
+    assert (await c["owner1@a.test"].patch(f"/api/alerts/{alert_id}/status?new_status=reviewed")).status_code == 200
     async for session in get_session(engine):
         assert "/x/clip.mp4" in await protected_evidence_paths(session, org["tenant_a"])

@@ -25,6 +25,10 @@ from sentinel.models.user import User
 
 router = APIRouter(prefix="/api/motion-proposal", tags=["motion-proposal"])
 
+_MAX_COMPRESSED_IMAGE_BYTES = 8 * 1024 * 1024
+_MAX_IMAGE_BASE64_CHARS = ((_MAX_COMPRESSED_IMAGE_BYTES + 2) // 3) * 4
+_MAX_DECODED_PIXELS = 4096 * 2160
+
 
 class UpdateMotionProposalRequest(BaseModel):
     is_enabled: bool = True
@@ -38,7 +42,7 @@ class UpdateMotionProposalRequest(BaseModel):
 class EvaluateFramePayload(BaseModel):
     camera_id: int = Field(..., ge=1)
     image_base64: str | None = Field(
-        None, max_length=24_000_000
+        None, max_length=_MAX_IMAGE_BASE64_CHARS
     )  # If none, synthetic frame is evaluated
     timestamp: float | None = None
 
@@ -158,11 +162,26 @@ async def evaluate_frame(
 
     def _eval_sync() -> Any:
         if payload.image_base64:
-            img_bytes = base64.b64decode(payload.image_base64)
+            if len(payload.image_base64) > _MAX_IMAGE_BASE64_CHARS:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Encoded image exceeds maximum size limit",
+                )
+            img_bytes = base64.b64decode(payload.image_base64, validate=True)
+            if len(img_bytes) > _MAX_COMPRESSED_IMAGE_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Image exceeds maximum compressed size limit",
+                )
             nparr = np.frombuffer(img_bytes, np.uint8)
             frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             if frame is None:
                 raise ValueError("Failed to decode image")
+            if frame.shape[0] * frame.shape[1] > _MAX_DECODED_PIXELS:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Decoded image exceeds maximum pixel limit",
+                )
         else:
             frame = np.zeros((360, 640, 3), dtype=np.uint8)
         return global_motion_proposal_engine.process_frame(
@@ -174,6 +193,8 @@ async def evaluate_frame(
 
     try:
         res = await asyncio.to_thread(_eval_sync)
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid image base64")
 
@@ -184,9 +205,34 @@ async def evaluate_frame(
     }
 
 
-@router.get("/metrics", summary="Get compute savings metrics across all cameras")
+@router.get("/metrics", summary="Get compute savings metrics across tenant cameras")
 async def get_metrics(
+    db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Retrieve aggregate compute reduction and frame skip statistics."""
-    return global_motion_proposal_engine.get_aggregate_metrics()
+    """Retrieve aggregate compute reduction and frame skip statistics for the caller's tenant."""
+    cam_rows = await db.execute(
+        select(Camera.id).where(
+            Camera.tenant_id == current_user.tenant_id,
+            Camera.deleted_at.is_(None),
+        )
+    )
+    tenant_cam_ids = [int(row[0]) for row in cam_rows.all()]
+    tracked = 0
+    total_p = 0
+    total_s = 0
+    for cid in tenant_cam_ids:
+        metrics = global_motion_proposal_engine.get_camera_metrics(cid)
+        processed = int(metrics["total_frames_processed"])
+        skipped = int(metrics["total_frames_skipped"])
+        if processed > 0:
+            tracked += 1
+        total_p += processed
+        total_s += skipped
+    pct = (total_s / float(total_p) * 100.0) if total_p > 0 else 0.0
+    return {
+        "active_cameras_tracked": tracked,
+        "total_frames_processed": total_p,
+        "total_frames_skipped": total_s,
+        "total_compute_saved_pct": round(pct, 2),
+    }

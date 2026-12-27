@@ -505,6 +505,15 @@ class MeshClusterOrchestrator:
                 reason=f"stale_term:{term}<{self.current_term}",
             )
 
+        if int(fencing_token) < self.fencing_token:
+            return VoteResponse(
+                voter_id=self.node_id,
+                term=self.current_term,
+                vote_granted=False,
+                fencing_token=self.fencing_token,
+                reason=f"stale_fencing_token:{int(fencing_token)}<{self.fencing_token}",
+            )
+
         if term > self.current_term:
             self.current_term = term
             self.voted_for = None
@@ -551,8 +560,15 @@ class MeshClusterOrchestrator:
         effective_peer_token = prev_token if fencing_token is None else int(fencing_token)
 
         if role == MeshRole.LEADER.value:
-            # Reject leader heartbeat carrying a stale fencing token.
-            if fencing_token is not None and fencing_token < self.fencing_token:
+            # Reject leader heartbeat missing or carrying a stale fencing token.
+            if fencing_token is None:
+                raise StaleFencingTokenError(
+                    f"Rejected leader heartbeat from {node_id}: missing fencing_token",
+                    incoming_token=-1,
+                    current_token=self.fencing_token,
+                    node_id=node_id,
+                )
+            if fencing_token < self.fencing_token:
                 self.peers[node_id] = {
                     "node_id": node_id,
                     "hostname": hostname,

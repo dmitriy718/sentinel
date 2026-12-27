@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 
 import redis as redis_lib
 
@@ -13,6 +14,12 @@ GRID_ROWS = 20
 GRID_COLS = 20
 REDIS_KEY_PREFIX = "sentinel:heatmap"
 FLUSH_INTERVAL_MINUTES = 15
+
+
+def _decode_heatmap_field(raw_field: bytes | str) -> tuple[int, int]:
+    text = raw_field.decode("utf-8") if isinstance(raw_field, (bytes, bytearray)) else str(raw_field)
+    row_text, col_text = text.split(":", 1)
+    return int(row_text), int(col_text)
 
 
 def record_detection(
@@ -26,8 +33,10 @@ def record_detection(
 
     cx_norm, cy_norm are normalized 0-1 coordinates.
     """
-    row = min(int(cy_norm * GRID_ROWS), GRID_ROWS - 1)
-    col = min(int(cx_norm * GRID_COLS), GRID_COLS - 1)
+    if not (math.isfinite(cx_norm) and math.isfinite(cy_norm)):
+        return
+    row = max(0, min(GRID_ROWS - 1, int(cy_norm * GRID_ROWS)))
+    col = max(0, min(GRID_COLS - 1, int(cx_norm * GRID_COLS)))
     key = f"{REDIS_KEY_PREFIX}:{tenant_id}:{camera_id}"
     field = f"{row}:{col}"
     try:
@@ -61,8 +70,7 @@ def flush_to_grid(
         return None
     for raw_field, raw_value in values.items():
         try:
-            row_text, col_text = raw_field.decode().split(":", 1)
-            row, col = int(row_text), int(col_text)
+            row, col = _decode_heatmap_field(raw_field)
             if 0 <= row < GRID_ROWS and 0 <= col < GRID_COLS:
                 grid[row][col] = int(raw_value)
         except (UnicodeDecodeError, ValueError):
@@ -85,8 +93,7 @@ def get_current_heatmap(
         return grid
     for raw_field, raw_value in values.items():
         try:
-            row_text, col_text = raw_field.decode().split(":", 1)
-            row, col = int(row_text), int(col_text)
+            row, col = _decode_heatmap_field(raw_field)
             if 0 <= row < GRID_ROWS and 0 <= col < GRID_COLS:
                 grid[row][col] = int(raw_value)
         except (UnicodeDecodeError, ValueError):

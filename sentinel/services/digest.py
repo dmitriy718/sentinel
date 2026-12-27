@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -52,9 +53,15 @@ async def generate_digest(
     alerts_by_camera = {row[0]: row[1] for row in camera_result.all()}
 
     # Busiest hour
+    bind = session.get_bind()
+    hour_expr = (
+        func.extract("hour", Alert.created_at)
+        if bind is not None and bind.dialect.name == "postgresql"
+        else func.strftime("%H", Alert.created_at)
+    )
     hour_result = await session.execute(
         select(
-            func.strftime("%H", Alert.created_at).label("hour"),
+            hour_expr.label("hour"),
             func.count(Alert.id).label("count"),
         )
         .where(Alert.tenant_id == tenant_id, Alert.created_at >= cutoff)
@@ -65,7 +72,7 @@ async def generate_digest(
     busiest_hour_row = hour_result.first()
     busiest_hour = (
         {"hour": int(busiest_hour_row[0]), "count": busiest_hour_row[1]}
-        if busiest_hour_row
+        if busiest_hour_row and busiest_hour_row[0] is not None
         else None
     )
 
@@ -147,6 +154,7 @@ def format_digest_text(digest: dict[str, Any]) -> str:
 
 def format_digest_html(digest: dict[str, Any]) -> str:
     """Format digest data into an HTML email body."""
+    esc = lambda value: html.escape(str(value), quote=True)  # noqa: E731
     severity_rows = ""
     for sev, count in sorted(digest.get("alerts_by_severity", {}).items()):
         color = {
@@ -157,8 +165,8 @@ def format_digest_html(digest: dict[str, Any]) -> str:
         }.get(sev, "#6b7280")
         severity_rows += f"""
         <tr>
-            <td style="padding:6px 12px;"><span style="background:{color};color:white;padding:2px 8px;border-radius:10px;font-size:11px;">{sev.upper()}</span></td>
-            <td style="padding:6px 12px;font-weight:600;">{count}</td>
+            <td style="padding:6px 12px;"><span style="background:{color};color:white;padding:2px 8px;border-radius:10px;font-size:11px;">{esc(str(sev).upper())}</span></td>
+            <td style="padding:6px 12px;font-weight:600;">{esc(count)}</td>
         </tr>"""
 
     type_rows = ""
@@ -167,17 +175,17 @@ def format_digest_html(digest: dict[str, Any]) -> str:
     ):
         type_rows += f"""
         <tr>
-            <td style="padding:6px 12px;">{atype.replace('_', ' ').title()}</td>
-            <td style="padding:6px 12px;font-weight:600;">{count}</td>
+            <td style="padding:6px 12px;">{esc(str(atype).replace('_', ' ').title())}</td>
+            <td style="padding:6px 12px;font-weight:600;">{esc(count)}</td>
         </tr>"""
 
     busiest = ""
     if digest.get("busiest_hour"):
-        h = digest["busiest_hour"]["hour"]
+        h = int(digest["busiest_hour"]["hour"])
         c = digest["busiest_hour"]["count"]
         busiest = f"""
         <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:12px 16px;margin-top:16px;">
-            <strong>Busiest Hour:</strong> {h:02d}:00–{h+1:02d}:00 ({c} alerts)
+            <strong>Busiest Hour:</strong> {h:02d}:00–{h+1:02d}:00 ({esc(c)} alerts)
         </div>"""
 
     return f"""<!DOCTYPE html>
@@ -186,20 +194,20 @@ def format_digest_html(digest: dict[str, Any]) -> str:
 <div style="max-width:520px;margin:0 auto;background:white;border-radius:12px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.1);">
 <div style="background:linear-gradient(135deg,#1e40af,#7c3aed);color:white;padding:20px 24px;">
 <h2 style="margin:0;font-size:20px;">📊 Daily Digest</h2>
-<p style="margin:4px 0 0;opacity:0.85;font-size:13px;">Last {digest['period_hours']} hours summary</p>
+<p style="margin:4px 0 0;opacity:0.85;font-size:13px;">Last {esc(digest['period_hours'])} hours summary</p>
 </div>
 <div style="padding:24px;">
 <div style="display:flex;gap:12px;margin-bottom:20px;">
 <div style="flex:1;background:#f8fafc;border-radius:8px;padding:12px;text-align:center;">
-<div style="font-size:24px;font-weight:700;color:#1e293b;">{digest['total_alerts']}</div>
+<div style="font-size:24px;font-weight:700;color:#1e293b;">{esc(digest['total_alerts'])}</div>
 <div style="font-size:11px;color:#64748b;margin-top:2px;">Total Alerts</div>
 </div>
 <div style="flex:1;background:#fef2f2;border-radius:8px;padding:12px;text-align:center;">
-<div style="font-size:24px;font-weight:700;color:#dc2626;">{digest['unreviewed_alerts']}</div>
+<div style="font-size:24px;font-weight:700;color:#dc2626;">{esc(digest['unreviewed_alerts'])}</div>
 <div style="font-size:11px;color:#64748b;margin-top:2px;">Unreviewed</div>
 </div>
 <div style="flex:1;background:#f0f9ff;border-radius:8px;padding:12px;text-align:center;">
-<div style="font-size:24px;font-weight:700;color:#2563eb;">{digest['total_cameras']}</div>
+<div style="font-size:24px;font-weight:700;color:#2563eb;">{esc(digest['total_cameras'])}</div>
 <div style="font-size:11px;color:#64748b;margin-top:2px;">Cameras</div>
 </div>
 </div>

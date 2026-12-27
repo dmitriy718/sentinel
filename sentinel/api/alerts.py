@@ -6,6 +6,7 @@ import asyncio
 import csv
 import hashlib
 import io
+import math
 import mimetypes
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -233,7 +234,10 @@ async def get_alert_media(
         path,
         media_type=media_type,
         filename=path.name if kind == "clip" else None,
-        headers={"Cache-Control": "private, no-store"},
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -325,6 +329,16 @@ async def update_alert_status(
     alert = await get_tenant_entity(session, Alert, alert_id, user.tenant_id)
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
+    if (
+        alert.status == "escalated"
+        and new_status != "escalated"
+        and user.role != "owner"
+        and not user.is_platform_admin
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only tenant owners may downgrade an escalated alert",
+        )
 
     alert.status = new_status
     alert.reviewed_by = user.id
@@ -362,12 +376,50 @@ async def update_alert_status(
     return {"id": alert_id, "status": new_status}
 
 
+_ALLOWED_BBOX_KEYS = frozenset(
+    {
+        "x",
+        "y",
+        "w",
+        "h",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "xmin",
+        "ymin",
+        "xmax",
+        "ymax",
+        "x_min",
+        "y_min",
+        "x_max",
+        "y_max",
+    }
+)
+
+
 class AlertFeedbackRequest(BaseModel):
     is_false_positive: bool
-    reason: str = "other"
-    notes: str | None = None
-    corrected_class: str | None = None
+    reason: str = Field(default="other", max_length=64)
+    notes: str | None = Field(default=None, max_length=2000)
+    corrected_class: str | None = Field(default=None, max_length=64)
     corrected_bbox: dict | None = None
+
+    @field_validator("corrected_bbox")
+    @classmethod
+    def validate_corrected_bbox(cls, value: dict | None) -> dict | None:
+        if value is None:
+            return None
+        if len(value) > 4:
+            raise ValueError("corrected_bbox must contain at most 4 coordinates")
+        clean: dict[str, float] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or k not in _ALLOWED_BBOX_KEYS:
+                raise ValueError(f"Unsupported corrected_bbox key: {k!r}")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError(f"corrected_bbox[{k!r}] must be a finite number")
+            clean[k] = float(v)
+        return clean
 
 
 @router.post("/{alert_id}/feedback")
@@ -384,6 +436,16 @@ async def submit_alert_feedback(
         raise HTTPException(status_code=404, detail="Alert not found")
 
     new_status = "false_positive" if body.is_false_positive else "reviewed"
+    if (
+        alert.status == "escalated"
+        and new_status != "escalated"
+        and user.role != "owner"
+        and not user.is_platform_admin
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only tenant owners may downgrade an escalated alert",
+        )
     alert.status = new_status
     alert.reviewed_by = user.id
 

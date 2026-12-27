@@ -108,6 +108,7 @@ async def handle_face_event(
                                 "Face event %s %s: %s", env.type, result.status, result.detail
                             )
         except Exception:
+            await persister.release_lock(env.msg_id)
             if delivery_attempts is not None:
                 attempts = delivery_attempts.get(entry_key, 0) + 1
                 delivery_attempts[entry_key] = attempts

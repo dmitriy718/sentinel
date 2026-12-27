@@ -154,6 +154,16 @@ def build_observation_variance(
     return out
 
 
+def _validate_psd_matrix(mat: np.ndarray) -> np.ndarray:
+    sym = 0.5 * (mat + mat.T)
+    if not np.all(np.isfinite(sym)):
+        raise ValueError("H^-1 matrix must contain only finite values")
+    eigvals = np.linalg.eigvalsh(sym.astype(np.float64))
+    if float(np.min(eigvals)) < -1e-6:
+        raise ValueError("H^-1 matrix must be positive semi-definite")
+    return sym
+
+
 def unpack_hessian_inv(
     feature_names: Sequence[str],
     hessian_spec: Mapping[str, Any] | Sequence[Sequence[float]] | np.ndarray | None,
@@ -170,16 +180,19 @@ def unpack_hessian_inv(
         mat = np.asarray(hessian_spec, dtype=np.float32)
         if mat.shape != (dim, dim):
             raise ValueError(f"H^-1 shape mismatch: expected {(dim, dim)}, got {mat.shape}")
-        return 0.5 * (mat + mat.T)
+        return _validate_psd_matrix(mat)
 
     if isinstance(hessian_spec, Mapping):
         if "matrix" in hessian_spec and hessian_spec["matrix"] is not None:
             mat = np.asarray(hessian_spec["matrix"], dtype=np.float32)
-            if mat.shape == (dim, dim):
-                return 0.5 * (mat + mat.T)
+            if mat.shape != (dim, dim):
+                raise ValueError(f"H^-1 shape mismatch: expected {(dim, dim)}, got {mat.shape}")
+            return _validate_psd_matrix(mat)
         diag_raw = hessian_spec.get("diag")
         if isinstance(diag_raw, Sequence) and len(diag_raw) == dim:
             diag_vec = np.maximum(0.0, np.asarray(diag_raw, dtype=np.float32))
+            if not np.all(np.isfinite(diag_vec)):
+                raise ValueError("H^-1 diagonal must contain only finite values")
             low_rank_u = hessian_spec.get("low_rank_u")
             if isinstance(low_rank_u, Sequence) and len(low_rank_u) == dim:
                 u = np.asarray(low_rank_u, dtype=np.float32)
@@ -187,14 +200,14 @@ def unpack_hessian_inv(
                     uu_t = u @ u.T
                     rem_diag = np.maximum(0.0, diag_vec - np.diag(uu_t))
                     mat = uu_t + np.diag(rem_diag)
-                    return 0.5 * (mat + mat.T)
+                    return _validate_psd_matrix(mat)
             return np.diag(diag_vec)
         return default
 
     mat = np.asarray(hessian_spec, dtype=np.float32)
     if mat.shape != (dim, dim):
         raise ValueError(f"H^-1 shape mismatch: expected {(dim, dim)}, got {mat.shape}")
-    return 0.5 * (mat + mat.T)
+    return _validate_psd_matrix(mat)
 
 
 def effective_weights_and_bias(

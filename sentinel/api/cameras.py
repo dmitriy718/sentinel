@@ -104,7 +104,7 @@ class CameraCreate(BaseModel):
 
         if self.source_type == "rtsp":
             try:
-                validate_rtsp_url(uri)
+                validate_rtsp_url(uri, resolve_dns=False)
             except UnsafeURL as exc:
                 raise ValueError(str(exc)) from exc
 
@@ -136,7 +136,11 @@ class CameraResponse(BaseModel):
     @field_validator("source_uri", mode="before")
     @classmethod
     def decrypt_source_uri(cls, value: str) -> str:
-        return reveal_camera_uri(value)
+        try:
+            return reveal_camera_uri(value)
+        except Exception:
+            logger.error("A configured camera URI could not be decrypted")
+            return "<undecryptable>"
 
     @field_serializer("source_uri")
     def redact_source_uri(self, value: str) -> str:
@@ -303,6 +307,14 @@ async def create_camera(
     session: AsyncSession = Depends(get_db_session),
 ):
     require_write_access(user)
+    if body.source_type == "rtsp":
+        try:
+            await asyncio.to_thread(validate_rtsp_url, body.source_uri)
+        except UnsafeURL as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
     license_info = validate_license()
     is_unlicensed_test_env = (
         not license_info.valid
@@ -360,9 +372,15 @@ async def create_camera(
     # Register camera-to-tenant mapping in Redis for stream auth
     try:
         config = load_config()
-        r = redis_async.from_url(config.redis.url)
-        await r.set(f"sentinel:camera_tenant:{camera.id}", str(user.tenant_id))
-        await r.aclose()
+        r = redis_async.from_url(
+            config.redis.url,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        try:
+            await r.set(f"sentinel:camera_tenant:{camera.id}", str(user.tenant_id))
+        finally:
+            await r.aclose()
     except Exception:
         logger.warning("Failed to set camera_tenant Redis key for camera %d", camera.id)
 
@@ -383,19 +401,31 @@ async def list_cameras(
     result = await session.execute(query)
     cameras = result.scalars().all()
 
-    # Check Redis heartbeats to determine online status
+    # Check Redis heartbeats to determine online status without mutating ORM rows
+    online_by_id: dict[int, bool] = {}
     try:
         config = load_config()
-        r = redis_async.from_url(config.redis.url)
-        for cam in cameras:
-            cam.is_online = bool(
-                await r.exists(f"sentinel:heartbeat:{cam.id}")
-            )
-        await r.aclose()
+        r = redis_async.from_url(
+            config.redis.url,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        try:
+            for cam in cameras:
+                online_by_id[cam.id] = bool(
+                    await r.exists(f"sentinel:heartbeat:{cam.id}")
+                )
+        finally:
+            await r.aclose()
     except Exception:
         pass  # Redis unavailable — keep DB values
 
-    return cameras
+    return [
+        CameraResponse.model_validate(cam).model_copy(
+            update={"is_online": online_by_id.get(cam.id, cam.is_online)}
+        )
+        for cam in cameras
+    ]
 
 
 @router.delete("/purge/deleted", status_code=status.HTTP_202_ACCEPTED)
@@ -463,14 +493,16 @@ async def commission_camera(
         frame = False
     finally:
         await transient.aclose()
+    try:
+        revealed_source = redact_url_credentials(reveal_camera_uri(camera.source_uri))
+    except Exception:
+        logger.error("Camera %d URI could not be decrypted during commissioning", camera_id)
+        revealed_source = "<undecryptable>"
     checks = [
         CommissioningCheck(
             key="source",
-            passed=True,
-            detail=(
-                f"{camera.source_type.upper()} source "
-                f"{redact_url_credentials(reveal_camera_uri(camera.source_uri))}"
-            ),
+            passed=revealed_source != "<undecryptable>",
+            detail=f"{camera.source_type.upper()} source {revealed_source}",
         ),
         CommissioningCheck(
             key="broker",
@@ -540,13 +572,19 @@ async def delete_camera(
     # Clean up Redis keys for deleted camera
     try:
         config = load_config()
-        r = redis_async.from_url(config.redis.url)
-        await r.delete(
-            f"sentinel:camera_tenant:{camera_id}",
-            f"sentinel:heartbeat:{camera_id}",
-            f"sentinel:preview:{camera_id}",
+        r = redis_async.from_url(
+            config.redis.url,
+            socket_connect_timeout=2,
+            socket_timeout=2,
         )
-        await r.aclose()
+        try:
+            await r.delete(
+                f"sentinel:camera_tenant:{camera_id}",
+                f"sentinel:heartbeat:{camera_id}",
+                f"sentinel:preview:{camera_id}",
+            )
+        finally:
+            await r.aclose()
     except Exception:
         logger.warning("Failed to clean up Redis keys for camera %d", camera_id)
     try:

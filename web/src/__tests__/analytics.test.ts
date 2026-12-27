@@ -100,4 +100,17 @@ describe('Analytics UTM Capture & Privacy Signal Suppression', () => {
     trackPageView('/demo');
     expect(gtagSpy).not.toHaveBeenCalled();
   });
+
+  it('does not persist UTM parameters when DNT or GPC is enabled', () => {
+    window.history.replaceState({}, '', '/?utm_source=test&utm_medium=email');
+    Object.defineProperty(window.navigator, 'globalPrivacyControl', {
+      value: true,
+      configurable: true,
+    });
+
+    initAnalytics();
+    expect(sessionStorage.getItem('sentinel-utm')).toBeNull();
+    expect(getUtmParams()).toEqual({});
+    window.history.replaceState({}, '', '/');
+  });
 });

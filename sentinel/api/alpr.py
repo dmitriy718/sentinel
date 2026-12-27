@@ -74,7 +74,7 @@ class PlateStatsResponse(BaseModel):
 @router.get("/reads", response_model=list[PlateReadResponse])
 async def list_plate_reads(
     camera_id: int | None = Query(None),
-    plate: str | None = Query(None, description="Search by plate text (partial match)"),
+    plate: str | None = Query(None, max_length=20, description="Search by plate text (partial match)"),
     hours: int = Query(24, ge=1, le=168),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -230,13 +230,17 @@ async def create_voi(
 
 @router.get("/voi", response_model=list[VOIResponse])
 async def list_voi(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     result = await session.execute(
-        select(VehicleOfInterest).where(
-            VehicleOfInterest.tenant_id == user.tenant_id
-        )
+        select(VehicleOfInterest)
+        .where(VehicleOfInterest.tenant_id == user.tenant_id)
+        .order_by(VehicleOfInterest.id.asc())
+        .limit(limit)
+        .offset(offset)
     )
     return [_voi_to_response(v) for v in result.scalars().all()]
 

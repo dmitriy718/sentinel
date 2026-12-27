@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -222,24 +223,41 @@ def _validate_polygon(polygon: list[list[float]], zone_type: str) -> None:
             )
 
 
-async def _enforce_cumulative_exclusion_area(
+async def _lock_camera_row(session: AsyncSession, camera_id: int) -> None:
+    """Serialize concurrent exclusion-zone mutations on non-SQLite databases."""
+    bind = session.bind
+    if bind is not None and bind.dialect.name != "sqlite":
+        await session.execute(
+            select(Camera.id).where(Camera.id == camera_id).with_for_update()
+        )
+
+
+async def enforce_cumulative_exclusion_area_for_polygons(
     session: AsyncSession,
     camera_id: int,
-    new_polygon: list[list[float]],
+    new_polygons: list[list[list[float]]],
     *,
-    exclude_zone_id: int | None = None,
+    exclude_zone_ids: set[int] | None = None,
+    exclude_profile_id: int | None = None,
 ) -> None:
     """Ensure active pattern_exclusion zones on a camera stay strictly < 80% cumulative area."""
+    if not new_polygons:
+        return
+    await _lock_camera_row(session, camera_id)
     query = select(Zone.polygon).where(
         Zone.camera_id == camera_id,
         Zone.zone_type == "pattern_exclusion",
         Zone.is_enabled.is_(True),
     )
-    if exclude_zone_id is not None:
-        query = query.where(Zone.id != exclude_zone_id)
+    if exclude_zone_ids:
+        query = query.where(~Zone.id.in_(exclude_zone_ids))
+    if exclude_profile_id is not None:
+        query = query.where(Zone.profile_id != exclude_profile_id)
     existing_polygons = (await session.execute(query)).scalars().all()
-    all_polys = [poly for poly in existing_polygons if isinstance(poly, list)] + [new_polygon]
-    total_area = _polygon_union_area(all_polys)
+    all_polys = [poly for poly in existing_polygons if isinstance(poly, list)] + list(
+        new_polygons
+    )
+    total_area = await asyncio.to_thread(_polygon_union_area, all_polys)
     if total_area >= _MAX_ZONE_AREA - 1e-9:
         raise HTTPException(
             status_code=422,
@@ -248,6 +266,22 @@ async def _enforce_cumulative_exclusion_area(
                 "80% of the camera frame"
             ),
         )
+
+
+async def _enforce_cumulative_exclusion_area(
+    session: AsyncSession,
+    camera_id: int,
+    new_polygon: list[list[float]],
+    *,
+    exclude_zone_id: int | None = None,
+) -> None:
+    """Ensure active pattern_exclusion zones on a camera stay strictly < 80% cumulative area."""
+    await enforce_cumulative_exclusion_area_for_polygons(
+        session,
+        camera_id,
+        [new_polygon],
+        exclude_zone_ids={exclude_zone_id} if exclude_zone_id is not None else None,
+    )
 
 
 def _validate_pattern_zone_config(zone_type: str, config: dict | None) -> dict:
@@ -448,6 +482,8 @@ async def create_zone(
 async def list_zones(
     camera_id: int | None = None,
     profile_id: int | None = None,
+    limit: int = Query(500, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -464,6 +500,7 @@ async def list_zones(
         query = query.where(Zone.camera_id == camera_id)
     if profile_id is not None:
         query = query.where(Zone.profile_id == profile_id)
+    query = query.order_by(Zone.id.asc()).limit(limit).offset(offset)
 
     result = await session.execute(query)
     return result.scalars().all()

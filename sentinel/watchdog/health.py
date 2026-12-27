@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -52,7 +53,7 @@ def get_gpu_temperature() -> float | None:
                 temp = int(raw) / 1000.0
                 if 0 < temp < 120:
                     return temp
-        except (ValueError, PermissionError):
+        except (ValueError, PermissionError, OSError):
             continue
     return None
 
@@ -105,6 +106,8 @@ def get_system_health(data_dir: str = "/mnt/sentinel-data") -> SystemHealth:
         data_path = Path(data_dir)
         if not data_path.exists():
             raise FileNotFoundError(f"Storage mount path does not exist: {data_dir}")
+        if data_dir == "/mnt/sentinel-data" and not os.path.ismount(data_path):
+            raise OSError(f"Expected storage mount is not mounted: {data_dir}")
         disk = psutil.disk_usage(str(data_path))
         disk_used = disk.used / (1024 * 1024 * 1024)
         disk_total = disk.total / (1024 * 1024 * 1024)

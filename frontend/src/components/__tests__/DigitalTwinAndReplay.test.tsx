@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { DigitalTwin3DCanvas } from '../digital-twin/DigitalTwin3DCanvas'
 import { IncidentReplayWall } from '../replay/IncidentReplayWall'
@@ -43,5 +43,31 @@ describe('F4.19 DigitalTwin3DCanvas and IncidentReplayWall', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '2x' }))
     expect(screen.getByText(/Cursor 12\.0s \(2x\)/)).toBeInTheDocument()
+  })
+
+  it('advances cursor during playback and uses unique scrubber ids per instance', () => {
+    vi.useFakeTimers()
+    try {
+      render(
+        <>
+          <IncidentReplayWall title="Wall A" cameraIds={[1]} durationS={1.5} events={[]} />
+          <IncidentReplayWall title="Wall B" cameraIds={[2]} durationS={2} events={[]} />
+        </>,
+      )
+      const sliders = screen.getAllByLabelText('Incident replay timeline position')
+      expect(sliders).toHaveLength(2)
+      expect(sliders[0].id).not.toBe(sliders[1].id)
+
+      const playButtons = screen.getAllByRole('button', { name: 'Play' })
+      fireEvent.click(screen.getAllByRole('button', { name: '2x' })[0])
+      fireEvent.click(playButtons[0])
+      act(() => {
+        vi.advanceTimersByTime(1000)
+      })
+      expect(screen.getByText(/Cursor 1\.5s \(2x\)/)).toBeInTheDocument()
+      expect(screen.getAllByRole('button', { name: 'Play' })).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

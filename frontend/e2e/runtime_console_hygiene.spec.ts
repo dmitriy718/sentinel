@@ -8,13 +8,22 @@ test.describe('Runtime Console & Network Error Hygiene', () => {
     page.on('console', (msg) => {
       if (msg.type() === 'error') {
         const text = msg.text();
-        // Ignore expected network 401 when probing unauthenticated session or expected offline media
+        const url = msg.location().url || '';
+        const isExpectedAuthProbe = text.includes('status of 401');
+        const isExpectedOfflineWatchdog =
+          text.includes('status of 503') &&
+          /\/api\/system\/health(?:\?|$)/.test(url);
+        const isExpectedOfflineMedia =
+          text.includes('Failed to load resource') &&
+          (/\/api\/stream\/|\/preview|\/clips\/|\/thumbnails\//.test(url) ||
+            /ERR_CONNECTION_REFUSED/.test(text));
         if (
-          !text.includes('401') &&
-          !text.includes('Failed to load resource') &&
+          !isExpectedAuthProbe &&
+          !isExpectedOfflineWatchdog &&
+          !isExpectedOfflineMedia &&
           !text.includes('ERR_CONNECTION_REFUSED')
         ) {
-          errorLogs.push(`[Console Error] ${text}`);
+          errorLogs.push(`[Console Error] ${text}${url ? ` (${url})` : ''}`);
         }
       }
     });

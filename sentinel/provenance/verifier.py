@@ -52,6 +52,8 @@ _MEDIA_EXTENSIONS = frozenset(
     {".mp4", ".mkv", ".ts", ".h264", ".h265", ".hevc", ".mov", ".avi", ".bin"}
 )
 _REPRODUCIBLE_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
+_MAX_BUNDLE_ENTRY_BYTES = 256 * 1024 * 1024
+_MAX_BUNDLE_TOTAL_BYTES = 1024 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -98,15 +100,17 @@ def _b64decode_strict(value: str) -> bytes:
     return base64.b64decode(cleaned, validate=True)
 
 
-def _sha256_stream(stream: BinaryIO) -> tuple[str, int]:
+def _sha256_stream(stream: BinaryIO, *, max_bytes: int | None = None) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
     while True:
         chunk = stream.read(1024 * 1024)
         if not chunk:
             break
-        digest.update(chunk)
         total += len(chunk)
+        if max_bytes is not None and total > max_bytes:
+            raise ValueError(f"Bundle member exceeds maximum allowed size ({max_bytes} bytes)")
+        digest.update(chunk)
     return digest.hexdigest(), total
 
 
@@ -140,10 +144,15 @@ class _BundleReader:
                 if child.is_file():
                     self._files[child.name] = child
             return self
-        if zipfile.is_zipfile(self.path):
+        if self.path.is_file() and zipfile.is_zipfile(self.path):
+            if self.path.stat().st_size > _MAX_BUNDLE_TOTAL_BYTES:
+                raise ValueError(
+                    f"Evidence bundle zip exceeds safety limit ({_MAX_BUNDLE_TOTAL_BYTES} bytes)"
+                )
             self._is_zip = True
             self._zf = zipfile.ZipFile(self.path, "r")
             raw_entries: list[str] = []
+            total_declared = 0
             for info in self._zf.infolist():
                 if info.is_dir():
                     continue
@@ -153,6 +162,11 @@ class _BundleReader:
                 parts = Path(name).parts
                 if ".." in parts:
                     raise ValueError(f"Unsafe path traversal entry in zip archive: {name!r}")
+                if info.file_size < 0 or info.file_size > _MAX_BUNDLE_ENTRY_BYTES:
+                    raise ValueError(f"Zip member exceeds size cap: {name!r}")
+                total_declared += info.file_size
+                if total_declared > _MAX_BUNDLE_TOTAL_BYTES:
+                    raise ValueError("Total uncompressed zip size exceeds safety limit")
                 raw_entries.append(name)
 
             # Support either archive root layout or a single top-level wrapper directory
@@ -184,12 +198,25 @@ class _BundleReader:
     def has(self, name: str) -> bool:
         return name in self._files
 
-    def read_bytes(self, name: str) -> bytes:
+    def read_bytes(self, name: str, *, max_bytes: int = _MAX_BUNDLE_ENTRY_BYTES) -> bytes:
         ref = self._files[name]
         if self._zf is not None:
             assert isinstance(ref, str)
-            return self._zf.read(ref)
+            chunks: list[bytes] = []
+            total = 0
+            with self._zf.open(ref, "r") as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"Zip member {name!r} exceeds size cap ({max_bytes} bytes)")
+                    chunks.append(chunk)
+            return b"".join(chunks)
         assert isinstance(ref, Path)
+        if ref.stat().st_size > max_bytes:
+            raise ValueError(f"Bundle member {name!r} exceeds size cap ({max_bytes} bytes)")
         return ref.read_bytes()
 
     def sha256_member(self, name: str) -> tuple[str, int]:
@@ -197,10 +224,10 @@ class _BundleReader:
         if self._zf is not None:
             assert isinstance(ref, str)
             with self._zf.open(ref, "r") as handle:
-                return _sha256_stream(handle)
+                return _sha256_stream(handle, max_bytes=_MAX_BUNDLE_TOTAL_BYTES)
         assert isinstance(ref, Path)
         with ref.open("rb") as handle:
-            return _sha256_stream(handle)
+            return _sha256_stream(handle, max_bytes=_MAX_BUNDLE_TOTAL_BYTES)
 
 
 def _find_clip_member(reader: _BundleReader, receipt: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -558,11 +585,15 @@ def verify_evidence_bundle(
     bundle_path: str | Path,
     *,
     public_key_pem: bytes | str | None = None,
+    rot: Any | None = None,
+    allow_self_signed_bundle: bool = False,
 ) -> EvidenceVerificationReport:
     """Independently verify a packaged Sentinel evidence bundle (.zip or directory).
 
     Never queries a database and never trusts any ``valid`` or ``verified``
-    boolean stored inside bundle metadata.
+    boolean stored inside bundle metadata. Fails closed unless a pinned
+    ``public_key_pem`` or enrolled KeyVault (``rot``) is provided, or
+    ``allow_self_signed_bundle=True`` is explicitly passed.
     """
     path = Path(bundle_path)
     errors: list[str] = []
@@ -586,26 +617,48 @@ def verify_evidence_bundle(
     try:
         details["members"] = reader.list_members()
 
-        # 1. Resolve Ed25519 public key (caller-pinned takes precedence over bundle public_key.pem)
+        # 1. Resolve Ed25519 public key (fail closed without pinned key or enrolled KeyVault)
         resolved_pem: bytes | str | None = public_key_pem
         if resolved_pem is not None:
             details["key_source"] = "pinned"
+        elif reader.has("public_key.pem") and (rot is not None or allow_self_signed_bundle):
+            resolved_pem = reader.read_bytes("public_key.pem", max_bytes=65536)
+            details["key_source"] = "rot_enrolled" if rot is not None else "bundle"
         elif reader.has("public_key.pem"):
-            resolved_pem = reader.read_bytes("public_key.pem")
-            details["key_source"] = "bundle"
+            details["key_source"] = "untrusted_bundle"
         else:
             details["key_source"] = "missing"
 
         pub_key: ed25519.Ed25519PublicKey | None = None
         pub_fingerprint: str | None = None
         if resolved_pem is None:
-            errors.append(
-                "No Ed25519 public key provided (--pubkey) and bundle lacks public_key.pem"
-            )
+            if details["key_source"] == "untrusted_bundle":
+                errors.append(
+                    "No pinned public_key_pem or enrolled KeyVault (rot) supplied; "
+                    "refusing untrusted self-signed bundle key"
+                )
+            else:
+                errors.append(
+                    "No Ed25519 public key provided (--pubkey) and bundle lacks public_key.pem"
+                )
         else:
             try:
                 pub_key, pub_fingerprint = _load_ed25519_public_key(resolved_pem)
                 details["public_key_fingerprint"] = pub_fingerprint
+                if rot is not None and public_key_pem is None:
+                    pem_str = (
+                        resolved_pem.decode("utf-8")
+                        if isinstance(resolved_pem, (bytes, bytearray))
+                        else str(resolved_pem)
+                    )
+                    if not rot.vault.is_enrolled_public_key_pem(
+                        pem_str,
+                        expected_fingerprint=pub_fingerprint,
+                    ):
+                        errors.append(
+                            "Bundled public_key.pem is not enrolled in appliance KeyVault ledger"
+                        )
+                        pub_key = None
             except Exception as exc:
                 errors.append(f"Invalid Ed25519 public key PEM: {exc}")
 

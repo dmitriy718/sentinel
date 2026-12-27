@@ -28,6 +28,7 @@ logger = logging.getLogger("sentinel.api.profiles")
 router = APIRouter(tags=["profiles"])
 
 MAX_PROFILES_PER_CAMERA = 10
+MAX_PATTERN_ZONES_PER_PROFILE = 50
 
 
 async def _publish_zone_reload(camera_id: int) -> None:
@@ -80,12 +81,18 @@ class ProfileZoneReplacement(BaseModel):
 
     @model_validator(mode="after")
     def validate_values(self):
-        from sentinel.api.zones import _ZONE_NAME_RE, _validate_polygon
+        from sentinel.api.zones import (
+            _ZONE_NAME_RE,
+            _validate_pattern_zone_config,
+            _validate_polygon,
+        )
 
         self.name = self.name.strip()
         if not self.name or not _ZONE_NAME_RE.fullmatch(self.name):
             raise ValueError("Invalid zone name")
         _validate_polygon(self.polygon, self.zone_type)
+        if self.zone_type in PATTERN_ZONE_TYPES:
+            self.config = _validate_pattern_zone_config(self.zone_type, self.config)
         if self.config is not None:
             validate_json_data(self.config)
         return self
@@ -507,7 +514,13 @@ async def replace_profile_zones(
     template = PROFILE_TEMPLATES.get(profile.template)
     if template is None:
         raise HTTPException(status_code=409, detail="Profile template is unavailable")
+    from sentinel.api.zones import (
+        _validate_pattern_zone_config,
+        enforce_cumulative_exclusion_area_for_polygons,
+    )
+
     regular_items = [item for item in body if item.zone_type not in PATTERN_ZONE_TYPES]
+    pattern_items = [item for item in body if item.zone_type in PATTERN_ZONE_TYPES]
     if not template.min_zones <= len(regular_items) <= template.max_zones:
         raise HTTPException(
             status_code=422,
@@ -516,6 +529,27 @@ async def replace_profile_zones(
                 f"{template.max_zones} zones"
             ),
         )
+    if len(pattern_items) > MAX_PATTERN_ZONES_PER_PROFILE:
+        raise HTTPException(
+            status_code=422,
+            detail=f"A profile supports at most {MAX_PATTERN_ZONES_PER_PROFILE} Early Warning zones",
+        )
+    seen_pattern_keys: set[tuple[str, str]] = set()
+    normalized_pattern_configs: dict[int, dict] = {}
+    for idx, item in enumerate(pattern_items):
+        key = (item.zone_type, item.name)
+        if key in seen_pattern_keys:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Duplicate {item.zone_type} zone name: {item.name}",
+            )
+        seen_pattern_keys.add(key)
+        try:
+            normalized_pattern_configs[idx] = _validate_pattern_zone_config(
+                item.zone_type, item.config
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     invalid_types = sorted(
         {item.zone_type for item in body} - (set(template.zone_types) | PATTERN_ZONE_TYPES)
     )
@@ -545,24 +579,48 @@ async def replace_profile_zones(
     if gated is not None:
         return gated
 
-    await session.execute(
-        delete(Zone).where(
-            Zone.profile_id == profile.id,
-            ~Zone.zone_type.in_(PATTERN_ZONE_TYPES),
-        )
-    )
-    replacements = [
-        Zone(
-            camera_id=profile.camera_id,
-            profile_id=profile.id,
-            name=item.name,
-            zone_type=item.zone_type,
-            polygon=item.polygon,
-            config=item.config,
-            is_enabled=item.is_enabled,
-        )
-        for item in body
+    enabled_exclusion_polys = [
+        item.polygon
+        for item in pattern_items
+        if item.zone_type == "pattern_exclusion" and item.is_enabled
     ]
+    if enabled_exclusion_polys:
+        await enforce_cumulative_exclusion_area_for_polygons(
+            session,
+            profile.camera_id,
+            enabled_exclusion_polys,
+            exclude_profile_id=profile.id,
+        )
+
+    if pattern_items:
+        # Replace pattern zones atomically when supplied so repeated PUTs cannot
+        # accumulate duplicate or unbounded exclusion zones on a profile.
+        await session.execute(delete(Zone).where(Zone.profile_id == profile.id))
+    else:
+        await session.execute(
+            delete(Zone).where(
+                Zone.profile_id == profile.id,
+                ~Zone.zone_type.in_(PATTERN_ZONE_TYPES),
+            )
+        )
+    pattern_idx = 0
+    replacements: list[Zone] = []
+    for item in body:
+        cfg = item.config
+        if item.zone_type in PATTERN_ZONE_TYPES:
+            cfg = normalized_pattern_configs[pattern_idx]
+            pattern_idx += 1
+        replacements.append(
+            Zone(
+                camera_id=profile.camera_id,
+                profile_id=profile.id,
+                name=item.name,
+                zone_type=item.zone_type,
+                polygon=item.polygon,
+                config=cfg,
+                is_enabled=item.is_enabled,
+            )
+        )
     session.add_all(replacements)
     await session.commit()
     for zone in replacements:

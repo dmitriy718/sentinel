@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -24,6 +25,8 @@ from sentinel.services.cellular_mode import global_cellular_manager
 from sentinel.utils.audit import log_audit
 
 router = APIRouter(prefix="/api/cellular", tags=["cellular"])
+
+_MAX_PENDING_CLIP_REQUESTS_PER_TENANT = 50
 
 
 class UpdateCellularConfigRequest(BaseModel):
@@ -125,9 +128,21 @@ async def get_cellular_stats(
         await db.commit()
         await db.refresh(cfg)
 
+    month_ago = datetime.now(timezone.utc) - timedelta(days=30)
+    total_events = int(
+        (
+            await db.scalar(
+                select(func.count(Alert.id)).where(
+                    Alert.tenant_id == current_user.tenant_id,
+                    Alert.created_at >= month_ago,
+                )
+            )
+        )
+        or 0
+    )
     efficiency = global_cellular_manager.calculate_efficiency(
         monthly_bytes_used=cfg.bytes_used_current_month,
-        total_events_processed=150,  # Baseline active events
+        total_events_processed=total_events,
     )
 
     return {
@@ -192,6 +207,23 @@ async def request_clip(
             detail="On-demand high-resolution clip uploads are disabled by policy in Cellular Mode",
         )
 
+    pending_count = int(
+        (
+            await db.scalar(
+                select(func.count(DeferredClipRequest.id)).where(
+                    DeferredClipRequest.tenant_id == current_user.tenant_id,
+                    DeferredClipRequest.status == "pending",
+                )
+            )
+        )
+        or 0
+    )
+    if pending_count >= _MAX_PENDING_CLIP_REQUESTS_PER_TENANT:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Maximum of {_MAX_PENDING_CLIP_REQUESTS_PER_TENANT} pending clip requests reached",
+        )
+
     req = DeferredClipRequest(
         tenant_id=current_user.tenant_id,
         alert_id=payload.alert_id,
@@ -223,6 +255,7 @@ async def request_clip(
 @router.get("/deferred-requests", summary="List deferred high-res clip requests")
 async def list_deferred_requests(
     limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -232,6 +265,7 @@ async def list_deferred_requests(
         .where(DeferredClipRequest.tenant_id == current_user.tenant_id)
         .order_by(DeferredClipRequest.id.desc())
         .limit(limit)
+        .offset(offset)
     )
     requests = [r.to_dict() for r in res.scalars().all()]
     return {

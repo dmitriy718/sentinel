@@ -407,14 +407,8 @@ async def _touch_whep_demand(camera_id: int) -> None:
                 pass
 
 
-@internal_router.post("/auth")
-async def mediamtx_http_auth(
-    body: MediaMTXAuthRequest,
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Authorize internal RTSP publish and ticket-gated WHEP reader connections."""
+def _get_allowed_internal_nets() -> tuple[Any, ...]:
     import ipaddress
-    from urllib.parse import parse_qs
 
     global _ALLOWED_INTERNAL_PUBLISH_NETS
     if _ALLOWED_INTERNAL_PUBLISH_NETS is None:
@@ -425,12 +419,43 @@ async def mediamtx_http_auth(
             ipaddress.ip_network("172.16.0.0/12"),
             ipaddress.ip_network("192.168.0.0/16"),
         )
+    return _ALLOWED_INTERNAL_PUBLISH_NETS
 
+
+def _is_trusted_mediamtx_caller(request: Request) -> bool:
+    import ipaddress
+
+    host = (request.client.host if request.client else "").strip()
+    if not host:
+        return False
+    if host == "testclient" and load_config().environment == "test":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(addr in net for net in _get_allowed_internal_nets())
+
+
+@internal_router.post("/auth")
+async def mediamtx_http_auth(
+    body: MediaMTXAuthRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Authorize internal RTSP publish and ticket-gated WHEP reader connections."""
+    import ipaddress
+    from urllib.parse import parse_qs
+
+    if not _is_trusted_mediamtx_caller(request):
+        raise HTTPException(status_code=403, detail="Unauthorized MediaMTX caller")
+
+    allowed_nets = _get_allowed_internal_nets()
     action = body.action.strip().lower()
     if action == "publish":
         try:
             addr = ipaddress.ip_address(body.ip.strip())
-            is_internal = any(addr in net for net in _ALLOWED_INTERNAL_PUBLISH_NETS)
+            is_internal = any(addr in net for net in allowed_nets)
         except ValueError:
             is_internal = False
         if not is_internal:
@@ -503,7 +528,10 @@ async def _get_owned_camera(
 
 
 _UNSAFE_SVG_PATTERN = re.compile(
-    rb"(<\s*script\b|<\s*foreignobject\b|javascript\s*:|\bon[a-z]+\s*=)",
+    rb"(<\s*(?:script|foreignobject|iframe|object|embed|animate|set|handler)\b"
+    rb"|\b(?:javascript|vbscript)\s*:"
+    rb"|\bdata\s*:\s*(?:text/html|image/svg)"
+    rb"|\bon[a-z]+\s*=)",
     re.IGNORECASE,
 )
 _SVG_SANDBOX_HEADERS = {

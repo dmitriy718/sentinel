@@ -138,7 +138,7 @@ def allowed_plugin_roots() -> list[Path]:
         or os.environ.get("SENTINEL_ENV")
         or "development"
     ).strip().lower()
-    if env != "production":
+    if env in {"test", "testing"}:
         roots.append(Path(tempfile.gettempdir()).resolve())
     return roots
 
@@ -289,25 +289,26 @@ def compute_file_sha256(
     *,
     max_bytes: int = MAX_ONNX_MODEL_BYTES,
 ) -> str:
-    """Stream-compute SHA-256 of a regular file read-only in 64 KiB chunks."""
+    """Stream-compute SHA-256 of a regular non-symlink file read-only in 64 KiB chunks."""
     file_path = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = file_path.stat()
+        fd = os.open(file_path, flags)
     except OSError as exc:
-        raise PluginSignatureError(f"ONNX model artifact unreadable: {exc}") from exc
-
-    if not stat.S_ISREG(st.st_mode):
-        raise PluginSignatureError("ONNX model artifact must be a regular file")
-    if st.st_size <= 0:
-        raise PluginSignatureError("ONNX model artifact must not be empty")
-    if st.st_size > max_bytes:
-        raise PluginSignatureError(
-            f"ONNX model artifact exceeds max size ({st.st_size} > {max_bytes} bytes)"
-        )
+        raise PluginSignatureError(f"ONNX model artifact unreadable or symlink: {exc}") from exc
 
     hasher = hashlib.sha256()
     total = 0
-    with file_path.open("rb") as fh:
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise PluginSignatureError("ONNX model artifact must be a regular file")
+        if st.st_size <= 0:
+            raise PluginSignatureError("ONNX model artifact must not be empty")
+        if st.st_size > max_bytes:
+            raise PluginSignatureError(
+                f"ONNX model artifact exceeds max size ({st.st_size} > {max_bytes} bytes)"
+            )
         while True:
             chunk = fh.read(HASH_CHUNK_BYTES)
             if not chunk:

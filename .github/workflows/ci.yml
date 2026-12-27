@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 30
     services:
       redis:
-        image: redis:8.2.4-alpine@sha256:a308ca111032fa8f306a2dc7be7ba5deb8b777ed5d258c733cddba48a1fd7904
+        image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
         ports:
           - 6379:6379
         options: >-
@@ -123,7 +123,7 @@ jobs:
     timeout-minutes: 30
     services:
       redis:
-        image: redis:8.2.4-alpine@sha256:a308ca111032fa8f306a2dc7be7ba5deb8b777ed5d258c733cddba48a1fd7904
+        image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
         ports:
           - 6379:6379
         options: >-
@@ -190,8 +190,9 @@ jobs:
           ln -sf "$(which python)" .venv/bin/python
           cd frontend
           npm ci
+          npm run build
           npx playwright install --with-deps chromium
-          npx playwright test --project=chromium
+          npx playwright test --project=chromium --project=mobile-chromium
 
   gpu-hardware-integration:
     if: >-

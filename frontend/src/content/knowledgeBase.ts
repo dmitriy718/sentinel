@@ -107,7 +107,7 @@ export const knowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'Sentinel 3.0 is a local-first camera intelligence appliance. It connects IP cameras, local V4L2 USB/CSI devices, and remote USB webcams shared via the Sentinel Camera Bridge, then runs GPU-only NVIDIA CUDA vision models locally to deliver frame-synchronized AI Vision Live View, zone detections, compliance-gated face recognition, identity-isolated Early Warning physical-event alerts, immutable evidence clips, and operational analytics without sending live footage to a public cloud.',
+              'Sentinel 4.5 is a local-first camera intelligence appliance. It connects IP cameras, local V4L2 USB/CSI devices, and remote USB webcams shared via the Sentinel Camera Bridge, then runs GPU-only NVIDIA CUDA vision models locally to deliver frame-synchronized AI Vision Live View, zone detections, compliance-gated face recognition, identity-isolated Early Warning physical-event alerts, immutable evidence clips, and operational analytics without sending live footage to a public cloud.',
           },
           {
             type: 'callout',
@@ -225,7 +225,7 @@ export const knowledgeArticles: KnowledgeArticle[] = [
                 title: 'Hardware Limited',
                 kicker: 'Measured GPU requirement',
                 description: 'The workload exceeds the present GPU VRAM budget or lacks an NVIDIA CUDA accelerator.',
-                points: ['Hardware reason shown', 'Sentinel 3.0 never runs CPU inference', 'Re-evaluate on an approved NVIDIA GPU host'],
+                points: ['Hardware reason shown', 'Sentinel 4.5 never runs CPU inference', 'Re-evaluate on an approved NVIDIA GPU host'],
               },
               {
                 title: 'Module Required',
@@ -251,7 +251,7 @@ export const knowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'Sentinel 3.0 separates three distinct model outputs so none is mistaken for a probability of truth: general object detections expose a detector score (uncalibrated) segmented bar in Analyst mode; Face Recognition displays qualitative similarity bands (Strong match, Possible match, Weak match) after 2-of-3 frame agreement; and Early Warning physical events display an event score (uncalibrated) meter without percentage signs until a tenant owner approves a site calibration.',
+              'Sentinel 4.5 separates three distinct model outputs so none is mistaken for a probability of truth: general object detections expose a detector score (uncalibrated) segmented bar in Analyst mode; Face Recognition displays qualitative similarity bands (Strong match, Possible match, Weak match) after 2-of-3 frame agreement; and Early Warning physical events display an event score (uncalibrated) meter without percentage signs until a tenant owner approves a site calibration.',
           },
         ],
       },
@@ -263,7 +263,7 @@ export const knowledgeArticles: KnowledgeArticle[] = [
     category: 'start',
     title: 'Navigation, Roles & Safe Access',
     description:
-      'Know where Sentinel 3.0 routes live and how Owner, Admin, Viewer, and Platform Admin roles enforce least privilege.',
+      'Know where Sentinel 4.5 routes live and how Owner, Admin, Viewer, and Platform Admin roles enforce least privilege.',
     readTime: 6,
     keywords: ['sidebar', 'navigation', 'role', 'owner', 'admin', 'viewer', 'platform admin', 'access', 'people'],
     sections: [

@@ -186,6 +186,8 @@ def _encode_raw_bytes_ffmpeg_jpeg(raw_bytes: bytes) -> bytes | None:
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-protocol_whitelist",
+                "pipe,crypto",
                 "-i",
                 "pipe:0",
                 "-frames:v",

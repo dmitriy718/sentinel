@@ -13,6 +13,7 @@ from functools import lru_cache
 import hashlib
 import hmac
 import json
+import math
 import threading
 import time
 from typing import Any
@@ -59,6 +60,7 @@ def clear_device_key_cache() -> None:
     global _DEVICE_KEYS_CACHE
     with _DEVICE_KEYS_LOCK:
         _DEVICE_KEYS_CACHE = None
+    derive_purpose_key.cache_clear()
 
 
 def cached_device_keys() -> list[bytes]:
@@ -127,7 +129,7 @@ def sign_purpose(purpose: str, payload: dict[str, Any]) -> str:
 
 def verify_purpose(purpose: str, payload: dict[str, Any], signature: str) -> bool:
     try:
-        provided = base64.urlsafe_b64decode(signature.encode("ascii"))
+        provided = base64.b64decode(signature.encode("ascii"), altchars=b"-_", validate=True)
     except Exception:
         return False
     message = canonical_json(payload)
@@ -209,7 +211,7 @@ def open_envelope(
     if not verify_purpose(purpose, _signed_view(kind, msg_id, ts, camera_id, payload_json), sig):
         raise MessageRejected("bad signature")
     now = time.time() if now is None else now
-    if abs(now - ts) > max_age:
+    if not math.isfinite(ts) or not math.isfinite(now) or abs(now - ts) > max_age:
         raise MessageRejected("stale message")
     if replay_store is not None:
         key = f"{replay_key_prefix}:{purpose}:{msg_id}"

@@ -29,6 +29,7 @@ from sentinel.api.deps import (
 from sentinel.auth.sso import (
     OIDCClient,
     SSOAuthenticationError,
+    consume_sso_replay_id,
     global_sso_manager,
     validate_sso_endpoint_url,
 )
@@ -47,9 +48,14 @@ logger = logging.getLogger("sentinel.api.sso")
 router = APIRouter(prefix="/api/sso", tags=["sso"])
 
 SSO_STATE_TTL_SECONDS = 300
+SSO_STATE_COOKIE_NAME = "sentinel_sso_state"
 _MAX_CONSUMED_STATES = 10_000
 _state_lock = threading.Lock()
 _consumed_sso_states: dict[str, float] = {}
+
+
+def _state_digest(state: str) -> str:
+    return hashlib.sha256(state.encode("ascii")).hexdigest()
 
 
 def _redirect_digest(redirect_uri: str) -> str:
@@ -155,17 +161,15 @@ def verify_and_consume_sso_state(
     ):
         raise SSOAuthenticationError("SSO state redirect_uri mismatch")
 
-    now_mono = time.monotonic()
-    with _state_lock:
-        expired = [k for k, exp in _consumed_sso_states.items() if exp <= now_mono]
-        for k in expired:
-            _consumed_sso_states.pop(k, None)
-        if nonce in _consumed_sso_states:
-            raise SSOAuthenticationError("SSO state token already used")
-        if len(_consumed_sso_states) >= _MAX_CONSUMED_STATES:
-            oldest = min(_consumed_sso_states, key=_consumed_sso_states.get)
-            _consumed_sso_states.pop(oldest, None)
-        _consumed_sso_states[nonce] = now_mono + float(SSO_STATE_TTL_SECONDS + 60)
+    consume_sso_replay_id(
+        "sso_state",
+        nonce,
+        SSO_STATE_TTL_SECONDS + 60,
+        local_cache=_consumed_sso_states,
+        local_lock=_state_lock,
+        max_entries=_MAX_CONSUMED_STATES,
+        error_message="SSO state token already used",
+    )
 
 
 class ConfigureSSOProviderRequest(BaseModel):
@@ -271,14 +275,26 @@ async def configure_sso_provider(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Invalid {field_name}: {exc}",
                 ) from exc
-    if payload.saml_acs_url and not payload.saml_acs_url.startswith("/"):
-        try:
-            await validate_sso_endpoint_url(payload.saml_acs_url)
-        except UnsafeURL as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid saml_acs_url: {exc}",
-            ) from exc
+    if payload.saml_acs_url:
+        acs_url = payload.saml_acs_url.strip()
+        if acs_url.startswith("/"):
+            if (
+                acs_url.startswith("//")
+                or acs_url.startswith("/\\")
+                or any(ord(c) < 32 for c in acs_url)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid saml_acs_url: protocol-relative path is not allowed",
+                )
+        else:
+            try:
+                await validate_sso_endpoint_url(acs_url)
+            except UnsafeURL as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid saml_acs_url: {exc}",
+                ) from exc
     encrypted_secret = (
         encrypt_value(payload.client_secret, get_device_key())
         if payload.client_secret
@@ -369,6 +385,7 @@ async def delete_sso_provider(
 async def initiate_sso_authorize(
     provider_id: int,
     request: Request,
+    response: Response,
     redirect_uri: str = "/sso/callback",
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
@@ -396,6 +413,18 @@ async def initiate_sso_authorize(
             state=state,
             code_challenge=code_challenge,
         )
+
+    config = load_config()
+    secure = (config.environment == "production") or (request.url.scheme == "https")
+    response.set_cookie(
+        SSO_STATE_COOKIE_NAME,
+        _state_digest(state),
+        max_age=SSO_STATE_TTL_SECONDS,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        path="/api/sso",
+    )
 
     return {
         "provider_id": provider.id,
@@ -430,6 +459,12 @@ async def sso_callback(
         validated_redirect = validate_sso_redirect_uri(payload.redirect_uri, request)
 
     try:
+        cookie_state_digest = request.cookies.get(SSO_STATE_COOKIE_NAME) or ""
+        if not payload.state or not cookie_state_digest:
+            raise SSOAuthenticationError("Missing SSO state binding cookie")
+        if not hmac.compare_digest(cookie_state_digest, _state_digest(payload.state)):
+            raise SSOAuthenticationError("SSO state cookie mismatch")
+        response.delete_cookie(SSO_STATE_COOKIE_NAME, path="/api/sso")
         verify_and_consume_sso_state(
             payload.state,
             provider.id,

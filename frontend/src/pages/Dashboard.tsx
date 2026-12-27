@@ -254,7 +254,7 @@ function RecentActivityFeed({
               return (
                 <Link
                   key={alert.id}
-                  to="/alerts"
+                  to={alert.camera_id != null ? `/alerts?camera_id=${alert.camera_id}` : '/alerts'}
                   className="flex items-center gap-3 px-5 py-3 hover:bg-slate-800/30 transition-colors group"
                   style={{ animationDelay: `${i * 60}ms` }}
                 >
@@ -353,17 +353,40 @@ export default function Dashboard() {
   const [streamStatus, setStreamStatus] = useState<Record<number, ConnectionStatus>>({});
   const isLive = (cameraId: number) => (streamStatus[cameraId] ?? 'connecting') === 'live';
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
+    let failed = false;
+    const markFailed = () => {
+      failed = true;
+    };
     Promise.all([
-      camerasApi.list().then(({ data }) => setCameraList(data)),
-      alertsApi.list({ limit: 5 }).then(({ data }) => setAlertList(data)),
-      analytics.peopleCount().then(({ data }) => setPeopleCount(data)),
-      parking.summary().then(({ data }) => setParkingSummary(data)).catch(() => {}),
+      camerasApi.list().then(({ data }) => setCameraList(data)).catch(markFailed),
+      alertsApi.list({ limit: 5 }).then(({ data }) => setAlertList(data)).catch(markFailed),
+      analytics.peopleCount().then(({ data }) => setPeopleCount(data)).catch(markFailed),
+      systemApi
+        .capabilities()
+        .then(({ data }) => {
+          const parkingReady = Boolean(
+            data.capabilities.find((item) => item.key === 'parking')?.ready,
+          );
+          if (!parkingReady) return;
+          return parking
+            .summary()
+            .then(({ data: summary }) => {
+              if (active) setParkingSummary(summary);
+            })
+            .catch(() => {});
+        })
+        .catch(() => {}),
       systemApi.health().then(({ data }) => setHealth(data)).catch(() => {}),
       systemApi.readiness().then(({ data }) => setReadiness(data)).catch(() => {}),
-      analytics.dashboardSummary().then(({ data }) => setAlertCounts(data)),
-    ]).finally(() => setLoading(false));
+      analytics.dashboardSummary().then(({ data }) => setAlertCounts(data)).catch(markFailed),
+    ]).finally(() => {
+      if (failed) setLoadError('Some dashboard metrics could not be loaded. Retrying automatically.');
+      setLoading(false);
+    });
 
     const interval = setInterval(() => {
       analytics.peopleCount().then(({ data }) => setPeopleCount(data)).catch(() => {});
@@ -373,7 +396,10 @@ export default function Dashboard() {
       analytics.dashboardSummary().then(({ data }) => setAlertCounts(data)).catch(() => {});
     }, 10000);
 
-    return () => clearInterval(interval);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, []);
 
   const onlineCameras = cameraList.filter(c => c.is_online).length;
@@ -412,6 +438,16 @@ export default function Dashboard() {
           Live -- updates every 10s
         </div>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{loadError}</span>
+        </div>
+      )}
 
       {/* Stat Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -477,7 +513,7 @@ export default function Dashboard() {
               {cameraList.slice(0, 4).map((cam) => (
                 <Link
                   key={cam.id}
-                  to="/live"
+                  to={`/live?camera_id=${cam.id}`}
                   className="glass-card-hover overflow-hidden group"
                 >
                   <div className="aspect-video bg-slate-800/80 flex items-center justify-center relative">
@@ -532,7 +568,7 @@ export default function Dashboard() {
                   Memory <span className="text-slate-200 font-medium">{health.memory_percent.toFixed(0)}%</span>
                 </span>
               </div>
-              {health.gpu_temp_c && (
+              {health.gpu_temp_c != null && (
                 <div className="flex items-center gap-2">
                   <Server className="w-3.5 h-3.5 text-violet-400" />
                   <span className="text-xs text-slate-400">

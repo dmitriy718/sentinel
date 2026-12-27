@@ -16,6 +16,7 @@ Usage:
 """
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -43,7 +44,12 @@ def main():
     )
 
     if args.output:
-        Path(args.output).write_text(license_key)
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(license_key)
+        os.chmod(out_path, 0o600)
         print(f"License saved to {args.output}")
     else:
         print(license_key)

@@ -83,8 +83,9 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
 
             {/* Reload Button */}
             <button
+              type="button"
               onClick={this.handleReload}
-              className="inline-flex items-center gap-2.5 px-6 py-3 rounded-lg text-sm font-semibold text-white transition-all duration-200 hover:brightness-110"
+              className="inline-flex items-center gap-2.5 px-6 py-3 rounded-lg text-sm font-semibold text-slate-950 transition-all duration-200 hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
               style={{
                 background: 'linear-gradient(135deg, #f59e0b, #d97706)',
                 boxShadow: '0 0 20px rgba(245, 158, 11, 0.15)',
@@ -119,7 +120,7 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
                   <p className="text-xs font-mono text-red-400 mb-3 break-all">
                     {error?.toString()}
                   </p>
-                  {errorInfo?.componentStack && (
+                  {!import.meta.env.PROD && errorInfo?.componentStack && (
                     <pre className="text-[11px] font-mono text-slate-500 whitespace-pre-wrap break-all leading-relaxed">
                       {errorInfo.componentStack}
                     </pre>

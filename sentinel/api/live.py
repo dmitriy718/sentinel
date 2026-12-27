@@ -238,7 +238,15 @@ async def _receive(websocket: WebSocket, viewer: LiveViewer) -> None:
             viewer.send_json({"t": "mode", "mode": viewer.mode, "names": viewer.names})
         elif kind == "rx":
             fps = data.get("fps")
-            rx = float(fps) if isinstance(fps, (int, float)) and not isinstance(fps, bool) else None
+            if (
+                isinstance(fps, (int, float))
+                and not isinstance(fps, bool)
+                and math.isfinite(float(fps))
+                and float(fps) >= 0.0
+            ):
+                rx = float(fps)
+            else:
+                rx = None
             if viewer.report_receive_rate(rx):
                 live_relay.hub.quality_changed(viewer)
                 level, cap = QUALITY_STEPS[viewer.step]
@@ -312,9 +320,15 @@ async def live_socket(
     camera_id: int,
     session: AsyncSession = Depends(get_db_session),
 ):
-    streaming = load_config().streaming
+    cfg = load_config()
+    streaming = cfg.streaming
     origin = websocket.headers.get("origin")
-    if not origin_allowed(origin, websocket.headers.get("host"), streaming.live_allowed_origins):
+    if not origin_allowed(
+        origin,
+        websocket.headers.get("host"),
+        streaming.live_allowed_origins,
+        require_https=(cfg.environment == "production"),
+    ):
         logger.warning("Rejected live socket for camera %s from a disallowed origin", camera_id)
         await websocket.close(code=CLOSE_FORBIDDEN)  # before accept: HTTP 403
         return

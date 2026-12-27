@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ import sentinel.models  # noqa: F401
 
 DB_PATH = Path("/tmp/sentinel_e2e.db")
 DB_URL = f"sqlite+aiosqlite:///{DB_PATH}"
+KEY_VAULT_DIR = Path("/tmp/sentinel_e2e_key_vault")
 
 
 async def seed_database() -> None:
@@ -42,10 +44,14 @@ async def seed_database() -> None:
             DB_PATH.unlink()
         except Exception:
             pass
+    if KEY_VAULT_DIR.exists():
+        shutil.rmtree(KEY_VAULT_DIR, ignore_errors=True)
+    KEY_VAULT_DIR.mkdir(parents=True, exist_ok=True)
 
     os.environ["SENTINEL_DATABASE_URL"] = DB_URL
-    os.environ["SENTINEL_ENVIRONMENT"] = "development"
-    os.environ["SENTINEL_ENV"] = "e2e"
+    os.environ["SENTINEL_ENVIRONMENT"] = "test"
+    os.environ["SENTINEL_ENV"] = "test"
+    os.environ["SENTINEL_KEY_VAULT_DIR"] = str(KEY_VAULT_DIR)
     os.environ["TESTING"] = "1"
 
     engine = get_engine(DB_URL)

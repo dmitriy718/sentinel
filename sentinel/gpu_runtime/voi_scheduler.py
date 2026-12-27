@@ -262,8 +262,8 @@ class VoiBanditSession:
         self.model_path = path
         self.device_id = int(device_id)
         ledger = vram_ledger or get_default_vram_ledger(device_index=self.device_id)
-        if vram_ledger is not None:
-            vram_ledger.reserve(SLOT_RISK_FORENSIC_ORT, "voi_bandit", 16)
+        self._vram_ledger = ledger
+        ledger.reserve(SLOT_RISK_FORENSIC_ORT, "voi_bandit", 16)
         try:
             provider_opts = ledger.ort_provider_options(SLOT_RISK_FORENSIC_ORT, limit_mb=16)
             if session_factory is None:
@@ -289,8 +289,7 @@ class VoiBanditSession:
                 else BANDIT_BUCKET_SIZE
             )
         except Exception:
-            if vram_ledger is not None:
-                vram_ledger.release(SLOT_RISK_FORENSIC_ORT, "voi_bandit")
+            ledger.release(SLOT_RISK_FORENSIC_ORT, "voi_bandit")
             raise
 
     def predict_residuals(self, features_n4: np.ndarray) -> np.ndarray:
@@ -641,7 +640,7 @@ class VoIScheduler:
                 filtered = [
                     item
                     for item in self._trajectories
-                    if item.get("tenant_id") in (None, tid)
+                    if item.get("tenant_id") == tid
                 ]
                 items = filtered[-max(1, int(limit)) :]
             return [dict(item) for item in items]
@@ -674,10 +673,17 @@ class VoIScheduler:
                     ex=VOI_SCHEDULE_REDIS_TTL_S,
                 )
                 trajs = self.export_trajectories(limit=512)
-                if trajs:
+                by_tenant: dict[int, list[dict[str, float | int]]] = {}
+                for row in trajs:
+                    raw_tid = row.get("tenant_id")
+                    if raw_tid is None:
+                        continue
+                    tid = int(raw_tid)
+                    by_tenant.setdefault(tid, []).append(row)
+                for tid, rows in by_tenant.items():
                     redis_client.set(
-                        VOI_TRAJECTORIES_REDIS_KEY,
-                        json.dumps(trajs),
+                        f"{VOI_TRAJECTORIES_REDIS_KEY}:{tid}",
+                        json.dumps(rows),
                         ex=VOI_TRAJECTORIES_REDIS_TTL_S,
                     )
             except Exception:

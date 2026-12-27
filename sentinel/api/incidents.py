@@ -10,16 +10,23 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.config import load_config
 from sentinel.footage.changes import change_request_response, create_change_request
-from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.api.deps import (
+    get_current_user,
+    get_db_session,
+    require_owner_or_admin,
+    require_write_access,
+)
 from sentinel.api.alerts import _media_url
+from sentinel.middleware.rate_limit import enforce_rate_limit
 from sentinel.gpu_runtime.coordinator import GPUWorkerCoordinator
 from sentinel.gpu_runtime.vram_ledger import (
     LEDGER_REDIS_KEY,
@@ -337,6 +344,8 @@ async def update_incident(
         incident.status = body.status
         if body.status == "closed":
             incident.closed_at = datetime.now(timezone.utc)
+        else:
+            incident.closed_at = None
 
     await session.commit()
     await session.refresh(incident)
@@ -381,7 +390,14 @@ async def add_alerts_to_incident(
     incident.alert_ids = sorted(existing_ids)
     incident.camera_ids = sorted(camera_ids)
 
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="One or more alerts are already attached to this incident",
+        ) from exc
     await session.refresh(incident)
     return _to_response(incident, alert_ids=sorted(existing_ids))
 
@@ -575,6 +591,7 @@ def _build_cross_process_vram_ledger(
 @router.post("/{incident_id}/vlm-triage")
 async def triage_incident_vlm(
     incident_id: int,
+    request: Request,
     force: bool = False,
     suspend_mode: bool = False,
     user: User = Depends(get_current_user),
@@ -583,6 +600,8 @@ async def triage_incident_vlm(
 ):
     """Run or fetch post-incident Edge VLM forensic triage (co-residency gated)."""
     require_write_access(user)
+    if suspend_mode:
+        require_owner_or_admin(user)
     incident = await _get_incident(incident_id, user.tenant_id, session)
 
     cached_triage = _parse_vlm_summary(incident.vlm_summary_json)
@@ -592,6 +611,13 @@ async def triage_incident_vlm(
         and cached_triage.get("status") == "completed"
     ):
         return {"incident_id": incident.id, "triage": cached_triage, "cached": True}
+
+    await enforce_rate_limit(
+        request,
+        identity=f"tenant:{user.tenant_id}:user:{user.id}",
+        group_override="incidents:vlm_triage",
+        limit_override=(10, 60),
+    )
 
     config = load_config()
     retained_frames = await load_incident_retained_frames(

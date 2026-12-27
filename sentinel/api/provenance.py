@@ -397,16 +397,19 @@ def _decode_and_verify_clip_sync(
     expected_gop_count: int | None,
     codec: Literal["h264", "hevc"],
 ) -> tuple[str | None, Any]:
-    bitstream = base64.b64decode(clip_b64)
+    bitstream = base64.b64decode(clip_b64, validate=True)
     for wm in global_sei_watermarker.extract_watermarks(bitstream):
         manifest = wm.get("manifest") if isinstance(wm, dict) else None
         if isinstance(manifest, dict):
             raw_cid = manifest.get("camera_id")
             if isinstance(raw_cid, int) and not isinstance(raw_cid, bool):
-                if raw_cid >= 0 and raw_cid not in owned_camera_ids:
+                if raw_cid < 0 or raw_cid not in owned_camera_ids:
                     return ("forbidden_camera", None)
-            elif isinstance(raw_cid, str) and raw_cid.isdigit():
-                if int(raw_cid) not in owned_camera_ids:
+            elif isinstance(raw_cid, str):
+                cleaned_cid = raw_cid.strip()
+                if cleaned_cid.startswith("-") and cleaned_cid[1:].isdigit():
+                    return ("forbidden_camera", None)
+                if cleaned_cid.isdigit() and int(cleaned_cid) not in owned_camera_ids:
                     return ("forbidden_camera", None)
 
     verdict = verify_gop_sei_chain(
@@ -606,6 +609,11 @@ async def create_owner_approval_key(
 ) -> dict[str, Any]:
     require_footage_owner(current_user)
     await ensure_provenance_tables(db)
+    bind = db.bind
+    if bind is not None and bind.dialect.name != "sqlite":
+        await db.execute(
+            select(User.id).where(User.id == current_user.id).with_for_update()
+        )
 
     active_count = int(
         (
@@ -808,8 +816,11 @@ async def verify_c2pa_clip(
 ) -> dict[str, Any]:
     from sentinel.provenance.c2pa_tsa import verify_c2pa_bundle
 
+    def _decode_and_verify() -> dict[str, Any]:
+        mp4_bytes = base64.b64decode(payload.mp4_base64, validate=True)
+        return verify_c2pa_bundle(mp4_bytes)
+
     try:
-        mp4_bytes = base64.b64decode(payload.mp4_base64)
-    except Exception as exc:
+        return await asyncio.to_thread(_decode_and_verify)
+    except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail="Invalid base64 MP4 payload") from exc
-    return verify_c2pa_bundle(mp4_bytes)

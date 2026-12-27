@@ -1,15 +1,15 @@
-# Sentinel 3.0.0 Release Checklist
+# Sentinel 4.5.0 Release Checklist
 
 Validation date: 2026-12-15
 
-Authoritative architecture details, breaking changes, and upgrade/rollback procedures are recorded in [docs/releases/3.0.0.md](releases/3.0.0.md) and [docs/releases/3.0.0-upgrade-and-rollback.md](releases/3.0.0-upgrade-and-rollback.md). Every pre-tag gate below must pass (or be explicitly signed off by the product owner where marked) before tagging `v3.0.0`.
+Authoritative architecture details, breaking changes, and upgrade/rollback procedures are recorded in [docs/releases/3.0.0.md](releases/3.0.0.md) and [docs/releases/3.0.0-upgrade-and-rollback.md](releases/3.0.0-upgrade-and-rollback.md). Every pre-tag gate below must pass (or be explicitly signed off by the product owner where marked) before tagging `v4.5.0`.
 
 ---
 
 ## 1. Version synchronization, syntax, and static lint
 
-- [x] **Synchronized 3.0.0 release version across all manifests (`scripts/check_release.py`):**
-      `sentinel/version.py` (`__version__`), `frontend/package.json`, `web/package.json`, the `sentinel-core` and `sentinel-inference` image tags in `docker-compose.yml` (`3.0.0`), and both `sentinel-inference-jetson` image tags in `docker-compose.jetson.yml` (`3.0.0-jp61`) all match:
+- [x] **Synchronized 4.5.0 release version across all manifests (`scripts/check_release.py`):**
+      `sentinel/version.py` (`__version__`), `frontend/package.json`, `web/package.json`, the `sentinel-core` and `sentinel-inference` image tags in `docker-compose.yml` (`4.5.0`), and both `sentinel-inference-jetson` image tags in `docker-compose.jetson.yml` (`4.5.0-jp61`) all match:
       ```bash
       python scripts/check_release.py
       ```
@@ -171,16 +171,16 @@ Authoritative architecture details, breaking changes, and upgrade/rollback proce
       - Early Warning evaluated on a **staged, consented physical-event dataset** plus a **`>= 100` camera-hour negative soak** on representative scenes before making any accuracy or lead-time claim.
       - Face Recognition offline evaluation harness (`scripts/evaluate_faces.py` is **not yet shipped** in `scripts/`): build and run an audited offline ROC/FPIR/FNIR and demographic-differential evaluation harness on lawful, consented data before lowering operating floors (`0.42` recognized, `0.50` watchlist, `0.05` margin) or claiming measured recognition or demographic differential performance.
 - [ ] **Physical ARM64 Jetson Orin JetPack 6.1 target certification soak:**
-      - Build `sentinel-inference-jetson:3.0.0-jp61` on physical Jetson Orin hardware, verify Python 3.12 + GStreamer + PyTorch CUDA + ONNX Runtime CUDA execution across `inference` and `faces`, and complete the 60-minute thermal, camera-interruption, and reboot soak documented in `docs/ARM64_JETSON_DEPLOYMENT.md`.
+      - Build `sentinel-inference-jetson:4.5.0-jp61` on physical Jetson Orin hardware, verify Python 3.12 + GStreamer + PyTorch CUDA + ONNX Runtime CUDA execution across `inference` and `faces`, and complete the 60-minute thermal, camera-interruption, and reboot soak documented in `docs/ARM64_JETSON_DEPLOYMENT.md`.
 
 ---
 
 ## 8. Mass-distribution bundle & checksum verification
 
 - [x] **PEP 621 package metadata, CLI entrypoint, and OCI container labels verified:**
-      - `pyproject.toml`, `setup.py`, `MANIFEST.in`, and OCI `LABEL` metadata (`org.opencontainers.image.*` via `ARG SENTINEL_VERSION=3.0.0` in `Dockerfile*`) pass `scripts/check_release.py` and expose `sentinelctl` plus bundled `sentinel/web/static` SPA assets.
+      - `pyproject.toml`, `setup.py`, `MANIFEST.in`, and OCI `LABEL` metadata (`org.opencontainers.image.*` via `ARG SENTINEL_VERSION=4.5.0` in `Dockerfile*`) pass `scripts/check_release.py` and expose `sentinelctl` plus bundled `sentinel/web/static` SPA assets.
 - [x] **Distributable wheel, sdist, sanitized deploy tarball, and `SHA256SUMS` built cleanly:**
       ```bash
-      python scripts/package_release.py --out-dir dist/release-3.0.0
+      python scripts/package_release.py --out-dir dist/release-4.5.0
       ```
-      - Verifies wheel contents (`sentinelctl`, migrations, `sentinel/web/static/index.html`, zero secrets) and writes `sentinel-3.0.0-SHA256SUMS`. See [DISTRIBUTION.md](DISTRIBUTION.md).
+      - Verifies wheel contents (`sentinelctl`, migrations, `sentinel/web/static/index.html`, zero secrets) and writes `sentinel-4.5.0-SHA256SUMS`. See [DISTRIBUTION.md](DISTRIBUTION.md).

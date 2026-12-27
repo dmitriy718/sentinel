@@ -206,11 +206,27 @@ def resolve_pose_model(models_dir: Path | str, spec: PoseModelSpec = POSE_MODEL)
     return path
 
 
+def _clean_pose_model_provisioned(clean_path: Path) -> bool:
+    if (
+        not _SHA_RE.fullmatch(RTMPOSE_T_COCO_CLEAN.sha256)
+        or RTMPOSE_T_COCO_CLEAN.sha256 == "0" * 64
+        or RTMPOSE_T_COCO_CLEAN.size_bytes <= 0
+    ):
+        return False
+    try:
+        return (
+            clean_path.is_file()
+            and clean_path.stat().st_size == RTMPOSE_T_COCO_CLEAN.size_bytes
+        )
+    except OSError:
+        return False
+
+
 def pose_model_provisioned(config) -> bool:
     """Cheap readiness check (size only); the full hash check runs at load."""
     path = pose_models_dir(config) / POSE_MODEL.filename
     clean_path = pose_models_dir(config) / RTMPOSE_T_COCO_CLEAN.filename
-    if clean_path.is_file() and clean_path.stat().st_size > 1024:
+    if _clean_pose_model_provisioned(clean_path):
         return True
     try:
         return path.is_file() and path.stat().st_size == POSE_MODEL.size_bytes
@@ -219,9 +235,9 @@ def pose_model_provisioned(config) -> bool:
 
 
 def select_pose_manifest(models_dir: Path | str) -> PoseModelSpec:
-    """Prefer clean-room Apache-2.0 COCO RTMPose if provisioned, else legacy body7."""
+    """Prefer clean-room Apache-2.0 COCO RTMPose if provisioned with pinned hash, else legacy body7."""
     clean_path = Path(models_dir) / RTMPOSE_T_COCO_CLEAN.filename
-    if clean_path.is_file() and clean_path.stat().st_size > 1024:
+    if _clean_pose_model_provisioned(clean_path):
         return RTMPOSE_T_COCO_CLEAN
     return POSE_MODEL
 
@@ -369,6 +385,10 @@ class STGCNManifest:
 
         eval_metrics = _validate_eval_metrics(raw.get("eval_metrics"))
 
+        if not filename or "\x00" in filename or "/" in filename or "\\" in filename or ".." in Path(filename).parts or Path(filename).name != filename:
+            raise STGCNManifestError(
+                f"ST-GCN manifest filename {filename!r} must be a bare filename without path separators"
+            )
         if fmt not in {"onnx", "pt"}:
             raise STGCNManifestError(f"Unsupported ST-GCN artifact format: {fmt!r}")
         if not _SHA_RE.fullmatch(sha256):

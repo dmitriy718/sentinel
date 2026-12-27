@@ -669,7 +669,11 @@ async def test_s3_reclaim_local_storage_uses_cleanup_outbox_and_retries(tmp_path
 
         async for session in get_session(engine):
             reclaimed = await archiver.reclaim_local_storage(
-                session, tenant.id, older_than_days=7, clips_dir=str(clips_dir)
+                session,
+                tenant.id,
+                older_than_days=7,
+                clips_dir=str(clips_dir),
+                process_outbox=True,
             )
             await session.commit()
             assert reclaimed == []

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +21,7 @@ from sentinel.services.reid import (
     global_cross_camera_tracker,
 )
 from sentinel.utils.audit import log_audit
+from sentinel.utils.json_data import validate_json_data
 
 router = APIRouter(prefix="/api/reid", tags=["reid"])
 
@@ -44,19 +46,42 @@ async def _require_tenant_camera(
     return cam
 
 
+def _validate_finite_vector(value: list[float]) -> list[float]:
+    for idx, x in enumerate(value):
+        if not math.isfinite(float(x)):
+            raise ValueError(f"feature_vector[{idx}] must be finite")
+    return [float(x) for x in value]
+
+
 class TopologyEdgeRequest(BaseModel):
     from_camera_id: int = Field(..., description="Source camera ID")
     to_camera_id: int = Field(..., description="Target camera ID")
     min_transit_seconds: float = Field(0.0, ge=0.0, description="Minimum transit duration")
     max_transit_seconds: float = Field(300.0, gt=0.0, description="Maximum transit window")
 
+    @model_validator(mode="after")
+    def validate_transit_bounds(self) -> TopologyEdgeRequest:
+        if not (
+            math.isfinite(self.min_transit_seconds)
+            and math.isfinite(self.max_transit_seconds)
+        ):
+            raise ValueError("Transit durations must be finite")
+        if self.max_transit_seconds < self.min_transit_seconds:
+            raise ValueError("max_transit_seconds must be >= min_transit_seconds")
+        return self
+
 
 class FeatureMatchRequest(BaseModel):
     feature_vector: list[float] = Field(
         ..., min_length=1, max_length=1024, description="Visual feature vector (<=1024-dim)"
     )
-    label: str | None = Field(None, description="Optional class filter (e.g. person, vehicle)")
+    label: str | None = Field(None, max_length=64, description="Optional class filter (e.g. person, vehicle)")
     top_k: int = Field(5, ge=1, le=50, description="Number of matches to return")
+
+    @field_validator("feature_vector")
+    @classmethod
+    def check_finite(cls, value: list[float]) -> list[float]:
+        return _validate_finite_vector(value)
 
 
 class IngestDetectionRequest(BaseModel):
@@ -67,11 +92,24 @@ class IngestDetectionRequest(BaseModel):
     )
     metadata: dict[str, Any] | None = Field(None, description="Optional detection metadata (bbox, confidence)")
 
+    @field_validator("feature_vector")
+    @classmethod
+    def check_finite(cls, value: list[float]) -> list[float]:
+        return _validate_finite_vector(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def check_metadata(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            validate_json_data(value)
+        return value
+
 
 @router.get("/tracks", summary="List active global tracks")
 async def list_global_tracks(
-    label: str | None = Query(None, description="Filter by class label"),
+    label: str | None = Query(None, max_length=64, description="Filter by class label"),
     camera_id: int | None = Query(None, description="Filter by camera ID"),
+    limit: int = Query(100, ge=1, le=500),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Retrieve active multi-camera global tracks for the current tenant."""
@@ -95,7 +133,7 @@ async def list_global_tracks(
                 "status": t.status,
             }
         )
-    return {"total": len(filtered), "tracks": filtered}
+    return {"total": len(filtered), "tracks": filtered[:limit]}
 
 
 @router.get("/tracks/{global_id}", summary="Get global track trajectory detail")
@@ -240,6 +278,7 @@ async def set_topology(
         to_camera_id=payload.to_camera_id,
         min_transit_seconds=payload.min_transit_seconds,
         max_transit_seconds=payload.max_transit_seconds,
+        tenant_id=current_user.tenant_id,
     )
     await log_audit(
         session,
@@ -262,6 +301,7 @@ async def set_topology(
 
 @router.get("/topology", summary="List configured camera topology edges")
 async def list_topology(
+    limit: int = Query(200, ge=1, le=500),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """List configured camera handover adjacency edges for this tenant."""
@@ -275,7 +315,7 @@ async def list_topology(
         }
         for (from_cam, to_cam), (min_sec, max_sec) in tenant_edges.items()
     ]
-    return {"total": len(edges), "edges": edges}
+    return {"total": len(edges), "edges": edges[:limit]}
 
 
 @router.get("/stats", summary="Re-ID cross-camera statistics")
@@ -299,6 +339,14 @@ class PredictHandoverRequest(BaseModel):
     centroid_xy: tuple[float, float]
     velocity_xy: tuple[float, float]
 
+    @field_validator("centroid_xy", "velocity_xy")
+    @classmethod
+    def check_finite_pair(cls, value: tuple[float, float]) -> tuple[float, float]:
+        x, y = float(value[0]), float(value[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("Coordinates and velocity must be finite")
+        return (x, y)
+
 
 @router.post("/predict-handover", summary="Predict cross-camera exit handover (F4.08)")
 async def predict_handover(
@@ -317,6 +365,7 @@ async def predict_handover(
         centroid_xy=payload.centroid_xy,
         velocity_xy=payload.velocity_xy,
         allowed_targets=allowed_targets,
+        tenant_id=current_user.tenant_id,
     )
     return {
         "camera_id": payload.camera_id,

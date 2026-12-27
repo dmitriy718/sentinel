@@ -60,6 +60,7 @@ rsync -az --delete \
   --exclude='.git' --exclude='.venv' --exclude='node_modules' \
   --exclude='web/node_modules' --exclude='frontend/node_modules' \
   --exclude='.sentinel-data' --exclude='sentinel/reviews' \
+  --exclude='.env' --exclude='.env.*' \
   --exclude='config/sentinel.yaml' \
   --exclude='nginx/ssl/*.key' --exclude='nginx/ssl/*.crt' \
   "${PROJECT_DIR}/" "${JETSON_HOST}:/opt/sentinel-deploy/"
@@ -126,7 +127,7 @@ printf '%s' "$ADMIN_PASSWORD" |
   ssh "$JETSON_HOST" \
     "cd /opt/sentinel-deploy && docker compose -f docker-compose.yml -f docker-compose.jetson.yml exec -T api python scripts/init_db.py --password-stdin --email admin@sentinel.com --tenant-name '$CUSTOMER_NAME' --tenant-slug '$SLUG' --tier '$TIER'"
 
-IP="$(ssh "$JETSON_HOST" 'hostname -I | awk "{print \$1}"')"
+IP="$(ssh "$JETSON_HOST" 'hostname -I | awk '\''{print $1}'\''')"
 {
   echo "Dashboard: https://${IP}:8443"
   echo "Email: admin@sentinel.com"

@@ -501,6 +501,7 @@ async def test_clear_rate_limit_deletes_both_group_and_auth_path_keys_in_redis(
             return None
 
     fake_redis = _FakeRedis()
+    monkeypatch.setattr(rl, "_last_redis_failure", 0.0)
     monkeypatch.setattr(rl, "_get_rate_limit_redis", lambda _url: fake_redis)
 
     scope = {
@@ -544,6 +545,7 @@ async def test_shared_redis_client_eviction_and_clear_error_close_clients(
 
     saved = dict(rl._shared_redis_clients)
     rl._shared_redis_clients.clear()
+    monkeypatch.setattr(rl, "_last_redis_failure", 0.0)
     try:
         # Fill cache past the 16-entry eviction threshold
         for idx in range(17):

@@ -68,10 +68,11 @@ def test_rfc3161_timestamp_req_and_nonblocking_anchor():
     res = anchor.anchor_digest_sync(digest)
     assert res["tsa_status"] == "pending_offline"
 
-    # Simulated mock TSA response succeeds asynchronously
+    # Simulated valid DER RFC 3161 TimeStampResp (SEQUENCE { PKIStatusInfo { INTEGER 0 }, token }) succeeds
+    valid_tsr = b"\x30\x09\x30\x03\x02\x01\x00\x04\x02ok"
     anchor_ok = TSABackgroundAnchor(
-        tsa_url="http://127.0.0.1:9999/tsa",
-        transport=lambda _url, _req: b"\x30\x09\x02\x01\x00" + digest[:4],
+        tsa_url="https://127.0.0.1:9999/tsa",
+        transport=lambda _url, _req: valid_tsr,
     )
     res2 = anchor_ok.anchor_digest_sync(digest)
     assert res2["tsa_status"] == "anchored" and res2["tsa_token_b64"]

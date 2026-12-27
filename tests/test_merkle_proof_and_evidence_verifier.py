@@ -472,7 +472,11 @@ async def test_offline_evidence_bundle_clean_and_reproducible_and_cli(
     extracted_dir = tmp_path / "extracted_bundle"
     with zipfile.ZipFile(bundle_zip, "r") as zf:
         zf.extractall(extracted_dir)
-    dir_report = verify_evidence_bundle(extracted_dir)
+    untrusted_dir_report = verify_evidence_bundle(extracted_dir)
+    assert untrusted_dir_report.valid is False
+    assert untrusted_dir_report.receipt_signature_valid is False
+
+    dir_report = verify_evidence_bundle(extracted_dir, allow_self_signed_bundle=True)
     assert dir_report.valid is True
     assert dir_report.details["key_source"] == "bundle"
 

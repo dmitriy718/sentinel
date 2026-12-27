@@ -49,9 +49,15 @@ def test_saml_metadata_and_signed_response_parsing():
     assert "<md:EntityDescriptor" in sp_xml
     assert 'Location="https://sentinel.local/api/sso/callback"' in sp_xml
 
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    nb = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    noa = (now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     saml_xml = f"""<?xml version="1.0"?>
     <samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
       <saml:Assertion ID="_id_{secrets.token_hex(8)}">
+        <saml:Conditions NotBefore="{nb}" NotOnOrAfter="{noa}" />
         <saml:Subject>
           <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">auditor@enterprise.com</saml:NameID>
         </saml:Subject>

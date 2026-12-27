@@ -66,7 +66,7 @@ print(json.dumps(report.summary_dict(), indent=2))
 | Finding `code` | Cause | Verified recovery procedure |
 |---|---|---|
 | `PROD_DEBUG_ENABLED` | `debug: true` set in `production` | Set `SENTINEL_DEBUG=false` (or `debug: false` in `sentinel.yaml`) and restart `api`. |
-| `CPU_INFERENCE_FORBIDDEN` | `inference.device` or accelerator set to `cpu` | Set `inference.device: "cuda:0"` (GPU-only invariant) and restart `inference` and `api`. |
+| `CPU_INFERENCE_FORBIDDEN` | `inference.hardware_acceleration` set to `'cpu'` | Set `inference.hardware_acceleration: "auto"` (GPU-only invariant) and restart `inference` and `api`. |
 | `RETENTION_DAYS_OUT_OF_BOUNDS` | Retention configured below `7` days or above policy ceiling | Restore `storage.retention_days` within `[7, 365]` (reductions on live systems require dual-owner approval). |
 | `WHEP_WITHOUT_NVENC` / `WHEP_ICE_SERVERS_EMPTY` | `streaming.whep_enabled=true` without `live_nvenc_enabled=true` or ICE config | Either disable `streaming.whep_enabled=false` or enable `streaming.live_nvenc_enabled=true` and configure `streaming.whep_ice_servers`. |
 | `PROD_WILDCARD_CORS` / `PROD_INSECURE_CORS_ORIGIN` | `*` or plain `http://` origin in `streaming.live_allowed_origins` / `SENTINEL_CORS_ALLOWED_ORIGINS` | Replace with explicit `https://<hostname>:8443` origins. |
@@ -100,19 +100,20 @@ After remediating, confirm `GET /api/ready` returns **HTTP 200** with `startup_v
    docker compose run --rm --no-deps api python -c "
    import asyncio
    from sqlalchemy import text
-   from sentinel.database import get_engine
-   from sentinel.utils.camera_source import is_encrypted_uri
+   from sentinel.config import load_config
+   from sentinel.models.base import get_engine
+   from sentinel.utils.camera_source import is_camera_uri_protected
 
    async def audit():
-       engine = get_engine()
+       engine = get_engine(load_config().database.url)
        async with engine.connect() as conn:
            migs = (await conn.execute(text('SELECT version, applied_at FROM schema_migrations ORDER BY version'))).fetchall()
            print('Applied migrations:', [m[0] for m in migs])
-           cams = (await conn.execute(text('SELECT id, tenant_id, source_uri FROM cameras WHERE deleted_at IS NULL'))).fetchall()
+           cams = (await conn.execute(text('SELECT id, tenant_id, source_type, source_uri FROM cameras WHERE deleted_at IS NULL'))).fetchall()
            unprotected = [
                (cid, tid)
-               for cid, tid, uri in cams
-               if uri and uri.lower().startswith(('rtsp://', 'rtsps://')) and not is_encrypted_uri(uri)
+               for cid, tid, stype, uri in cams
+               if uri and (stype or '').lower() == 'rtsp' and not is_camera_uri_protected(uri, stype)
            ]
            print('Unprotected RTSP camera IDs (id, tenant_id):', unprotected)
            inc_rows = (await conn.execute(text('SELECT COUNT(*) FROM incident_alerts'))).scalar()
@@ -128,18 +129,19 @@ After remediating, confirm `GET /api/ready` returns **HTTP 200** with `startup_v
    docker compose run --rm --no-deps api python -c "
    import asyncio
    from sqlalchemy import text
-   from sentinel.database import get_engine
-   from sentinel.utils.camera_source import is_encrypted_uri, protect_camera_uri, camera_source_fingerprint
+   from sentinel.config import load_config
+   from sentinel.models.base import get_engine
+   from sentinel.utils.camera_source import is_camera_uri_protected, protect_camera_uri, camera_source_fingerprint
 
    async def repair_007():
-       engine = get_engine()
+       engine = get_engine(load_config().database.url)
        repaired = 0
        async with engine.begin() as conn:
-           cams = (await conn.execute(text('SELECT id, source_uri FROM cameras'))).fetchall()
-           for cid, uri in cams:
-               if uri and uri.lower().startswith(('rtsp://', 'rtsps://')) and not is_encrypted_uri(uri):
-                   enc = protect_camera_uri(uri)
-                   fp = camera_source_fingerprint(uri)
+           cams = (await conn.execute(text('SELECT id, source_type, source_uri FROM cameras'))).fetchall()
+           for cid, stype, uri in cams:
+               if uri and (stype or '').lower() == 'rtsp' and not is_camera_uri_protected(uri, stype):
+                   enc = protect_camera_uri(uri, stype)
+                   fp = camera_source_fingerprint(uri, stype)
                    await conn.execute(
                        text('UPDATE cameras SET source_uri = :enc, source_fingerprint = :fp WHERE id = :cid'),
                        {'enc': enc, 'fp': fp, 'cid': cid},
@@ -182,10 +184,11 @@ After remediating, confirm `GET /api/ready` returns **HTTP 200** with `startup_v
 docker compose exec -T api python -c "
 import asyncio
 from sqlalchemy import text
-from sentinel.database import get_engine
+from sentinel.config import load_config
+from sentinel.models.base import get_engine
 
 async def check():
-    engine = get_engine()
+    engine = get_engine(load_config().database.url)
     async with engine.connect() as conn:
         rows = (await conn.execute(text(
             'SELECT id, tenant_id, action, status, created_at, execute_after, executed_at '
@@ -205,7 +208,7 @@ docker compose logs --tail=200 worker | grep -iE 'purge|erase|cleanup|outbox|dea
 
 1. **Verify filesystem permissions & mount modes first:**
    - Remember: `api` intentionally mounts `/mnt/sentinel-data/clips` and `/mnt/sentinel-data/timelapses` **read-only**. Only `worker` and `inference` delete clip files. Never change `api`'s clip mount to `:rw`.
-   - Confirm `worker` is running (`docker compose ps worker`) and owns `/mnt/sentinel-data/clips` and `/mnt/sentinel-data/face-crops` as UID `10001`.
+   - Confirm `worker` is running (`docker compose ps worker`) and owns `/mnt/sentinel-data/clips` and `/mnt/sentinel-data/faces` as UID `10001`.
 2. **Resolve the underlying cause before replaying:**
    - Transient disk/NFS error, read-only filesystem remount, or `redis` / `redis-transient` outage must be resolved first.
 3. **Replay failed cleanup / due footage-change actions through the worker executor (never ad-hoc `rm -rf`):**
@@ -213,15 +216,20 @@ docker compose logs --tail=200 worker | grep -iE 'purge|erase|cleanup|outbox|dea
    ```bash
    docker compose exec -T worker python -c "
    import asyncio
-   from sentinel.database import async_session_factory
+   from sqlalchemy.ext.asyncio import async_sessionmaker
+   from sentinel.config import load_config
+   from sentinel.models.base import get_engine
    from sentinel.footage.executor import run_due_footage_changes
    from sentinel.faces.persist import apply_face_retention
 
    async def replay():
-       async with async_session_factory() as session:
-           executed = await run_due_footage_changes(session)
-           print('Processed due footage change requests:', executed)
-           purged = await apply_face_retention(session)
+       config = load_config()
+       engine = get_engine(config.database.url)
+       executed = await run_due_footage_changes(engine, config)
+       print('Processed due footage change requests:', executed)
+       session_factory = async_sessionmaker(engine, expire_on_commit=False)
+       async with session_factory() as session:
+           purged = await apply_face_retention(session, config.storage.faces_dir)
            print('Face retention reconciliation result:', purged)
 
    asyncio.run(replay())
@@ -255,10 +263,11 @@ ls -la /mnt/sentinel-data/secrets/
 docker compose exec -T api python -c "
 import asyncio
 from sqlalchemy import text
-from sentinel.database import get_engine
+from sentinel.config import load_config
+from sentinel.models.base import get_engine
 
 async def inspect_chain():
-    engine = get_engine()
+    engine = get_engine(load_config().database.url)
     async with engine.connect() as conn:
         blocks = (await conn.execute(text(
             'SELECT tenant_id, COUNT(*), MIN(sequence_number), MAX(sequence_number) '
@@ -316,7 +325,7 @@ for key in sorted(r.scan_iter('sentinel:gpu:ledger:*')):
 "
 ```
 
-- **Normal recovery:** Wait `SENTINEL_GPU_LEASE_TTL_S` (`60 s`) after a crashed worker stops renewing its heartbeat; expired leases clear automatically.
+- **Normal recovery:** Wait for the `SENTINEL_GPU_LEASE_TTL_S` code constant (`60 s`, defined in `sentinel/gpu_runtime/vram_ledger.py` — not a runtime environment variable) after a crashed worker stops renewing its heartbeat; expired leases clear automatically.
 - **Immediate recovery after confirming no live worker holds the stale field:** Stop the crashed service (`docker compose stop inference faces`), remove only the dead lease hash (`sentinel:gpu:ledger:<gpu_uuid>`), and restart `docker compose up -d inference faces`.
 
 ### 6b. `faces-1` memory spikes & `scripts/faces_mem_watcher.py`
@@ -343,7 +352,7 @@ python3 scripts/faces_mem_watcher.py --help
 
 #### Observed failure signatures
 - `scripts/camera_bridge.py` logs `"No USB/V4L2 cameras detected. Check that they are plugged in (lsusb, ls /dev/video*)."`
-- `GET /api/camera-bridge` returns HTTP 502 (`"Could not reach the camera bridge"`) or cameras swap streams after a USB hub reset re-indexes `/dev/video*`.
+- `POST /api/camera-bridge/discover` returns HTTP 502 (`"Could not reach the camera bridge"`) or cameras swap streams after a USB hub reset re-indexes `/dev/video*`.
 - `Bridges must be on your local network or a private network such as Tailscale` (HTTP 400 — SSRF guard rejecting public/loopback/link-local IPs).
 
 #### Diagnostic & recovery steps (on the USB camera host)
@@ -353,7 +362,7 @@ lsusb
 ls -la /dev/video*
 v4l2-ctl --list-devices 2>/dev/null || true
 systemctl --user status sentinel-camera-bridge --no-pager
-python3 scripts/camera_bridge.py scan
+python3 scripts/camera_bridge.py list
 ```
 
 1. Verify the user running `camera_bridge.py` belongs to the `video` group (`id | grep video`) and no stale `ffmpeg` process holds `/dev/video*` open (`fuser /dev/video*`).
@@ -392,7 +401,7 @@ ls -lh /mnt/sentinel-data/models/face/
 | `gate.open: false` (`onboarding_incomplete`, `public_facing_blocked`, `jurisdiction_blocked`) | Fail-closed compliance gate closed | Complete site country/state onboarding and acknowledge `BIOMETRIC_POLICY_TEXT`. `public_facing` cameras intentionally emit zero crops; change audience only via dual-owner `FootageChangeRequest` (`faces.camera.audience`). |
 | `auto_enroll_allowed: false` | Auto-enroll disabled or awaiting second-owner approval | Check `GET /api/footage/changes` for pending `faces.auto_enroll.enable` request and complete owner approval. |
 | `crops_sent > 0`, `crops_consumed == 0` | `faces` service stopped or `redis-transient` consumer group stalled | Check `docker compose ps faces redis-transient` and `docker compose logs --tail=100 faces`. |
-| High `skip_small_face`, `skip_blur`, `skip_pose`, or `skip_low_det_conf` in `top_skip_reasons` | Camera mounting angle, backlight, or distance below face quality floor | Improve camera placement/lighting or tune per-tenant auto-enroll thresholds in **Settings > Faces** (persisted via migration `023` DB threshold columns). |
+| High `skip_small_face`, `skip_blur`, `skip_pose`, or `skip_low_det_conf` in `top_skip_reasons` | Camera mounting angle, backlight, or distance below face quality floor | Improve camera placement/lighting or tune per-tenant auto-enroll thresholds on **`/people`** (persisted via migration `023` DB threshold columns). |
 | High PAD rejection / IR abstention at night | Monochrome IR lighting triggers PAD abstention | Add visible illumination at entryways or review camera IR mode; never disable PAD globally across high-security entrances without documenting the risk. |
 
 ---

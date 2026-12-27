@@ -139,7 +139,11 @@ function captureUtmParams(): void {
     if (value) values[key] = value.slice(0, 200);
   }
   if (Object.keys(values).length) {
-    sessionStorage.setItem('sentinel-utm', JSON.stringify(values));
+    try {
+      sessionStorage.setItem('sentinel-utm', JSON.stringify(values));
+    } catch {
+      // Storage unavailable (private browsing / quota).
+    }
   }
 }
 
@@ -177,8 +181,8 @@ export function isPrivacySignalEnabled(): boolean {
 export function initAnalytics(): void {
   if (initialized) return;
   initialized = true;
-  captureUtmParams();
   if (isPrivacySignalEnabled()) return;
+  captureUtmParams();
   const consent = getConsent();
   if (!consent) return;
   const env = import.meta.env;

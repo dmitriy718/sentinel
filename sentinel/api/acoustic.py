@@ -309,9 +309,28 @@ async def list_acoustic_events(
 
 class AcousticDOARequest(BaseModel):
     camera_id: int
-    stereo_pcm_base64: str = Field(..., min_length=8, max_length=24_000_000)
+    stereo_pcm_base64: str = Field(..., min_length=8, max_length=1_048_576)
     sample_rate: int = Field(16000, ge=8000, le=48000)
     mic_spacing_m: float = Field(0.12, gt=0.01, le=2.0)
+
+
+def _decode_and_analyze_doa(
+    stereo_pcm_base64: str,
+    stage: AcousticArrayStage,
+    camera_id: int,
+    sample_rate: int,
+) -> Any:
+    import numpy as np
+
+    raw = base64.b64decode(stereo_pcm_base64, validate=True)
+    if len(raw) % 2 != 0:
+        raise ValueError("Stereo 16-bit PCM byte length must be even")
+    pcm = np.frombuffer(raw, dtype="<i2")
+    n_samples = int(pcm.size)
+    if n_samples < 16 or n_samples % 2 != 0:
+        raise ValueError("Stereo 16-bit PCM requires even sample count")
+    stereo = (pcm.reshape(2, n_samples // 2).astype(np.float32)) * (1.0 / 32767.0)
+    return stage.analyze_multichannel(camera_id, stereo, sample_rate=sample_rate)
 
 
 @router.post("/doa", summary="Estimate acoustic source azimuth via GCC-PHAT (F4.12)")
@@ -320,31 +339,25 @@ async def estimate_acoustic_doa(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    import struct
     from sentinel.api.sensors import get_fusion_engine
 
     require_write_access(current_user)
     await _require_tenant_camera(db, current_user.tenant_id, payload.camera_id)
-    try:
-        raw = base64.b64decode(payload.stereo_pcm_base64, validate=True)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail="Invalid base64 stereo PCM payload") from exc
-    if len(raw) % 2 != 0:
-        raise HTTPException(status_code=422, detail="Stereo 16-bit PCM byte length must be even")
-    n_samples = len(raw) // 2
-    if n_samples < 16 or n_samples % 2 != 0:
-        raise HTTPException(status_code=422, detail="Stereo 16-bit PCM requires even sample count")
-    pcm_vals = struct.unpack(f"<{n_samples}h", raw)
-    half = n_samples // 2
-    inv_max = 1.0 / 32767.0
-    stereo = [
-        [v * inv_max for v in pcm_vals[:half]],
-        [v * inv_max for v in pcm_vals[half:]],
-    ]
     stage = _get_acoustic_stage(
         current_user.tenant_id, payload.camera_id, payload.mic_spacing_m
     )
-    res = stage.analyze_multichannel(payload.camera_id, stereo, sample_rate=payload.sample_rate)
+    try:
+        res = await asyncio.to_thread(
+            _decode_and_analyze_doa,
+            payload.stereo_pcm_base64,
+            stage,
+            payload.camera_id,
+            payload.sample_rate,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc) or "Invalid base64 stereo PCM payload") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid base64 stereo PCM payload") from exc
 
     fusion_engine = get_fusion_engine()
     acoustic_conf = (

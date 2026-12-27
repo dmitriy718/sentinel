@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -60,8 +60,16 @@ class PreRollCircularBuffer:
         timestamp: float | None = None,
         is_keyframe: bool = False,
         metadata: dict[str, Any] | None = None,
-    ) -> BufferedFrame:
-        """Push a frame into RAM circular buffer, evicting the oldest frame if full."""
+    ) -> BufferedFrame | None:
+        """Push a frame into RAM circular buffer, evicting oldest frames if full."""
+        if len(frame_bytes) > self.max_memory_bytes:
+            logger.warning(
+                "Dropping oversized frame (%d bytes > %d max) for camera %s",
+                len(frame_bytes),
+                self.max_memory_bytes,
+                self.camera_id,
+            )
+            return None
         ts = timestamp if timestamp is not None else time.time()
         with self._lock:
             self._frame_counter += 1
@@ -105,6 +113,8 @@ class PreRollCircularBuffer:
             # If timestamps were simulated or relative, return the slice of last N frames
             if not frames and self._buffer:
                 target_count = min(len(self._buffer), int(req_dur * self.fps))
+                if target_count <= 0:
+                    return []
                 frames = list(self._buffer)[-target_count:]
             return list(frames)
 
@@ -141,8 +151,9 @@ class PreRollCircularBuffer:
 class PreRollManager:
     """Global manager for all camera RAM circular ring buffers."""
 
-    def __init__(self) -> None:
-        self._buffers: dict[int, PreRollCircularBuffer] = {}
+    def __init__(self, max_cameras: int = 128) -> None:
+        self._buffers: OrderedDict[int, PreRollCircularBuffer] = OrderedDict()
+        self._max_cameras = max(1, int(max_cameras))
         self._lock = threading.Lock()
 
     def get_or_create_buffer(
@@ -151,15 +162,30 @@ class PreRollManager:
         duration_seconds: float = 5.0,
         fps: float = 30.0,
     ) -> PreRollCircularBuffer:
-        """Get or initialize the circular buffer for a camera."""
+        """Get or initialize the circular buffer for a camera (LRU-bounded)."""
         with self._lock:
-            if camera_id not in self._buffers:
-                self._buffers[camera_id] = PreRollCircularBuffer(
-                    camera_id=camera_id,
-                    duration_seconds=duration_seconds,
-                    fps=fps,
-                )
-            return self._buffers[camera_id]
+            buf = self._buffers.get(camera_id)
+            if buf is not None:
+                self._buffers.move_to_end(camera_id)
+                return buf
+            while len(self._buffers) >= self._max_cameras:
+                self._buffers.popitem(last=False)
+            buf = PreRollCircularBuffer(
+                camera_id=camera_id,
+                duration_seconds=duration_seconds,
+                fps=fps,
+            )
+            self._buffers[camera_id] = buf
+            return buf
+
+    def remove_camera(self, camera_id: int) -> bool:
+        """Drop and clear a camera's pre-roll buffer."""
+        with self._lock:
+            buf = self._buffers.pop(camera_id, None)
+        if buf is None:
+            return False
+        buf.clear()
+        return True
 
     def push_frame(
         self,
@@ -168,7 +194,7 @@ class PreRollManager:
         timestamp: float | None = None,
         is_keyframe: bool = False,
         metadata: dict[str, Any] | None = None,
-    ) -> BufferedFrame:
+    ) -> BufferedFrame | None:
         """Push a frame to the designated camera buffer."""
         buf = self.get_or_create_buffer(camera_id)
         return buf.push(frame_bytes, timestamp, is_keyframe, metadata)
@@ -181,6 +207,8 @@ class PreRollManager:
         """Extract RAM pre-roll frames for an alert."""
         with self._lock:
             buf = self._buffers.get(camera_id)
+            if buf is not None:
+                self._buffers.move_to_end(camera_id)
         if buf is None:
             return []
         return buf.get_preroll(duration_seconds)

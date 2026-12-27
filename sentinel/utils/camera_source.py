@@ -18,12 +18,13 @@ from sentinel.utils.security import (
 )
 
 _PREFIX = "enc:v1:"
-_FALLBACK_CRED_RE = re.compile(r"(://[^/\s:@]+):([^/\s@]+)@")
+_FALLBACK_CRED_RE = re.compile(r"(://[^/\s:@?#]+):([^/\s?#]+)@")
 
 
 def protect_camera_uri(uri: str, source_type: str) -> str:
     """Encrypt network camera URIs; local device identifiers are not secrets."""
-    if source_type != "rtsp" or uri.startswith(_PREFIX):
+    normalized_type = (source_type or "").strip().lower()
+    if normalized_type not in {"rtsp", "rtsps"} or uri.startswith(_PREFIX):
         return uri
     return _PREFIX + encrypt_value(uri, get_device_key())
 
@@ -42,8 +43,8 @@ def camera_source_fingerprint(uri: str, source_type: str) -> str:
 
 
 def is_camera_uri_protected(value: str | None, source_type: str | None) -> bool:
-    """Return True for non-RTSP sources or RTSP URIs encrypted with ``enc:v1:``."""
-    if (source_type or "").strip().lower() != "rtsp":
+    """Return True for non-RTSP sources or RTSP/RTSPS URIs encrypted with ``enc:v1:``."""
+    if (source_type or "").strip().lower() not in {"rtsp", "rtsps"}:
         return True
     return isinstance(value, str) and value.startswith(_PREFIX)
 
@@ -116,7 +117,7 @@ def scan_unprotected_camera_uris_sync(
     findings: list[dict[str, Any]] = []
     for row in rows:
         camera_id, tenant_id, name, source_type, source_uri, fingerprint = row
-        if (source_type or "").strip().lower() != "rtsp":
+        if (source_type or "").strip().lower() not in {"rtsp", "rtsps"}:
             continue
         uri_protected = is_camera_uri_protected(source_uri, source_type)
         has_fingerprint = bool(fingerprint)

@@ -97,11 +97,16 @@ class AlertEngine:
     def record_alert(self, camera_id: int) -> None:
         """Record an alert timestamp for flood detection."""
         now = self._clock()
-        self._alert_times[camera_id].append(now)
         cutoff = now - self.flood_window_s
-        self._alert_times[camera_id] = [
-            t for t in self._alert_times[camera_id] if t > cutoff
-        ]
+        self._alert_times[camera_id].append(now)
+        for existing_camera_id in list(self._alert_times.keys()):
+            recent = [
+                t for t in self._alert_times[existing_camera_id] if t > cutoff
+            ]
+            if recent:
+                self._alert_times[existing_camera_id] = recent
+            else:
+                self._alert_times.pop(existing_camera_id, None)
 
     def is_flooding(self, camera_id: int) -> bool:
         """Check if camera is producing too many alerts (flood condition)."""

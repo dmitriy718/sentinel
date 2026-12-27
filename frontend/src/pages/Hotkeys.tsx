@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Keyboard, Plus, Trash2, ToggleLeft, ToggleRight } from 'lucide-react';
+import { Keyboard, Plus, Trash2, ToggleLeft, ToggleRight, AlertTriangle } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { useOptionalToast } from '@/components/ToastContext';
@@ -18,6 +18,7 @@ export default function Hotkeys() {
   const [hotkeyList, setHotkeyList] = useState<HotkeyBinding[]>([]);
   const [profileMap, setProfileMap] = useState<Record<number, CameraProfile[]>>({});
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [recording, setRecording] = useState(false);
 
@@ -44,6 +45,9 @@ export default function Hotkeys() {
         pMap[cam.id] = profRes.data;
       }
       setProfileMap(pMap);
+      setError(null);
+    } catch {
+      setError('Could not load hotkey profiles. Refresh to try again.');
     } finally {
       setLoading(false);
     }
@@ -127,13 +131,21 @@ export default function Hotkeys() {
           <p className="text-sm text-slate-400 mt-1">Switch camera profiles instantly with keyboard shortcuts</p>
         </div>
         <button
+          type="button"
           onClick={() => setShowForm(!showForm)}
-          className="flex items-center gap-2 px-4 py-2 bg-horizon-500 text-white rounded-lg hover:bg-horizon-600 transition-colors text-sm font-medium"
+          className="flex items-center gap-2 px-4 py-2 bg-horizon-500 text-slate-950 rounded-lg hover:bg-horizon-400 transition-colors text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-4 h-4" aria-hidden="true" />
           Add Hotkey
         </button>
       </div>
+
+      {error && (
+        <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {/* Create Form */}
       {showForm && (
@@ -144,8 +156,9 @@ export default function Hotkeys() {
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Name</label>
+                <label htmlFor="hotkey-name" className="block text-xs text-slate-400 mb-1">Name</label>
                 <input
+                  id="hotkey-name"
                   type="text"
                   placeholder="e.g., Lock Office"
                   value={name}
@@ -154,9 +167,10 @@ export default function Hotkeys() {
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Key Combo</label>
+                <label htmlFor="hotkey-combo" className="block text-xs text-slate-400 mb-1">Key Combo</label>
                 {recording ? (
                   <input
+                    id="hotkey-combo"
                     autoFocus
                     placeholder="Press your key combo now..."
                     onKeyDown={handleRecordKey}
@@ -167,6 +181,7 @@ export default function Hotkeys() {
                 ) : (
                   <div className="flex gap-2">
                     <select
+                      id="hotkey-combo"
                       value={keyCombo}
                       onChange={e => setKeyCombo(e.target.value)}
                       className="flex-1 bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
@@ -177,6 +192,7 @@ export default function Hotkeys() {
                       ))}
                     </select>
                     <button
+                      type="button"
                       onClick={() => setRecording(true)}
                       className="px-3 py-2 bg-slate-700 text-slate-300 rounded-lg text-xs hover:bg-slate-600"
                     >
@@ -186,8 +202,9 @@ export default function Hotkeys() {
                 )}
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Camera</label>
+                <label htmlFor="hotkey-camera" className="block text-xs text-slate-400 mb-1">Camera</label>
                 <select
+                  id="hotkey-camera"
                   value={selectedCamera}
                   onChange={e => { setSelectedCamera(Number(e.target.value)); setSelectedProfile(''); }}
                   className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
@@ -197,8 +214,9 @@ export default function Hotkeys() {
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Profile to Activate</label>
+                <label htmlFor="hotkey-profile" className="block text-xs text-slate-400 mb-1">Profile to Activate</label>
                 <select
+                  id="hotkey-profile"
                   value={selectedProfile}
                   onChange={e => setSelectedProfile(Number(e.target.value))}
                   className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
@@ -213,9 +231,10 @@ export default function Hotkeys() {
             </div>
             <div className="flex gap-3 mt-4">
               <button
+                type="button"
                 onClick={handleCreate}
                 disabled={!name.trim() || !keyCombo || !selectedCamera || !selectedProfile}
-                className="px-4 py-2 bg-horizon-500 text-white rounded-lg hover:bg-horizon-600 text-sm font-medium disabled:opacity-50"
+                className="px-4 py-2 bg-horizon-500 text-slate-950 rounded-lg hover:bg-horizon-400 text-sm font-semibold disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
               >
                 Create Hotkey
               </button>
@@ -269,20 +288,24 @@ export default function Hotkeys() {
                   </div>
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
                       onClick={() => handleToggle(hotkey)}
                       className="p-2 rounded-lg hover:bg-slate-700/50 transition-colors text-slate-400 hover:text-slate-200"
                       title={hotkey.is_enabled ? 'Disable' : 'Enable'}
+                      aria-label={`${hotkey.is_enabled ? 'Disable' : 'Enable'} hotkey ${hotkey.name}`}
                     >
                       {hotkey.is_enabled
-                        ? <ToggleRight className="w-5 h-5 text-emerald-400" />
-                        : <ToggleLeft className="w-5 h-5" />
+                        ? <ToggleRight className="w-5 h-5 text-emerald-400" aria-hidden="true" />
+                        : <ToggleLeft className="w-5 h-5" aria-hidden="true" />
                       }
                     </button>
                     <button
+                      type="button"
+                      aria-label={`Delete hotkey ${hotkey.name}`}
                       onClick={() => handleDelete(hotkey.id)}
                       className="p-2 rounded-lg hover:bg-red-500/10 transition-colors text-slate-500 hover:text-red-400"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-4 h-4" aria-hidden="true" />
                     </button>
                   </div>
                 </div>

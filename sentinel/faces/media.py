@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import uuid
 from pathlib import Path
 
 from sentinel.faces import crypto
@@ -45,11 +46,17 @@ def write_media(faces_dir: str, tenant_id: int, kind: str, ref: str, data: bytes
     path = media_path(faces_dir, tenant_id, kind, ref)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
     sealed = crypto.encrypt(MEDIA_PURPOSE, data, (tenant_id, kind, ref))
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(sealed)
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(sealed)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return str(path)
 
 

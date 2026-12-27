@@ -24,5 +24,5 @@ class FrameEmbedding(Base):
     thumbnail_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     detected_objects: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=lambda: datetime.now(timezone.utc), index=True
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
     )

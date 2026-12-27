@@ -36,6 +36,10 @@ _SEVERITY_COLORS = {
 }
 
 
+def _escape_mrkdwn(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _build_slack_payload(
     text: str,
     severity: str | None = None,
@@ -51,13 +55,14 @@ def _build_slack_payload(
         timestamp = datetime.now(timezone.utc)
 
     color = _SEVERITY_COLORS.get(severity or "", "#6b7280")
+    safe_text = _escape_mrkdwn(text)
 
     blocks: list[dict] = [
         {
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": text,
+                "text": safe_text,
             },
         },
     ]
@@ -67,7 +72,7 @@ def _build_slack_payload(
     if camera_name:
         context_elements.append({
             "type": "mrkdwn",
-            "text": f"*Camera:* {camera_name}",
+            "text": f"*Camera:* {_escape_mrkdwn(camera_name)}",
         })
     context_elements.append({
         "type": "mrkdwn",
@@ -80,7 +85,7 @@ def _build_slack_payload(
         })
 
     return {
-        "text": text,  # Fallback for notifications
+        "text": safe_text,  # Fallback for notifications
         "attachments": [
             {
                 "color": color,

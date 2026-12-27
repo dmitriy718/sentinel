@@ -61,7 +61,7 @@ export const monitorKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'CPU, memory, disk, GPU temperature, uptime, and thermal throttle signals explain runtime behavior. Because Sentinel 3.0 runs inference exclusively on an NVIDIA CUDA GPU, always pair System Health gauges with Settings > System > Readiness Center to confirm GPU CUDA availability, dual Redis health, model provenance, and storage runway.',
+              'CPU, memory, disk, GPU temperature, uptime, and thermal throttle signals explain runtime behavior. Because Sentinel 4.5 runs inference exclusively on an NVIDIA CUDA GPU, always pair System Health gauges with Settings > System > Readiness Center to confirm GPU CUDA availability, dual Redis health, model provenance, and storage runway.',
           },
           {
             type: 'callout',
@@ -501,7 +501,7 @@ export const monitorKnowledgeArticles: KnowledgeArticle[] = [
             tone: 'security',
             title: 'Early Warning (pattern:*) media is excluded from identity & semantic search',
             text:
-              'By design in Sentinel 3.0, Early Warning physical-event clips (pattern:* alerts and 30-day shadow/timeline pattern_event_clips) are blocked server-side (HTTP 403) from Face Search, multi-camera Re-Identification (ReID), and AI Video Search embedding so body-kinematic safety detection can never be repurposed for person tracking.',
+              'By design in Sentinel 4.5, Early Warning physical-event clips (pattern:* alerts and 30-day shadow/timeline pattern_event_clips) are blocked server-side (HTTP 403) from Face Search, multi-camera Re-Identification (ReID), and AI Video Search embedding so body-kinematic safety detection can never be repurposed for person tracking.',
           },
         ],
       },

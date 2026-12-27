@@ -31,5 +31,5 @@ async def send_sms_alert(
         logger.info("SMS sent (SID=%s)", message.sid)
         return True
     except Exception as exc:
-        logger.error("SMS send failed: %s", exc)
+        logger.error("SMS send failed: %s", type(exc).__name__)
         return False

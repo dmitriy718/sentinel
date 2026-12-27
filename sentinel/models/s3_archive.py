@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinel.models.base import Base
@@ -25,9 +25,9 @@ class S3ArchiveConfig(Base):
     )
     bucket_name: Mapped[str] = mapped_column(String(120), default="sentinel-archive", nullable=False)
     region_name: Mapped[str] = mapped_column(String(64), default="us-east-1", nullable=False)
-    access_key_id: Mapped[str] = mapped_column(String(128), default="MOCK_ACCESS_KEY", nullable=False)
+    access_key_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     secret_access_key_enc: Mapped[str] = mapped_column(
-        String(255), default="MOCK_SECRET_KEY", nullable=False
+        Text, default="", nullable=False
     )
     storage_class: Mapped[str] = mapped_column(String(32), default="STANDARD", nullable=False)
     retention_local_days: Mapped[int] = mapped_column(Integer, default=7, nullable=False)
@@ -69,7 +69,7 @@ class ArchivedClipMetadata(Base):
     clip_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     s3_bucket: Mapped[str] = mapped_column(String(120), nullable=False)
     s3_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
-    file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    file_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     sha256_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     is_local_available: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     local_path: Mapped[str | None] = mapped_column(String(512), nullable=True)

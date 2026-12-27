@@ -6,7 +6,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
     category: 'ai',
     title: 'AI Models & GPU-Only Runtime',
     description:
-      'Understand Sentinel 3.0’s strict NVIDIA CUDA GPU-only policy across YOLO11, ByteTrack, YuNet/SFace, and RTMPose-t.',
+      'Understand Sentinel 4.5’s strict NVIDIA CUDA GPU-only policy across YOLO11, ByteTrack, YuNet/SFace, and RTMPose-t.',
     readTime: 12,
     keywords: [
       'model', 'YOLO11', 'nano', 'small', 'medium', 'large', 'extra large', 'gpu only', 'cuda',
@@ -20,7 +20,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'Sentinel 3.0 executes all computer-vision inference exclusively on an NVIDIA CUDA GPU (CUDA 13.0 / driver 580+ on amd64 workstations and servers, or JetPack 6.1 on NVIDIA Jetson Orin appliances). Silent CPU inference fallback is disabled by design: if CUDA is absent, Readiness Center reports gpu_unavailable and Live View continues streaming raw video labeled AI PAUSED – video only.',
+              'Sentinel 4.5 executes all computer-vision inference exclusively on an NVIDIA CUDA GPU (CUDA 13.0 / driver 580+ on amd64 workstations and servers, or JetPack 6.1 on NVIDIA Jetson Orin appliances). Silent CPU inference fallback is disabled by design: if CUDA is absent, Readiness Center reports gpu_unavailable and Live View continues streaming raw video labeled AI PAUSED – video only.',
           },
           {
             type: 'table',
@@ -40,7 +40,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
         blocks: [
           {
             type: 'table',
-            columns: ['Model', 'Parameters', 'Artifact', 'Sentinel 3.0 GPU posture'],
+            columns: ['Model', 'Parameters', 'Artifact', 'Sentinel 4.5 GPU posture'],
             rows: [
               ['YOLO11 Nano (n)', '2.6 million', 'about 5.4 MiB', 'Jetson Orin Nano with multiple cameras or tight shared-memory/thermal budget'],
               ['YOLO11 Small (s)', '9.4 million', 'about 18.4 MiB', 'Entry NVIDIA GPU or Jetson Orin starting point'],
@@ -105,15 +105,15 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
       },
       {
         id: 'formats',
-        title: 'Compare the formats in Sentinel 3.0',
+        title: 'Compare the formats in Sentinel 4.5',
         blocks: [
           {
             type: 'table',
-            columns: ['Format', 'Representation', 'Operational character', 'Sentinel 3.0 support'],
+            columns: ['Format', 'Representation', 'Operational character', 'Sentinel 4.5 support'],
             rows: [
               ['FP16', '16-bit floating point with sign, exponent, and fraction', 'Half the memory footprint of FP32 with mature NVIDIA Tensor Core acceleration', 'Supported; recommended default for NVIDIA CUDA GPUs'],
               ['FP32', '32-bit floating point', 'Maximum numeric headroom and highest VRAM/bandwidth cost on GPU (no CPU inference fallback in 3.0)', 'Supported on NVIDIA CUDA GPUs'],
-              ['FP8', '8-bit floating point, commonly E4M3 on newer Tensor Cores', 'Smaller dynamic range and mantissa; requires dedicated export, quantization, and accuracy validation', 'Not selectable or runtime-validated in Sentinel 3.0'],
+              ['FP8', '8-bit floating point, commonly E4M3 on newer Tensor Cores', 'Smaller dynamic range and mantissa; requires dedicated export, quantization, and accuracy validation', 'Not selectable or runtime-validated in Sentinel 4.5'],
               ['INT8', '8-bit signed integer plus calibrated quantization scales', 'High-throughput low-bit inference when calibrated for the exact target GPU and TensorRT version', 'Supported only through a compatible calibrated TensorRT engine'],
             ],
           },
@@ -130,7 +130,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
                 title: 'FP16',
                 kicker: 'Validated CUDA default',
                 description: 'Preserves numeric detail and runs reliably across supported discrete NVIDIA GPUs and Jetson Orin.',
-                points: ['Two bytes per value', 'Strong speed and VRAM balance', 'Recommended Sentinel 3.0 production posture'],
+                points: ['Two bytes per value', 'Strong speed and VRAM balance', 'Recommended Sentinel 4.5 production posture'],
               },
               {
                 title: 'FP8',
@@ -250,7 +250,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
               ['High-VRAM RTX GPU, 1–2 cameras', 'YOLO11x or YOLO11l, FP16, Detail/Balanced', 'Discrete VRAM comfortably fits YOLO11 plus SFace and RTMPose-t bursts.'],
               ['Mid-range RTX GPU (e.g. 8 GB), multiple cameras', 'YOLO11m or YOLO11s, FP16, Balanced', 'Leaves deterministic VRAM for ONNX Runtime CUDA face and pose sessions.'],
               ['Jetson Orin Nano 8 GB (JetPack 6.1)', 'YOLO11s (1–2 cams) or YOLO11n as density rises, FP16', 'CPU, video decode, and CUDA share unified memory inside a compact thermal envelope.'],
-              ['Host without NVIDIA CUDA GPU', 'gpu_unavailable in Readiness Center', 'Sentinel 3.0 requires an NVIDIA GPU and never falls back to CPU inference.'],
+              ['Host without NVIDIA CUDA GPU', 'gpu_unavailable in Readiness Center', 'Sentinel 4.5 requires an NVIDIA GPU and never falls back to CPU inference.'],
             ],
           },
         ],
@@ -346,7 +346,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'bullets',
             items: [
-              'Sentinel 3.0 is strictly GPU-only; YOLO11, YuNet, SFace, and RTMPose-t refuse to fall back to CPU.',
+              'Sentinel 4.5 is strictly GPU-only; YOLO11, YuNet, SFace, and RTMPose-t refuse to fall back to CPU.',
               'On amd64 Linux, verify nvidia-smi works on the host with driver 580+ (CUDA 13.0) and nvidia-container-toolkit passes GPUs into both inference and faces containers.',
               'On NVIDIA Jetson Orin, confirm JetPack 6.1 and deploy using Dockerfile.jetson + docker-compose.jetson.yml.',
               'During an Install & Apply detector switch, AI PAUSED – video only appears briefly for 15–30 seconds while inference restarts cleanly.',
@@ -465,7 +465,7 @@ export const aiSupportKnowledgeArticles: KnowledgeArticle[] = [
             items: [
               'First-time bootstrap or admin-created accounts redirect to /change-password until the assigned credential is replaced with a compliant 12+ character private password.',
               'After repeated failed logins, wait 60 seconds for the rate limiter to clear before retrying.',
-              'After upgrading to Sentinel 3.0, perform one hard refresh (Ctrl+Shift+R / Cmd+Shift+R) so the browser loads the new AI Vision canvas bundle.',
+              'After upgrading to Sentinel 4.5, perform one hard refresh (Ctrl+Shift+R / Cmd+Shift+R) so the browser loads the new AI Vision canvas bundle.',
             ],
           },
         ],

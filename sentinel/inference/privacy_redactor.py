@@ -486,6 +486,43 @@ def _load_ed25519_public_key(pem_bytes: bytes) -> tuple[ed25519.Ed25519PublicKey
     return loaded, canonical_pem
 
 
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    max_bytes: int,
+    *,
+    remaining_total: int,
+) -> bytes:
+    """Stream-read a ZIP member with hard decompressed byte limits (anti zip-bomb)."""
+    limit = min(int(max_bytes), int(remaining_total))
+    if limit < 0:
+        raise ValueError("Total uncompressed ZIP size exceeds safety limit")
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"ZIP member {info.filename!r} exceeds decompressed size limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _sha256_file_bounded(path: Path, max_bytes: int) -> str:
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Archive exceeds maximum allowed file size")
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def verify_disclosure_pack_zip(
     zip_path: str | Path,
     *,
@@ -493,12 +530,14 @@ def verify_disclosure_pack_zip(
     expected_zip_sha256: str | None = None,
     expected_manifest_sha256: str | None = None,
     rot: HardwareRootOfTrust | None = None,
+    allow_self_signed_bundle: bool = False,
 ) -> DisclosureVerificationReport:
     """Independently verify a signed DisclosurePack ZIP archive.
 
-    Checks ZIP structure (rejecting path traversal, symlinks, duplicates, and unexpected
-    entries), Ed25519 signature over canonical ``manifest.json``, optional pinned public
-    key or KeyVault epoch enrollment, and every exported PNG's SHA-256 digest and image
+    Checks ZIP structure (rejecting path traversal, symlinks, duplicates, zip-bombs, and
+    unexpected entries), Ed25519 signature over canonical ``manifest.json``, pinned public
+    key or KeyVault epoch enrollment (failing closed when neither is supplied unless
+    ``allow_self_signed_bundle=True``), and every exported PNG's SHA-256 digest and image
     dimensions.
     """
     path = Path(zip_path)
@@ -512,15 +551,31 @@ def verify_disclosure_pack_zip(
         )
 
     try:
-        zip_bytes = path.read_bytes()
+        archive_size = path.stat().st_size
     except OSError as exc:
+        return DisclosureVerificationReport(
+            valid=False,
+            zip_path=str(path),
+            errors=(f"Failed to stat archive: {exc}",),
+        )
+    if archive_size > _MAX_ZIP_TOTAL_BYTES:
+        return DisclosureVerificationReport(
+            valid=False,
+            zip_path=str(path),
+            errors=(
+                f"Archive size {archive_size} exceeds safety limit {_MAX_ZIP_TOTAL_BYTES} bytes",
+            ),
+        )
+
+    try:
+        zip_sha256 = _sha256_file_bounded(path, _MAX_ZIP_TOTAL_BYTES)
+    except (OSError, ValueError) as exc:
         return DisclosureVerificationReport(
             valid=False,
             zip_path=str(path),
             errors=(f"Failed to read archive: {exc}",),
         )
 
-    zip_sha256 = hashlib.sha256(zip_bytes).hexdigest()
     if expected_zip_sha256 and not hmac.compare_digest(
         zip_sha256.lower(), expected_zip_sha256.lower()
     ):
@@ -552,6 +607,7 @@ def verify_disclosure_pack_zip(
 
     with zf_ctx as zf:
         infos = zf.infolist()
+        info_by_name: dict[str, zipfile.ZipInfo] = {}
         seen_names: set[str] = set()
         total_uncompressed = 0
         for info in infos:
@@ -561,6 +617,7 @@ def verify_disclosure_pack_zip(
             if info.filename in seen_names:
                 errors.append(f"Duplicate ZIP member rejected: {info.filename!r}")
             seen_names.add(info.filename)
+            info_by_name[info.filename] = info
             total_uncompressed += max(0, info.file_size)
         if total_uncompressed > _MAX_ZIP_TOTAL_BYTES:
             errors.append("Total uncompressed ZIP size exceeds safety limit")
@@ -578,7 +635,37 @@ def verify_disclosure_pack_zip(
                 errors=tuple(errors),
             )
 
-        manifest_bytes = zf.read("manifest.json")
+        decompressed_used = 0
+        try:
+            manifest_bytes = _read_zip_member_bounded(
+                zf,
+                info_by_name["manifest.json"],
+                _MAX_ZIP_ENTRY_BYTES,
+                remaining_total=_MAX_ZIP_TOTAL_BYTES - decompressed_used,
+            )
+            decompressed_used += len(manifest_bytes)
+            sig_doc_bytes = _read_zip_member_bounded(
+                zf,
+                info_by_name["manifest_signature.json"],
+                _MAX_ZIP_ENTRY_BYTES,
+                remaining_total=_MAX_ZIP_TOTAL_BYTES - decompressed_used,
+            )
+            decompressed_used += len(sig_doc_bytes)
+            bundle_pub_pem_bytes = _read_zip_member_bounded(
+                zf,
+                info_by_name["public_key.pem"],
+                65536,
+                remaining_total=_MAX_ZIP_TOTAL_BYTES - decompressed_used,
+            )
+            decompressed_used += len(bundle_pub_pem_bytes)
+        except ValueError as exc:
+            return DisclosureVerificationReport(
+                valid=False,
+                zip_path=str(path),
+                zip_sha256=zip_sha256,
+                errors=(str(exc),),
+            )
+
         manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
         if expected_manifest_sha256 and not hmac.compare_digest(
             manifest_sha256.lower(), expected_manifest_sha256.lower()
@@ -594,14 +681,12 @@ def verify_disclosure_pack_zip(
             manifest = {}
 
         try:
-            sig_doc = json.loads(zf.read("manifest_signature.json").decode("utf-8"))
+            sig_doc = json.loads(sig_doc_bytes.decode("utf-8"))
             if not isinstance(sig_doc, dict):
                 raise ValueError("manifest_signature.json must decode to a JSON object")
         except Exception as exc:
             errors.append(f"Failed to parse manifest_signature.json: {exc}")
             sig_doc = {}
-
-        bundle_pub_pem_bytes = zf.read("public_key.pem")
 
         schema_version = (
             str(manifest.get("schema_version"))
@@ -692,8 +777,13 @@ def verify_disclosure_pack_zip(
                 verify_key, canonical_pem = _load_ed25519_public_key(pinned_bytes)
                 if bundle_canonical_pem != canonical_pem:
                     errors.append("Bundled public_key.pem does not match pinned public key")
-            else:
+            elif rot is not None or allow_self_signed_bundle:
                 verify_key, canonical_pem = bundle_key, bundle_canonical_pem
+            else:
+                errors.append(
+                    "No pinned public_key_pem or enrolled KeyVault (rot) supplied; "
+                    "refusing untrusted self-signed bundle key"
+                )
         except Exception as exc:
             errors.append(f"Failed to load Ed25519 public key: {exc}")
 
@@ -760,7 +850,17 @@ def verify_disclosure_pack_zip(
             if fname not in seen_names:
                 errors.append(f"Missing frame PNG in archive: {fname}")
                 continue
-            png_bytes = zf.read(fname)
+            try:
+                png_bytes = _read_zip_member_bounded(
+                    zf,
+                    info_by_name[fname],
+                    _MAX_ZIP_ENTRY_BYTES,
+                    remaining_total=_MAX_ZIP_TOTAL_BYTES - decompressed_used,
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+                break
+            decompressed_used += len(png_bytes)
             actual_sha = hashlib.sha256(png_bytes).hexdigest()
             if not hmac.compare_digest(actual_sha.lower(), expected_sha.lower()):
                 errors.append(f"SHA-256 mismatch for {fname}")

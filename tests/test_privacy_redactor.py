@@ -75,7 +75,11 @@ def test_privacy_redactor_blurs_bystanders_keeps_exempt_sharp(tmp_path):
         assert "public_key.pem" in names
         assert "frame_0001_redacted.png" in names
 
-    report = verify_disclosure_pack_zip(zip_path)
+    untrusted = verify_disclosure_pack_zip(zip_path)
+    assert untrusted.valid is False
+    assert untrusted.signature_valid is False
+
+    report = verify_disclosure_pack_zip(zip_path, allow_self_signed_bundle=True)
     assert report.valid is True
     assert report.signature_valid is True
     assert report.frames_valid is True

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 import httpx
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +25,7 @@ from sentinel.footage.actions import HANDLERS, _coverage
 from sentinel.footage.changes import change_request_response, create_change_request
 from sentinel.footage.coverage import COVERAGE_OPS, CoverageOp, gate_coverage_change
 from sentinel.footage.policy import RETENTION_MAX_DAYS, RETENTION_MIN_DAYS, require_footage_owner
+from sentinel.middleware.rate_limit import enforce_rate_limit
 from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.models.user import User
 from sentinel.storage.s3_archiver import S3SigV4Signer, global_s3_archiver
@@ -35,7 +37,7 @@ from sentinel.utils.network import (
     validate_public_webhook_destination,
     validate_webhook_url_syntax,
 )
-from sentinel.utils.security import decrypt_value, encrypt_value, get_device_key
+from sentinel.utils.security import decrypt_value, decrypt_with_device_keys, encrypt_value, get_device_key
 from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 
 COVERAGE_OPS.setdefault(
@@ -55,6 +57,8 @@ router = APIRouter(prefix="/api/s3-archive", tags=["s3-archive"])
 
 _PLACEHOLDER_SECRETS = frozenset({"", "MOCK_SECRET_KEY", "DEMO_SECRET"})
 _PLACEHOLDER_ACCESS_KEYS = frozenset({"MOCK_ACCESS_KEY", "DEMO_KEY"})
+_S3_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_S3_REGION_RE = re.compile(r"^[a-z0-9-]{2,32}$")
 
 
 def _encrypt_s3_secret(secret_value: str) -> str:
@@ -73,12 +77,11 @@ def _resolve_s3_secret_optional(config: S3ArchiveConfig) -> str | None:
     raw = (config.secret_access_key_enc or "").strip()
     if raw in _PLACEHOLDER_SECRETS:
         return None
-    key = get_device_key()
     try:
-        plain = decrypt_value(raw, key)
+        plain = decrypt_with_device_keys(raw)
         return None if plain in _PLACEHOLDER_SECRETS else plain
-    except (InvalidToken, ValueError):
-        if raw.startswith("gAAAA"):
+    except Exception:
+        if raw.startswith("gAAAA") or load_config().environment == "production":
             return None
         return raw
 
@@ -140,6 +143,22 @@ class UpdateS3ConfigRequest(BaseModel):
     retention_cloud_days: int = Field(90, ge=RETENTION_MIN_DAYS, le=3650)
     auto_offload_enabled: bool = True
     delete_local_after_upload: bool = False
+
+    @field_validator("bucket_name")
+    @classmethod
+    def validate_bucket_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _S3_BUCKET_RE.fullmatch(cleaned) or ".." in cleaned:
+            raise ValueError("Invalid S3 bucket_name format")
+        return cleaned
+
+    @field_validator("region_name")
+    @classmethod
+    def validate_region_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _S3_REGION_RE.fullmatch(cleaned):
+            raise ValueError("Invalid S3 region_name format")
+        return cleaned
 
     @field_validator("secret_access_key")
     @classmethod
@@ -268,6 +287,7 @@ async def update_s3_config(
 
 @router.post("/test-connection", summary="Test S3 configuration and optional live connectivity probe")
 async def test_s3_connection(
+    request: Request,
     probe: bool = Query(
         False,
         description="Execute a bounded live HTTP HEAD probe against the presigned S3 URL",
@@ -278,6 +298,12 @@ async def test_s3_connection(
 ) -> dict[str, Any]:
     """Verify S3 credentials via local SigV4 signing or an optional bounded live HEAD probe."""
     require_owner_or_admin(current_user)
+    await enforce_rate_limit(
+        request,
+        identity=f"tenant:{current_user.tenant_id}:user:{current_user.id}",
+        group_override="s3_archive:test",
+        limit_override=(10, 60),
+    )
     config = await global_s3_archiver.get_or_create_config(db, current_user.tenant_id)
     await _validate_s3_endpoint_url(config.endpoint_url)
     pinned_ips = pop_validated_ips(config.endpoint_url)

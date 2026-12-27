@@ -43,6 +43,7 @@ from sentinel.models.fleet import (
 )
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.footage_change import FootageChangeApproval, FootageChangeRequest
+from sentinel.models.ha_bridge import HABridgeConfig
 from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.models.mesh import MeshNode, MeshStreamLease
 from sentinel.models.outbox import OUTBOX_MODELS, MigrationCheckpoint
@@ -52,7 +53,12 @@ from sentinel.models.pattern import (
     PatternEvent,
     PatternFeatureSample,
 )
+from sentinel.models.plate_read import VehicleOfInterest
+from sentinel.models.plugin import InstalledPlugin
+from sentinel.models.reid import CameraTopologyEdge
+from sentinel.models.s3_archive import S3ArchiveConfig
 from sentinel.models.sensor import DigitalTwinAsset, RadarSensor, TamperEvent, ThermalConfig
+from sentinel.models.sso import SSOIdentityLink
 from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.models.zone import Zone
 from sentinel.provenance.models import PROVENANCE_MODELS, ProvenanceReceipt, RatchetEpochPublicKey
@@ -67,7 +73,7 @@ from sentinel.utils.camera_source import (
 
 logger = logging.getLogger("sentinel.migrations")
 
-MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 31))
+MIGRATION_VERSIONS: tuple[str, ...] = tuple(f"{v:03d}" for v in range(2, 32))
 MIGRATION_006_TASK_NAME = "incident_alerts_backfill"
 MIGRATION_006_BATCH_SIZE = 200
 MIGRATION_006_MAX_TRACKED_MALFORMED = 500
@@ -423,6 +429,13 @@ async def _migrate_006_incident_alerts_resumable(
             async with engine.begin() as conn:
                 if conn.dialect.name == "postgresql":
                     await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+                already = (
+                    await conn.execute(
+                        text("SELECT 1 FROM schema_migrations WHERE version = '006'")
+                    )
+                ).first()
+                if already is not None:
+                    return False
                 batch = await _backfill_incident_alerts_batch(
                     conn,
                     cursor_id=cursor_id,
@@ -491,6 +504,13 @@ async def _migrate_006_incident_alerts_resumable(
     async with engine.begin() as conn:
         if conn.dialect.name == "postgresql":
             await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+        already = (
+            await conn.execute(
+                text("SELECT 1 FROM schema_migrations WHERE version = '006'")
+            )
+        ).first()
+        if already is not None:
+            return False
         await conn.execute(
             text(
                 "UPDATE migration_checkpoints "
@@ -1123,11 +1143,13 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
         if "003" not in applied:
             if "users" not in tables:
                 raise RuntimeError("Cannot migrate a database without the users table")
+            is_pg = connection.dialect.name == "postgresql"
+            false_lit = "FALSE" if is_pg else "0"
+            true_lit = "TRUE" if is_pg else "1"
             user_columns = await _column_names(connection, "users")
             if "is_platform_admin" not in user_columns:
                 await connection.exec_driver_sql(
-                    "ALTER TABLE users ADD COLUMN "
-                    "is_platform_admin BOOLEAN NOT NULL DEFAULT 0"
+                    f"ALTER TABLE users ADD COLUMN is_platform_admin BOOLEAN NOT NULL DEFAULT {false_lit}"
                 )
             if "token_version" not in user_columns:
                 await connection.exec_driver_sql(
@@ -1137,9 +1159,9 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
                 lambda sync: AuthSession.__table__.create(sync, checkfirst=True)
             )
             await connection.exec_driver_sql(
-                """
+                f"""
                 UPDATE users
-                SET is_platform_admin = 1
+                SET is_platform_admin = {true_lit}
                 WHERE role = 'admin'
                   AND tenant_id IN (
                       SELECT id FROM tenants WHERE slug = 'system'
@@ -1166,6 +1188,11 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             applied_now.append("003")
 
         if "004" not in applied:
+            dt_type = (
+                "TIMESTAMPTZ"
+                if connection.dialect.name == "postgresql"
+                else "DATETIME"
+            )
             alert_columns = await _column_names(connection, "alerts")
             if "source_event_id" not in alert_columns:
                 await connection.exec_driver_sql(
@@ -1176,8 +1203,7 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             )
             if "next_attempt_at" not in notification_columns:
                 await connection.exec_driver_sql(
-                    "ALTER TABLE alert_notifications "
-                    "ADD COLUMN next_attempt_at DATETIME"
+                    f"ALTER TABLE alert_notifications ADD COLUMN next_attempt_at {dt_type}"
                 )
             await connection.exec_driver_sql(
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_alerts_source_event_id "
@@ -1239,6 +1265,11 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
         tables = await _table_names(connection)
 
         if "008" not in applied:
+            dt_type = (
+                "TIMESTAMPTZ"
+                if connection.dialect.name == "postgresql"
+                else "DATETIME"
+            )
             clip_columns = await _column_names(connection, "alert_clips")
             if "recording_status" not in clip_columns:
                 await connection.exec_driver_sql(
@@ -1251,7 +1282,7 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
                 )
             if "finalized_at" not in clip_columns:
                 await connection.exec_driver_sql(
-                    "ALTER TABLE alert_clips ADD COLUMN finalized_at DATETIME"
+                    f"ALTER TABLE alert_clips ADD COLUMN finalized_at {dt_type}"
                 )
             await connection.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_alert_clips_recording_status "
@@ -1287,20 +1318,22 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
             applied_now.append("009")
 
         if "010" not in applied:
+            is_pg = connection.dialect.name == "postgresql"
+            false_lit = "FALSE" if is_pg else "0"
+            true_lit = "TRUE" if is_pg else "1"
             user_columns = await _column_names(connection, "users")
             if "password_change_required" not in user_columns:
                 await connection.exec_driver_sql(
-                    "ALTER TABLE users ADD COLUMN "
-                    "password_change_required BOOLEAN NOT NULL DEFAULT 0"
+                    f"ALTER TABLE users ADD COLUMN password_change_required BOOLEAN NOT NULL DEFAULT {false_lit}"
                 )
             # Existing system administrators predate temporary-password
             # tracking. Require one deliberate rotation after this upgrade so
             # a legacy appliance password cannot silently remain in service.
             await connection.exec_driver_sql(
-                """
+                f"""
                 UPDATE users
-                SET password_change_required = 1
-                WHERE is_platform_admin = 1
+                SET password_change_required = {true_lit}
+                WHERE is_platform_admin = {true_lit}
                   AND tenant_id IN (
                       SELECT id FROM tenants WHERE slug = 'system'
                   )
@@ -1412,46 +1445,87 @@ async def run_migrations(engine: AsyncEngine) -> list[str]:
 
     if "028" not in applied:
         async with engine.begin() as connection:
-            await _migrate_028_federated_dp_accountant(connection)
-            await connection.execute(
-                text(
-                    "INSERT INTO schema_migrations(version, applied_at) "
-                    "VALUES (:version, :applied_at)"
-                ),
-                {"version": "028", "applied_at": _migration_timestamp()},
-            )
-        applied_now.append("028")
+            if connection.dialect.name == "postgresql":
+                await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+            already_028 = (
+                await connection.execute(
+                    text("SELECT 1 FROM schema_migrations WHERE version = '028'")
+                )
+            ).first()
+            if already_028 is None:
+                await _migrate_028_federated_dp_accountant(connection)
+                await connection.execute(
+                    text(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (:version, :applied_at)"
+                    ),
+                    {"version": "028", "applied_at": _migration_timestamp()},
+                )
+                applied_now.append("028")
         applied.add("028")
 
     if "029" not in applied:
         async with engine.begin() as connection:
             if connection.dialect.name == "postgresql":
                 await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
-            await _migrate_029_mesh_fencing_and_handoff(connection)
-            await connection.execute(
-                text(
-                    "INSERT INTO schema_migrations(version, applied_at) "
-                    "VALUES (:version, :applied_at)"
-                ),
-                {"version": "029", "applied_at": _migration_timestamp()},
-            )
-        applied_now.append("029")
+            already_029 = (
+                await connection.execute(
+                    text("SELECT 1 FROM schema_migrations WHERE version = '029'")
+                )
+            ).first()
+            if already_029 is None:
+                await _migrate_029_mesh_fencing_and_handoff(connection)
+                await connection.execute(
+                    text(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (:version, :applied_at)"
+                    ),
+                    {"version": "029", "applied_at": _migration_timestamp()},
+                )
+                applied_now.append("029")
         applied.add("029")
 
     if "030" not in applied:
         async with engine.begin() as connection:
             if connection.dialect.name == "postgresql":
                 await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
-            await _migrate_030_ota_anti_rollback_and_staging(connection)
-            await connection.execute(
-                text(
-                    "INSERT INTO schema_migrations(version, applied_at) "
-                    "VALUES (:version, :applied_at)"
-                ),
-                {"version": "030", "applied_at": _migration_timestamp()},
-            )
-        applied_now.append("030")
+            already_030 = (
+                await connection.execute(
+                    text("SELECT 1 FROM schema_migrations WHERE version = '030'")
+                )
+            ).first()
+            if already_030 is None:
+                await _migrate_030_ota_anti_rollback_and_staging(connection)
+                await connection.execute(
+                    text(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (:version, :applied_at)"
+                    ),
+                    {"version": "030", "applied_at": _migration_timestamp()},
+                )
+                applied_now.append("030")
         applied.add("030")
+
+    if "031" not in applied:
+        async with engine.begin() as connection:
+            if connection.dialect.name == "postgresql":
+                await connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73910421)")
+            already_031 = (
+                await connection.execute(
+                    text("SELECT 1 FROM schema_migrations WHERE version = '031'")
+                )
+            ).first()
+            if already_031 is None:
+                await _migrate_031_schema_hardening_constraints(connection)
+                await connection.execute(
+                    text(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (:version, :applied_at)"
+                    ),
+                    {"version": "031", "applied_at": _migration_timestamp()},
+                )
+                applied_now.append("031")
+        applied.add("031")
 
     if applied_now:
         logger.info("Applied database migrations: %s", ", ".join(applied_now))
@@ -1485,16 +1559,20 @@ async def _migrate_011_footage_integrity(connection, tables: set[str]) -> None:
     await connection.run_sync(
         lambda sync: FootageChangeApproval.__table__.create(sync, checkfirst=True)
     )
+    is_pg = connection.dialect.name == "postgresql"
+    dt_type = "TIMESTAMPTZ" if is_pg else "DATETIME"
     if "alerts" in tables:
         alert_columns = await _column_names(connection, "alerts")
         if "evidence_protected_at" not in alert_columns:
             await connection.exec_driver_sql(
-                "ALTER TABLE alerts ADD COLUMN evidence_protected_at DATETIME"
+                f"ALTER TABLE alerts ADD COLUMN evidence_protected_at {dt_type}"
             )
-        await connection.exec_driver_sql(
-            "UPDATE alerts SET evidence_protected_at = :now "
-            "WHERE status = 'escalated' AND evidence_protected_at IS NULL",
-            {"now": _migration_timestamp()},
+        await connection.execute(
+            text(
+                "UPDATE alerts SET evidence_protected_at = :now "
+                "WHERE status = 'escalated' AND evidence_protected_at IS NULL"
+            ),
+            {"now": _checkpoint_timestamp(connection.dialect.name)},
         )
     if "merkle_audit_blocks" not in tables:
         await connection.run_sync(
@@ -1523,6 +1601,14 @@ async def _migrate_011_footage_integrity(connection, tables: set[str]) -> None:
             f"SELECT {columns} FROM merkle_audit_blocks_legacy_011"
         )
         await connection.exec_driver_sql("DROP TABLE merkle_audit_blocks_legacy_011")
+        if is_pg:
+            await connection.exec_driver_sql(
+                "SELECT setval("
+                "pg_get_serial_sequence('merkle_audit_blocks', 'id'), "
+                "COALESCE((SELECT MAX(id) FROM merkle_audit_blocks), 1), "
+                "(SELECT COUNT(*) > 0 FROM merkle_audit_blocks)"
+                ")"
+            )
     triggers = (
         APPEND_ONLY_TRIGGERS_PG
         if connection.dialect.name == "postgresql"
@@ -1579,7 +1665,8 @@ async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
     recorded basis; legacy watchlist rows expire in 30 days. ``VACUUM`` cannot run
     inside a transaction, so it is left to a maintenance job.
     """
-    if connection.dialect.name == "sqlite":
+    is_pg = connection.dialect.name == "postgresql"
+    if not is_pg:
         await connection.exec_driver_sql("PRAGMA secure_delete=ON")
     await connection.exec_driver_sql(
         "CREATE TABLE IF NOT EXISTS maintenance_flags ("
@@ -1587,14 +1674,23 @@ async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
     )
     # Schedule VACUUM after 012 only when legacy non-empty known_faces embeddings existed.
     if "known_faces" in tables:
+        len_fn = "octet_length" if is_pg else "length"
         has_legacy_blobs = (
             await connection.exec_driver_sql(
-                "SELECT 1 FROM known_faces WHERE length(embedding) > 0 LIMIT 1"
+                f"SELECT 1 FROM known_faces WHERE {len_fn}(embedding) > 0 LIMIT 1"
             )
         ).first() is not None
         if has_legacy_blobs:
+            flag_sql = (
+                "INSERT INTO maintenance_flags(key, created_at) "
+                "VALUES ('vacuum_after_012', :now) "
+                "ON CONFLICT (key) DO NOTHING"
+                if is_pg
+                else "INSERT OR IGNORE INTO maintenance_flags(key, created_at) "
+                "VALUES ('vacuum_after_012', :now)"
+            )
             await connection.execute(
-                text("INSERT OR IGNORE INTO maintenance_flags(key, created_at) VALUES ('vacuum_after_012', :now)"),
+                text(flag_sql),
                 {"now": _migration_timestamp()},
             )
     for model in (
@@ -1621,20 +1717,27 @@ async def _migrate_012_face_recognition(connection, tables: set[str]) -> None:
         "ON known_faces(tenant_id, enroll_key)"
     )
     if "legacy_unverified" in added:
-        expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+        true_lit = "TRUE" if is_pg else "1"
+        expires_dt = datetime.now(timezone.utc) + timedelta(days=30)
+        expires_param: datetime | str = expires_dt if is_pg else expires_dt.isoformat()
         await connection.execute(
             text(
-                "UPDATE known_faces SET legacy_unverified = 1, "
+                f"UPDATE known_faces SET legacy_unverified = {true_lit}, "
                 "enrollment_status = 'needs_reenrollment', "
-                "expires_at = CASE WHEN alert_on_sight = 1 THEN :expires ELSE expires_at END"
+                f"expires_at = CASE WHEN alert_on_sight = {true_lit} THEN :expires ELSE expires_at END"
             ),
-            {"expires": expires},
+            {"expires": expires_param},
         )
     # Legacy 512-d InsightFace embeddings were plaintext biometric data. They are
     # never read again; overwrite them so secure_delete zeroes the old pages.
-    await connection.exec_driver_sql(
-        "UPDATE known_faces SET embedding = x'' WHERE length(embedding) > 0"
-    )
+    if is_pg:
+        await connection.exec_driver_sql(
+            "UPDATE known_faces SET embedding = '\\x'::bytea WHERE octet_length(embedding) > 0"
+        )
+    else:
+        await connection.exec_driver_sql(
+            "UPDATE known_faces SET embedding = x'' WHERE length(embedding) > 0"
+        )
 
 
 async def _migrate_013_early_warning(connection) -> None:
@@ -1741,7 +1844,9 @@ async def _widen_sqlite_column_by_rebuild(
 
     indexes = await connection.run_sync(
         lambda sync: [
-            idx["name"] for idx in inspect(sync).get_indexes(table_name) if idx.get("name")
+            idx["name"]
+            for idx in inspect(sync).get_indexes(table_name)
+            if idx.get("name") and not str(idx["name"]).startswith("sqlite_autoindex_")
         ]
     )
     for idx_name in indexes:
@@ -2087,3 +2192,145 @@ async def _migrate_030_ota_anti_rollback_and_staging(connection) -> None:
                 ),
                 params,
             )
+
+
+async def _has_unique_columns(connection, table: str, cols: list[str]) -> bool:
+    def _check(sync) -> bool:
+        inspector = inspect(sync)
+        for constraint in inspector.get_unique_constraints(table):
+            if constraint.get("column_names") == cols:
+                return True
+        for index in inspector.get_indexes(table):
+            if index.get("unique") and index.get("column_names") == cols:
+                return True
+        if sync.dialect.name == "sqlite":
+            idx_rows = sync.exec_driver_sql(f'PRAGMA index_list("{table}")').fetchall()
+            for row in idx_rows:
+                # row = (seq, name, unique, origin, partial)
+                idx_name = row[1]
+                is_unique = bool(row[2])
+                if not is_unique:
+                    continue
+                info_rows = sync.exec_driver_sql(f'PRAGMA index_info("{idx_name}")').fetchall()
+                idx_cols = [info[2] for info in sorted(info_rows, key=lambda r: r[0])]
+                if idx_cols == cols:
+                    return True
+        return False
+
+    return await connection.run_sync(_check)
+
+
+async def _drop_single_column_unique(connection, model, column_name: str) -> None:
+    """Replace a legacy global UNIQUE(column_name) constraint with tenant-scoped schema."""
+    table_name = model.__table__.name
+    is_pg = connection.dialect.name == "postgresql"
+    if not await _has_unique_columns(connection, table_name, [column_name]):
+        return
+
+    if is_pg:
+        constraint_names = await connection.run_sync(
+            lambda sync: [
+                c["name"]
+                for c in inspect(sync).get_unique_constraints(table_name)
+                if c.get("name") and c.get("column_names") == [column_name]
+            ]
+        )
+        for cname in constraint_names:
+            await connection.exec_driver_sql(
+                f'ALTER TABLE {table_name} DROP CONSTRAINT IF EXISTS "{cname}"'
+            )
+        index_names = await connection.run_sync(
+            lambda sync: [
+                idx["name"]
+                for idx in inspect(sync).get_indexes(table_name)
+                if idx.get("name")
+                and idx.get("unique")
+                and idx.get("column_names") == [column_name]
+            ]
+        )
+        for iname in index_names:
+            await connection.exec_driver_sql(f'DROP INDEX IF EXISTS "{iname}"')
+    else:
+        existing_cols = await _column_names(connection, table_name)
+        cols_csv = ", ".join(
+            col.name for col in model.__table__.columns if col.name in existing_cols
+        )
+        await _widen_sqlite_column_by_rebuild(
+            connection,
+            model,
+            cols_csv,
+            backup_suffix="legacy_031",
+        )
+
+
+async def _migrate_031_schema_hardening_constraints(connection) -> None:
+    """Additive schema hardening: BigInteger sizes, Text secret columns, and tenant-scoped uniques."""
+    tables = await _table_names(connection)
+    is_pg = connection.dialect.name == "postgresql"
+
+    if is_pg:
+        alterations = (
+            ("alert_clips", "size_bytes", "BIGINT"),
+            ("archived_clips", "file_size_bytes", "BIGINT"),
+            ("fleet_ota_bundles", "artifact_size_bytes", "BIGINT"),
+            ("s3_archive_configs", "secret_access_key_enc", "TEXT"),
+            ("ha_bridge_configs", "mqtt_password_enc", "TEXT"),
+        )
+        for table_name, col_name, col_type in alterations:
+            if table_name in tables and col_name in await _column_names(connection, table_name):
+                await connection.exec_driver_sql(
+                    f"ALTER TABLE {table_name} ALTER COLUMN {col_name} TYPE {col_type}"
+                )
+    else:
+        # Ensure S3ArchiveConfig / HABridgeConfig tables have expected columns if present.
+        for model in (S3ArchiveConfig, HABridgeConfig):
+            if model.__table__.name in tables:
+                await _add_missing_columns(connection, model)
+
+    if "installed_plugins" in tables:
+        await _drop_single_column_unique(connection, InstalledPlugin, "plugin_id")
+    if "mesh_nodes" in tables:
+        await _drop_single_column_unique(connection, MeshNode, "node_id")
+    if "fleet_ota_bundles" in tables:
+        await _drop_single_column_unique(connection, FleetOTABundle, "bundle_id")
+
+    unique_specs = (
+        ("installed_plugins", "uq_installed_plugins_tenant_plugin", ["tenant_id", "plugin_id"]),
+        ("mesh_nodes", "uq_mesh_nodes_tenant_node", ["tenant_id", "node_id"]),
+        ("fleet_ota_bundles", "uq_fleet_ota_bundles_tenant_bundle", ["tenant_id", "bundle_id"]),
+        ("merkle_epoch_seals", "uq_merkle_epoch_seals_tenant_epoch", ["tenant_id", "epoch_index"]),
+        ("sso_identity_links", "uq_sso_identity_links_provider_sub", ["provider_id", "external_sub"]),
+        ("vehicles_of_interest", "uq_vehicles_of_interest_tenant_plate", ["tenant_id", "plate_text"]),
+        ("mesh_stream_leases", "uq_mesh_stream_leases_camera", ["camera_id"]),
+        (
+            "camera_topology_edges",
+            "uq_camera_topology_edges_tenant_from_to",
+            ["tenant_id", "from_camera_id", "to_camera_id"],
+        ),
+    )
+    for table_name, index_name, cols in unique_specs:
+        if table_name not in tables:
+            continue
+        existing_cols = await _column_names(connection, table_name)
+        if not all(col in existing_cols for col in cols):
+            continue
+        if await _has_unique_columns(connection, table_name, cols):
+            continue
+        cols_sql = ", ".join(cols)
+        await connection.exec_driver_sql(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {index_name} ON {table_name}({cols_sql})"
+        )
+
+    # Ensure tables exist cleanly on partially initialized DBs.
+    for model in (
+        InstalledPlugin,
+        MeshNode,
+        MeshStreamLease,
+        MerkleEpochSeal,
+        SSOIdentityLink,
+        VehicleOfInterest,
+        CameraTopologyEdge,
+    ):
+        await connection.run_sync(
+            lambda sync, m=model: m.__table__.create(sync, checkfirst=True)
+        )

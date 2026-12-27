@@ -34,6 +34,7 @@ class ProcessMonitor:
         self.reset_window_s = reset_window_s
         self.backoff_delays = backoff_delays
         self._restart_counts: dict[str, list[float]] = {}
+        self._next_restart_at: dict[str, float] = {}
         self.safe_mode = False
 
     @staticmethod
@@ -99,10 +100,11 @@ class ProcessMonitor:
         self._restart_counts[service].append(time.monotonic())
 
     def check_and_restart(self, service: str) -> str:
-        """Check service and restart if needed.
+        """Check service and restart if needed without blocking the watchdog loop.
 
         Returns:
             "ok" — service is running.
+            "waiting" — service is down and awaiting its backoff interval.
             "restarted" — service was down, restart attempted.
             "safe_mode" — too many restarts, entering safe mode.
         """
@@ -110,6 +112,8 @@ class ProcessMonitor:
         if active is None:
             return "unmanaged"
         if active:
+            if self._get_restart_count(service) == 0:
+                self._next_restart_at.pop(service, None)
             return "ok"
 
         restart_count = self._get_restart_count(service)
@@ -117,21 +121,30 @@ class ProcessMonitor:
         if restart_count >= self.max_restarts:
             self.safe_mode = True
             logger.critical(
-                f"Service {service} failed {restart_count} times in "
-                f"{self.reset_window_s}s — entering safe mode"
+                "Service %s failed %s times in %ss — entering safe mode",
+                service,
+                restart_count,
+                self.reset_window_s,
             )
             return "safe_mode"
+
+        now = time.monotonic()
+        next_at = self._next_restart_at.get(service, 0.0)
+        if now < next_at:
+            return "waiting"
 
         delay_idx = min(restart_count, len(self.backoff_delays) - 1)
         delay = self.backoff_delays[delay_idx]
 
         logger.warning(
-            f"Service {service} is down (attempt {restart_count + 1}/{self.max_restarts}), "
-            f"restarting in {delay}s..."
+            "Service %s is down (attempt %s/%s), restarting now (next backoff %ss)...",
+            service,
+            restart_count + 1,
+            self.max_restarts,
+            delay,
         )
-        time.sleep(delay)
-
         self._record_restart(service)
+        self._next_restart_at[service] = now + delay
         self.restart_service(service)
         return "restarted"
 
@@ -140,6 +153,10 @@ class ProcessMonitor:
         results = {}
         for service in SERVICES:
             results[service] = self.check_and_restart(service)
+        if self.safe_mode and all(
+            status in ("ok", "unmanaged") for status in results.values()
+        ) and all(self._get_restart_count(service) < self.max_restarts for service in SERVICES):
+            self.safe_mode = False
         return results
 
     def crash_counts(self) -> dict[str, int]:

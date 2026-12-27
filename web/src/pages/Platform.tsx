@@ -56,7 +56,7 @@ const dashboardModules = [
     category: 'Configure',
     items: [
       { title: 'Camera Discovery', desc: 'Scan local USB devices or enter an RTSP source with safe validation.' },
-      { title: 'Zones', desc: 'Draw detection and privacy regions for each camera.' },
+      { title: 'Zones', desc: 'Draw detection zones in the dashboard; privacy masking is supported via the GPU pipeline and API.' },
       { title: 'Profiles & Schedules', desc: 'Save supported settings and activate them by time and day.' },
       { title: 'Timelapse', desc: 'Create compact visual summaries from locally managed footage.' },
       { title: 'Retention', desc: 'Bound storage use while preserving evidence linked to incidents.' },

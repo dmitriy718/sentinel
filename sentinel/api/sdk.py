@@ -15,8 +15,15 @@ router = APIRouter(prefix="/api/sdk", tags=["sdk"])
 
 
 def _generator_for_request(request: Request) -> SDKGenerator:
-    """Create an OpenAPI-backed SDKGenerator bound to the live FastAPI schema."""
-    return SDKGenerator(openapi_schema=request.app.openapi())
+    """Create or reuse an OpenAPI-backed SDKGenerator bound to the live FastAPI schema."""
+    schema = request.app.openapi()
+    cache = getattr(request.app.state, "_sdk_generator_cache", None)
+    schema_id = id(schema)
+    if cache is not None and cache[0] == schema_id:
+        return cache[1]
+    generator = SDKGenerator(openapi_schema=schema)
+    request.app.state._sdk_generator_cache = (schema_id, generator)
+    return generator
 
 
 @router.get("/stats", summary="Get SDK generation telemetry and supported languages")
@@ -65,6 +72,8 @@ async def download_sdk_bundle(
             media_type="application/zip",
             headers={
                 "Content-Disposition": f"attachment; filename={filename}",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
                 "X-OpenAPI-SHA256": meta["openapi_sha256"],
                 "X-SDK-Version": __version__,
             },

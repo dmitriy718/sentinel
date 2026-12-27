@@ -29,7 +29,7 @@ from sentinel.models.footage_change import FootageChangeRequest
 from sentinel.models.frame_embedding import FrameEmbedding
 from sentinel.models.heatmap import HeatmapData
 from sentinel.models.hotkey import HotkeyBinding
-from sentinel.models.incident import Incident
+from sentinel.models.incident import Incident, IncidentAlert
 from sentinel.models.mesh import MeshStreamLease
 from sentinel.models.motion_proposal import MotionProposalConfig
 from sentinel.models.pattern import (
@@ -130,8 +130,17 @@ async def _delete_incident(
 async def _purge_cameras(
     session: AsyncSession, request: FootageChangeRequest, config: SentinelConfig
 ) -> dict[str, Any]:
-    # Preserve soft-deleted cameras that still carry legal-hold biometric log evidence.
-    held_cam_ids = set(
+    # Preserve soft-deleted cameras that still carry legal-hold biometric log evidence
+    # or PatternEvents linked to protected / incident-linked alerts.
+    protected_alert_subq = select(Alert.id).where(
+        Alert.tenant_id == request.tenant_id,
+        or_(
+            Alert.id.in_(select(IncidentAlert.alert_id)),
+            Alert.status == "escalated",
+            Alert.evidence_protected_at.isnot(None),
+        ),
+    )
+    held_face_cam_ids = set(
         (
             await session.execute(
                 select(FaceRecognitionLog.camera_id)
@@ -145,6 +154,21 @@ async def _purge_cameras(
             )
         ).scalars().all()
     )
+    held_pattern_cam_ids = set(
+        (
+            await session.execute(
+                select(PatternEvent.camera_id)
+                .join(Camera, Camera.id == PatternEvent.camera_id)
+                .where(
+                    Camera.tenant_id == request.tenant_id,
+                    Camera.deleted_at.isnot(None),
+                    PatternEvent.alert_id.in_(protected_alert_subq),
+                )
+                .distinct()
+            )
+        ).scalars().all()
+    )
+    held_cam_ids = held_face_cam_ids | held_pattern_cam_ids
     rows = (
         await session.execute(
             select(Camera.id, Camera.name).where(
@@ -182,7 +206,11 @@ async def _purge_cameras(
     )
     zone_id_subq = select(Zone.id).where(Zone.camera_id.in_(cam_id_subq))
     pattern_event_subq = select(PatternEvent.id).where(
-        PatternEvent.camera_id.in_(cam_id_subq)
+        PatternEvent.camera_id.in_(cam_id_subq),
+        or_(
+            PatternEvent.alert_id.is_(None),
+            PatternEvent.alert_id.notin_(protected_alert_subq),
+        ),
     )
 
     # Detach preserved alerts (including evidence-protected alerts) from purged cameras/zones.
@@ -239,7 +267,7 @@ async def _purge_cameras(
         delete(PatternFeedback).where(PatternFeedback.event_id.in_(pattern_event_subq))
     )
     await session.execute(
-        delete(PatternEvent).where(PatternEvent.camera_id.in_(cam_id_subq))
+        delete(PatternEvent).where(PatternEvent.id.in_(pattern_event_subq))
     )
     await session.execute(
         delete(PatternFeatureSample).where(PatternFeatureSample.camera_id.in_(cam_id_subq))
@@ -462,6 +490,7 @@ async def _reclaim_archived(
         older_than_days=int(request.params["older_than_days"]),
         clips_dir=config.storage.clips_dir,
         action_request_id=request.id,
+        process_outbox=True,
     )
     assert isinstance(reclaimed, list)
     summary = (
@@ -620,9 +649,9 @@ HANDLERS: dict[str, Handler] = {
     "storage.reclaim_archived": _reclaim_archived,
 }
 for _action in (
-    "zone.update", "zone.delete", "profile.update", "profile.activate", "profile.apply",
-    "profile.replace_zones", "profile.delete", "schedule.create", "schedule.update",
-    "schedule.delete", "camera.delete", "motion.update_config", "hotkey.trigger",
-    "acoustic.update_config", "s3.update_config",
+    "zone.create", "zone.update", "zone.delete", "profile.update", "profile.activate",
+    "profile.apply", "profile.replace_zones", "profile.delete", "schedule.create",
+    "schedule.update", "schedule.delete", "camera.delete", "motion.update_config",
+    "hotkey.trigger", "acoustic.update_config", "s3.update_config",
 ):
     HANDLERS[_action] = _coverage

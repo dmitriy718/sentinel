@@ -551,8 +551,9 @@ async def test_mesh_heartbeat_requires_platform_admin_or_hmac(multi_tenant_env, 
     cluster_secret = secrets.token_hex(32)
     monkeypatch.setenv("SENTINEL_MESH_SHARED_SECRET", cluster_secret)
 
+    node_id = f"edge-{secrets.token_hex(4)}"
     hb_payload = {
-        "node_id": f"edge-{secrets.token_hex(4)}",
+        "node_id": node_id,
         "hostname": "sentinel-edge-west",
         "ip_address": "10.20.30.40",
         "role": "worker",
@@ -561,6 +562,21 @@ async def test_mesh_heartbeat_requires_platform_admin_or_hmac(multi_tenant_env, 
         "active_cameras_count": 2,
     }
     raw_body = json.dumps(hb_payload).encode("utf-8")
+
+    # Register the peer node so tenant lookup succeeds (unknown node_ids are rejected with 404).
+    async with multi_tenant_env["make_client"]("owner1") as c_owner_reg:
+        reg = await c_owner_reg.post(
+            "/api/mesh/nodes/register",
+            json={
+                "node_id": node_id,
+                "hostname": "sentinel-edge-west",
+                "ip_address": "10.20.30.40",
+                "port": 8000,
+                "capacity": 8,
+                "role": "follower",
+            },
+        )
+        assert reg.status_code == 201
 
     # 1. Unauthenticated -> 401
     async with multi_tenant_env["make_client"](None) as anon:

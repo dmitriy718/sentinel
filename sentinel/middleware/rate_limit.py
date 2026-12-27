@@ -8,7 +8,7 @@ import ipaddress
 import logging
 import os
 import time
-from collections import defaultdict
+from collections import OrderedDict
 
 import redis.asyncio as redis_async
 from fastapi import HTTPException, Request, status
@@ -37,13 +37,26 @@ _ENDPOINT_THROTTLED_PATHS = frozenset(
         "/api/settings/password/change",
     }
 )
-_local_attempts: dict[str, list[float]] = defaultdict(list)
+_EXEMPT_PATHS = frozenset(
+    {
+        "/api/health",
+        "/api/live",
+        "/api/ready",
+        "/api/internal/mediamtx/auth",
+    }
+)
+_INCR_EXPIRE_LUA = (
+    "local c = redis.call('INCR', KEYS[1]) "
+    "if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end "
+    "return c"
+)
+_local_attempts: OrderedDict[str, list[float]] = OrderedDict()
 _MAX_LOCAL_KEYS = 10_000
 
 
 def _get_limit_for_path(path: str) -> tuple[str, int, int]:
     for prefix, (maximum, window) in _RATE_LIMITS.items():
-        if path.startswith(prefix):
+        if path == prefix or path.startswith(prefix + "/"):
             return prefix, maximum, window
     return "general", *_DEFAULT_LIMIT
 
@@ -88,19 +101,13 @@ def _client_ip(request: Request) -> str:
 def _local_enforce(key: str, maximum: int, window: int) -> tuple[int, int, int]:
     now = time.monotonic()
     cutoff = now - window
-    attempts = [value for value in _local_attempts[key] if value > cutoff]
-    if len(_local_attempts) >= _MAX_LOCAL_KEYS and key not in _local_attempts:
-        oldest = min(
-            _local_attempts,
-            key=lambda candidate: (
-                _local_attempts[candidate][-1]
-                if _local_attempts[candidate]
-                else 0
-            ),
-        )
-        _local_attempts.pop(oldest, None)
+    existing = _local_attempts.get(key)
+    attempts = [value for value in existing if value > cutoff] if existing else []
+    if existing is None and len(_local_attempts) >= _MAX_LOCAL_KEYS:
+        _local_attempts.popitem(last=False)
     attempts.append(now)
     _local_attempts[key] = attempts
+    _local_attempts.move_to_end(key)
     count = len(attempts)
     remaining = max(0, maximum - count)
     retry_after = max(1, int(window - (now - attempts[0])))
@@ -193,9 +200,7 @@ async def _increment_bucket(
     url = load_config().redis.url
     client = _get_rate_limit_redis(url)
     try:
-        current = await client.incr(key)
-        if current == 1:
-            await client.expire(key, window + 1)
+        current = int(await client.eval(_INCR_EXPIRE_LUA, 1, key, window + 1))
         remaining = max(0, maximum - current)
         retry_after = max(1, window - (int(time.time()) % window))
         return current, remaining, retry_after
@@ -297,6 +302,8 @@ async def clear_rate_limit(request: Request, *, identity: str) -> None:
         request, f"auth:{request.url.path}", window, identity
     )
     _local_attempts.pop(auth_local_key, None)
+    if time.monotonic() - _last_redis_failure < _REDIS_COOLDOWN_SEC:
+        return
     url = load_config().redis.url
     client = _get_rate_limit_redis(url)
     keys_to_delete = (key,) if key == auth_key else (key, auth_key)
@@ -318,10 +325,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if (
             path.startswith("/api/")
-            and path not in {"/api/health", "/api/live", "/api/ready"}
+            and path not in _EXEMPT_PATHS
             and not path.startswith("/api/auth/")
             and path not in _ENDPOINT_THROTTLED_PATHS
-            and os.environ.get("SENTINEL_ENV") != "test"
+            and load_config().environment != "test"
         ):
             try:
                 maximum, remaining, _retry_after = await enforce_rate_limit(

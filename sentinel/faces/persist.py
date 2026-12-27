@@ -104,11 +104,26 @@ class FaceEventPersister:
     def seen_key(msg_id: str) -> str:
         return f"sentinel:faces:seen:{messages.EVENT_PURPOSE}:{msg_id}"
 
+    @staticmethod
+    def lock_key(msg_id: str) -> str:
+        return f"sentinel:faces:lock:{messages.EVENT_PURPOSE}:{msg_id}"
+
     async def open(self, fields: dict) -> messages.Envelope:
         env = messages.open_envelope(messages.EVENT_PURPOSE, fields, allowed_types=EVENT_TYPES)
-        if self.redis is not None and await self.redis.exists(self.seen_key(env.msg_id)):
-            raise messages.MessageRejected("replayed message")
+        if self.redis is not None:
+            if await self.redis.exists(self.seen_key(env.msg_id)):
+                raise messages.MessageRejected("replayed message")
+            acquired = await self.redis.set(self.lock_key(env.msg_id), "1", nx=True, ex=60)
+            if not acquired:
+                raise messages.MessageRejected("message currently being processed")
         return env
+
+    async def release_lock(self, msg_id: str) -> None:
+        if self.redis is not None:
+            try:
+                await self.redis.delete(self.lock_key(msg_id))
+            except Exception:
+                logger.debug("Could not release face event processing lock", exc_info=True)
 
     async def mark_committed(self, msg_id: str) -> None:
         if self.redis is not None:
@@ -117,6 +132,7 @@ class FaceEventPersister:
                 "1",
                 ex=messages.REPLAY_TTL_SECONDS,
             )
+            await self.release_lock(msg_id)
 
     async def _notify_enroll_discarded(self, enroll_key: str, reason: str) -> None:
         if not enroll_key or self.redis is None:
@@ -340,7 +356,6 @@ class FaceEventPersister:
                 select(func.count(KnownFace.id)).where(
                     KnownFace.tenant_id == tenant_id,
                     KnownFace.source == "auto_consented",
-                    KnownFace.source_camera_id == env.camera_id,
                     KnownFace.created_at >= day_start,
                 )
             )

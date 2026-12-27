@@ -160,21 +160,26 @@ async def test_bridge_allows_lan_and_tailscale(host):
 
 
 def _mock_bridge(monkeypatch, *, status_code=200, items=None):
-    seen = {}
-    original_get = httpx.AsyncClient.get
+    from contextlib import asynccontextmanager
 
-    async def fake_get(self, url, *args, auth=None, **kwargs):
+    seen = {}
+    original_stream = httpx.AsyncClient.stream
+
+    @asynccontextmanager
+    async def fake_stream(self, method, url, *args, auth=None, **kwargs):
         if not str(url).startswith("http://") or ":9997/" not in str(url):
-            return await original_get(self, url, *args, auth=auth, **kwargs) if auth else await original_get(self, url, *args, **kwargs)
+            async with original_stream(self, method, url, *args, auth=auth, **kwargs) as resp:
+                yield resp
+            return
         seen["url"], seen["auth"] = url, auth
         payload = {"items": items if items is not None else [
             {"name": "cam1", "ready": True, "tracks": ["H264"]},
             {"name": "cam2", "ready": False, "tracks": []},
             {"name": "../evil", "ready": True},
         ]}
-        return httpx.Response(status_code, json=payload, request=httpx.Request("GET", url))
+        yield httpx.Response(status_code, json=payload, request=httpx.Request(method, url))
 
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    monkeypatch.setattr(httpx.AsyncClient, "stream", fake_stream)
     return seen
 
 

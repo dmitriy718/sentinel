@@ -194,13 +194,13 @@ export const administrationKnowledgeArticles: KnowledgeArticle[] = [
     sections: [
       {
         id: 'checks',
-        title: 'What Sentinel 3.0 readiness verifies',
+        title: 'What Sentinel 4.5 readiness verifies',
         blocks: [
           {
             type: 'table',
             columns: ['Check', 'Ready means', 'Typical action when not ready'],
             rows: [
-              ['GPU (gpu)', 'NVIDIA CUDA GPU and ONNX Runtime CUDAExecutionProvider are active.', 'Install NVIDIA driver (580+ for CUDA 13 amd64, or JetPack 6.1 on Jetson Orin) and NVIDIA Container Toolkit. Sentinel 3.0 never runs CPU inference.'],
+              ['GPU (gpu)', 'NVIDIA CUDA GPU and ONNX Runtime CUDAExecutionProvider are active.', 'Install NVIDIA driver (580+ for CUDA 13 amd64, or JetPack 6.1 on Jetson Orin) and NVIDIA Container Toolkit. Sentinel 4.5 never runs CPU inference.'],
               ['Database', 'Bounded query and migration state (through 013) succeed on SQLite.', 'Inspect storage permissions, migration logs, and SQLite integrity.'],
               ['Redis & redis-transient', 'Persistent Redis broker and isolated in-memory live broker respond with valid auth secrets.', 'Verify redis and redis-transient containers and /mnt/sentinel-data/redis-secrets/ permissions.'],
               ['Model & Provenance', 'Pinned detector and specialist ONNX artifacts match exact byte sizes, SHA-256 digests, and provenance records.', 'Run Install & Apply or provision the pinned model bundle.'],
@@ -221,7 +221,7 @@ export const administrationKnowledgeArticles: KnowledgeArticle[] = [
                 title: 'Commissioning Report',
                 kicker: 'Acceptance snapshot',
                 description: 'JSON record of readiness checks, GPU/host hardware, and safe configuration.',
-                points: ['Attach to site sign-off packet', 'Redacts RTSP and provider secrets', 'Records exact Sentinel 3.0 version'],
+                points: ['Attach to site sign-off packet', 'Redacts RTSP and provider secrets', 'Records exact Sentinel 4.5 version'],
               },
               {
                 title: 'Sanitized Support Bundle',
@@ -456,7 +456,7 @@ export const administrationKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'About reports the running Sentinel 3.0 version, live detected host CPU, NVIDIA GPU, VRAM, RAM, and Jetson model, plus the appliance’s stable host-bound Device ID derived from /host/machine-id. Container upgrades preserve this Device ID (sites upgrading from 2.x container-bound licenses receive a 7-day grace window to re-issue against the stable host ID).',
+              'About reports the running Sentinel 4.5 version, live detected host CPU, NVIDIA GPU, VRAM, RAM, and Jetson model, plus the appliance’s stable host-bound Device ID derived from /host/machine-id. Container upgrades preserve this Device ID (sites upgrading from 2.x container-bound licenses receive a 7-day grace window to re-issue against the stable host ID).',
           },
         ],
       },

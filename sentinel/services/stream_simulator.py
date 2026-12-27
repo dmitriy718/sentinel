@@ -32,6 +32,8 @@ class SyntheticSceneGenerator:
         """
         if np is None:
             return None, []
+        width = max(64, min(3840, int(width)))
+        height = max(64, min(2160, int(height)))
         # Create base canvas (dark charcoal gray)
         frame = np.full((height, width, 3), 32, dtype=np.uint8)
 
@@ -140,8 +142,9 @@ class SyntheticSceneGenerator:
 class VirtualStreamSimulator:
     """Manager for synthetic camera stream simulations."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_simulations: int = 32) -> None:
         self._active_simulations: dict[int, dict[str, Any]] = {}
+        self.max_simulations = max(1, int(max_simulations))
 
     def start_simulation(
         self,
@@ -152,12 +155,17 @@ class VirtualStreamSimulator:
         height: int = 720,
     ) -> dict[str, Any]:
         """Start a virtual camera simulation."""
+        if camera_id not in self._active_simulations and len(self._active_simulations) >= self.max_simulations:
+            raise ValueError(f"Maximum active simulations ({self.max_simulations}) reached")
+        clamped_fps = max(1, min(60, int(fps)))
+        clamped_width = max(64, min(3840, int(width)))
+        clamped_height = max(64, min(2160, int(height)))
         self._active_simulations[camera_id] = {
             "camera_id": camera_id,
             "scenario": scenario,
-            "fps": fps,
-            "width": width,
-            "height": height,
+            "fps": clamped_fps,
+            "width": clamped_width,
+            "height": clamped_height,
             "frame_idx": 0,
             "start_time": time.time(),
             "is_active": True,

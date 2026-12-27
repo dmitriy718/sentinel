@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 import subprocess
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger("sentinel.storage.compression")
@@ -16,6 +18,10 @@ def compress_clip(
     output_path: str | None = None,
     crf: int = 28,
     delete_original: bool = True,
+    *,
+    clips_dir: str | None = None,
+    tenant_id: int | None = None,
+    protected_paths: set[str] | None = None,
 ) -> tuple[str, int, int] | None:
     """Re-encode a clip from H.264 (mp4v) to H.265 using FFmpeg.
 
@@ -24,23 +30,60 @@ def compress_clip(
         output_path: Path for compressed output. Defaults to replacing original.
         crf: Constant Rate Factor (18=high quality, 28=good, 35=low). Default 28.
         delete_original: If True and output_path differs, delete original after success.
+        clips_dir: Optional root directory enforcing path containment.
+        tenant_id: Optional tenant ID enforcing tenant subdirectory containment.
+        protected_paths: Optional set of sealed/evidence paths that must never be rewritten.
 
     Returns:
         (output_path, original_size, compressed_size) or None on failure.
     """
     if not 18 <= crf <= 40:
         raise ValueError("crf must be between 18 and 40")
-    src = Path(input_path).resolve()
+    raw_src = Path(input_path)
+    if raw_src.is_symlink():
+        logger.warning("Refusing to compress symlink clip: %s", raw_src.name)
+        return None
+    src = raw_src.resolve()
     if not src.is_file():
-        logger.warning(f"Clip not found: {input_path}")
+        logger.warning("Clip not found: %s", input_path)
         return None
 
-    original_size = src.stat().st_size
+    allowed_root: Path | None = None
+    if clips_dir is not None:
+        base = Path(clips_dir).resolve()
+        if tenant_id is not None:
+            if isinstance(tenant_id, bool) or not isinstance(tenant_id, int) or tenant_id < 1:
+                raise ValueError("tenant_id must be a positive integer")
+            allowed_root = (base / str(tenant_id)).resolve()
+        else:
+            allowed_root = base
+        if src == allowed_root or not src.is_relative_to(allowed_root):
+            logger.warning("Refusing to compress clip outside allowed storage root: %s", src.name)
+            return None
+
+    if protected_paths:
+        resolved_protected = {str(Path(p).resolve()) for p in protected_paths if p}
+        if str(src) in resolved_protected:
+            logger.warning("Refusing to compress protected evidence clip: %s", src.name)
+            return None
+
+    src_stat = src.stat()
+    if (stat.S_IMODE(src_stat.st_mode) & 0o222) == 0:
+        logger.warning("Refusing to compress read-only/sealed clip: %s", src.name)
+        return None
+
+    original_size = src_stat.st_size
 
     if output_path is None:
         dst = src.with_suffix(".h265.mp4")
     else:
-        dst = Path(output_path).resolve()
+        raw_dst = Path(output_path)
+        if raw_dst.is_symlink():
+            logger.warning("Refusing to write compressed output to symlink: %s", raw_dst.name)
+            return None
+        dst = raw_dst.resolve()
+    if allowed_root is not None and (dst == allowed_root or not dst.is_relative_to(allowed_root)):
+        raise ValueError("output_path escapes allowed storage root")
     if dst == src:
         raise ValueError("output_path must differ from input_path")
     executable = shutil.which("ffmpeg")
@@ -48,13 +91,14 @@ def compress_clip(
         logger.error("FFmpeg is unavailable; clip left unchanged")
         return None
     dst.parent.mkdir(parents=True, exist_ok=True)
-    temporary = dst.with_name(f".{dst.name}.{os.getpid()}.part.mp4")
+    temporary = dst.with_name(f".{dst.name}.{uuid.uuid4().hex}.part.mp4")
     temporary.unlink(missing_ok=True)
 
     try:
         result = subprocess.run(
             [
-                executable, "-y",
+                executable, "-nostdin", "-y",
+                "-protocol_whitelist", "file",
                 "-i", str(src),
                 "-c:v", "libx265",
                 "-crf", str(crf),
@@ -109,13 +153,18 @@ def compress_all_clips(
     clips_dir: str,
     crf: int = 28,
     skip_already_compressed: bool = True,
+    *,
+    tenant_id: int | None = None,
+    protected_paths: set[str] | None = None,
 ) -> dict:
     """Compress all uncompressed clips in the clips directory.
 
     Returns summary dict with counts and space saved.
     """
     clips_path = Path(clips_dir)
-    if not clips_path.exists():
+    if tenant_id is not None:
+        clips_path = clips_path / str(tenant_id)
+    if not clips_path.exists() or clips_path.is_symlink():
         return {"compressed": 0, "skipped": 0, "failed": 0, "bytes_saved": 0}
 
     compressed = 0
@@ -124,11 +173,20 @@ def compress_all_clips(
     bytes_saved = 0
 
     for clip_file in clips_path.rglob("*.mp4"):
+        if clip_file.is_symlink():
+            skipped += 1
+            continue
         if skip_already_compressed and ".h265" in clip_file.name:
             skipped += 1
             continue
 
-        result = compress_clip(str(clip_file), crf=crf)
+        result = compress_clip(
+            str(clip_file),
+            crf=crf,
+            clips_dir=clips_dir,
+            tenant_id=tenant_id,
+            protected_paths=protected_paths,
+        )
         if result:
             _, original, new_size = result
             bytes_saved += original - new_size
@@ -177,7 +235,11 @@ def estimate_storage_days(
     used_gb = disk.used / (1024 ** 3)
 
     # Current clips usage
-    clips_size = sum(f.stat().st_size for f in clips_path.rglob("*") if f.is_file())
+    clips_size = sum(
+        f.stat().st_size
+        for f in clips_path.rglob("*")
+        if not f.is_symlink() and f.is_file()
+    )
     clips_gb = clips_size / (1024 ** 3)
 
     daily_storage_mb = alerts_per_day * avg_clip_size_mb

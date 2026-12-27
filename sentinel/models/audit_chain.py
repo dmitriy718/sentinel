@@ -64,19 +64,19 @@ APPEND_ONLY_TRIGGERS_PG = (
     BEGIN
         RAISE EXCEPTION 'merkle_audit_blocks is append-only';
     END;
-    $$ LANGUAGE plpgsql;
+    $$ LANGUAGE plpgsql
     """,
+    "DROP TRIGGER IF EXISTS merkle_audit_blocks_no_update ON merkle_audit_blocks",
     """
-    DROP TRIGGER IF EXISTS merkle_audit_blocks_no_update ON merkle_audit_blocks;
     CREATE TRIGGER merkle_audit_blocks_no_update
     BEFORE UPDATE ON merkle_audit_blocks
-    FOR EACH ROW EXECUTE FUNCTION merkle_audit_blocks_immutable();
+    FOR EACH ROW EXECUTE FUNCTION merkle_audit_blocks_immutable()
     """,
+    "DROP TRIGGER IF EXISTS merkle_audit_blocks_no_delete ON merkle_audit_blocks",
     """
-    DROP TRIGGER IF EXISTS merkle_audit_blocks_no_delete ON merkle_audit_blocks;
     CREATE TRIGGER merkle_audit_blocks_no_delete
     BEFORE DELETE ON merkle_audit_blocks
-    FOR EACH ROW EXECUTE FUNCTION merkle_audit_blocks_immutable();
+    FOR EACH ROW EXECUTE FUNCTION merkle_audit_blocks_immutable()
     """,
 )
 
@@ -99,6 +99,11 @@ class MerkleEpochSeal(Base):
     """Cryptographically signed Merkle root sealing a range of audit blocks."""
 
     __tablename__ = "merkle_epoch_seals"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "epoch_index", name="uq_merkle_epoch_seals_tenant_epoch"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[int] = mapped_column(

@@ -44,6 +44,30 @@ MAX_WRITER_WORKERS = 2
 MAX_PENDING_QUEUE = 8
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fsync_chmod_replace(src: Path, dst: Path, mode: int = 0o440) -> None:
+    with src.open("rb+") as fh:
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(src, mode)
+    os.replace(src, dst)
+    try:
+        dir_fd = os.open(str(dst.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
 @dataclass(frozen=True)
 class ClipProvenanceSummary:
     """Attestation summary emitted when a clip finishes lossless GOP remux or fallback encode."""
@@ -309,9 +333,17 @@ class ClipRecorder:
         else:
             return None, None
 
-        temporary = Path(f"{thumbnail_path}.tmp")
-        temporary.write_bytes(thumbnail)
-        os.replace(temporary, thumbnail_path)
+        temporary = Path(f"{thumbnail_path}.{uuid.uuid4().hex}.tmp")
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(thumbnail)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(temporary, 0o440)
+            os.replace(temporary, thumbnail_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
         trigger_encoded: bytes | None = None
         if not use_gop:
@@ -408,7 +440,7 @@ class ClipRecorder:
         self._write_clip(recording.clip_path, recording.frames)
         output = Path(recording.clip_path)
         if output.is_file() and output.stat().st_size > 0:
-            clip_sha256 = hashlib.sha256(output.read_bytes()).hexdigest()
+            clip_sha256 = _sha256_file(output)
             try:
                 epoch_id = int(global_hardware_rot.vault.current_epoch_id)
             except Exception:
@@ -531,10 +563,11 @@ class ClipRecorder:
         if not encoded_frames:
             raise ValueError("Cannot write a clip without frames")
 
-        # 1. Try high-performance direct ffmpeg pipe encoding
+        # 1. Try high-performance direct ffmpeg pipe encoding (atomic temp file)
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is not None:
             proc: subprocess.Popen[bytes] | None = None
+            tmp_clip = Path(f"{clip_path}.{uuid.uuid4().hex}.tmp.mp4")
             try:
                 proc = subprocess.Popen(
                     [
@@ -560,7 +593,7 @@ class ClipRecorder:
                         "-movflags",
                         "+faststart",
                         "-an",
-                        clip_path,
+                        str(tmp_clip),
                     ],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
@@ -573,9 +606,10 @@ class ClipRecorder:
                 ret = proc.wait(timeout=30)
                 if (
                     ret == 0
-                    and Path(clip_path).is_file()
-                    and Path(clip_path).stat().st_size > 0
+                    and tmp_clip.is_file()
+                    and tmp_clip.stat().st_size > 0
                 ):
+                    _fsync_chmod_replace(tmp_clip, Path(clip_path), mode=0o440)
                     logger.info(
                         "Clip saved via ffmpeg pipe: %s (%d KB, %d frames)",
                         clip_path,
@@ -600,8 +634,9 @@ class ClipRecorder:
                             proc.wait(timeout=5)
                         except Exception:
                             pass
+                tmp_clip.unlink(missing_ok=True)
 
-        # 2. Fallback to OpenCV VideoWriter
+        # 2. Fallback to OpenCV VideoWriter (never write raw JPEG bytes into a .mp4 path)
         first = cv2.imdecode(
             np.frombuffer(encoded_frames[0], dtype=np.uint8),
             cv2.IMREAD_COLOR,
@@ -609,12 +644,12 @@ class ClipRecorder:
         if first is None:
             raise ValueError("Could not decode the first buffered frame")
         height, width = first.shape[:2]
-        raw_path = f"{clip_path}.raw.mp4"
+        raw_path = Path(f"{clip_path}.{uuid.uuid4().hex}.raw.mp4")
         writer = None
         for fourcc_code in ("mp4v", "avc1", "MJPG", "XVID"):
             try:
                 w = cv2.VideoWriter(
-                    raw_path,
+                    str(raw_path),
                     cv2.VideoWriter_fourcc(*fourcc_code),
                     self.fps,
                     (width, height),
@@ -625,7 +660,11 @@ class ClipRecorder:
             except Exception:
                 continue
 
-        if writer is not None and writer.isOpened():
+        if writer is None or not writer.isOpened():
+            raw_path.unlink(missing_ok=True)
+            raise RuntimeError("Could not initialize OpenCV VideoWriter for clip recording")
+
+        try:
             try:
                 for encoded in encoded_frames:
                     frame = cv2.imdecode(
@@ -641,12 +680,9 @@ class ClipRecorder:
                     writer.write(frame)
             finally:
                 writer.release()
-            self._transcode_to_h264(raw_path, clip_path)
-        else:
-            logger.warning(
-                "Could not initialize VideoWriter; copying snapshot to clip fallback"
-            )
-            Path(clip_path).write_bytes(encoded_frames[0])
+            self._transcode_to_h264(str(raw_path), clip_path)
+        finally:
+            raw_path.unlink(missing_ok=True)
 
         output = Path(clip_path)
         if not output.is_file() or output.stat().st_size == 0:
@@ -660,15 +696,16 @@ class ClipRecorder:
 
     @staticmethod
     def _transcode_to_h264(src: str, dst: str) -> None:
-        """Re-encode a clip using a low-memory ffmpeg process when available."""
+        """Re-encode a clip atomically using a low-memory ffmpeg process when available."""
+        source = Path(src)
+        destination = Path(dst)
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
             logger.info("ffmpeg is unavailable; retaining the MP4V clip")
-            source = Path(src)
-            destination = Path(dst)
-            if source.exists() and not destination.exists():
-                os.replace(source, destination)
+            if source.is_file():
+                _fsync_chmod_replace(source, destination, mode=0o440)
             return
+        tmp_dst = Path(f"{dst}.{uuid.uuid4().hex}.tmp.mp4")
         try:
             subprocess.run(
                 [
@@ -686,26 +723,25 @@ class ClipRecorder:
                     "-movflags",
                     "+faststart",
                     "-an",
-                    dst,
+                    str(tmp_dst),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=60,
                 check=True,
             )
-            Path(src).unlink(missing_ok=True)
+            _fsync_chmod_replace(tmp_dst, destination, mode=0o440)
+            source.unlink(missing_ok=True)
         except (
             subprocess.CalledProcessError,
             FileNotFoundError,
             subprocess.TimeoutExpired,
         ) as exc:
             logger.warning("H.264 transcode unavailable (%s); retaining MP4V clip", exc)
-            source = Path(src)
-            destination = Path(dst)
-            if source.exists():
-                if destination.exists():
-                    destination.unlink()
-                os.replace(source, destination)
+            if source.is_file():
+                _fsync_chmod_replace(source, destination, mode=0o440)
+        finally:
+            tmp_dst.unlink(missing_ok=True)
 
     def shutdown(self, wait: bool = True) -> None:
         """Flush all active and queued clips and close the writer pool."""

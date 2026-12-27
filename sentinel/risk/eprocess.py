@@ -411,7 +411,8 @@ class ContinuousTimeEProcess:
 
         st.log_wealth = new_l
         st.prev_pos_g = max(0.0, g_s)
-        st.last_ts = float(capture_ts)
+        ts_val = float(capture_ts)
+        st.last_ts = ts_val if st.last_ts is None else max(st.last_ts, ts_val)
 
         thresh_log_e = math.log(1.0 / alpha_val)
         e_ratio = min(1.0, max(0.0, new_l / max(thresh_log_e, 1e-9)))

@@ -21,6 +21,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 import httpx
+import redis as redis_lib
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,13 +35,15 @@ from sentinel.utils.network import (
     validate_public_webhook_destination,
     validate_webhook_url_syntax,
 )
-from sentinel.utils.security import decrypt_value, get_device_key, hash_password
+from sentinel.utils.security import decrypt_with_device_keys, hash_password
 
 logger = logging.getLogger("sentinel.auth.sso")
 
 MAX_SAML_RESPONSE_LEN = 131_072
 SAML_CLOCK_SKEW_SECONDS = 60
 _MAX_REPLAY_CACHE = 10_000
+_REPLAY_REDIS_COOLDOWN_SEC = 2.0
+_last_replay_redis_failure = 0.0
 _replay_lock = threading.Lock()
 _seen_saml_assertions: dict[str, float] = {}
 
@@ -94,7 +97,7 @@ def resolve_provider_secret(provider: SSOProvider) -> str:
         return ""
     if raw.startswith("gAAAA"):
         try:
-            return decrypt_value(raw, get_device_key())
+            return decrypt_with_device_keys(raw)
         except Exception as exc:
             raise SSOAuthenticationError("Failed to decrypt SSO provider secret") from exc
     if load_config().environment == "production":
@@ -102,8 +105,78 @@ def resolve_provider_secret(provider: SSOProvider) -> str:
     return raw
 
 
+def consume_sso_replay_id(
+    namespace: str,
+    token_id: str,
+    ttl_seconds: int,
+    *,
+    local_cache: dict[str, float],
+    local_lock: threading.Lock,
+    max_entries: int = _MAX_REPLAY_CACHE,
+    error_message: str = "SSO token replay detected",
+) -> None:
+    """Atomically record a one-time SSO/SAML token via Redis ``SET NX EX``.
+
+    In production, Redis outages fail closed. In non-production/test environments
+    when Redis is unreachable, falls back to the bounded in-memory cache.
+    """
+    global _last_replay_redis_failure
+    cfg = load_config()
+    is_prod = cfg.environment == "production"
+    ttl = max(60, int(ttl_seconds))
+    digest = hashlib.sha256(token_id.encode("utf-8")).hexdigest()
+    redis_key = f"sentinel:sso:replay:{namespace}:{digest}"
+
+    now_mono = time.monotonic()
+    try_redis = is_prod or (now_mono - _last_replay_redis_failure >= _REPLAY_REDIS_COOLDOWN_SEC)
+    if try_redis:
+        client = None
+        try:
+            client = redis_lib.Redis.from_url(
+                cfg.redis.url,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            stored = client.set(redis_key, "1", nx=True, ex=ttl)
+            if not stored:
+                raise SSOAuthenticationError(error_message)
+            return
+        except SSOAuthenticationError:
+            raise
+        except (redis_lib.RedisError, OSError) as exc:
+            _last_replay_redis_failure = time.monotonic()
+            if is_prod:
+                raise SSOAuthenticationError(
+                    "SSO replay protection broker is unavailable"
+                ) from exc
+            logger.warning(
+                "Redis unavailable for SSO replay protection (%s); using local fallback",
+                namespace,
+            )
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    expiry_epoch = now_mono + float(ttl)
+    with local_lock:
+        expired_ids = [aid for aid, exp in local_cache.items() if exp <= now_mono]
+        for aid in expired_ids:
+            local_cache.pop(aid, None)
+        if digest in local_cache:
+            raise SSOAuthenticationError(error_message)
+        if len(local_cache) >= max_entries:
+            oldest_id = min(local_cache, key=local_cache.get)
+            local_cache.pop(oldest_id, None)
+        local_cache[digest] = expiry_epoch
+
+
 def clear_saml_replay_cache() -> None:
     """Clear the in-memory SAML assertion ID replay cache (test helper)."""
+    global _last_replay_redis_failure
+    _last_replay_redis_failure = 0.0
     with _replay_lock:
         _seen_saml_assertions.clear()
 
@@ -450,22 +523,36 @@ class SAMLClient:
         except Exception as exc:
             raise SSOAuthenticationError("Malformed SAML SignatureValue") from exc
 
+        assertion_id = (assertion.attrib.get("ID") or "").strip()
+        if not assertion_id:
+            raise SSOAuthenticationError("SAML assertion is missing required ID attribute")
+
+        ref_elem = next(
+            (el for el in sig_elem.iter() if _local_tag(el.tag) == "Reference"),
+            None,
+        )
+        if ref_elem is None or (ref_elem.attrib.get("URI") or "").strip() != f"#{assertion_id}":
+            raise SSOAuthenticationError(
+                "SAML signature Reference URI does not match assertion ID"
+            )
+
         canonical_bytes = _canonical_assertion_without_signature(assertion)
 
         digest_elem = next(
             (el for el in sig_elem.iter() if _local_tag(el.tag) == "DigestValue"),
             None,
         )
-        if digest_elem is not None and (digest_elem.text or "").strip():
-            try:
-                expected_digest = base64.b64decode(
-                    "".join(digest_elem.text.split()), validate=True
-                )
-            except Exception as exc:
-                raise SSOAuthenticationError("Malformed SAML DigestValue") from exc
-            actual_digest = hashlib.sha256(canonical_bytes).digest()
-            if not hmac.compare_digest(expected_digest, actual_digest):
-                raise SSOAuthenticationError("SAML XML reference digest mismatch")
+        if digest_elem is None or not (digest_elem.text or "").strip():
+            raise SSOAuthenticationError("SAML Signature element has no DigestValue")
+        try:
+            expected_digest = base64.b64decode(
+                "".join(digest_elem.text.split()), validate=True
+            )
+        except Exception as exc:
+            raise SSOAuthenticationError("Malformed SAML DigestValue") from exc
+        actual_digest = hashlib.sha256(canonical_bytes).digest()
+        if not hmac.compare_digest(expected_digest, actual_digest):
+            raise SSOAuthenticationError("SAML XML reference digest mismatch")
 
         if not _verify_asymmetric_or_hmac_signature(
             canonical_bytes, sig_bytes, idp_secret_or_pem
@@ -474,7 +561,20 @@ class SAMLClient:
 
         now_utc = datetime.now(timezone.utc)
         skew = timedelta(seconds=SAML_CLOCK_SKEW_SECONDS)
-        expiry_epoch = time.monotonic() + 3600.0
+        ttl_seconds = 3600
+        saw_conditions_noa = False
+        saw_issuer = False
+        saw_audience = False
+        saw_recipient = False
+
+        if expected_issuer:
+            for elem in root.iter():
+                if _local_tag(elem.tag) == "Issuer":
+                    issuer_text = (elem.text or "").strip()
+                    if not issuer_text or issuer_text.rstrip("/") != expected_issuer.rstrip("/"):
+                        raise SSOAuthenticationError("SAML Issuer mismatch")
+                    if elem in list(assertion) or elem is assertion:
+                        saw_issuer = True
 
         for elem in assertion.iter():
             tag = _local_tag(elem.tag)
@@ -495,39 +595,44 @@ class SAMLClient:
                         raise SSOAuthenticationError("Invalid SAML NotOnOrAfter timestamp") from exc
                     if now_utc - skew >= noa_dt:
                         raise SSOAuthenticationError("SAML assertion has expired (NotOnOrAfter)")
-                    ttl = max(60.0, (noa_dt - now_utc).total_seconds() + SAML_CLOCK_SKEW_SECONDS)
-                    expiry_epoch = min(expiry_epoch, time.monotonic() + ttl)
+                    ttl = max(60, int((noa_dt - now_utc).total_seconds() + SAML_CLOCK_SKEW_SECONDS))
+                    ttl_seconds = min(ttl_seconds, ttl)
+                    if tag == "Conditions":
+                        saw_conditions_noa = True
                 if tag == "SubjectConfirmationData" and expected_recipient:
                     rec = (elem.attrib.get("Recipient") or "").strip()
-                    if rec and rec.rstrip("/") != expected_recipient.rstrip("/"):
+                    if not rec or rec.rstrip("/") != expected_recipient.rstrip("/"):
                         raise SSOAuthenticationError("SAML SubjectConfirmationData Recipient mismatch")
+                    saw_recipient = True
             elif tag == "Issuer" and expected_issuer:
                 issuer_text = (elem.text or "").strip()
-                if issuer_text and issuer_text.rstrip("/") != expected_issuer.rstrip("/"):
+                if not issuer_text or issuer_text.rstrip("/") != expected_issuer.rstrip("/"):
                     raise SSOAuthenticationError("SAML Issuer mismatch")
+                saw_issuer = True
             elif tag == "Audience" and expected_audience:
                 aud_text = (elem.text or "").strip()
-                if aud_text and aud_text.rstrip("/") != expected_audience.rstrip("/"):
+                if not aud_text or aud_text.rstrip("/") != expected_audience.rstrip("/"):
                     raise SSOAuthenticationError("SAML Audience mismatch")
+                saw_audience = True
 
-        assertion_id = (assertion.attrib.get("ID") or root.attrib.get("ID") or "").strip()
-        if not assertion_id:
-            raise SSOAuthenticationError("SAML assertion is missing required ID attribute")
+        if not saw_conditions_noa:
+            raise SSOAuthenticationError("SAML assertion is missing required Conditions NotOnOrAfter")
+        if expected_issuer and not saw_issuer:
+            raise SSOAuthenticationError("SAML assertion is missing required Issuer")
+        if expected_audience and not saw_audience:
+            raise SSOAuthenticationError("SAML assertion is missing required Audience")
+        if expected_recipient and not saw_recipient:
+            raise SSOAuthenticationError("SAML assertion is missing required SubjectConfirmationData Recipient")
 
         if check_replay:
-            now_mono = time.monotonic()
-            with _replay_lock:
-                expired_ids = [
-                    aid for aid, exp in _seen_saml_assertions.items() if exp <= now_mono
-                ]
-                for aid in expired_ids:
-                    _seen_saml_assertions.pop(aid, None)
-                if assertion_id in _seen_saml_assertions:
-                    raise SSOAuthenticationError("SAML assertion replay detected")
-                if len(_seen_saml_assertions) >= _MAX_REPLAY_CACHE:
-                    oldest_id = min(_seen_saml_assertions, key=_seen_saml_assertions.get)
-                    _seen_saml_assertions.pop(oldest_id, None)
-                _seen_saml_assertions[assertion_id] = expiry_epoch
+            consume_sso_replay_id(
+                "saml_assertion",
+                assertion_id,
+                ttl_seconds,
+                local_cache=_seen_saml_assertions,
+                local_lock=_replay_lock,
+                error_message="SAML assertion replay detected",
+            )
 
         email: str | None = None
         subject: str | None = None
@@ -587,7 +692,7 @@ class SSOManager:
         email = str(userinfo.get("email") or "").lower().strip()
         if not email or "@" not in email:
             raise SSOAuthenticationError("OIDC identity provider did not return a valid email address")
-        if "email_verified" in userinfo and userinfo.get("email_verified") is not True:
+        if userinfo.get("email_verified") is not True:
             raise SSOAuthenticationError("OIDC identity provider did not verify user email")
 
         return await self._provision_or_link_user(db, provider, external_sub, email, userinfo)
@@ -633,13 +738,19 @@ class SSOManager:
         link_res = await db.execute(
             select(SSOIdentityLink).where(
                 SSOIdentityLink.provider_id == provider.id,
+                SSOIdentityLink.tenant_id == provider.tenant_id,
                 SSOIdentityLink.external_sub == external_sub,
             )
         )
         link = link_res.scalar_one_or_none()
 
         if link:
-            user_res = await db.execute(select(User).where(User.id == link.user_id))
+            user_res = await db.execute(
+                select(User).where(
+                    User.id == link.user_id,
+                    User.tenant_id == provider.tenant_id,
+                )
+            )
             user = user_res.scalar_one_or_none()
             if user:
                 if not user.is_active:

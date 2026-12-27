@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE)
+_RTSP_CRED_RE = re.compile(r"(rtsps?://[^/\s:@?#]+):([^/\s?#]+)@", re.IGNORECASE)
+_TELEGRAM_BOT_RE = re.compile(r"(/bot)[0-9]+:[A-Za-z0-9_\-]+(/)")
+
+
+def _redact_secrets(text: str) -> str:
+    text = _BEARER_RE.sub(r"\1<redacted>", text)
+    text = _RTSP_CRED_RE.sub(r"\1:***@", text)
+    text = _TELEGRAM_BOT_RE.sub(r"\1<redacted>\2", text)
+    return text
 
 
 class JSONFormatter(logging.Formatter):
@@ -18,7 +30,7 @@ class JSONFormatter(logging.Formatter):
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _redact_secrets(record.getMessage()),
         }
 
         # Include extra fields if provided
@@ -28,7 +40,7 @@ class JSONFormatter(logging.Formatter):
                 log_data[key] = value
 
         if record.exc_info and record.exc_info[1]:
-            log_data["exception"] = self.formatException(record.exc_info)
+            log_data["exception"] = _redact_secrets(self.formatException(record.exc_info))
 
         return json.dumps(log_data)
 

@@ -69,7 +69,7 @@ const features = [
     icon: Video,
     title: 'Live View · Zones · Timelapse',
     description:
-      'View connected cameras, draw detection and privacy zones, and create compact timelapse summaries from locally managed footage.',
+      'View connected cameras, draw detection zones (with privacy masking in the GPU pipeline/API), and create compact timelapse summaries from locally managed footage.',
     className: 'bento-wide',
     color: 'text-cyan-600',
     bg: 'bg-cyan-50',

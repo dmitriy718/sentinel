@@ -1,12 +1,23 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Cookie } from '@playwright/test';
 
 test.describe('Navigation & Application Views Flow', () => {
-  test.beforeEach(async ({ page }) => {
-    // Authenticate once before tests
+  let authCookies: Cookie[] = [];
+
+  test.beforeAll(async ({ browser }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
     await page.goto('/login');
     await page.fill('input[type="email"]', 'operator@sentinel.com');
     await page.fill('input[placeholder="Enter your password"]', 'SentinelTest123!');
     await page.click('button[type="submit"]');
+    await expect(page.getByText('People Inside')).toBeVisible({ timeout: 10000 });
+    authCookies = await context.cookies();
+    await context.close();
+  });
+
+  test.beforeEach(async ({ context, page }) => {
+    await context.addCookies(authCookies);
+    await page.goto('/');
     await expect(page.getByText('People Inside')).toBeVisible({ timeout: 10000 });
   });
 
@@ -25,7 +36,7 @@ test.describe('Navigation & Application Views Flow', () => {
       { name: 'Incidents', path: '/incidents' },
       { name: 'Parking', path: '/parking' },
       { name: 'License Plates', path: '/alpr' },
-      { name: 'Face Recognition', path: '/faces' },
+      { name: 'Face Recognition', path: '/faces', expectedUrl: /\/people/ },
       { name: 'Schedules', path: '/schedules' },
       { name: 'Hotkey Profiles', path: '/hotkeys' },
       { name: 'ROI Calculator', path: '/roi' },
@@ -35,7 +46,7 @@ test.describe('Navigation & Application Views Flow', () => {
 
     for (const route of routes) {
       await page.goto(route.path);
-      await expect(page).toHaveURL(new RegExp(route.path));
+      await expect(page).toHaveURL(route.expectedUrl ?? new RegExp(route.path));
       // Ensure page rendered without unhandled crash
       await expect(page.locator('body')).not.toContainText('Something went wrong');
       await page.waitForTimeout(200);

@@ -30,6 +30,8 @@ import asyncio
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import hmac
 import logging
 from pathlib import Path
 import time
@@ -128,6 +130,14 @@ class _AlertPlan:
     created: bool = False
     escalated: bool = False
     notified: int = 0
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _safe_clip_path(value: str, config: SentinelConfig, tenant_id: int, camera_id: int) -> str:
@@ -434,6 +444,16 @@ class PatternEventPersister:
             return PersistResult("dropped", "clip for an unknown or dropped event")
         event_id = int(event.id)
         tenant_id = int(camera.tenant_id)
+        file = Path(path)
+        actual_sha256: str | None = None
+        if file.is_file():
+            actual_sha256 = _sha256_file(file)
+            if payload.sha256 and not hmac.compare_digest(
+                actual_sha256.lower(), str(payload.sha256).lower()
+            ):
+                return PersistResult("rejected", "clip SHA-256 mismatch against on-disk file")
+        stored_sha256 = actual_sha256 if actual_sha256 is not None else payload.sha256
+
         if event.alert_id is not None:
             alert_id = int(event.alert_id)
             exists = (
@@ -443,7 +463,6 @@ class PatternEventPersister:
             ).first()
             if exists:
                 return PersistResult("duplicate", "clip already linked", event_id=event_id, alert_id=alert_id)
-            file = Path(path)
             clip = AlertClip(
                 alert_id=alert_id,
                 file_path=path,
@@ -452,7 +471,7 @@ class PatternEventPersister:
                 recording_status="ready" if file.is_file() else "failed",
                 failure_reason=None if file.is_file() else "Clip file missing at finalization",
                 finalized_at=datetime.now(timezone.utc),
-                sha256=payload.sha256,
+                sha256=stored_sha256,
             )
             session.add(clip)
             await session.commit()
@@ -468,9 +487,9 @@ class PatternEventPersister:
         ).first()
         if exists:
             return PersistResult("duplicate", "clip already linked", event_id=event_id)
-        session.add(PatternEventClip(tenant_id=tenant_id, event_id=event_id, path=path, sha256=payload.sha256))
+        session.add(PatternEventClip(tenant_id=tenant_id, event_id=event_id, path=path, sha256=stored_sha256))
         await session.commit()
-        if Path(path).is_file():
+        if file.is_file():
             from sentinel.alert_worker import _lock_media_files  # noqa: PLC0415
 
             await asyncio.to_thread(_lock_media_files, (path,))

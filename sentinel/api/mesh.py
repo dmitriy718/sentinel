@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import hmac
 import json
+import logging
 import os
+import threading
 import time
 from typing import Any
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
+import redis as redis_lib
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +28,7 @@ from sentinel.api.deps import (
     require_owner,
     require_platform_admin,
 )
+from sentinel.config import load_config
 from sentinel.mesh.orchestrator import (
     HANDOFF_STATUS_ACTIVE,
     HANDOFF_STATUS_FAILED,
@@ -30,23 +38,98 @@ from sentinel.mesh.orchestrator import (
     StaleFencingTokenError,
     compute_mesh_hmac_signature,
     get_tenant_mesh_orchestrator,
-    global_mesh_orchestrator,
 )
 from sentinel.models.mesh import MeshNode, MeshStreamLease
 from sentinel.models.user import User
 from sentinel.utils.security import get_device_key
 
+logger = logging.getLogger("sentinel.api.mesh")
+
 router = APIRouter(prefix="/api/mesh", tags=["mesh"])
 
 MESH_TIMESTAMP_SKEW_SECONDS = 60
+MESH_REPLAY_TTL_SECONDS = 120
+MESH_TENANT_HEADER = "X-Sentinel-Mesh-Tenant"
+_MAX_MESH_REPLAY = 10_000
+_MESH_REDIS_COOLDOWN_SEC = 2.0
+_last_mesh_redis_failure = 0.0
+_mesh_replay_lock = threading.Lock()
+_mesh_replay_seen: OrderedDict[str, float] = OrderedDict()
 _bearer = HTTPBearer(auto_error=False)
 
 
 def _mesh_shared_secret() -> bytes:
-    configured = os.environ.get("SENTINEL_MESH_SHARED_SECRET")
+    configured = (os.environ.get("SENTINEL_MESH_SHARED_SECRET") or "").strip()
     if configured:
         return configured.encode("utf-8")
-    return get_device_key()
+    if load_config().environment == "production":
+        raise RuntimeError("SENTINEL_MESH_SHARED_SECRET is not configured")
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=b"sentinel-mesh-hmac-v1",
+        info=b"mesh-peer-auth-fallback",
+    ).derive(get_device_key())
+
+
+def _consume_mesh_replay(ts_header: str, sig_hex: str) -> None:
+    """Reject replayed ``(timestamp, signature)`` pairs across the cluster."""
+    global _last_mesh_redis_failure
+    cfg = load_config()
+    is_prod = cfg.environment == "production"
+    nonce_digest = hashlib.sha256(f"{ts_header}:{sig_hex}".encode("utf-8")).hexdigest()
+    redis_key = f"sentinel:mesh:replay:{nonce_digest}"
+
+    now_mono = time.monotonic()
+    if is_prod or (now_mono - _last_mesh_redis_failure >= _MESH_REDIS_COOLDOWN_SEC):
+        client = None
+        try:
+            client = redis_lib.Redis.from_url(
+                cfg.redis.url,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            stored = client.set(redis_key, "1", nx=True, ex=MESH_REPLAY_TTL_SECONDS)
+            if not stored:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Mesh request replay detected",
+                )
+            return
+        except HTTPException:
+            raise
+        except (redis_lib.RedisError, OSError) as exc:
+            _last_mesh_redis_failure = time.monotonic()
+            if is_prod:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Mesh replay protection broker is unavailable",
+                ) from exc
+            logger.warning("Redis unavailable for mesh replay protection; using local fallback")
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    expiry = now_mono + float(MESH_REPLAY_TTL_SECONDS)
+    with _mesh_replay_lock:
+        while _mesh_replay_seen:
+            oldest_key, oldest_exp = next(iter(_mesh_replay_seen.items()))
+            if oldest_exp <= now_mono:
+                _mesh_replay_seen.popitem(last=False)
+            else:
+                break
+        if nonce_digest in _mesh_replay_seen:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Mesh request replay detected",
+            )
+        if len(_mesh_replay_seen) >= _MAX_MESH_REPLAY:
+            _mesh_replay_seen.popitem(last=False)
+        _mesh_replay_seen[nonce_digest] = expiry
+        _mesh_replay_seen.move_to_end(nonce_digest)
 
 
 def compute_mesh_signature(
@@ -101,9 +184,21 @@ async def _verify_mesh_peer_auth(
     payload: BaseModel,
     credentials: HTTPAuthorizationCredentials | None,
     db: AsyncSession,
-) -> None:
+) -> int | None:
     sig_header = request.headers.get(MESH_SIG_HEADER)
     ts_header = request.headers.get(MESH_TS_HEADER)
+    tenant_header_raw = request.headers.get(MESH_TENANT_HEADER)
+    tenant_id_filter: int | None = None
+    if tenant_header_raw is not None:
+        try:
+            tenant_id_filter = int(tenant_header_raw.strip())
+            if tenant_id_filter < 1:
+                raise ValueError("tenant_id must be >= 1")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid mesh tenant header",
+            ) from exc
 
     if sig_header is not None or ts_header is not None:
         if not sig_header or not ts_header:
@@ -133,8 +228,14 @@ async def _verify_mesh_peer_auth(
         if provided.startswith("sha256="):
             provided = provided[7:]
 
-        expected_raw = compute_mesh_signature(ts_header.strip(), raw_body)
-        expected_canon = compute_mesh_signature(ts_header.strip(), canonical_body)
+        try:
+            expected_raw = compute_mesh_signature(ts_header.strip(), raw_body)
+            expected_canon = compute_mesh_signature(ts_header.strip(), canonical_body)
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
         if not (
             hmac.compare_digest(provided, expected_raw)
             or hmac.compare_digest(provided, expected_canon)
@@ -143,7 +244,8 @@ async def _verify_mesh_peer_auth(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid mesh heartbeat signature",
             )
-        return
+        _consume_mesh_replay(ts_header.strip(), provided)
+        return tenant_id_filter
 
     user = await get_authenticated_user(request, credentials=credentials, session=db)
     if user.password_change_required:
@@ -157,6 +259,30 @@ async def _verify_mesh_peer_auth(
             detail="Platform administrator or cluster HMAC signature required",
         )
     require_platform_admin(user)
+    return tenant_id_filter
+
+
+async def _resolve_tenant_orchestrator(
+    db: AsyncSession,
+    node_id: str,
+    tenant_id_filter: int | None,
+):
+    stmt = select(MeshNode).where(MeshNode.node_id == node_id)
+    if tenant_id_filter is not None:
+        stmt = stmt.where(MeshNode.tenant_id == tenant_id_filter)
+    rows = (await db.execute(stmt.limit(2))).scalars().all()
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Mesh node is not registered",
+        )
+    if len(rows) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Ambiguous mesh node_id across tenants; specify X-Sentinel-Mesh-Tenant",
+        )
+    node_row = rows[0]
+    return node_row, get_tenant_mesh_orchestrator(node_row.tenant_id)
 
 
 @router.get("/status", summary="Get mesh cluster quorum, fencing, and handoff status")
@@ -289,13 +415,8 @@ async def node_heartbeat(
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Ingest periodic heartbeat from an authenticated peer cluster node."""
-    await _verify_mesh_peer_auth(request, payload, credentials, db)
-    node_row = await db.scalar(select(MeshNode).where(MeshNode.node_id == payload.node_id).limit(1))
-    orch = (
-        get_tenant_mesh_orchestrator(node_row.tenant_id)
-        if node_row is not None
-        else global_mesh_orchestrator
-    )
+    tenant_id_filter = await _verify_mesh_peer_auth(request, payload, credentials, db)
+    _node_row, orch = await _resolve_tenant_orchestrator(db, payload.node_id, tenant_id_filter)
     try:
         orch.record_heartbeat(
             node_id=payload.node_id,
@@ -331,22 +452,14 @@ async def peer_request_vote(
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Handle an authenticated RequestVote RPC enforcing single-vote-per-term."""
-    await _verify_mesh_peer_auth(request, payload, credentials, db)
-    node_row = await db.scalar(
-        select(MeshNode).where(MeshNode.node_id == payload.candidate_id).limit(1)
-    )
-    orch = (
-        get_tenant_mesh_orchestrator(node_row.tenant_id)
-        if node_row is not None
-        else global_mesh_orchestrator
-    )
+    tenant_id_filter = await _verify_mesh_peer_auth(request, payload, credentials, db)
+    node_row, orch = await _resolve_tenant_orchestrator(db, payload.candidate_id, tenant_id_filter)
     resp = orch.request_vote(
         candidate_id=payload.candidate_id,
         term=payload.term,
         fencing_token=payload.fencing_token,
     )
-    if node_row is not None:
-        await orch.sync_nodes_to_db(db, node_row.tenant_id)
+    await orch.sync_nodes_to_db(db, node_row.tenant_id)
     return {
         "protocol": orch.protocol,
         "voter_id": resp.voter_id,
@@ -365,14 +478,9 @@ async def peer_handoff_ack(
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Handle an authenticated phase-2 stream handoff acknowledgement from a peer node."""
-    await _verify_mesh_peer_auth(request, payload, credentials, db)
-    node_row = await db.scalar(
-        select(MeshNode).where(MeshNode.node_id == payload.target_node_id).limit(1)
-    )
-    orch = (
-        get_tenant_mesh_orchestrator(node_row.tenant_id)
-        if node_row is not None
-        else global_mesh_orchestrator
+    tenant_id_filter = await _verify_mesh_peer_auth(request, payload, credentials, db)
+    _node_row, orch = await _resolve_tenant_orchestrator(
+        db, payload.target_node_id, tenant_id_filter
     )
     try:
         orch.validate_fencing_token(orch.fencing_token, payload.fencing_token)

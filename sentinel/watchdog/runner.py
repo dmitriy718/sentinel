@@ -265,8 +265,11 @@ def run_watchdog(
                 today = now.strftime("%Y-%m-%d")
 
                 if now.hour == BACKUP_HOUR and today != last_backup_date:
-                    create_backup(str(Path(config.storage.clips_dir).resolve().parent))
-                    last_backup_date = today
+                    backup_result = create_backup(
+                        str(Path(config.storage.clips_dir).resolve().parent)
+                    )
+                    if backup_result is not None:
+                        last_backup_date = today
 
             except Exception as e:
                 logger.error(f"Watchdog error: {e}", exc_info=True)

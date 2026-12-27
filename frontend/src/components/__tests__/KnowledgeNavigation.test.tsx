@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import Sidebar from '../Sidebar';
 import MobileNav from '../MobileNav';
@@ -20,14 +21,16 @@ describe('Knowledge Base navigation', () => {
     expect(knowledge).toHaveAttribute('href', '/knowledge-base');
   });
 
-  it('keeps the Knowledge Base reachable on mobile', () => {
+  it('keeps the Knowledge Base reachable on mobile via the More menu', async () => {
+    const user = userEvent.setup();
     render(
       <MemoryRouter>
         <MobileNav />
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole('link', { name: 'Knowledge' })).toHaveAttribute(
+    await user.click(screen.getByRole('button', { name: 'More' }));
+    expect(screen.getByRole('link', { name: 'Knowledge Base' })).toHaveAttribute(
       'href',
       '/knowledge-base',
     );

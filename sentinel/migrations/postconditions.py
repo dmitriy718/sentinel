@@ -734,7 +734,9 @@ async def repair_migration_backfills(
     """
     async with engine.connect() as conn:
         scan_006 = await _scan_incident_backfill_gaps(conn, batch_size=batch_size)
-        unprotected_007 = await scan_unprotected_camera_uris(conn)
+        unprotected_007 = await scan_unprotected_camera_uris(
+            conn, verify_decryptable=True
+        )
 
     would_repair_006 = len(scan_006["missing_links"])
     would_repair_007 = len(unprotected_007)
@@ -817,66 +819,89 @@ async def repair_migration_backfills(
 
     # ── Repair 007: encrypt unprotected RTSP URIs and backfill fingerprints ──
     repaired_007 = 0
-    failed_camera_ids: list[int] = []
+    undecryptable_ids = [
+        int(item["camera_id"])
+        for item in unprotected_007
+        if "undecryptable_rtsp_uri" in item.get("reasons", [])
+    ]
+    repairable_007 = [
+        item
+        for item in unprotected_007
+        if "undecryptable_rtsp_uri" not in item.get("reasons", [])
+    ]
+    failed_camera_ids: list[int] = list(undecryptable_ids)
     if unprotected_007:
-        target_ids = [int(item["camera_id"]) for item in unprotected_007]
+        target_ids = [int(item["camera_id"]) for item in repairable_007]
         async with engine.begin() as conn:
             await conn.run_sync(
                 lambda sync: MigrationCheckpoint.__table__.create(sync, checkfirst=True)
             )
-            cam_cols = await _column_names(conn, "cameras")
-            if "source_fingerprint" not in cam_cols:
-                await conn.exec_driver_sql(
-                    "ALTER TABLE cameras ADD COLUMN source_fingerprint VARCHAR(64)"
-                )
-
-            rows = (
-                await conn.execute(
-                    text(
-                        "SELECT id, source_type, source_uri FROM cameras "
-                        "WHERE id IN :ids ORDER BY id"
-                    ).bindparams(bindparam("ids", expanding=True)),
-                    {"ids": target_ids},
-                )
-            ).fetchall()
-
-            for camera_id, source_type, stored_uri in rows:
-                try:
-                    plain_uri = reveal_camera_uri(stored_uri)
-                    protected_uri = protect_camera_uri(plain_uri, source_type)
-                    fingerprint = camera_source_fingerprint(plain_uri, source_type)
-                except Exception:
-                    logger.error(
-                        "Repair could not protect credentials for camera %s",
-                        camera_id,
+            if target_ids:
+                cam_cols = await _column_names(conn, "cameras")
+                if "source_fingerprint" not in cam_cols:
+                    await conn.exec_driver_sql(
+                        "ALTER TABLE cameras ADD COLUMN source_fingerprint VARCHAR(64)"
                     )
-                    failed_camera_ids.append(int(camera_id))
-                    continue
 
-                await conn.execute(
-                    text(
-                        "UPDATE cameras SET source_uri = :source_uri, "
-                        "source_fingerprint = :fingerprint WHERE id = :camera_id"
-                    ),
-                    {
-                        "source_uri": protected_uri,
-                        "fingerprint": fingerprint,
-                        "camera_id": int(camera_id),
-                    },
+                rows = (
+                    await conn.execute(
+                        text(
+                            "SELECT id, source_type, source_uri FROM cameras "
+                            "WHERE id IN :ids ORDER BY id"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"ids": target_ids},
+                    )
+                ).fetchall()
+
+                for camera_id, source_type, stored_uri in rows:
+                    try:
+                        plain_uri = reveal_camera_uri(stored_uri)
+                        protected_uri = protect_camera_uri(plain_uri, source_type)
+                        fingerprint = camera_source_fingerprint(plain_uri, source_type)
+                    except Exception:
+                        logger.error(
+                            "Repair could not protect credentials for camera %s",
+                            camera_id,
+                        )
+                        failed_camera_ids.append(int(camera_id))
+                        continue
+
+                    await conn.execute(
+                        text(
+                            "UPDATE cameras SET source_uri = :source_uri, "
+                            "source_fingerprint = :fingerprint WHERE id = :camera_id"
+                        ),
+                        {
+                            "source_uri": protected_uri,
+                            "fingerprint": fingerprint,
+                            "camera_id": int(camera_id),
+                        },
+                    )
+                    repaired_007 += 1
+
+                await conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_cameras_source_fingerprint "
+                    "ON cameras(source_fingerprint)"
                 )
-                repaired_007 += 1
+            else:
+                rows = []
 
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_cameras_source_fingerprint "
-                "ON cameras(source_fingerprint)"
+            remaining_007 = await scan_unprotected_camera_uris(
+                conn, verify_decryptable=True
             )
+            unresolved_ids = sorted(
+                set(failed_camera_ids)
+                | {int(item["camera_id"]) for item in remaining_007}
+            )
+            failed_camera_ids = unresolved_ids
+            all_target_ids = sorted({int(item["camera_id"]) for item in unprotected_007})
             await _upsert_checkpoint_state(
                 conn,
                 migration_version="007",
                 task_name="camera_credentials_repair",
                 status="completed_with_unresolved" if failed_camera_ids else "completed",
-                cursor_id=max(target_ids) if target_ids else 0,
-                total_rows=len(target_ids),
+                cursor_id=max(all_target_ids) if all_target_ids else 0,
+                total_rows=len(all_target_ids),
                 processed_rows=len(rows),
                 failed_rows=len(failed_camera_ids),
                 details={
@@ -889,7 +914,7 @@ async def repair_migration_backfills(
                     else None
                 ),
             )
-            if not failed_camera_ids:
+            if not failed_camera_ids and not remaining_007:
                 await _clear_unresolved_credential_checkpoints(
                     conn,
                     repaired_camera_ids=[

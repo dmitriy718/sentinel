@@ -585,6 +585,31 @@ class ServiceStatusResponse(BaseModel):
     database: str  # "connected" or "disconnected"
 
 
+_status_redis_clients: dict[tuple[str, int], redis_async.Redis] = {}
+
+
+def _safe_url_hostname(raw_url: str | None) -> str | None:
+    if not raw_url:
+        return None
+    try:
+        return urlsplit(raw_url).hostname
+    except ValueError:
+        return None
+
+
+def _get_status_redis(url: str) -> redis_async.Redis:
+    key = (url, id(asyncio.get_running_loop()))
+    client = _status_redis_clients.get(key)
+    if client is None:
+        if len(_status_redis_clients) > 16:
+            _status_redis_clients.clear()
+        client = redis_async.from_url(
+            url, socket_connect_timeout=2, socket_timeout=2
+        )
+        _status_redis_clients[key] = client
+    return client
+
+
 @router.get("/status", response_model=ServiceStatusResponse)
 async def get_service_status(
     request: Request,
@@ -602,15 +627,18 @@ async def get_service_status(
     uptime_seconds = int(time.monotonic() - started_at) if started_at is not None else 0
 
     redis_status = "connected"
-    r = redis_async.from_url(
-        config.redis.url, socket_connect_timeout=2, socket_timeout=2
-    )
+    loop_key = (config.redis.url, id(asyncio.get_running_loop()))
+    r = _get_status_redis(config.redis.url)
     try:
         await asyncio.wait_for(r.ping(), timeout=2)
     except Exception:
         redis_status = "disconnected"
-    finally:
-        await r.aclose()
+        evicted = _status_redis_clients.pop(loop_key, None)
+        target = evicted or r
+        try:
+            await target.aclose()
+        except Exception:
+            pass
 
     db_status = "connected"
     engine = getattr(request.app.state, "engine", None)
@@ -740,13 +768,17 @@ async def get_system_stats(
     # --- Camera counts ---
     cameras_total_result = await session.execute(
         select(func.count()).select_from(Camera)
-        .where(Camera.tenant_id == tenant_id)
+        .where(Camera.tenant_id == tenant_id, Camera.deleted_at.is_(None))
     )
     cameras_total = cameras_total_result.scalar_one()
 
     cameras_online_result = await session.execute(
         select(func.count()).select_from(Camera)
-        .where(Camera.tenant_id == tenant_id, Camera.is_online.is_(True))
+        .where(
+            Camera.tenant_id == tenant_id,
+            Camera.deleted_at.is_(None),
+            Camera.is_online.is_(True),
+        )
     )
     cameras_online = cameras_online_result.scalar_one()
 
@@ -954,11 +986,14 @@ async def _probe_mediamtx_reachability(
     timeout: float = 1.0,
 ) -> tuple[bool, str]:
     """Bounded TCP reachability probe for MediaMTX when WHEP is enabled."""
-    parts = urlsplit(rtsp_url)
-    host = parts.hostname
+    try:
+        parts = urlsplit(rtsp_url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return False, "MediaMTX URL is invalid or missing a hostname"
     if not host:
         return False, "MediaMTX URL is invalid or missing a hostname"
-    port = parts.port
     if port is None:
         port = 8554 if parts.scheme.lower() in {"rtsp", "rtsps"} else 8889
     writer = None
@@ -1764,6 +1799,7 @@ async def get_readiness_center(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Actionable edge-appliance readiness, scoped to the current tenant."""
+    require_owner_or_admin(user)
     config = load_config()
     camera_result = await session.execute(
         select(Camera).where(
@@ -1783,6 +1819,30 @@ async def get_readiness_center(
         storage_ready_threshold=90.0,
     )
     dep_checks = dep["checks"]
+    if not user.is_platform_admin and not dep_checks["camera_credentials"]["ready"]:
+        from sentinel.utils.camera_source import scan_unprotected_camera_uris  # noqa: PLC0415
+
+        try:
+            tenant_unprotected = [
+                row
+                for row in await scan_unprotected_camera_uris(session)
+                if row.get("tenant_id") == user.tenant_id
+            ]
+            scoped_count = len(tenant_unprotected)
+        except Exception:
+            scoped_count = 0
+        dep_checks = {
+            **dep_checks,
+            "camera_credentials": {
+                **dep_checks["camera_credentials"],
+                "unresolved_camera_count": scoped_count,
+                "detail": (
+                    f"{scoped_count} camera(s) in this tenant have unprotected RTSP credentials"
+                    if scoped_count > 0
+                    else "Camera credential protection requires platform administrator review"
+                ),
+            },
+        }
     actions = dep["check_actions"]
     startup_report = dep["startup_report"]
     online = dep["cameras_online"]
@@ -1983,13 +2043,14 @@ async def get_outbound_map(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Show what may leave the appliance without revealing credentials."""
+    require_owner_or_admin(user)
     result = await session.execute(
         select(Webhook).where(Webhook.tenant_id == user.tenant_id)
     )
     webhooks = [
         {
             "kind": "webhook",
-            "destination_host": urlsplit(webhook.url).hostname,
+            "destination_host": _safe_url_hostname(webhook.url),
             "enabled": webhook.active,
             "events": webhook.events or [],
         }
@@ -2006,9 +2067,7 @@ async def get_outbound_map(
         if name in {"email", "telegram", "sms", "whatsapp", "slack"}
     ]
     remote = load_config().remote
-    remote_host = (
-        urlsplit(remote.admin_url).hostname if remote.admin_url else None
-    )
+    remote_host = _safe_url_hostname(remote.admin_url) if remote.admin_url else None
     return {
         "local_processing": True,
         "destinations": webhooks
@@ -2058,6 +2117,7 @@ async def get_support_bundle(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Return a small sanitized diagnostic bundle with no secrets or footage."""
+    require_owner_or_admin(user)
     readiness = await get_readiness_center(request, user, session)
     continuity = await _continuity_snapshot(user.tenant_id, session)
     outbound = await get_outbound_map(user, session)
@@ -2126,6 +2186,7 @@ async def get_license_info(
     user: User = Depends(get_current_user),
 ):
     """Get license status and device info."""
+    require_owner_or_admin(user)
     from sentinel.license import validate_license
 
     info = validate_license()

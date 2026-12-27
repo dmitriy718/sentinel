@@ -9,7 +9,7 @@ const rows = [
   { feature: 'Structured event search', cloud: 'Varies', sentinel: 'Included' },
   { feature: 'People counts and heat maps', cloud: 'Varies', sentinel: 'Included' },
   { feature: 'Incident evidence protection', cloud: 'Varies', sentinel: 'Included' },
-  { feature: 'Retention and privacy-zone controls', cloud: 'Varies', sentinel: 'Included' },
+  { feature: 'Retention and GPU-pipeline/API privacy-mask controls', cloud: 'Varies', sentinel: 'Included' },
   { feature: 'Supported deployment architecture', cloud: 'Provider hardware', sentinel: 'ARM64 Jetson or x86 CUDA' },
   { feature: 'Recurring service and notification cost', cloud: 'Contract-dependent', sentinel: 'Deployment-dependent' },
 ];

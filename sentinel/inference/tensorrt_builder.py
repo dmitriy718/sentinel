@@ -17,6 +17,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -177,24 +178,37 @@ def seal_engine_hmac(
         "sealed_at": datetime.now(timezone.utc).isoformat(),
     }
     sidecar = engine_hmac_sidecar_path(target)
-    tmp = sidecar.with_suffix(f"{sidecar.suffix}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, sidecar)
+    tmp = sidecar.with_suffix(f"{sidecar.suffix}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, sidecar)
+        try:
+            dir_fd = os.open(str(sidecar.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return record
 
 
-def verify_engine_hmac(
-    engine_path: str | Path,
+def _verify_engine_hmac_record(
+    target: Path,
     *,
     expected_onnx_sha256: str | None = None,
     expected_gpu_id: str | None = None,
     expected_trt_version: str | None = None,
     vault: KeyVault | None = None,
+    engine_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Verify ``.engine`` HMAC sidecar before TensorRT deserialization; raises :class:`EngineTamperError`."""
-    target = Path(engine_path)
-    if not target.is_file():
-        raise EngineTamperError(f"TensorRT engine binary is missing: {target}")
     sidecar = engine_hmac_sidecar_path(target)
     if not sidecar.is_file():
         raise EngineTamperError(f"Missing TensorRT HMAC attestation sidecar: {sidecar}")
@@ -236,7 +250,8 @@ def verify_engine_hmac(
             onnx_sha256=onnx_sha,
             gpu_id=gpu_id,
             trt_version=trt_ver,
-            engine_path=target,
+            engine_bytes=engine_bytes,
+            engine_path=None if engine_bytes is not None else target,
         )
     finally:
         zeroize_bytearray(trt_key)
@@ -248,6 +263,27 @@ def verify_engine_hmac(
     return record
 
 
+def verify_engine_hmac(
+    engine_path: str | Path,
+    *,
+    expected_onnx_sha256: str | None = None,
+    expected_gpu_id: str | None = None,
+    expected_trt_version: str | None = None,
+    vault: KeyVault | None = None,
+) -> dict[str, Any]:
+    """Verify ``.engine`` HMAC sidecar before TensorRT deserialization; raises :class:`EngineTamperError`."""
+    target = Path(engine_path)
+    if not target.is_file():
+        raise EngineTamperError(f"TensorRT engine binary is missing: {target}")
+    return _verify_engine_hmac_record(
+        target,
+        expected_onnx_sha256=expected_onnx_sha256,
+        expected_gpu_id=expected_gpu_id,
+        expected_trt_version=expected_trt_version,
+        vault=vault,
+    )
+
+
 def load_verified_engine_bytes(
     engine_path: str | Path,
     *,
@@ -256,15 +292,27 @@ def load_verified_engine_bytes(
     expected_trt_version: str | None = None,
     vault: KeyVault | None = None,
 ) -> bytes:
-    """Verify KeyVault HMAC over ``.engine`` and return safe bytes for deserialization."""
-    verify_engine_hmac(
-        engine_path,
+    """Read ``.engine`` once (no symlink/TOCTOU), verify KeyVault HMAC over those bytes, and return them."""
+    target = Path(engine_path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise EngineTamperError(f"TensorRT engine binary is missing or unsafe: {target}") from exc
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise EngineTamperError(f"TensorRT engine must be a regular file: {target}")
+        engine_bytes = fh.read()
+    _verify_engine_hmac_record(
+        target,
         expected_onnx_sha256=expected_onnx_sha256,
         expected_gpu_id=expected_gpu_id,
         expected_trt_version=expected_trt_version,
         vault=vault,
+        engine_bytes=engine_bytes,
     )
-    return Path(engine_path).read_bytes()
+    return engine_bytes
 
 
 class TensorRTBuilder:
@@ -421,6 +469,40 @@ class TensorRTBuilder:
         thread.start()
         return job
 
+    def _validate_calibration_data(self, calibration_data: str | None) -> str | None:
+        if calibration_data is None:
+            return None
+        raw = str(calibration_data).strip()
+        if not raw:
+            return None
+        if "\x00" in raw or ".." in Path(raw).parts:
+            raise ValueError("Invalid calibration_data path")
+        cand = Path(raw)
+        if cand.is_symlink():
+            raise ValueError("calibration_data must not be a symlink")
+        allowed_roots = [self.models_dir.resolve()]
+        env_cal_dir = (os.environ.get("SENTINEL_CALIBRATION_DIR") or "").strip()
+        if env_cal_dir:
+            allowed_roots.append(Path(env_cal_dir).resolve())
+        try:
+            st = os.lstat(cand)
+        except OSError as exc:
+            raise ValueError(f"calibration_data file is not accessible: {raw}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError("calibration_data must be a regular non-symlink file")
+        resolved = cand.resolve(strict=True)
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            raise ValueError("calibration_data must reside inside the allowed models/calibration directory")
+        return str(resolved)
+
+    def _job_log(self, job: EngineBuildJob, message: str) -> None:
+        with self._lock:
+            job.logs.append(message)
+
+    def _job_log_extend(self, job: EngineBuildJob, lines: list[str]) -> None:
+        with self._lock:
+            job.logs.extend(lines)
+
     def _run_build_thread(
         self,
         job_id: str,
@@ -437,26 +519,34 @@ class TensorRTBuilder:
             return
 
         start_time = time.time()
-        job.status = "building"
-        job.progress = 10
-        job.logs.append(f"[{datetime.now(timezone.utc).isoformat()}] Starting TensorRT build for {model_name} ({precision})")
+        with self._lock:
+            job.status = "building"
+            job.progress = 10
+            job.logs.append(
+                f"[{datetime.now(timezone.utc).isoformat()}] Starting TensorRT build for {model_name} ({precision})"
+            )
 
         try:
+            safe_calibration_data = self._validate_calibration_data(calibration_data)
+
             # 1. Resolve source PT or ONNX model
             pt_path = self.model_manager.get_pt_path(model_name)
             if not pt_path.is_file():
-                job.logs.append(f"Model {model_name}.pt not found locally. Provisioning...")
+                self._job_log(job, f"Model {model_name}.pt not found locally. Provisioning...")
                 pt_path = self.model_manager.download_model(model_name)
-                job.logs.append(f"Provisioned source weights: {pt_path}")
+                self._job_log(job, f"Provisioned source weights: {pt_path}")
 
-            job.progress = 30
+            with self._lock:
+                job.progress = 30
             engine_target = self.model_manager.get_engine_path(model_name, precision)
 
             # 2. Check if trtexec or Ultralytics export is available
             trtexec = self.find_trtexec()
             if trtexec and pt_path.with_suffix(".onnx").is_file():
                 onnx_path = pt_path.with_suffix(".onnx")
-                job.logs.append(f"Building via trtexec at {trtexec} from {onnx_path}")
+                self.model_manager.verify_checksum(onnx_path)
+                self.model_manager.verify_provenance(onnx_path)
+                self._job_log(job, f"Building via trtexec at {trtexec} from {onnx_path}")
                 cmd = [
                     trtexec,
                     f"--onnx={onnx_path}",
@@ -467,29 +557,36 @@ class TensorRTBuilder:
                     cmd.append("--fp16")
                 elif precision == "int8":
                     cmd.append("--int8")
-                    if calibration_data:
-                        cmd.append(f"--calib={calibration_data}")
+                    if safe_calibration_data:
+                        cmd.append(f"--calib={safe_calibration_data}")
 
-                job.progress = 50
+                with self._lock:
+                    job.progress = 50
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-                job.logs.extend(res.stdout.splitlines()[-20:])
+                self._job_log_extend(job, res.stdout.splitlines()[-20:])
                 if res.returncode != 0:
                     raise RuntimeError(f"trtexec failed: {res.stderr}")
             else:
-                # Use Ultralytics export engine
-                job.logs.append(f"Exporting via Ultralytics YOLO TensorRT backend for {model_name}...")
-                job.progress = 50
+                # Verify .pt integrity and provenance BEFORE invoking YOLO(...) (pickle/weights load)
+                self.model_manager.verify_checksum(pt_path)
+                self.model_manager.verify_provenance(pt_path)
+                self._job_log(
+                    job,
+                    f"Exporting via Ultralytics YOLO TensorRT backend for {model_name}...",
+                )
+                with self._lock:
+                    job.progress = 50
                 from ultralytics import YOLO
 
                 model = YOLO(str(pt_path))
                 quantize = 16 if precision == "fp16" else 8 if precision == "int8" else None
-                if quantize == 8 and not calibration_data:
+                if quantize == 8 and not safe_calibration_data:
                     raise ValueError("INT8 export requires calibration data")
 
                 model.export(
                     format="engine",
                     quantize=quantize,
-                    data=calibration_data,
+                    data=safe_calibration_data,
                     imgsz=input_size,
                     batch=batch_size,
                     device=0,
@@ -502,7 +599,8 @@ class TensorRTBuilder:
             if not engine_target.is_file():
                 raise RuntimeError(f"Engine file was not generated: {engine_target}")
 
-            job.progress = 90
+            with self._lock:
+                job.progress = 90
             digest = self.model_manager.write_checksum(engine_target)
             source_model_path = (
                 pt_path.with_suffix(".onnx")
@@ -521,20 +619,23 @@ class TensorRTBuilder:
                 onnx_sha256=parent_digest,
             )
 
-            job.engine_path = str(engine_target)
-            job.sha256 = digest
-            job.trt_hmac = str(hmac_rec["hmac_sha256"])
-            job.progress = 100
-            job.status = "completed"
-            job.logs.append(
-                f"Successfully compiled and HMAC-sealed {engine_target.name} (SHA: {digest[:16]}...)"
-            )
+            with self._lock:
+                job.engine_path = str(engine_target)
+                job.sha256 = digest
+                job.trt_hmac = str(hmac_rec["hmac_sha256"])
+                job.progress = 100
+                job.status = "completed"
+                job.logs.append(
+                    f"Successfully compiled and HMAC-sealed {engine_target.name} (SHA: {digest[:16]}...)"
+                )
 
         except Exception as exc:
             logger.exception("TensorRT compilation failed for %s", model_name)
-            job.status = "failed"
-            job.error_message = str(exc)
-            job.logs.append(f"ERROR: {exc}")
+            with self._lock:
+                job.status = "failed"
+                job.error_message = str(exc)
+                job.logs.append(f"ERROR: {exc}")
         finally:
-            job.completed_at = datetime.now(timezone.utc).isoformat()
-            job.build_duration_seconds = round(time.time() - start_time, 2)
+            with self._lock:
+                job.completed_at = datetime.now(timezone.utc).isoformat()
+                job.build_duration_seconds = round(time.time() - start_time, 2)

@@ -603,7 +603,7 @@ export default function ZoneCanvas({
       )}
       {/* Preview mode indicator */}
       {usePreview && activeUrl && (
-        <div className="absolute top-2 left-2 z-10 px-2 py-1 rounded text-xs font-medium bg-amber-500/80 text-white">
+        <div className="absolute top-2 left-2 z-10 px-2 py-1 rounded text-xs font-medium bg-amber-500/90 text-slate-950">
           Preview Mode — Pipeline not running
         </div>
       )}

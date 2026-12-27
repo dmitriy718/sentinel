@@ -6,7 +6,7 @@ import logging
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +22,7 @@ from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.hotkey import HotkeyBinding
 from sentinel.models.user import User
+from sentinel.utils.audit import log_audit
 
 logger = logging.getLogger("sentinel.api.hotkeys")
 
@@ -37,8 +38,8 @@ _KEY_COMBO_RE = re.compile(
 # --- Schemas ---
 
 class HotkeyCreate(BaseModel):
-    name: str
-    key_combo: str
+    name: str = Field(..., min_length=1, max_length=128)
+    key_combo: str = Field(..., min_length=1, max_length=128)
     camera_id: int
     profile_id: int
 
@@ -56,8 +57,8 @@ class HotkeyCreate(BaseModel):
 
 
 class HotkeyUpdate(BaseModel):
-    name: str | None = None
-    key_combo: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    key_combo: str | None = Field(default=None, min_length=1, max_length=128)
     is_enabled: bool | None = None
 
     @field_validator("key_combo")
@@ -146,6 +147,20 @@ async def create_hotkey(
         profile_id=body.profile_id,
     )
     session.add(hotkey)
+    await session.flush()
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="hotkey.create",
+        resource_type="hotkey",
+        resource_id=str(hotkey.id),
+        details={
+            "key_combo": hotkey.key_combo,
+            "camera_id": hotkey.camera_id,
+            "profile_id": hotkey.profile_id,
+        },
+    )
     await session.commit()
     await session.refresh(hotkey)
     return _to_response(hotkey)
@@ -195,6 +210,15 @@ async def update_hotkey(
     if body.is_enabled is not None:
         hotkey.is_enabled = body.is_enabled
 
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="hotkey.update",
+        resource_type="hotkey",
+        resource_id=str(hotkey.id),
+        details={"key_combo": hotkey.key_combo, "is_enabled": hotkey.is_enabled},
+    )
     await session.commit()
     await session.refresh(hotkey)
     return _to_response(hotkey)
@@ -210,6 +234,15 @@ async def delete_hotkey(
     require_write_access(user)
     require_owner_or_admin(user)
     hotkey = await _get_hotkey(hotkey_id, user.tenant_id, session)
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="hotkey.delete",
+        resource_type="hotkey",
+        resource_id=str(hotkey.id),
+        details={"key_combo": hotkey.key_combo},
+    )
     await session.delete(hotkey)
     await session.commit()
 
@@ -229,6 +262,8 @@ async def trigger_hotkey(
     """
     require_write_access(user)
     key_combo = key_combo.lower().strip()
+    if len(key_combo) > 128:
+        raise HTTPException(status_code=422, detail="key_combo exceeds maximum length")
 
     result = await session.execute(
         select(HotkeyBinding).where(
@@ -305,13 +340,30 @@ async def trigger_hotkey(
         .values(is_active=False)
     )
     profile.is_active = True
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="hotkey.trigger",
+        resource_type="hotkey",
+        resource_id=str(hotkey.id),
+        details={
+            "key_combo": hotkey.key_combo,
+            "camera_id": camera.id,
+            "profile_id": profile.id,
+        },
+    )
     await session.commit()
 
     # Publish zone-reload signal
     try:
         import redis.asyncio as redis_async
 
-        r = redis_async.from_url(config.redis.url)
+        r = redis_async.from_url(
+            config.redis.url,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
         try:
             await r.publish(f"sentinel:zone-reload:{hotkey.camera_id}", "reload")
         finally:

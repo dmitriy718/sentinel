@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
+import math
 import secrets
 from typing import Any
 import weakref
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,6 +50,17 @@ DEFAULT_MAX_EPSILON_BUDGET = 10.0
 DEFAULT_MIN_QUORUM = 3
 MAX_TRACKED_USED_NONCES = 256
 _BUDGET_EPS_TOLERANCE = 1e-9
+_MAX_DELTA_KEYS = 64
+
+
+def _ceil_epsilon(value: float) -> float:
+    """Round epsilon UP to 6 decimals so DP accounting never under-counts spend."""
+    return math.ceil(float(value) * 1e6) / 1e6
+
+
+def _floor_remaining_epsilon(max_budget: float, cumulative: float) -> float:
+    """Round remaining budget DOWN to 6 decimals so budget headroom is never overstated."""
+    return math.floor(max(0.0, float(max_budget) - float(cumulative)) * 1e6) / 1e6
 
 # Per-engine coroutine lock used strictly to serialize SQLite local connections
 # (e.g. in-memory StaticPool or same-process WAL writers). Holds ZERO privacy
@@ -177,6 +189,13 @@ class SiteUpdateIn(BaseModel):
     delta: dict[str, float]
     signature_b64: str | None = Field(default=None, max_length=512)
     round_nonce: str | None = Field(default=None, max_length=64)
+
+    @field_validator("delta")
+    @classmethod
+    def validate_delta_keys(cls, value: dict[str, float]) -> dict[str, float]:
+        if len(value) > _MAX_DELTA_KEYS:
+            raise ValueError(f"delta must contain at most {_MAX_DELTA_KEYS} keys")
+        return value
 
 
 class FederatedRoundCreate(BaseModel):
@@ -328,9 +347,9 @@ async def issue_round_challenge(
             return {
                 "tenant_id": tenant_id,
                 "active_round_nonce": acct.active_round_nonce,
-                "cumulative_epsilon": round(float(acct.cumulative_epsilon), 6),
-                "remaining_epsilon": round(
-                    max(0.0, float(acct.max_epsilon_budget) - float(acct.cumulative_epsilon)), 6
+                "cumulative_epsilon": _ceil_epsilon(float(acct.cumulative_epsilon)),
+                "remaining_epsilon": _floor_remaining_epsilon(
+                    float(acct.max_epsilon_budget), float(acct.cumulative_epsilon)
                 ),
                 "max_epsilon_budget": round(float(acct.max_epsilon_budget), 6),
                 "delta_target": float(acct.delta_target),
@@ -348,6 +367,7 @@ async def get_federated_status(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
+    require_owner_or_admin(user)
     tenant_id = int(user.tenant_id)
     acct = await _load_accountant(session, tenant_id, for_update=False)
     await session.commit()
@@ -363,9 +383,9 @@ async def get_federated_status(
 
     return {
         "tenant_id": tenant_id,
-        "cumulative_epsilon": round(float(acct.cumulative_epsilon), 6),
-        "remaining_epsilon": round(
-            max(0.0, float(acct.max_epsilon_budget) - float(acct.cumulative_epsilon)), 6
+        "cumulative_epsilon": _ceil_epsilon(float(acct.cumulative_epsilon)),
+        "remaining_epsilon": _floor_remaining_epsilon(
+            float(acct.max_epsilon_budget), float(acct.cumulative_epsilon)
         ),
         "max_epsilon_budget": round(float(acct.max_epsilon_budget), 6),
         "delta_target": float(acct.delta_target),
@@ -520,7 +540,7 @@ async def create_federated_round(
                 min_quorum=DEFAULT_MIN_QUORUM,
                 initial_cumulative_epsilon=float(acct.cumulative_epsilon),
             )
-            round_eps = round(coord.round_epsilon(), 6)
+            round_eps = _ceil_epsilon(coord.round_epsilon())
 
             if float(acct.cumulative_epsilon) + round_eps > float(acct.max_epsilon_budget) + _BUDGET_EPS_TOLERANCE:
                 raise HTTPException(
@@ -629,7 +649,7 @@ async def create_federated_round(
                     )
                 )
 
-            new_cumulative = round(prev_cumulative + round_eps, 6)
+            new_cumulative = _ceil_epsilon(prev_cumulative + round_eps)
             new_round_counter = prev_round_counter + 1
             return {
                 "id": row.id,
@@ -640,7 +660,7 @@ async def create_federated_round(
                 "participants": sorted(u.site_id for u in prepared_updates),
                 "epsilon_spent": row.epsilon_spent,
                 "cumulative_epsilon": new_cumulative,
-                "remaining_epsilon": round(max(0.0, max_budget - new_cumulative), 6),
+                "remaining_epsilon": _floor_remaining_epsilon(max_budget, new_cumulative),
                 "max_epsilon_budget": max_budget,
                 "delta_target": row.delta_target,
                 "round_counter": new_round_counter,
@@ -680,6 +700,7 @@ async def list_federated_rounds(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
+    require_owner_or_admin(user)
     tenant_id = int(user.tenant_id)
     acct = await _load_accountant(session, tenant_id, for_update=False)
     await session.commit()
@@ -693,9 +714,9 @@ async def list_federated_rounds(
         )
     ).scalars().all()
     return {
-        "cumulative_epsilon": round(float(acct.cumulative_epsilon), 6),
-        "remaining_epsilon": round(
-            max(0.0, float(acct.max_epsilon_budget) - float(acct.cumulative_epsilon)), 6
+        "cumulative_epsilon": _ceil_epsilon(float(acct.cumulative_epsilon)),
+        "remaining_epsilon": _floor_remaining_epsilon(
+            float(acct.max_epsilon_budget), float(acct.cumulative_epsilon)
         ),
         "max_epsilon_budget": round(float(acct.max_epsilon_budget), 6),
         "active_round_nonce": acct.active_round_nonce,

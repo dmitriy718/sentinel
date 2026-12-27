@@ -118,6 +118,12 @@ export default function Layout() {
 
   return (
     <div className="min-h-screen noise-bg" style={{ background: '#0c111d' }}>
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:rounded-lg focus:bg-amber-500 focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-slate-950 focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
       <FootageChangeNotifier userRole={userRole} />
       {/* Mobile Top Header */}
       <header className="md:hidden sticky top-0 z-40 flex items-center justify-between px-4 py-3 bg-slate-900/90 backdrop-blur-md border-b border-slate-800/80">
@@ -139,8 +145,10 @@ export default function Layout() {
 
       {/* Main Content */}
       <main
+        id="main-content"
+        tabIndex={-1}
         className={cn(
-          'min-h-screen transition-all duration-300 ease-in-out',
+          'min-h-screen transition-all duration-300 ease-in-out focus:outline-none',
           'pb-20 md:pb-0',
           sidebarCollapsed ? 'md:ml-[68px]' : 'md:ml-[252px]'
         )}

@@ -29,6 +29,7 @@ from sentinel.models.auth_session import AuthSession
 from sentinel.models.camera import Camera
 from sentinel.models.camera_profile import CameraProfile
 from sentinel.models.cellular import CellularModeConfig, DeferredClipRequest
+from sentinel.models.disclosure import DisclosurePack
 from sentinel.models.face import (
     FaceRecognitionLog,
     FaceRelease,
@@ -39,6 +40,7 @@ from sentinel.models.face import (
     KnownFaceSample,
     Site,
 )
+from sentinel.models.fleet import E2EEKeyEnvelope
 from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 from sentinel.models.frame_embedding import FrameEmbedding
 from sentinel.models.ha_bridge import HABridgeConfig
@@ -63,6 +65,7 @@ from sentinel.models.rule_graph import VisualRuleGraph
 from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.models.sso import SSOIdentityLink, SSOProvider
 from sentinel.models.schedule import ProfileSchedule
+from sentinel.models.sensor import DigitalTwinAsset, RadarSensor, TamperEvent, ThermalConfig
 from sentinel.models.simulator import VirtualStreamConfig
 from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
@@ -71,7 +74,11 @@ from sentinel.models.webhook_delivery import WebhookDelivery
 from sentinel.models.zone import Zone
 from sentinel.patterns.storage import dpia_root
 from sentinel.provenance.key_vault import crypto_shred_tenant_kek
-from sentinel.provenance.models import ProvenanceReceipt, ensure_provenance_tables
+from sentinel.provenance.models import (
+    OwnerApprovalKey,
+    ProvenanceReceipt,
+    ensure_provenance_tables,
+)
 from sentinel.services import session_revocation
 from sentinel.storage.cleanup_outbox import (
     STATUS_COMPLETED,
@@ -120,12 +127,25 @@ async def wipe_tenant_footage(
     incident_id_subq = select(Incident.id).where(Incident.tenant_id == tenant_id)
     pattern_event_subq = select(PatternEvent.id).where(PatternEvent.tenant_id == tenant_id)
 
+    disclosure_paths = [
+        p
+        for p in (
+            await session.execute(
+                select(DisclosurePack.redacted_archive_path).where(
+                    DisclosurePack.tenant_id == tenant_id,
+                    DisclosurePack.redacted_archive_path.isnot(None),
+                )
+            )
+        ).scalars().all()
+        if p
+    ]
+
     # Move tenant media aside before changing the database. A database failure
     # can then restore the original directories; a process crash leaves a
     # clearly named deletion staging directory rather than silently orphaning
     # personal data.
     staged_paths = await asyncio.to_thread(
-        _stage_tenant_media, config, tenant_id
+        _stage_tenant_media, config, tenant_id, disclosure_paths
     )
     try:
         # O(1) tenant KEK crypto-shredding: zeroize and rotate salt_{tenant,v}
@@ -180,6 +200,9 @@ async def wipe_tenant_footage(
                 FaceRecognitionLog.tenant_id == tenant_id
             )
         )
+        await session.execute(
+            delete(DisclosurePack).where(DisclosurePack.tenant_id == tenant_id)
+        )
         await session.execute(delete(Incident).where(Incident.tenant_id == tenant_id))
         await session.execute(delete(Alert).where(Alert.tenant_id == tenant_id))
 
@@ -228,7 +251,32 @@ async def wipe_tenant_footage(
             )
         )
         await session.execute(
+            delete(RadarSensor).where(RadarSensor.tenant_id == tenant_id)
+        )
+        await session.execute(
             delete(FloorPlan).where(FloorPlan.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(DigitalTwinAsset).where(DigitalTwinAsset.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(E2EEKeyEnvelope).where(E2EEKeyEnvelope.tenant_id == tenant_id)
+        )
+        await session.execute(
+            delete(TamperEvent).where(
+                or_(
+                    TamperEvent.tenant_id == tenant_id,
+                    TamperEvent.camera_id.in_(cam_id_subq),
+                )
+            )
+        )
+        await session.execute(
+            delete(ThermalConfig).where(
+                or_(
+                    ThermalConfig.tenant_id == tenant_id,
+                    ThermalConfig.camera_id.in_(cam_id_subq),
+                )
+            )
         )
         await session.execute(
             delete(VirtualStreamConfig).where(
@@ -325,14 +373,9 @@ async def wipe_tenant_footage(
             )
         )
         await session.execute(delete(SSOProvider).where(SSOProvider.tenant_id == tenant_id))
-        try:
-            from sentinel.provenance.models import OwnerApprovalKey  # noqa: PLC0415
-
-            await session.execute(
-                delete(OwnerApprovalKey).where(OwnerApprovalKey.tenant_id == tenant_id)
-            )
-        except Exception:
-            pass
+        await session.execute(
+            delete(OwnerApprovalKey).where(OwnerApprovalKey.tenant_id == tenant_id)
+        )
         await session.execute(delete(Camera).where(Camera.tenant_id == tenant_id))
         await session.execute(delete(Site).where(Site.tenant_id == tenant_id))
 
@@ -365,7 +408,6 @@ async def wipe_tenant_footage(
                 "target_ref": f"tenant:{tenant_id}",
                 "payload_json": {
                     "camera_ids": cam_ids,
-                    "redis_url": config.redis.url,
                 },
             }
         )
@@ -540,13 +582,43 @@ def _tenant_media_paths(
     return paths
 
 
+def _tenant_disclosure_dir(config: SentinelConfig, tenant_id: int) -> Path:
+    exports_root = Path(
+        getattr(config.storage, "exports_dir", None)
+        or Path(config.storage.clips_dir).parent / "exports"
+    ).resolve()
+    return (exports_root / f"tenant_{int(tenant_id)}" / "disclosure").resolve()
+
+
 def _stage_tenant_media(
-    config_or_clips_dir: SentinelConfig | str | Path, tenant_id: int
+    config_or_clips_dir: SentinelConfig | str | Path,
+    tenant_id: int,
+    disclosure_paths: list[str] | None = None,
 ) -> list[tuple[Path, Path]]:
     staged: list[tuple[Path, Path]] = []
     try:
-        for source in _tenant_media_paths(config_or_clips_dir, tenant_id):
-            if not source.exists():
+        candidates = list(_tenant_media_paths(config_or_clips_dir, tenant_id))
+        if isinstance(config_or_clips_dir, SentinelConfig):
+            disc_dir = _tenant_disclosure_dir(config_or_clips_dir, tenant_id)
+            if os.path.lexists(disc_dir):
+                candidates.append(disc_dir)
+            for raw_path in disclosure_paths or []:
+                p = Path(raw_path)
+                if p.is_symlink() or ".." in p.parts:
+                    continue
+                try:
+                    resolved = p.resolve()
+                except OSError:
+                    continue
+                if (
+                    resolved != disc_dir
+                    and resolved.is_relative_to(disc_dir)
+                    and os.path.lexists(resolved)
+                    and resolved not in candidates
+                ):
+                    candidates.append(resolved)
+        for source in candidates:
+            if not os.path.lexists(source):
                 continue
             target = source.parent / (
                 f".sentinel-deleting-{tenant_id}-{uuid.uuid4().hex}"
@@ -561,22 +633,29 @@ def _stage_tenant_media(
 
 def _restore_staged_media(staged: list[tuple[Path, Path]]) -> None:
     for source, target in reversed(staged):
-        if target.exists() and not source.exists():
+        if os.path.lexists(target) and not os.path.lexists(source):
             os.replace(target, source)
+
+
+def _remove_path_safe(target: Path) -> None:
+    if not os.path.lexists(target):
+        return
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    else:
+        shutil.rmtree(target)
 
 
 def _destroy_staged_media(staged: list[tuple[Path, Path]]) -> None:
     for _source, target in staged:
-        if target.exists():
-            shutil.rmtree(target)
+        _remove_path_safe(target)
 
 
 def _remove_live_tenant_media(
     config_or_clips_dir: SentinelConfig | str | Path, tenant_id: int
 ) -> None:
     for path in _tenant_media_paths(config_or_clips_dir, tenant_id):
-        if path.exists():
-            shutil.rmtree(path)
+        _remove_path_safe(path)
 
 
 async def _clear_transient_camera_keys(camera_ids: list[int]) -> None:
@@ -647,8 +726,7 @@ async def purge_tenant_redis(
             )
         if keys:
             await client.delete(*keys)
-        if owns_client:
-            await _clear_transient_camera_keys(camera_ids)
+        await _clear_transient_camera_keys(camera_ids)
 
         # Clean volatile face & pattern streams for wiped cameras.
         cam_id_set = {int(cid) for cid in camera_ids}

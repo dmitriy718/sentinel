@@ -7,16 +7,20 @@ import secrets
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
+from sentinel.middleware.rate_limit import enforce_rate_limit
+from sentinel.models.tenant import Tenant
 from sentinel.models.user import User
 from sentinel.models.webhook import Webhook
+from sentinel.utils.audit import log_audit
 from sentinel.utils.network import (
     UnsafeURL,
+    redact_url_credentials,
     validate_webhook_url_syntax,
 )
 from sentinel.utils.security import encrypt_value, get_device_key
@@ -108,6 +112,11 @@ async def create_webhook(
     except UnsafeURL as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    bind = session.bind
+    if bind is not None and bind.dialect.name != "sqlite":
+        await session.execute(
+            select(Tenant.id).where(Tenant.id == user.tenant_id).with_for_update()
+        )
     count_result = await session.execute(
         select(func.count(Webhook.id)).where(
             Webhook.tenant_id == user.tenant_id
@@ -129,6 +138,19 @@ async def create_webhook(
         secret=encrypt_value(secret, get_device_key()),
     )
     session.add(webhook)
+    await session.flush()
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="webhook.create",
+        resource_type="webhook",
+        resource_id=str(webhook.id),
+        details={
+            "url": redact_url_credentials(body.url),
+            "events": list(body.events),
+        },
+    )
     await session.commit()
     await session.refresh(webhook)
     return _to_response(webhook)
@@ -147,6 +169,15 @@ async def delete_webhook(
     if webhook is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
 
+    await log_audit(
+        session,
+        user.tenant_id,
+        user.id,
+        action="webhook.delete",
+        resource_type="webhook",
+        resource_id=str(webhook_id),
+        details={"url": redact_url_credentials(webhook.url)},
+    )
     await session.delete(webhook)
     await session.commit()
 
@@ -154,15 +185,26 @@ async def delete_webhook(
 @router.post("/{webhook_id}/test")
 async def test_webhook(
     webhook_id: int,
+    request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Send a test payload to a webhook endpoint."""
     require_write_access(user)
+    await enforce_rate_limit(
+        request,
+        identity=f"tenant:{user.tenant_id}:user:{user.id}",
+        group_override="webhooks:test",
+        limit_override=(10, 60),
+    )
 
     webhook = await get_tenant_entity(session, Webhook, webhook_id, user.tenant_id)
     if webhook is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
+
+    target_id = webhook.id
+    session.expunge(webhook)
+    await session.rollback()
 
     delivery_id = str(uuid.uuid4())
     event = "webhook.test"
@@ -171,7 +213,7 @@ async def test_webhook(
         event=event,
         data={
             "message": "This is a test webhook delivery from Sentinel.",
-            "webhook_id": webhook.id,
+            "webhook_id": target_id,
         },
         delivery_id=delivery_id,
     )

@@ -14,16 +14,11 @@ import secrets
 import threading
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.api.deps import get_db_session
 from sentinel.config import load_config
 from sentinel.middleware.rate_limit import auth_limiter
-from sentinel.models.tenant import Tenant
-from sentinel.utils.audit import log_audit
 
 logger = logging.getLogger("sentinel.api.marketing_leads")
 
@@ -75,6 +70,16 @@ class ContactInquiryRequest(BaseModel):
         if value is None:
             return None
         cleaned = _clean_text(value)
+        return cleaned or None
+
+    @field_validator("consent_contact")
+    @classmethod
+    def _validate_consent_contact(cls, value: str | bool | None) -> str | bool | None:
+        if value is None or isinstance(value, bool):
+            return value
+        cleaned = _clean_text(value)
+        if len(cleaned) > 64:
+            raise ValueError("consent_contact exceeds maximum length")
         return cleaned or None
 
     @field_validator("email")
@@ -153,11 +158,9 @@ def _persist_lead_sync(record: dict[str, Any]) -> str:
 
 
 async def _record_lead(
-    db: AsyncSession,
     request: Request,
     *,
     lead_kind: str,
-    email: str,
     payload_dict: dict[str, Any],
 ) -> dict[str, str]:
     lead_id = f"lead_{secrets.token_hex(10)}"
@@ -176,24 +179,6 @@ async def _record_lead(
         lead_kind,
         storage_backend,
     )
-
-    try:
-        tenant_id = await db.scalar(select(Tenant.id).order_by(Tenant.id.asc()).limit(1))
-        if tenant_id is not None:
-            await log_audit(
-                db,
-                int(tenant_id),
-                None,
-                action=f"marketing.{lead_kind}",
-                resource_type="marketing_lead",
-                resource_id=lead_id,
-                details={"email": email, "backend": storage_backend},
-                ip_address=client_ip,
-            )
-            await db.commit()
-    except Exception:
-        await db.rollback()
-
     return {"status": "received", "id": lead_id}
 
 
@@ -201,15 +186,12 @@ async def _record_lead(
 async def submit_contact_inquiry(
     payload: ContactInquiryRequest,
     request: Request,
-    db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, str]:
     """Rate-limited, schema-validated contact lead capture."""
     await auth_limiter(request)
     return await _record_lead(
-        db,
         request,
         lead_kind="contact_inquiry",
-        email=payload.email,
         payload_dict=payload.model_dump(exclude_none=True),
     )
 
@@ -218,14 +200,11 @@ async def submit_contact_inquiry(
 async def submit_demo_request(
     payload: DemoRequestPayload,
     request: Request,
-    db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, str]:
     """Rate-limited, schema-validated demo request lead capture."""
     await auth_limiter(request)
     return await _record_lead(
-        db,
         request,
         lead_kind="demo_request",
-        email=payload.email,
         payload_dict=payload.model_dump(exclude_none=True),
     )

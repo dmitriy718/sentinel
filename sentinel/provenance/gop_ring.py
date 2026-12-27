@@ -22,6 +22,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Literal
+import uuid
 
 from sentinel.security.hardware_rot import HardwareRootOfTrust, global_hardware_rot
 from sentinel.security.merkle_audit import MerkleTree
@@ -1022,8 +1023,29 @@ def remux_annexb_lossless(
     target.parent.mkdir(parents=True, exist_ok=True)
     ext = ".hevc" if codec == "hevc" else ".h264"
     demux_fmt = "hevc" if codec == "hevc" else "h264"
-    staging = target.with_suffix(f"{target.suffix}.{os.getpid()}.{threading.get_ident()}{ext}")
-    staging.write_bytes(annexb_bytes)
+    nonce = uuid.uuid4().hex
+    staging = target.with_suffix(f"{target.suffix}.{os.getpid()}.{nonce}{ext}")
+    tmp_mp4 = target.with_suffix(f"{target.suffix}.{os.getpid()}.{nonce}.tmp.mp4")
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(annexb_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    def _fsync_chmod_replace(src: Path, dst: Path) -> None:
+        with src.open("rb+") as fh:
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(src, 0o440)
+        os.replace(src, dst)
+        try:
+            dir_fd = os.open(str(dst.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
     ffmpeg = shutil.which("ffmpeg")
     try:
@@ -1046,19 +1068,22 @@ def remux_annexb_lossless(
                     "-movflags",
                     "+faststart",
                     "-an",
-                    str(target),
+                    str(tmp_mp4),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
                 check=False,
             )
-            if res.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+            if res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size > 0:
+                _fsync_chmod_replace(tmp_mp4, target)
                 return "lossless_mp4_remux"
 
         # Lossless raw Annex-B fallback when ffmpeg is absent or input is a synthetic stub NAL stream
-        os.replace(staging, target)
+        _fsync_chmod_replace(staging, target)
         return "lossless_annexb_raw"
     finally:
+        if tmp_mp4.exists():
+            tmp_mp4.unlink(missing_ok=True)
         if staging.exists():
             staging.unlink(missing_ok=True)

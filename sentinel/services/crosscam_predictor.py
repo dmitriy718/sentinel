@@ -84,6 +84,7 @@ class CrossCamPredictor:
         centroid_xy: tuple[float, float],
         velocity_xy: tuple[float, float],
         allowed_targets: set[int] | None = None,
+        tenant_id: int | None = None,
     ) -> list[PredictedHandover]:
         """Forecast probable target cameras when an object approaches an exit boundary."""
         exit_edge, outward_speed = self._detect_outward_exit(centroid_xy, velocity_xy)
@@ -91,14 +92,25 @@ class CrossCamPredictor:
             return []
 
         cam = int(camera_id)
-        topo: dict[tuple[int, int], tuple[float, float]] = getattr(
+        topo: dict[tuple[int, ...], tuple[float, float]] = getattr(
             self.handover_manager, "_topology", {}
         )
-        edges = [
-            (to_cam, bounds)
-            for (from_cam, to_cam), bounds in topo.items()
-            if from_cam == cam and to_cam != cam and (allowed_targets is None or to_cam in allowed_targets)
-        ]
+        edges: list[tuple[int, tuple[float, float]]] = []
+        for key, bounds in topo.items():
+            if len(key) == 3:
+                edge_tid, from_cam, to_cam = key
+                if tenant_id is not None and edge_tid != int(tenant_id):
+                    continue
+            elif len(key) == 2:
+                from_cam, to_cam = key
+            else:
+                continue
+            if (
+                from_cam == cam
+                and to_cam != cam
+                and (allowed_targets is None or to_cam in allowed_targets)
+            ):
+                edges.append((to_cam, bounds))
         if not edges:
             return []
 

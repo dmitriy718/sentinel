@@ -47,7 +47,12 @@ def test_parse_probe_matches_xml():
 
 @pytest.mark.asyncio
 async def test_ws_discovery_scanner():
-    scanner = WSDiscoveryScanner(timeout_seconds=0.5)
+    # Default scanner does not fabricate mock devices.
+    default_scanner = WSDiscoveryScanner(timeout_seconds=0.2)
+    assert await default_scanner.scan() == []
+
+    # Explicit opt-in returns mock devices for dev/test workflows.
+    scanner = WSDiscoveryScanner(timeout_seconds=0.2, allow_mock=True)
     devices = await scanner.scan()
     assert len(devices) >= 1
     assert any("onvif" in d.xaddrs[0].lower() for d in devices if d.xaddrs)

@@ -77,7 +77,7 @@ describe('Knowledge Base', () => {
       }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/Not selectable or runtime-validated in Sentinel 3\.0/),
+      screen.getByText(/Not selectable or runtime-validated in Sentinel 4\.5/),
     ).toBeInTheDocument();
     expect(
       screen.getByText(/Do not relabel INT8 as FP8/),

@@ -833,7 +833,7 @@ def _resolve_database_url(args: argparse.Namespace) -> str:
     explicit = getattr(args, "database_url", None)
     if explicit:
         return str(explicit)
-    env_url = os.environ.get("SENTINEL_DATABASE_URL")
+    env_url = os.environ.get("SENTINEL_DATABASE__URL") or os.environ.get("SENTINEL_DATABASE_URL")
     if env_url:
         return env_url
     env_path = os.environ.get("SENTINEL_DB_PATH")
@@ -851,7 +851,7 @@ def _resolve_optional_audit_db_url(args: argparse.Namespace) -> str | None:
     explicit = getattr(args, "database_url", None)
     if explicit:
         return str(explicit)
-    env_url = os.environ.get("SENTINEL_DATABASE_URL")
+    env_url = os.environ.get("SENTINEL_DATABASE__URL") or os.environ.get("SENTINEL_DATABASE_URL")
     if env_url:
         return env_url
     env_path = os.environ.get("SENTINEL_DB_PATH")

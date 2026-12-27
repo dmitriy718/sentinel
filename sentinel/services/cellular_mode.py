@@ -13,7 +13,8 @@ except ImportError:
     cv2 = None
     np = None
 
-from sqlalchemy import select
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.cellular import CellularModeConfig
@@ -86,18 +87,43 @@ class CellularModeManager:
         byte_count: int,
     ) -> int:
         """Atomically record outgoing cellular bytes for bandwidth quota accounting."""
-        res = await db.execute(
-            select(CellularModeConfig).where(CellularModeConfig.tenant_id == tenant_id)
+        if isinstance(byte_count, bool) or not isinstance(byte_count, int) or byte_count < 0:
+            raise ValueError("byte_count must be a non-negative integer")
+        result = await db.execute(
+            update(CellularModeConfig)
+            .where(CellularModeConfig.tenant_id == tenant_id)
+            .values(
+                bytes_used_current_month=CellularModeConfig.bytes_used_current_month
+                + byte_count
+            )
+            .returning(CellularModeConfig.bytes_used_current_month)
         )
-        cfg = res.scalar_one_or_none()
-        if not cfg:
-            cfg = CellularModeConfig(tenant_id=tenant_id, bytes_used_current_month=byte_count)
-            db.add(cfg)
-        else:
-            cfg.bytes_used_current_month += byte_count
+        updated = result.scalar_one_or_none()
+        if updated is not None:
+            await db.commit()
+            return int(updated)
 
-        await db.commit()
-        return cfg.bytes_used_current_month
+        cfg = CellularModeConfig(
+            tenant_id=tenant_id, bytes_used_current_month=byte_count
+        )
+        db.add(cfg)
+        try:
+            await db.commit()
+            return int(cfg.bytes_used_current_month)
+        except IntegrityError:
+            await db.rollback()
+            retry_result = await db.execute(
+                update(CellularModeConfig)
+                .where(CellularModeConfig.tenant_id == tenant_id)
+                .values(
+                    bytes_used_current_month=CellularModeConfig.bytes_used_current_month
+                    + byte_count
+                )
+                .returning(CellularModeConfig.bytes_used_current_month)
+            )
+            retried = retry_result.scalar_one()
+            await db.commit()
+            return int(retried)
 
     @staticmethod
     def calculate_efficiency(

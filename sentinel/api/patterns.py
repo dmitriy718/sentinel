@@ -663,7 +663,15 @@ async def _sop_texts(session: AsyncSession, site: Site | None) -> tuple[dict[str
 async def get_event(event_id: int, user: User = Depends(get_current_user),
                     session: AsyncSession = Depends(get_db_session)):
     event = await _event(session, user, event_id)
-    camera = await session.get(Camera, event.camera_id)
+    camera = (
+        await session.execute(
+            select(Camera).where(
+                Camera.id == event.camera_id,
+                Camera.tenant_id == user.tenant_id,
+                Camera.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
     site = await _site_for_camera(session, camera)
     texts, version = await _sop_texts(session, site)
     feedback_rows = (
@@ -718,10 +726,23 @@ async def get_event(event_id: int, user: User = Depends(get_current_user),
 
 def _inside_clips(path: str, tenant_id: int) -> Path | None:
     root = (Path(load_config().storage.clips_dir) / str(tenant_id)).resolve()
-    candidate = Path(path).resolve()
-    if not candidate.is_relative_to(root) or not candidate.is_file():
+    raw = Path(path)
+    try:
+        if raw.is_symlink():
+            return None
+        resolved = raw.resolve()
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            return None
+        cur = raw
+        while cur != cur.parent:
+            if cur.is_symlink():
+                return None
+            if cur.resolve() == root:
+                break
+            cur = cur.parent
+        return resolved
+    except OSError:
         return None
-    return candidate
 
 
 @router.get("/events/{event_id}/clip")

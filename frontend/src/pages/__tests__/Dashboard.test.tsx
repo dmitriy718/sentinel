@@ -67,11 +67,40 @@ describe('Dashboard', () => {
     })
   })
 
-  it('renders parking card when data exists', async () => {
+  it('renders parking card when parking capability is ready and data exists', async () => {
+    server.use(
+      http.get('/api/system/capabilities', () =>
+        HttpResponse.json({
+          architecture: 'amd64',
+          model: 'yolov8s',
+          precision: 'fp16',
+          model_ready: true,
+          capabilities: [
+            { key: 'parking', available: true, ready: true, label: 'Parking occupancy', reason: null },
+          ],
+          profile_templates: ['restricted_area'],
+        }),
+      ),
+    )
     renderDashboard()
     await waitFor(() => {
       expect(screen.getByText('Parking Available')).toBeInTheDocument()
     })
+  })
+
+  it('skips parking summary fetch when parking capability is not ready', async () => {
+    let parkingCalled = false
+    server.use(
+      http.get('/api/parking/summary', () => {
+        parkingCalled = true
+        return HttpResponse.json({ total_spots: 10, occupied: 2, available: 8, verified: 2, unverified: 0 })
+      }),
+    )
+    renderDashboard()
+    await waitFor(() => {
+      expect(screen.getByText('Exited Today')).toBeInTheDocument()
+    })
+    expect(parkingCalled).toBe(false)
   })
 
   it('has view all navigation links', async () => {

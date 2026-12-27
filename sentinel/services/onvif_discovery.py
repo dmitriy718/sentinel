@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import socket
 import uuid
-import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import urlparse
+
+from defusedxml import ElementTree as ET
 
 
 logger = logging.getLogger("sentinel.onvif")
@@ -127,9 +129,9 @@ def parse_probe_matches(xml_data: str, sender_ip: str) -> list[DiscoveredONVIFDe
                     parsed = urlparse(xaddrs[0])
                     if parsed.port:
                         port = parsed.port
-                    if parsed.hostname:
-                        sender_ip = parsed.hostname
 
+                # Always preserve the authentic UDP packet source IP rather than
+                # trusting an attacker-controlled hostname inside XAddrs XML.
                 device = DiscoveredONVIFDevice(
                     endpoint_id=endpoint_id,
                     xaddrs=xaddrs,
@@ -151,8 +153,9 @@ def parse_probe_matches(xml_data: str, sender_ip: str) -> list[DiscoveredONVIFDe
 class WSDiscoveryScanner:
     """Zero-configuration WS-Discovery subnet scanner for ONVIF cameras."""
 
-    def __init__(self, timeout_seconds: float = 2.0) -> None:
+    def __init__(self, timeout_seconds: float = 2.0, *, allow_mock: bool = False) -> None:
         self.timeout_seconds = timeout_seconds
+        self.allow_mock = allow_mock
 
     async def scan(
         self,
@@ -169,6 +172,7 @@ class WSDiscoveryScanner:
 
         discovered: dict[str, DiscoveredONVIFDevice] = {}
 
+        sock: socket.socket | None = None
         try:
             loop = asyncio.get_running_loop()
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -194,20 +198,30 @@ class WSDiscoveryScanner:
                     break
                 except Exception:
                     break
-            sock.close()
         except Exception as e:
-            logger.debug("WS-Discovery multicast socket error (using mock/subnets fallback): %s", e)
+            logger.debug("WS-Discovery multicast socket error: %s", e)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
-        # If no devices discovered on broadcast (e.g. running in container/test),
-        # return mock registered devices if mock discovery is active
-        if not discovered and (target_subnet or self._has_mock_devices()):
+        # Mock devices are strictly gated behind an explicit dev/test opt-in flag.
+        if not discovered and self._has_mock_devices():
             for mock_dev in self._get_mock_devices():
                 discovered[mock_dev.ip_address] = mock_dev
 
         return list(discovered.values())
 
     def _has_mock_devices(self) -> bool:
-        return True
+        if self.allow_mock:
+            return True
+        return os.getenv("SENTINEL_ONVIF_MOCK_DISCOVERY", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
 
     def _get_mock_devices(self) -> list[DiscoveredONVIFDevice]:
         return [

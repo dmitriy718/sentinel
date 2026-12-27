@@ -35,7 +35,7 @@ const columns = [
 export function Footer() {
   return (
     <footer className="bg-surface-dark text-slate-400 relative grain-overlay-dark overflow-hidden">
-      <div className="relative z-10 max-w-7xl mx-auto px-5 pt-16 pb-8">
+      <div className="relative z-10 max-w-7xl mx-auto px-5 pt-16 pb-24 md:pb-8">
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-10 mb-12">
           {/* Brand */}
           <div className="lg:col-span-2">
@@ -79,12 +79,12 @@ export function Footer() {
 
         {/* Bottom bar */}
         <div className="border-t border-white/10 pt-8 flex flex-col md:flex-row items-center justify-between gap-4">
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-400">
             &copy; {COMPANY.year} {COMPANY.name}. All rights reserved.
           </p>
-          <div className="flex items-center gap-4 text-xs text-slate-500">
+          <div className="flex items-center gap-4 text-xs text-slate-400">
             <span className="flex items-center gap-1.5">
-              <Shield size={12} className="text-accent-blue" />
+              <Shield size={12} className="text-blue-400" />
               Edge-first local processing
             </span>
             <span>&middot;</span>

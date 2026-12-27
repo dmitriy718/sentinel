@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.models.camera import Camera
@@ -14,6 +17,24 @@ from sentinel.models.ha_bridge import HABridgeConfig
 from sentinel.version import __version__
 
 logger = logging.getLogger("sentinel.services.ha_bridge")
+
+_MQTT_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_RESTREAM_SCHEMES = frozenset({"http", "https", "rtsp", "rtsps"})
+
+
+def _validate_mqtt_prefix(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _MQTT_PREFIX_RE.match(value):
+        raise ValueError(f"Invalid MQTT {label}: must match ^[A-Za-z0-9_-]+$")
+    return value
+
+
+def _sanitize_restream_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    scheme = urlsplit(url.strip()).scheme.lower()
+    if scheme not in _SAFE_RESTREAM_SCHEMES:
+        return None
+    return url.strip()
 
 
 class HomeAssistantDiscoveryBuilder:
@@ -28,6 +49,9 @@ class HomeAssistantDiscoveryBuilder:
         restream_url: str | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Generate full set of Home Assistant MQTT discovery payloads for a camera."""
+        discovery_prefix = _validate_mqtt_prefix(discovery_prefix, "discovery_prefix")
+        topic_prefix = _validate_mqtt_prefix(topic_prefix, "topic_prefix")
+        safe_restream_url = _sanitize_restream_url(restream_url)
         node_id = f"sentinel_{camera_id}"
         device_info = {
             "identifiers": [f"sentinel_camera_{camera_id}"],
@@ -92,9 +116,9 @@ class HomeAssistantDiscoveryBuilder:
             "topic": f"{topic_prefix}/{camera_id}/latest_frame",
             "device": device_info,
         }
-        if restream_url:
-            camera_payload["stream_source"] = restream_url
-            camera_payload["configuration_url"] = restream_url
+        if safe_restream_url:
+            camera_payload["stream_source"] = safe_restream_url
+            camera_payload["configuration_url"] = safe_restream_url
 
         topics[camera_topic] = camera_payload
 
@@ -160,8 +184,16 @@ class HomeAssistantBridgeManager:
                 is_enabled=True,
             )
             db.add(config)
-            await db.commit()
-            await db.refresh(config)
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                res = await db.execute(
+                    select(HABridgeConfig).where(HABridgeConfig.tenant_id == tenant_id)
+                )
+                config = res.scalar_one()
+            else:
+                await db.refresh(config)
         return config
 
     async def generate_all_discoveries(
@@ -198,6 +230,7 @@ class HomeAssistantBridgeManager:
         topic_prefix: str = "sentinel",
     ) -> list[tuple[str, str | dict[str, Any]]]:
         """Format alert state updates into MQTT topic/payload pairs."""
+        topic_prefix = _validate_mqtt_prefix(topic_prefix, "topic_prefix")
         messages: list[tuple[str, str | dict[str, Any]]] = []
 
         # Motion / State Topic

@@ -1,12 +1,23 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Cookie } from '@playwright/test';
 
 test.describe('CRUD Operations, Form Submissions & Interactive Flows', () => {
-  test.beforeEach(async ({ page }) => {
-    // Authenticate once before tests
+  let authCookies: Cookie[] = [];
+
+  test.beforeAll(async ({ browser }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
     await page.goto('/login');
     await page.fill('input[type="email"]', 'operator@sentinel.com');
     await page.fill('input[placeholder="Enter your password"]', 'SentinelTest123!');
     await page.click('button[type="submit"]');
+    await expect(page.getByText('People Inside')).toBeVisible({ timeout: 10000 });
+    authCookies = await context.cookies();
+    await context.close();
+  });
+
+  test.beforeEach(async ({ context, page }) => {
+    await context.addCookies(authCookies);
+    await page.goto('/');
     await expect(page.getByText('People Inside')).toBeVisible({ timeout: 10000 });
   });
 
@@ -49,11 +60,10 @@ test.describe('CRUD Operations, Form Submissions & Interactive Flows', () => {
     }
   });
 
-  test('adds vehicle of interest in ALPR module', async ({ page }) => {
+  test('shows fail-closed capability gate for unprovisioned ALPR module', async ({ page }) => {
     await page.goto('/alpr');
-    await expect(page.getByRole('heading', { level: 1, name: 'License Plates' })).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText('Vehicles of Interest')).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText('7XYZ890')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('heading', { level: 1, name: 'Feature not installed' })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(/Requires an approved ALPR model and pipeline module/i)).toBeVisible({ timeout: 10000 });
   });
 
   test('navigates settings subsections with dirty state protection', async ({ page }) => {

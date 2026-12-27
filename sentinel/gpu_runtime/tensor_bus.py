@@ -575,6 +575,12 @@ class GPURoiTensorBus:
                 )
                 cv2.fillPoly(keep, [pts], 0)
             mask_gpu = torch.from_numpy(keep).unsqueeze(0).to(device=self.device)
+            if self.p0_stream is not None and hasattr(torch.cuda, "current_stream"):
+                caller_stream = torch.cuda.current_stream(self.device)
+                if caller_stream != self.p0_stream:
+                    self.p0_stream.wait_stream(caller_stream)
+            if hasattr(mask_gpu, "record_stream") and self.p0_stream is not None:
+                mask_gpu.record_stream(self.p0_stream)
             self._privacy_masks[cam] = ((h, w), mask_gpu)
 
     def _apply_privacy_mask_unlocked(self, cam: int, rgb_chw: Any) -> Any:
@@ -616,6 +622,8 @@ class GPURoiTensorBus:
             )
             if caller_stream is not None and caller_stream != self.p0_stream:
                 self.p0_stream.wait_stream(caller_stream)
+            if hasattr(dlpack_surface, "record_stream") and self.p0_stream is not None:
+                dlpack_surface.record_stream(self.p0_stream)
             with torch.cuda.stream(self.p0_stream):
                 rgb_chw = dlpack_surface_to_rgb_chw(
                     dlpack_surface, pix_fmt=pix_fmt, height=height, width=width
@@ -625,6 +633,13 @@ class GPURoiTensorBus:
                 rgb_chw = self._apply_privacy_mask_unlocked(cam, rgb_chw)
                 if hasattr(rgb_chw, "record_stream") and self.p0_stream is not None:
                     rgb_chw.record_stream(self.p0_stream)
+            if (
+                not hasattr(dlpack_surface, "record_stream")
+                and self.p0_stream is not None
+                and hasattr(self.p0_stream, "synchronize")
+            ):
+                # Keep external DLPack producer surface valid until P0 finishes reading it.
+                self.p0_stream.synchronize()
             next_seq = (
                 int(seq)
                 if seq is not None
@@ -834,13 +849,13 @@ class GPURoiTensorBus:
     ) -> Any:
         """Consent-gated ``160x160`` BGR letterbox warp on ``P2`` stream for YuNet."""
         cam = int(camera_id)
-        # Enforces fail-closed compliance gate BEFORE launching any P2 CUDA kernel.
-        self.vram_ledger.record_p2_kernel(cam, count=1)
 
         torch = self._torch
         import torch.nn.functional as F  # noqa: PLC0415
 
         with self._lock:
+            if not self.vram_ledger.is_p2_gate_open(cam):
+                self.vram_ledger.record_p2_kernel(cam, count=1)
             if frame_bgr is not None:
                 rgb_chw = self.upload_frame_bgr(cam, frame_bgr)
             else:
@@ -848,6 +863,8 @@ class GPURoiTensorBus:
                 if rgb_chw is None:
                     raise RuntimeError(f"No uploaded GPU frame in ring slot for camera {cam}")
 
+            # Enforces fail-closed compliance gate and records kernel ONLY when a frame is ready.
+            self.vram_ledger.record_p2_kernel(cam, count=1)
             det_buf, _ = self._ensure_p2_buffers(cam)
             n = min(len(head_regions), MAX_BATCH)
             if n == 0:
@@ -896,12 +913,13 @@ class GPURoiTensorBus:
     ) -> Any:
         """Consent-gated ``112x112`` RGB ArcFace similarity warp on ``P2`` stream for SFace."""
         cam = int(camera_id)
-        self.vram_ledger.record_p2_kernel(cam, count=1)
 
         torch = self._torch
         import torch.nn.functional as F  # noqa: PLC0415
 
         with self._lock:
+            if not self.vram_ledger.is_p2_gate_open(cam):
+                self.vram_ledger.record_p2_kernel(cam, count=1)
             if frame_bgr is not None:
                 rgb_chw = self.upload_frame_bgr(cam, frame_bgr)
             else:
@@ -909,6 +927,8 @@ class GPURoiTensorBus:
                 if rgb_chw is None:
                     raise RuntimeError(f"No uploaded GPU frame in ring slot for camera {cam}")
 
+            # Enforces fail-closed compliance gate and records kernel ONLY when a frame is ready.
+            self.vram_ledger.record_p2_kernel(cam, count=1)
             _, align_buf = self._ensure_p2_buffers(cam)
             n = min(len(umeyama_matrices_2x3), MAX_BATCH)
             if n == 0:

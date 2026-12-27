@@ -46,7 +46,7 @@ def _sqlite_path(database_url: str) -> Path | None:
     prefix = "sqlite+aiosqlite:///"
     if not database_url.startswith(prefix):
         return None
-    raw = database_url[len(prefix):]
+    raw = database_url[len(prefix):].split("?", 1)[0].split("#", 1)[0]
     return Path(raw) if raw and raw != ":memory:" else None
 
 
@@ -212,6 +212,9 @@ async def _enforce_one_tenant(
         },
         commit=True,
     )
+    resolved_protected = {
+        str(Path(p).resolve()) for p in protected_paths if p
+    }
     last_clip_id = 0
     changed = False
     while True:
@@ -239,9 +242,32 @@ async def _enforce_one_tenant(
         for clip, exists in zip(stale_clips, existence, strict=True):
             if exists:
                 continue
-            clip.recording_status = "pruned"
-            clip.failure_reason = "Removed by retention policy"
-            clip.size_bytes = 0
+            clip_resolved = str(Path(clip.file_path).resolve())
+            if clip.file_path in protected_paths or clip_resolved in resolved_protected:
+                clip.recording_status = "missing_evidence"
+                clip.failure_reason = "Protected evidence file missing from storage"
+                logger.critical(
+                    "Protected evidence clip %s (alert %s, tenant %s) is missing: %s",
+                    clip.id,
+                    clip.alert_id,
+                    tenant_id,
+                    clip.file_path,
+                )
+                await global_merkle_engine.append_block(
+                    session,
+                    tenant_id=tenant_id,
+                    action="evidence.missing",
+                    payload={
+                        "clip_id": clip.id,
+                        "alert_id": clip.alert_id,
+                        "file": Path(clip.file_path).name,
+                    },
+                    commit=False,
+                )
+            else:
+                clip.recording_status = "pruned"
+                clip.failure_reason = "Removed by retention policy"
+                clip.size_bytes = 0
             changed = True
     if changed:
         await session.commit()
@@ -306,8 +332,15 @@ async def run_due_maintenance(
     )
     for attr, interval_s, fn in tasks:
         if now - getattr(state, attr) >= interval_s:
-            setattr(state, attr, now)
             try:
                 await fn(engine, config)
             except Exception:
-                logger.exception("Maintenance task %s failed; continuing remaining tasks", fn.__name__)
+                retry_delay_s = min(float(interval_s), 60.0)
+                setattr(state, attr, now - float(interval_s) + retry_delay_s)
+                logger.exception(
+                    "Maintenance task %s failed; retrying in %.0fs",
+                    fn.__name__,
+                    retry_delay_s,
+                )
+            else:
+                setattr(state, attr, now)

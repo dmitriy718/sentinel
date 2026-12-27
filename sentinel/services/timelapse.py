@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -46,6 +47,8 @@ def generate_timelapse(
 
     Returns the output file path, or None if not enough frames.
     """
+    if isinstance(camera_id, bool) or not isinstance(camera_id, int) or camera_id < 1:
+        raise ValueError("camera_id must be a positive integer")
     if len(frames) < 5:
         logger.info("Not enough frames (%d) for timelapse", len(frames))
         return None
@@ -54,11 +57,13 @@ def generate_timelapse(
             f"Timelapse is limited to {MAX_TIMELAPSE_FRAMES} frames"
         )
 
-    output_dir = get_timelapse_dir(config, tenant_id)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    output_dir = get_timelapse_dir(config, tenant_id).resolve()
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     safe_label = _SAFE_LABEL_RE.sub("_", label).strip("_")[:30] or "timelapse"
-    filename = f"camera{camera_id}_{safe_label}_{timestamp}.mp4"
-    output_path = output_dir / filename
+    filename = f"camera{camera_id}_{safe_label}_{timestamp}_{uuid.uuid4().hex[:8]}.mp4"
+    output_path = (output_dir / filename).resolve()
+    if output_path.is_symlink() or output_path == output_dir or not output_path.is_relative_to(output_dir):
+        raise ValueError("Timelapse output path escapes tenant directory")
 
     import cv2
 
@@ -69,6 +74,7 @@ def generate_timelapse(
     writer = cv2.VideoWriter(str(output_path), fourcc, TIMELAPSE_FPS, (w, h))
     if not writer.isOpened():
         writer.release()
+        output_path.unlink(missing_ok=True)
         raise RuntimeError("Video encoder could not be opened")
 
     try:
@@ -78,7 +84,11 @@ def generate_timelapse(
             if frame.shape[:2] != (h, w):
                 frame = cv2.resize(frame, (w, h))
             writer.write(frame)
-    finally:
+    except Exception:
+        writer.release()
+        output_path.unlink(missing_ok=True)
+        raise
+    else:
         writer.release()
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
@@ -104,6 +114,8 @@ def list_timelapses(
         return results
 
     for f in sorted(output_dir.glob("*.mp4"), reverse=True):
+        if f.is_symlink() or not f.is_file():
+            continue
         name = f.stem
         # Parse camera ID from filename (camera{id}_...)
         if name.startswith("camera"):
@@ -119,7 +131,10 @@ def list_timelapses(
         if camera_id is not None and cam_id != camera_id:
             continue
 
-        stat = f.stat()
+        try:
+            stat = f.stat()
+        except OSError:
+            continue
         results.append({
             "filename": f.name,
             "url": f"/api/timelapse/download/{f.name}",

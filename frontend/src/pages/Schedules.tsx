@@ -60,6 +60,14 @@ export default function Schedules() {
 
   async function handleCreate() {
     if (!selectedCamera || !selectedProfile) return;
+    if (selectedDays.length === 0) {
+      setError('Select at least one day of the week.');
+      return;
+    }
+    if (startTime === endTime) {
+      setError('Start time and end time must be different.');
+      return;
+    }
     setError(null);
     setPendingNotice(null);
     try {
@@ -127,7 +135,13 @@ export default function Schedules() {
   }
 
   function formatDays(daysStr: string): string {
-    const days = daysStr.split(',').map(Number);
+    const days = daysStr
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n >= 0 && n <= 6);
+    if (days.length === 0) return 'No days';
     if (days.length === 7) return 'Every day';
     if (days.length === 5 && !days.includes(5) && !days.includes(6)) return 'Weekdays';
     if (days.length === 2 && days.includes(5) && days.includes(6)) return 'Weekends';
@@ -151,8 +165,9 @@ export default function Schedules() {
           <p className="text-sm text-slate-400 mt-1">Automatically switch detection profiles by time and day</p>
         </div>
         <button
+          type="button"
           onClick={() => setShowForm(!showForm)}
-          className="flex items-center gap-2 px-4 py-2 bg-horizon-500 text-white rounded-lg hover:bg-horizon-600 transition-colors text-sm font-medium"
+          className="flex items-center gap-2 px-4 py-2 bg-horizon-500 text-slate-950 rounded-lg hover:bg-horizon-400 transition-colors text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
         >
           <Plus className="w-4 h-4" />
           Add Schedule
@@ -188,8 +203,9 @@ export default function Schedules() {
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Camera</label>
+                <label htmlFor="schedule-camera" className="block text-xs text-slate-400 mb-1">Camera</label>
                 <select
+                  id="schedule-camera"
                   value={selectedCamera}
                   onChange={e => { setSelectedCamera(Number(e.target.value)); setSelectedProfile(''); }}
                   className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
@@ -199,8 +215,9 @@ export default function Schedules() {
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Profile</label>
+                <label htmlFor="schedule-profile" className="block text-xs text-slate-400 mb-1">Profile</label>
                 <select
+                  id="schedule-profile"
                   value={selectedProfile}
                   onChange={e => setSelectedProfile(Number(e.target.value))}
                   className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
@@ -213,8 +230,9 @@ export default function Schedules() {
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Start Time</label>
+                <label htmlFor="schedule-start-time" className="block text-xs text-slate-400 mb-1">Start Time</label>
                 <input
+                  id="schedule-start-time"
                   type="time"
                   value={startTime}
                   onChange={e => setStartTime(e.target.value)}
@@ -222,8 +240,9 @@ export default function Schedules() {
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">End Time</label>
+                <label htmlFor="schedule-end-time" className="block text-xs text-slate-400 mb-1">End Time</label>
                 <input
+                  id="schedule-end-time"
                   type="time"
                   value={endTime}
                   onChange={e => setEndTime(e.target.value)}
@@ -231,11 +250,13 @@ export default function Schedules() {
                 />
               </div>
               <div className="md:col-span-2">
-                <label className="block text-xs text-slate-400 mb-2">Days</label>
-                <div className="flex gap-2">
+                <p className="block text-xs text-slate-400 mb-2">Days</p>
+                <div className="flex flex-wrap gap-2" role="group" aria-label="Days of week">
                   {DAY_LABELS.map((label, idx) => (
                     <button
+                      type="button"
                       key={idx}
+                      aria-pressed={selectedDays.includes(idx)}
                       onClick={() => setSelectedDays(prev =>
                         prev.includes(idx) ? prev.filter(d => d !== idx) : [...prev, idx]
                       )}
@@ -253,9 +274,10 @@ export default function Schedules() {
             </div>
             <div className="flex gap-3 mt-4">
               <button
+                type="button"
                 onClick={handleCreate}
-                disabled={!selectedCamera || !selectedProfile}
-                className="px-4 py-2 bg-horizon-500 text-white rounded-lg hover:bg-horizon-600 transition-colors text-sm font-medium disabled:opacity-50"
+                disabled={!selectedCamera || !selectedProfile || selectedDays.length === 0 || startTime === endTime}
+                className="px-4 py-2 bg-horizon-500 text-slate-950 rounded-lg hover:bg-horizon-400 transition-colors text-sm font-semibold disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
               >
                 Create Schedule
               </button>
@@ -309,20 +331,24 @@ export default function Schedules() {
                   </div>
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
                       onClick={() => handleToggle(schedule)}
                       className="p-2 rounded-lg hover:bg-slate-700/50 transition-colors text-slate-400 hover:text-slate-200"
                       title={schedule.is_enabled ? 'Disable' : 'Enable'}
+                      aria-label={`${schedule.is_enabled ? 'Disable' : 'Enable'} schedule for ${getProfileName(schedule.profile_id)}`}
                     >
                       {schedule.is_enabled
-                        ? <ToggleRight className="w-5 h-5 text-emerald-400" />
-                        : <ToggleLeft className="w-5 h-5" />
+                        ? <ToggleRight className="w-5 h-5 text-emerald-400" aria-hidden="true" />
+                        : <ToggleLeft className="w-5 h-5" aria-hidden="true" />
                       }
                     </button>
                     <button
+                      type="button"
                       onClick={() => handleDelete(schedule.id)}
+                      aria-label={`Delete schedule for ${getProfileName(schedule.profile_id)}`}
                       className="p-2 rounded-lg hover:bg-red-500/10 transition-colors text-slate-500 hover:text-red-400"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-4 h-4" aria-hidden="true" />
                     </button>
                   </div>
                 </div>

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from sentinel.utils.security import decrypt_value, encrypt_value, get_device_key
+from sentinel.utils.security import decrypt_with_device_keys, encrypt_value, get_device_key
 
 logger = logging.getLogger("sentinel.notifications.preferences")
 
@@ -40,7 +40,6 @@ def encrypt_preferences(preferences: dict) -> dict:
 
 def decrypt_preferences(preferences: dict) -> dict:
     """Decrypt settings, disabling a channel whose secret cannot be recovered."""
-    key = get_device_key()
     decrypted: dict = {}
     for channel, config in preferences.items():
         if not isinstance(config, dict):
@@ -56,7 +55,7 @@ def decrypt_preferences(preferences: dict) -> dict:
                 and value.startswith("gAAAAA")
             ):
                 try:
-                    channel_config[field] = decrypt_value(value, key)
+                    channel_config[field] = decrypt_with_device_keys(value)
                 except Exception:
                     valid = False
                     channel_config[field] = None

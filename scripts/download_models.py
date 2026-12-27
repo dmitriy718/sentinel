@@ -44,6 +44,29 @@ from sentinel.utils.config_file import update_config_file
 
 
 _FACE_DOWNLOAD_TIMEOUT_S = 30
+_ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "download.openmmlab.com",
+    }
+)
+
+
+class _HTTPSAllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce HTTPS and allowlisted hosts on every redirect hop."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlsplit(newurl)
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() not in _ALLOWED_DOWNLOAD_HOSTS:
+            raise ValueError(f"Blocked unsafe model download redirect: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_verified_https(request: urllib.request.Request, *, timeout: int):
+    opener = urllib.request.build_opener(_HTTPSAllowlistRedirectHandler())
+    return opener.open(request, timeout=timeout)
 
 
 def _download_face_model(spec: FaceModelSpec, target_dir: Path) -> Path:
@@ -54,12 +77,12 @@ def _download_face_model(spec: FaceModelSpec, target_dir: Path) -> Path:
     target = target_dir / spec.filename
     staging = target_dir / f".{spec.filename}.{os.getpid()}.part"
     request = urllib.request.Request(
-        spec.url, headers={"User-Agent": "Sentinel-model-provisioner/3.0"}
+        spec.url, headers={"User-Agent": "Sentinel-model-provisioner/4.5"}
     )
     digest = hashlib.sha256()
     size = 0
     try:
-        with urllib.request.urlopen(request, timeout=_FACE_DOWNLOAD_TIMEOUT_S) as response:
+        with _open_verified_https(request, timeout=_FACE_DOWNLOAD_TIMEOUT_S) as response:
             with staging.open("xb") as output:
                 while True:
                     chunk = response.read(1024 * 1024)
@@ -251,11 +274,11 @@ def _download_pose_model(spec: PoseModelSpec, target_dir: Path) -> Path:
     zip_staging = target_dir / f".{spec.name}.{os.getpid()}.zip"
     onnx_staging = target_dir / f".{spec.filename}.{os.getpid()}.part"
     request = urllib.request.Request(
-        spec.zip_url, headers={"User-Agent": "Sentinel-model-provisioner/3.0"}
+        spec.zip_url, headers={"User-Agent": "Sentinel-model-provisioner/4.5"}
     )
     size = 0
     try:
-        with urllib.request.urlopen(request, timeout=_FACE_DOWNLOAD_TIMEOUT_S * 2) as response:
+        with _open_verified_https(request, timeout=_FACE_DOWNLOAD_TIMEOUT_S * 2) as response:
             with zip_staging.open("xb") as output:
                 while True:
                     chunk = response.read(1024 * 1024)
@@ -486,7 +509,8 @@ def main() -> int:
             print(f"TensorRT Engine Built: {engine_path}")
             print(f"Engine SHA-256: {manager.calculate_sha256(engine_path)}")
         except Exception as exc:
-            print(f"WARNING: TensorRT engine build was skipped or failed: {exc}", file=sys.stderr)
+            print(f"ERROR: TensorRT engine build failed: {exc}", file=sys.stderr)
+            return 1
 
     print("Sentinel runtime will not contact the network to load this model.")
     return 0

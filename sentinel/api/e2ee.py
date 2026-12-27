@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session
@@ -15,6 +16,9 @@ from sentinel.models.user import User
 from sentinel.security.e2ee_relay import validate_zero_custody_envelope
 
 router = APIRouter(prefix="/api/e2ee", tags=["e2ee"])
+
+_MAX_WRAPPED_ENVELOPE_BYTES = 64 * 1024
+_MAX_ENVELOPES_PER_USER = 50
 
 
 class EnvelopeUploadRequest(BaseModel):
@@ -31,9 +35,44 @@ async def store_wrapped_envelope(
 ) -> dict[str, Any]:
     """Store opaque client-wrapped key share (zero plaintext server custody)."""
     try:
+        encoded = json.dumps(
+            body.wrapped_envelope, allow_nan=False, separators=(",", ":")
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422, detail="wrapped_envelope must be valid JSON"
+        ) from exc
+    if len(encoded) > _MAX_WRAPPED_ENVELOPE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"wrapped_envelope must not exceed {_MAX_WRAPPED_ENVELOPE_BYTES} bytes",
+        )
+    try:
         validate_zero_custody_envelope(body.wrapped_envelope)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    bind = session.bind
+    if bind is not None and bind.dialect.name != "sqlite":
+        await session.execute(
+            select(User.id).where(User.id == user.id).with_for_update()
+        )
+    existing_count = int(
+        (
+            await session.scalar(
+                select(func.count(E2EEKeyEnvelope.id)).where(
+                    E2EEKeyEnvelope.tenant_id == user.tenant_id,
+                    E2EEKeyEnvelope.user_id == user.id,
+                )
+            )
+        )
+        or 0
+    )
+    if existing_count >= _MAX_ENVELOPES_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Maximum of {_MAX_ENVELOPES_PER_USER} E2EE envelopes per user reached",
+        )
 
     row = E2EEKeyEnvelope(
         tenant_id=user.tenant_id,
@@ -54,15 +93,21 @@ async def store_wrapped_envelope(
 
 @router.get("/envelopes")
 async def list_my_envelopes(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     rows = (
         await session.execute(
-            select(E2EEKeyEnvelope).where(
+            select(E2EEKeyEnvelope)
+            .where(
                 E2EEKeyEnvelope.tenant_id == user.tenant_id,
                 E2EEKeyEnvelope.user_id == user.id,
             )
+            .order_by(E2EEKeyEnvelope.id.desc())
+            .limit(limit)
+            .offset(offset)
         )
     ).scalars().all()
     return {

@@ -19,7 +19,7 @@ import logging
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from sentinel.config import SentinelConfig
@@ -410,21 +410,34 @@ async def execute_approved_request(
 ) -> bool:
     now_utc = as_utc(now) or utcnow()
     request_id = request.id
-    problem = await _quorum_problem(session, request)
-    if problem:
-        await _fail(session, request_id, problem, now_utc)
-        return False
     handler = HANDLERS.get(request.action)
     if handler is None:
         await _fail(session, request_id, "No executor for this action", now_utc)
+        return False
+
+    # Lock the request row (FOR UPDATE on PostgreSQL) and re-verify quorum
+    # inside the same claim transaction before marking it executing, so a
+    # concurrent demotion/revocation or double claim cannot race an irreversible
+    # side effect.
+    locked = await session.scalar(
+        select(FootageChangeRequest)
+        .where(FootageChangeRequest.id == request_id)
+        .with_for_update()
+    )
+    if locked is None or locked.status != APPROVED:
+        await session.rollback()
+        if locked is not None:
+            await session.refresh(request)
+        return False
+    problem = await _quorum_problem(session, locked)
+    if problem:
+        await _fail(session, request_id, problem, now_utc)
         return False
 
     # Mark the request as executing before any irreversible side effect. A
     # crash leaves it "executing", which is never retried automatically, so an
     # approved wipe cannot run twice (and stuck EXECUTING rows are surfaced by
     # detect_stuck_executing_requests).
-    # Claim the request atomically: the API (inline) and the worker can both
-    # see it as approved, and only one of them may run it.
     claimed = await session.execute(
         update(FootageChangeRequest)
         .where(FootageChangeRequest.id == request_id, FootageChangeRequest.status == APPROVED)
@@ -433,9 +446,11 @@ async def execute_approved_request(
             result={"executing_started_at": now_utc.isoformat()},
         )
     )
-    await session.commit()
     if claimed.rowcount != 1:
+        await session.rollback()
+        await session.refresh(request)
         return False
+    await session.commit()
     await session.refresh(request)
 
     async def _before_handler_commit(
@@ -558,11 +573,51 @@ async def reconcile_pending_finalizations_in_session(
 ) -> dict[str, int]:
     """Retry due outbox items for EXECUTED_PENDING_FINALIZATION requests in ``session``."""
     now_utc = as_utc(now) or utcnow()
+    # Avoid head-of-line starvation from requests whose outbox items are all
+    # dead-lettered or still in exponential backoff by prioritizing rows with
+    # at least one due non-dead-letter item (or missing merkle/outbox items).
+    due_outbox_exists = (
+        select(CleanupOutboxItem.id)
+        .where(
+            CleanupOutboxItem.action_request_id == FootageChangeRequest.id,
+            CleanupOutboxItem.status.in_((STATUS_PENDING, STATUS_FAILED)),
+            or_(
+                CleanupOutboxItem.next_attempt_at.is_(None),
+                CleanupOutboxItem.next_attempt_at <= now_utc,
+            ),
+        )
+        .exists()
+    )
+    no_merkle_item_exists = (
+        ~select(CleanupOutboxItem.id)
+        .where(
+            CleanupOutboxItem.action_request_id == FootageChangeRequest.id,
+            CleanupOutboxItem.media_kind == "merkle_append",
+        )
+        .exists()
+    )
+    has_incomplete_outbox = (
+        select(CleanupOutboxItem.id)
+        .where(
+            CleanupOutboxItem.action_request_id == FootageChangeRequest.id,
+            CleanupOutboxItem.status.in_(
+                (STATUS_PENDING, STATUS_FAILED, STATUS_DEAD_LETTER)
+            ),
+        )
+        .exists()
+    )
     pending_ids = list(
         (
             await session.execute(
                 select(FootageChangeRequest.id)
-                .where(FootageChangeRequest.status == EXECUTED_PENDING_FINALIZATION)
+                .where(
+                    FootageChangeRequest.status == EXECUTED_PENDING_FINALIZATION,
+                    or_(
+                        due_outbox_exists,
+                        no_merkle_item_exists,
+                        ~has_incomplete_outbox,
+                    ),
+                )
                 .order_by(FootageChangeRequest.id.asc())
                 .limit(max(1, int(limit)))
             )

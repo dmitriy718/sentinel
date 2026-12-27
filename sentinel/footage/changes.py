@@ -290,7 +290,12 @@ async def approval_user_ids_for_requests(
 
 async def active_admin_ids(session: AsyncSession, tenant_id: int) -> set[int]:
     result = await session.execute(
-        select(User.id).where(User.tenant_id == tenant_id, User.role == "admin", User.is_active.is_(True))
+        select(User.id).where(
+            User.tenant_id == tenant_id,
+            User.role == "admin",
+            User.is_active.is_(True),
+            User.is_platform_admin.is_(False),
+        )
     )
     return set(result.scalars().all())
 
@@ -352,11 +357,15 @@ async def _record_approval(
         select(FootageChangeApproval).where(
             FootageChangeApproval.request_id == request.id,
             FootageChangeApproval.user_id == user.id,
-            FootageChangeApproval.decision == "approve",
         )
     )
     approval_row: FootageChangeApproval
     if existing is not None:
+        if existing.decision != "approve":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You have already recorded a decision on this change",
+            )
         owners_now = await active_owner_ids(session, request.tenant_id)
         first = as_utc(existing.created_at)
         if (
@@ -562,7 +571,13 @@ async def approve_change_request(
     now = now or utcnow()
     request = await _get_tenant_request(session, user, request_id)
     spec = ACTIONS.get(request.action)
-    if not (spec is not None and spec.privacy_sensitive and user.role == "admin" and user.is_active):
+    if not (
+        spec is not None
+        and spec.privacy_sensitive
+        and user.role == "admin"
+        and user.is_active
+        and not user.is_platform_admin
+    ):
         require_footage_owner(user)  # admins may only second privacy-sensitive face changes
     if await _expire_if_due(session, request, now):
         await session.commit()

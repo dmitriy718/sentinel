@@ -59,7 +59,7 @@ function StepIndicator({ step }: { step: "template" | "drawing" | "review" }) {
               className={cn(
                 "w-5 h-5 rounded-full text-xs flex items-center justify-center font-bold",
                 idx < currentIdx
-                  ? "bg-horizon-500 text-white"
+                  ? "bg-horizon-500 text-slate-950"
                   : idx === currentIdx
                     ? "bg-horizon-500/20 text-horizon-400"
                     : "bg-slate-700 text-slate-500",

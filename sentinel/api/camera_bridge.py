@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import re
 import socket
 from pathlib import Path
@@ -76,6 +77,8 @@ class BridgeAddRequest(BridgeCredentials):
 
 
 def _allowed(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
     if address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified:
         return False
     if isinstance(address, ipaddress.IPv4Address):
@@ -104,16 +107,21 @@ async def list_bridge_streams(creds: BridgeCredentials) -> tuple[str, list[dict[
     url = f"http://{ip}:{BRIDGE_API_PORT}/v3/paths/list"
     try:
         async with httpx.AsyncClient(timeout=4.0, follow_redirects=False) as client:
-            response = await client.get(url, auth=(creds.username, creds.password))
+            async with client.stream("GET", url, auth=(creds.username, creds.password)) as response:
+                if response.status_code in (401, 403):
+                    raise HTTPException(status_code=401, detail="The bridge rejected the username or password")
+                if response.status_code != 200:
+                    raise HTTPException(status_code=502, detail="Unexpected response from the camera bridge")
+                buf = bytearray()
+                async for chunk in response.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_RESPONSE_BYTES:
+                        raise HTTPException(status_code=502, detail="Unexpected response from the camera bridge")
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="Could not reach the camera bridge at that address") from exc
-    if response.status_code in (401, 403):
-        raise HTTPException(status_code=401, detail="The bridge rejected the username or password")
-    if response.status_code != 200 or len(response.content) > _MAX_RESPONSE_BYTES:
-        raise HTTPException(status_code=502, detail="Unexpected response from the camera bridge")
     try:
-        items = response.json().get("items", [])
-    except ValueError as exc:
+        items = json.loads(bytes(buf)).get("items", [])
+    except (ValueError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=502, detail="Unexpected response from the camera bridge") from exc
     streams = []
     for item in items[:16]:

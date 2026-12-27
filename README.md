@@ -21,7 +21,7 @@
 
 Sentinel is a **local-first, GPU-only security & physical-event platform** for Linux GPU workstations/servers (`x86_64`), Windows/Linux USB camera bridge setups, and NVIDIA Jetson Orin edge appliances (`arm64`). Every video frame, biometric template, sensor stream, and evidence clip stays on hardware you control—protected by strict **architectural identity isolation**, **fail-closed anti-spoofing**, **C2PA 2.1 + Merkle evidence custody**, **two-owner dual control**, and a **calm Guard-first UI** with a live AI Thought Trace terminal.
 
-> **If you believe edge AI security should stay local, auditable, and mathematically honest, star the repo and join [Discussions](../../discussions)!**
+> **If you believe edge AI security should stay local, auditable, and mathematically honest, star the repo and join [Discussions](https://github.com/dmitriy718/sentinel/discussions)!**
 
 ---
 

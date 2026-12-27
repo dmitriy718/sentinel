@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
 import json
+import secrets
 import struct
 from typing import Any
 
@@ -96,12 +97,13 @@ def embed_c2pa_jumbf_uuid_box(mp4_bytes: bytes, manifest: dict[str, Any]) -> byt
     return bytes(mp4_bytes) + uuid_box
 
 
-def _strip_c2pa_boxes(mp4_bytes: bytes) -> tuple[bytes, dict[str, Any] | None]:
-    """Walk top-level BMFF boxes cleanly, separating the C2PA UUID box from canonical bytes."""
+def _strip_c2pa_boxes(mp4_bytes: bytes) -> tuple[bytes, dict[str, Any] | None, int]:
+    """Walk top-level BMFF boxes cleanly, separating C2PA UUID box(es) from canonical bytes."""
     pos = 0
     total = len(mp4_bytes)
     base_chunks: list[bytes] = []
     found_manifest: dict[str, Any] | None = None
+    c2pa_count = 0
 
     while pos + 8 <= total:
         size = struct.unpack(">I", mp4_bytes[pos : pos + 4])[0]
@@ -113,18 +115,22 @@ def _strip_c2pa_boxes(mp4_bytes: bytes) -> tuple[bytes, dict[str, Any] | None]:
             break
         box = mp4_bytes[pos : pos + size]
         if box_type == b"uuid" and len(box) >= 24 and box[8:24] == C2PA_JUMBF_UUID:
-            try:
-                found_manifest = json.loads(box[24:].decode("utf-8"))
-            except Exception:
-                found_manifest = None
+            c2pa_count += 1
+            if c2pa_count == 1:
+                try:
+                    found_manifest = json.loads(box[24:].decode("utf-8"))
+                except Exception:
+                    found_manifest = None
         else:
             base_chunks.append(box)
         pos += size
-    return b"".join(base_chunks), found_manifest
+    return b"".join(base_chunks), found_manifest, c2pa_count
 
 
 def extract_c2pa_jumbf_from_mp4(mp4_bytes: bytes) -> dict[str, Any] | None:
-    _base, manifest = _strip_c2pa_boxes(mp4_bytes)
+    _base, manifest, count = _strip_c2pa_boxes(mp4_bytes)
+    if count != 1:
+        return None
     return manifest
 
 
@@ -134,7 +140,11 @@ def verify_c2pa_bundle(
     public_key_pem: str | None = None,
 ) -> dict[str, Any]:
     """Verify embedded C2PA JUMBF signature and clip SHA-256 integrity."""
-    base_mp4, manifest = _strip_c2pa_boxes(mp4_bytes)
+    base_mp4, manifest, c2pa_count = _strip_c2pa_boxes(mp4_bytes)
+    if c2pa_count == 0:
+        return {"valid": False, "reason": "missing_c2pa_jumbf_box"}
+    if c2pa_count > 1:
+        return {"valid": False, "reason": "duplicate_c2pa_jumbf_box"}
     if manifest is None or not isinstance(manifest, dict):
         return {"valid": False, "reason": "missing_c2pa_jumbf_box"}
 
@@ -174,6 +184,44 @@ def verify_c2pa_bundle(
     }
 
 
+def _read_der_tlv(buf: bytes, offset: int) -> tuple[int, bytes, int]:
+    if offset + 2 > len(buf):
+        raise ValueError("Truncated DER TLV")
+    tag = buf[offset]
+    first_len = buf[offset + 1]
+    pos = offset + 2
+    if first_len < 0x80:
+        length = first_len
+    else:
+        num_bytes = first_len & 0x7F
+        if num_bytes == 0 or num_bytes > 4 or pos + num_bytes > len(buf):
+            raise ValueError("Invalid DER length encoding")
+        length = int.from_bytes(buf[pos : pos + num_bytes], "big")
+        pos += num_bytes
+    end = pos + length
+    if end > len(buf):
+        raise ValueError("Truncated DER value")
+    return tag, buf[pos:end], end
+
+
+def _is_valid_rfc3161_timestamp_resp(resp: bytes) -> bool:
+    """Minimally validate ASN.1 DER ``TimeStampResp`` structure and PKIStatus (0 or 1)."""
+    try:
+        tag, body, end = _read_der_tlv(resp, 0)
+        if tag != 0x30 or end != len(resp):
+            return False
+        status_tag, status_body, _next = _read_der_tlv(body, 0)
+        if status_tag != 0x30:
+            return False
+        code_tag, code_bytes, _ = _read_der_tlv(status_body, 0)
+        if code_tag != 0x02 or not code_bytes:
+            return False
+        pki_status = int.from_bytes(code_bytes, "big", signed=True)
+        return pki_status in (0, 1)
+    except ValueError:
+        return False
+
+
 class TSABackgroundAnchor:
     """Non-blocking RFC 3161 TimeStampReq dispatcher (never stalls live video capture)."""
 
@@ -187,7 +235,8 @@ class TSABackgroundAnchor:
         self._transport = transport
 
     def anchor_digest_sync(self, digest_bytes: bytes) -> dict[str, Any]:
-        req_der = build_rfc3161_timestamp_req(digest_bytes, nonce=1)
+        nonce = secrets.randbits(63) or 1
+        req_der = build_rfc3161_timestamp_req(digest_bytes, nonce=nonce)
         if not self.tsa_url:
             return {"tsa_status": "pending_offline", "tsa_token_b64": None}
         from sentinel.utils.network import (
@@ -227,6 +276,8 @@ class TSABackgroundAnchor:
                     resp = r.content
             if not resp:
                 return {"tsa_status": "degraded_empty_response", "tsa_token_b64": None}
+            if not _is_valid_rfc3161_timestamp_resp(resp):
+                return {"tsa_status": "degraded_invalid_response", "tsa_token_b64": None}
             return {
                 "tsa_status": "anchored",
                 "tsa_token_b64": base64.b64encode(resp).decode("ascii"),

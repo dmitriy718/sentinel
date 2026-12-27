@@ -441,8 +441,13 @@ class MerkleAuditEngine:
         await db.refresh(seal)
         return seal
 
-    def verify_epoch_seal(self, seal: MerkleEpochSeal) -> bool:
-        """Verify a MerkleEpochSeal signature (v2 bound tuple with v1 legacy root-only fallback)."""
+    def verify_epoch_seal(
+        self,
+        seal: MerkleEpochSeal,
+        *,
+        allow_legacy_v1: bool = False,
+    ) -> bool:
+        """Verify a MerkleEpochSeal signature (requires v2 bound tuple unless allow_legacy_v1=True)."""
         try:
             sig_raw = base64.b64decode(seal.signature_base64)
             bound_preimage = self._epoch_seal_preimage(
@@ -458,7 +463,9 @@ class MerkleAuditEngine:
                 fingerprint=seal.public_key_fingerprint,
             ):
                 return True
-            # Backward-compatible fallback for legacy root-only seals
+            if not allow_legacy_v1:
+                return False
+            # Explicit opt-in fallback for legacy root-only v1 seals
             return self.rot.verify_bytes(
                 seal.merkle_root.encode("utf-8"),
                 sig_raw,

@@ -7,6 +7,7 @@ Run on the Jetson: sudo -u sentinel /opt/sentinel/venv/bin/python scripts/sentin
 Or: sudo sentinel-diagnose (if symlinked to /usr/local/bin/)
 """
 
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -43,12 +44,11 @@ def section(title: str) -> str:
     return f"\n{BOLD}{'=' * 50}\n  {title}\n{'=' * 50}{RESET}"
 
 
-def run(cmd: str | list[str], timeout: int = 5) -> tuple[str, bool]:
-    """Run a command, return (output, success). Accepts string or list."""
+def run(cmd: list[str], timeout: int = 5) -> tuple[str, bool]:
+    """Run an explicit argv command list (never a shell string), returning (output, success)."""
     try:
-        args = cmd.split() if isinstance(cmd, str) else cmd
         result = subprocess.run(
-            args, capture_output=True, text=True, timeout=timeout
+            cmd, capture_output=True, text=True, timeout=timeout, shell=False
         )
         return result.stdout.strip(), result.returncode == 0
     except subprocess.TimeoutExpired:
@@ -57,8 +57,22 @@ def run(cmd: str | list[str], timeout: int = 5) -> tuple[str, bool]:
         return str(e), False
 
 
+def run_combined(cmd: list[str], timeout: int = 5) -> tuple[str, bool]:
+    """Run an explicit argv list and capture combined stdout+stderr."""
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, shell=False
+        )
+        combined = "\n".join(p for p in (result.stdout.strip(), result.stderr.strip()) if p)
+        return combined, result.returncode == 0
+    except subprocess.TimeoutExpired:
+        return "timeout", False
+    except Exception as e:
+        return str(e), False
+
+
 def check_service(name: str) -> str:
-    output, success = run(f"systemctl is-active {name}")
+    output, _success = run(["systemctl", "is-active", name])
     if output == "active":
         return ok(f"{name}: running")
     elif output == "inactive":
@@ -80,17 +94,17 @@ def main():
         print(check_service(svc))
 
     # Also check for uvicorn if sentinel-api isn't a service yet
-    uvicorn_out, _ = run("pgrep -c uvicorn")
-    if uvicorn_out and int(uvicorn_out) > 0:
+    uvicorn_out, _ = run(["pgrep", "-c", "uvicorn"])
+    if uvicorn_out.isdigit() and int(uvicorn_out) > 0:
         print(ok(f"uvicorn: {uvicorn_out} worker(s) running"))
     else:
-        svc_out, _ = run("systemctl is-active sentinel-api")
+        svc_out, _ = run(["systemctl", "is-active", "sentinel-api"])
         if svc_out != "active":
             print(fail("uvicorn: not running"))
 
     # --- Cameras ---
     print(section("Cameras"))
-    devices_out, _ = run("v4l2-ctl --list-devices 2>&1")
+    devices_out, _ = run_combined(["v4l2-ctl", "--list-devices"])
     if devices_out:
         for line in devices_out.split("\n"):
             if "/dev/video" in line:
@@ -123,7 +137,8 @@ def main():
 
     # --- Memory ---
     print(section("Memory"))
-    mem_out, _ = run("free -m | grep Mem")
+    free_out, _ = run(["free", "-m"])
+    mem_out = next((line for line in free_out.splitlines() if "Mem" in line), "")
     if mem_out:
         parts = mem_out.split()
         total, used = int(parts[1]), int(parts[2])
@@ -138,7 +153,9 @@ def main():
 
     # --- Disk ---
     print(section("Disk"))
-    disk_out, _ = run("df -h /mnt/sentinel-data | tail -1")
+    df_out, _ = run(["df", "-h", "/mnt/sentinel-data"])
+    disk_lines = df_out.splitlines()
+    disk_out = disk_lines[-1] if disk_lines else ""
     if disk_out:
         parts = disk_out.split()
         pct = int(parts[4].replace("%", ""))
@@ -150,10 +167,10 @@ def main():
         else:
             print(ok(msg))
 
-    clips_out, _ = run("du -sh /mnt/sentinel-data/clips/ 2>/dev/null")
+    clips_out, _ = run(["du", "-sh", "/mnt/sentinel-data/clips/"])
     if clips_out:
         print(info(f"Clips: {clips_out.split()[0]}"))
-    db_out, _ = run("du -sh /mnt/sentinel-data/analytics/ 2>/dev/null")
+    db_out, _ = run(["du", "-sh", "/mnt/sentinel-data/analytics/"])
     if db_out:
         print(info(f"Database: {db_out.split()[0]}"))
 
@@ -179,7 +196,11 @@ def main():
     # Check CUDA
     try:
         cuda_out, cuda_ok = run(
-            "/opt/sentinel/venv/bin/python -c \"import torch; print(torch.cuda.is_available())\"",
+            [
+                "/opt/sentinel/venv/bin/python",
+                "-c",
+                "import torch; print(torch.cuda.is_available())",
+            ],
             timeout=15,
         )
         if cuda_ok and "True" in cuda_out:
@@ -207,25 +228,37 @@ def main():
 
     # --- Network ---
     print(section("Network"))
-    ip_out, _ = run("hostname -I")
+    ip_out, _ = run(["hostname", "-I"])
     if ip_out:
         print(ok(f"IP: {ip_out.split()[0]}"))
 
     # Check API endpoint
-    api_out, api_ok = run("curl -s -k https://localhost:8443/health")
+    api_out, api_ok = run(["curl", "-s", "-k", "https://localhost:8443/health"])
     if api_ok and "ok" in api_out:
         print(ok("API: responding"))
     else:
         print(fail(f"API: not responding ({api_out[:50]})"))
 
     # Check external connectivity
-    ext_out, ext_ok = run("curl -s --max-time 3 https://api.telegram.org/ -o /dev/null -w '%{http_code}'")
-    if ext_ok and ext_out.strip("'") == "200":
+    ext_out, ext_ok = run(
+        [
+            "curl",
+            "-s",
+            "--max-time",
+            "3",
+            "https://api.telegram.org/",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+        ]
+    )
+    if ext_ok and ext_out.strip() == "200":
         print(ok("Internet: connected (Telegram reachable)"))
     else:
         print(warn("Internet: cannot reach Telegram API"))
 
-    redis_out, redis_ok = run("redis-cli ping")
+    redis_out, redis_ok = run(["redis-cli", "ping"])
     if redis_ok and "PONG" in redis_out:
         print(ok("Redis: responding"))
     else:
@@ -233,19 +266,18 @@ def main():
 
     # --- Recent Errors ---
     print(section("Recent Errors (last 20)"))
+    err_pattern = re.compile(r"error|fail|exception|traceback", re.IGNORECASE)
+    found_any_error = False
     for svc in ["sentinel-inference", "sentinel-api", "sentinel-worker", "sentinel-watchdog"]:
-        errors_out, _ = run(
-            f"journalctl -u {svc} --no-pager -n 100 2>/dev/null | grep -i 'error\\|fail\\|exception\\|traceback' | tail -5"
-        )
-        if errors_out:
+        raw_log, _ = run(["journalctl", "-u", svc, "--no-pager", "-n", "100"])
+        matched = [line for line in raw_log.splitlines() if err_pattern.search(line)]
+        if matched:
+            found_any_error = True
             print(f"  {YELLOW}{svc}:{RESET}")
-            for line in errors_out.split("\n")[:5]:
+            for line in matched[-5:]:
                 print(f"    {line.strip()[:120]}")
 
-    if not any(
-        run(f"journalctl -u {s} --no-pager -n 100 2>/dev/null | grep -ic 'error\\|fail'")[0]
-        for s in ["sentinel-inference", "sentinel-api", "sentinel-worker"]
-    ):
+    if not found_any_error:
         print(ok("No recent errors found"))
 
     # --- License ---
@@ -269,7 +301,7 @@ def main():
 
     # --- Summary ---
     print(section("Summary"))
-    uptime_out, _ = run("uptime -p")
+    uptime_out, _ = run(["uptime", "-p"])
     print(info(f"Uptime: {uptime_out}"))
 
     print()

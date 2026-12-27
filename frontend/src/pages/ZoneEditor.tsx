@@ -147,9 +147,23 @@ export default function ZoneEditor() {
       const originalIds = new Set(originalZones.map((z) => String(z.id)));
       const templateShapes = currentZones.filter((z) => !PATTERN_ZONE_TYPES.has(z.zone_type));
       const patternShapes = currentZones.filter((z) => PATTERN_ZONE_TYPES.has(z.zone_type));
+      const origTemplateZones = originalZones.filter((z) => !PATTERN_ZONE_TYPES.has(z.zone_type));
       const origPatternZones = originalZones.filter((z) => PATTERN_ZONE_TYPES.has(z.zone_type));
+      const minRequired = template ? (template.minZones ?? (template.key === "anti_theft" ? 2 : 1)) : 1;
 
-      if (template && templateShapes.length >= (template.minZones ?? (template.key === "anti_theft" ? 2 : 1))) {
+      if (
+        template &&
+        (origTemplateZones.length > 0 || templateShapes.length > 0) &&
+        templateShapes.length < minRequired
+      ) {
+        setError(
+          `${template.name} requires at least ${minRequired} zone${minRequired === 1 ? "" : "s"}. Draw the missing zone${minRequired === 1 ? "" : "s"} before saving.`,
+        );
+        setSaving(false);
+        return;
+      }
+
+      if (template && templateShapes.length >= minRequired) {
         const replaceRes = await zonesApi.replaceProfile(
           numProfileId,
           templateShapes.map((shape) => ({
@@ -173,19 +187,37 @@ export default function ZoneEditor() {
           return;
         }
         // replaceProfile replaces all profile zones; recreate Early Warning zones via /api/zones.
+        const failedPatterns: string[] = [];
         for (const pShape of patternShapes) {
           const fallbackConfig =
             pShape.zone_type === "pattern_exclusion"
               ? { patterns: [...PATTERN_KEYS] }
               : { dwell_s: 300 };
-          await zonesApi.create({
-            profile_id: numProfileId,
-            camera_id: cameraId,
-            name: pShape.name,
-            zone_type: pShape.zone_type,
-            polygon: pShape.points,
-            config: pShape.config ?? fallbackConfig,
-          });
+          try {
+            await zonesApi.create({
+              profile_id: numProfileId,
+              camera_id: cameraId,
+              name: pShape.name,
+              zone_type: pShape.zone_type,
+              polygon: pShape.points,
+              config: pShape.config ?? fallbackConfig,
+            });
+          } catch {
+            failedPatterns.push(pShape.name);
+          }
+        }
+        if (failedPatterns.length > 0) {
+          try {
+            const { data: refreshed } = await zonesApi.list({ profile_id: numProfileId });
+            setOriginalZones(refreshed);
+          } catch {
+            // Keep existing baseline; user can retry or reload.
+          }
+          setError(
+            `Profile zones were saved, but failed to recreate ${failedPatterns.length} Early Warning zone${failedPatterns.length === 1 ? "" : "s"} (${failedPatterns.join(", ")}). Please retry saving.`,
+          );
+          setSaving(false);
+          return;
         }
       } else {
         const keptPatternIds = new Set(
@@ -332,6 +364,7 @@ export default function ZoneEditor() {
       {/* Error banner */}
       {error && (
         <div
+          role="alert"
           className="rounded-lg px-4 py-3 text-sm text-red-400 animate-slide-in-up flex items-start gap-2"
           style={{
             background: "rgba(239, 68, 68, 0.08)",

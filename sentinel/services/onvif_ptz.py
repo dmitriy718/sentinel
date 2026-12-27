@@ -173,11 +173,16 @@ class PTZSlewArbitrator:
         else:  # pragma: no cover - live hardware transport
             import httpx
 
-            with httpx.Client(timeout=3.0) as client:
-                client.post(
+            with httpx.Client(
+                timeout=3.0,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                response = client.post(
                     endpoint_url,
                     content=envelope.encode("utf-8"),
                     headers={"Content-Type": "application/soap+xml; charset=utf-8"},
                 )
+                response.raise_for_status()
 
         return SlewDecision(True, "executed", pan, tilt, zoom)

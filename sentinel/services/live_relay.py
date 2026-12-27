@@ -225,9 +225,12 @@ def _sanitize_pt(raw_pt: Any, *, role: str, mode: str = "guard") -> dict[str, An
                 kp_clean.append([int(round(x)), int(round(y)), max(0, min(9, int(round(c))))])
             if valid_kp:
                 sk_clean.append({"b": box, "k": kp_clean})
-    inactive = sorted(
-        {k for k in (raw_pt.get("inactive") or []) if isinstance(k, str) and k in PATTERNS}
-    )[:16]
+    raw_inactive = raw_pt.get("inactive")
+    inactive = (
+        sorted({k for k in raw_inactive if isinstance(k, str) and k in PATTERNS})[:16]
+        if isinstance(raw_inactive, list)
+        else []
+    )
     is_shadow = bool(raw_pt.get("sh", False))
     privileged = role in {"owner", "admin"}
     had_shadow_fields = False
@@ -245,7 +248,8 @@ def _sanitize_pt(raw_pt: Any, *, role: str, mode: str = "guard") -> dict[str, An
         risk = _num(raw_pt.get("risk"), digits=2)
         if stage in STAGES and risk is not None:
             groups_clean: list[dict[str, Any]] = []
-            for grp in (raw_pt.get("groups") or [])[:8]:
+            raw_groups = raw_pt.get("groups")
+            for grp in (raw_groups if isinstance(raw_groups, list) else [])[:8]:
                 if not isinstance(grp, dict):
                     continue
                 gbox = _int_box(grp.get("b"))
@@ -304,10 +308,22 @@ def sanitize_packet(
     kind = packet.get("t")
     if kind == "p":
         zones = []
-        for zone in packet.get("zones") or []:
+        raw_zones = packet.get("zones")
+        for zone in raw_zones if isinstance(raw_zones, list) else []:
             if isinstance(zone, dict) and _int(zone.get("id")) is not None:
-                hits = [i for i in zone.get("hit") or [] if _int(i) is not None]
+                raw_hits = zone.get("hit")
+                hits = [
+                    i
+                    for i in (raw_hits if isinstance(raw_hits, list) else [])
+                    if _int(i) is not None
+                ]
                 zones.append({"id": zone["id"], "hit": hits[:64]})
+        raw_focus = packet.get("focus")
+        focus = (
+            [i for i in raw_focus if _int(i) is not None][:64]
+            if isinstance(raw_focus, list)
+            else []
+        )
         out_p: dict[str, Any] = {
             "t": "p",
             "seq": _int(packet.get("seq")),
@@ -318,7 +334,7 @@ def sanitize_packet(
             "fps": _num(packet.get("fps"), digits=1),
             "objs": _sanitize_objs(packet.get("objs")),
             "zones": zones[:64],
-            "focus": [i for i in packet.get("focus") or [] if _int(i) is not None][:64],
+            "focus": focus,
         }
         pt_clean = _sanitize_pt(packet.get("pt"), role=role, mode=mode)
         if pt_clean is not None:
@@ -719,8 +735,23 @@ class CameraChannel:
         for viewer in list(self.viewers):
             audience = (viewer.role, viewer.mode, viewer.names)
             if audience not in cache:
-                clean = sanitize_packet(packet, role=viewer.role, mode=viewer.mode, names=names, seen=seen)
-                cache[audience] = None if clean is None else json.dumps(clean, separators=(",", ":"))
+                try:
+                    clean = sanitize_packet(
+                        packet,
+                        role=viewer.role,
+                        mode=viewer.mode,
+                        names=names,
+                        seen=seen,
+                    )
+                    cache[audience] = (
+                        None if clean is None else json.dumps(clean, separators=(",", ":"))
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to sanitize live metadata packet for camera %s",
+                        self.camera_id,
+                    )
+                    cache[audience] = None
             text = cache[audience]
             if text is not None:
                 viewer.offer_meta(text)
@@ -728,6 +759,7 @@ class CameraChannel:
 
 _SHARED_MAIN_CLIENT = None
 _SHARED_MAIN_CLIENT_URL = None
+_SHARED_MAIN_INFLIGHT = 0
 
 
 async def faces_state_for(camera_id: int) -> str | None:
@@ -738,12 +770,14 @@ async def faces_state_for(camera_id: int) -> str | None:
     from sentinel.faces.live import FACE_STATUS_KEY  # noqa: PLC0415
     from sentinel.faces.service import HEARTBEAT_KEY, read_heartbeat  # noqa: PLC0415
 
-    global _SHARED_MAIN_CLIENT, _SHARED_MAIN_CLIENT_URL
+    global _SHARED_MAIN_CLIENT, _SHARED_MAIN_CLIENT_URL, _SHARED_MAIN_INFLIGHT
     url = load_config().redis.url
     loop = asyncio.get_running_loop()
     client = _SHARED_MAIN_CLIENT
-    close_after = False
+    stale_to_close = None
     if client is None or _SHARED_MAIN_CLIENT_URL != url or getattr(client, "_loop", None) is not loop:
+        if client is not None and _SHARED_MAIN_INFLIGHT == 0:
+            stale_to_close = client
         client = _main_redis_async()
         try:
             client._loop = loop
@@ -751,15 +785,17 @@ async def faces_state_for(camera_id: int) -> str | None:
             pass
         _SHARED_MAIN_CLIENT = client
         _SHARED_MAIN_CLIENT_URL = url
+    if stale_to_close is not None:
+        await _close_quietly(stale_to_close)
+    _SHARED_MAIN_INFLIGHT += 1
     try:
         raw_status, raw_beat = await client.mget([FACE_STATUS_KEY, HEARTBEAT_KEY])
     except (redis_lib.RedisError, OSError):
-        _SHARED_MAIN_CLIENT = None
-        close_after = True
+        if _SHARED_MAIN_CLIENT is client:
+            _SHARED_MAIN_CLIENT = None
         return None
     finally:
-        if close_after:
-            await _close_quietly(client)
+        _SHARED_MAIN_INFLIGHT = max(0, _SHARED_MAIN_INFLIGHT - 1)
     try:
         status = _json.loads(raw_status) if raw_status else {}
     except ValueError:
@@ -843,6 +879,10 @@ class LiveHub:
             except (redis_lib.RedisError, OSError):
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
+            except Exception:
+                logger.exception("Unexpected error in remote revocation listener; retrying")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
             finally:
                 try:
                     await pubsub.aclose()
@@ -878,8 +918,11 @@ class LiveHub:
         if self._counted(self.viewers) >= limits.per_process:
             raise LimitExceeded("This server is at its live viewer limit")
         channel = self.channels.get(viewer.camera_id)
-        if channel is not None and self._counted(channel.viewers) >= limits.per_camera:
-            raise LimitExceeded("This camera is at its live viewer limit")
+        if channel is not None:
+            if channel.tenant_id != viewer.tenant_id:
+                raise PermissionError("Camera channel tenant mismatch")
+            if self._counted(channel.viewers) >= limits.per_camera:
+                raise LimitExceeded("This camera is at its live viewer limit")
         if self._counted(v for v in self.viewers if v.user_id == viewer.user_id) >= limits.per_user:
             raise LimitExceeded("You have too many live views open")
         if channel is None:

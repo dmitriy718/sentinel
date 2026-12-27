@@ -1,7 +1,7 @@
 /**
  * Synchronized Multi-Camera Historical Incident Replay Wall (F4.19).
  */
-import React, { useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 
 export interface ReplayTimelineEvent {
   alert_id: number;
@@ -24,9 +24,27 @@ export const IncidentReplayWall: React.FC<IncidentReplayWallProps> = ({
   durationS,
   events,
 }) => {
+  const scrubberId = useId();
+  const maxDurationS = Math.max(1, durationS);
   const [cursorS, setCursorS] = useState(0);
   const [speed, setSpeed] = useState<0.5 | 1 | 2>(1);
   const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    if (!playing) return;
+    const stepMs = 250;
+    const timer = window.setInterval(() => {
+      setCursorS((prev) => {
+        const next = prev + (stepMs / 1000) * speed;
+        if (next >= maxDurationS) {
+          setPlaying(false);
+          return maxDurationS;
+        }
+        return next;
+      });
+    }, stepMs);
+    return () => window.clearInterval(timer);
+  }, [playing, speed, maxDurationS]);
 
   const activeEvents = events.filter((ev) => Math.abs(ev.offset_s - cursorS) <= 2.0);
 
@@ -90,14 +108,14 @@ export const IncidentReplayWall: React.FC<IncidentReplayWallProps> = ({
       </div>
 
       <div className="space-y-1">
-        <label htmlFor="replay-scrubber" className="sr-only">
+        <label htmlFor={scrubberId} className="sr-only">
           Incident replay timeline position
         </label>
         <input
-          id="replay-scrubber"
+          id={scrubberId}
           type="range"
           min={0}
-          max={Math.max(1, durationS)}
+          max={maxDurationS}
           step={0.5}
           value={cursorS}
           onChange={(e) => setCursorS(Number(e.target.value))}

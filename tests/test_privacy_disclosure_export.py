@@ -205,8 +205,13 @@ def test_verifiable_manifest_signature_and_tamper_detection(tmp_path):
         assert manifest["frames"][0]["height"] == 96
         assert "da-office@county.gov" not in json.dumps(manifest)
 
-    # Clean verification (bundle key, pinned key, and RoT enrollment)
-    clean_bundle = verify_disclosure_pack_zip(zip_path)
+    # Default call without pinned key or RoT fails closed (H10)
+    untrusted_bundle = verify_disclosure_pack_zip(zip_path)
+    assert untrusted_bundle.valid is False
+    assert untrusted_bundle.signature_valid is False
+
+    # Clean verification (explicit self-signed opt-in, pinned key, and RoT enrollment)
+    clean_bundle = verify_disclosure_pack_zip(zip_path, allow_self_signed_bundle=True)
     assert clean_bundle.valid is True
     assert clean_bundle.signature_valid is True
     assert clean_bundle.frames_valid is True
@@ -546,7 +551,8 @@ async def test_api_fails_closed_without_boxes_and_on_io_error(db_engine, monkeyp
             assert packs[0].status == "failed"
             assert packs[1].status == "completed"
             assert packs[2].status == "failed"
-            assert "disk full" in (packs[2].failure_reason or "")
+            assert packs[2].failure_reason == "disclosure_export_failed:OSError"
+            assert "disk full" not in (packs[2].failure_reason or "")
             assert packs[2].redacted_archive_path is None
             failed_pack_id = packs[2].id
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import threading
 from typing import Any, Literal
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import get_current_user, get_db_session, require_write_access
 from sentinel.models.camera import Camera
+from sentinel.models.floor_plan import FloorPlan
 from sentinel.models.sensor import RadarSensor, ThermalConfig
 from sentinel.models.user import User
 from sentinel.models.zone import Zone
@@ -138,6 +140,27 @@ class RadarIngestRequest(BaseModel):
     targets: list[RadarPointIn] = Field(default_factory=list, max_length=128)
 
 
+_MAX_THERMAL_DIM = 256
+_MAX_THERMAL_PIXELS = 65_536
+
+
+async def _require_tenant_camera(
+    session: AsyncSession, tenant_id: int, camera_id: int
+) -> Camera:
+    cam = (
+        await session.execute(
+            select(Camera).where(
+                Camera.id == camera_id,
+                Camera.tenant_id == tenant_id,
+                Camera.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if cam is None:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    return cam
+
+
 @router.post("/radar", status_code=status.HTTP_201_CREATED)
 async def create_radar_sensor(
     body: RadarSensorCreate,
@@ -145,6 +168,19 @@ async def create_radar_sensor(
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     require_write_access(user)
+    if body.camera_id is not None:
+        await _require_tenant_camera(session, user.tenant_id, body.camera_id)
+    if body.floor_plan_id is not None:
+        fp = (
+            await session.execute(
+                select(FloorPlan.id).where(
+                    FloorPlan.id == body.floor_plan_id,
+                    FloorPlan.tenant_id == user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if fp is None:
+            raise HTTPException(status_code=404, detail="Floor plan not found")
     row = RadarSensor(
         tenant_id=user.tenant_id,
         floor_plan_id=body.floor_plan_id,
@@ -308,11 +344,19 @@ class ThermalEvaluateRequest(BaseModel):
         if self.peak_raw_count is None and self.raw_frame is None:
             raise ValueError("Provide either raw_frame (2D radiometric array) or peak_raw_count")
         if self.raw_frame is not None:
-            if len(self.raw_frame) < 2 or len(self.raw_frame) > 1024:
-                raise ValueError("raw_frame height must be between 2 and 1024")
+            if len(self.raw_frame) < 2 or len(self.raw_frame) > _MAX_THERMAL_DIM:
+                raise ValueError(
+                    f"raw_frame height must be between 2 and {_MAX_THERMAL_DIM}"
+                )
             row_len = len(self.raw_frame[0])
-            if row_len < 2 or row_len > 1024:
-                raise ValueError("raw_frame width must be between 2 and 1024")
+            if row_len < 2 or row_len > _MAX_THERMAL_DIM:
+                raise ValueError(
+                    f"raw_frame width must be between 2 and {_MAX_THERMAL_DIM}"
+                )
+            if len(self.raw_frame) * row_len > _MAX_THERMAL_PIXELS:
+                raise ValueError(
+                    f"raw_frame must not exceed {_MAX_THERMAL_PIXELS} pixels"
+                )
             for row in self.raw_frame:
                 if len(row) != row_len:
                     raise ValueError("raw_frame rows must all have equal length")
@@ -329,17 +373,9 @@ async def upsert_thermal_config(
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     require_write_access(user)
-    cam = (
-        await session.execute(
-            select(Camera).where(
-                Camera.id == body.camera_id,
-                Camera.tenant_id == user.tenant_id,
-                Camera.deleted_at.is_(None),
-            )
-        )
-    ).scalar_one_or_none()
-    if cam is None:
-        raise HTTPException(status_code=404, detail="Camera not found")
+    await _require_tenant_camera(session, user.tenant_id, body.camera_id)
+    if body.coupled_ptz_camera_id is not None:
+        await _require_tenant_camera(session, user.tenant_id, body.coupled_ptz_camera_id)
 
     cfg = (
         await session.execute(
@@ -400,20 +436,16 @@ async def calibrate_thermal_camera(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    import cv2
-
     require_write_access(user)
-    cam = (
-        await session.execute(
-            select(Camera).where(
-                Camera.id == camera_id,
-                Camera.tenant_id == user.tenant_id,
-                Camera.deleted_at.is_(None),
-            )
-        )
-    ).scalar_one_or_none()
-    if cam is None:
-        raise HTTPException(status_code=404, detail="Camera not found")
+    await _require_tenant_camera(session, user.tenant_id, camera_id)
+
+    try:
+        import cv2
+    except (ModuleNotFoundError, ImportError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OpenCV (cv2) is not available for thermal calibration",
+        ) from exc
 
     src_pts = np.asarray([p.thermal_xy for p in body.point_pairs], dtype=np.float64)
     dst_pts = np.asarray([p.optical_xy for p in body.point_pairs], dtype=np.float64)
@@ -423,30 +455,26 @@ async def calibrate_thermal_camera(
             detail="Calibration point pairs are collinear or degenerate",
         )
 
-    h_mat, _mask = cv2.findHomography(src_pts, dst_pts, method=0)
-    if h_mat is None or h_mat.shape != (3, 3) or not np.all(np.isfinite(h_mat)):
-        raise HTTPException(
-            status_code=422,
-            detail="Failed to solve valid 3x3 homography from calibration point pairs",
-        )
-    det = float(np.linalg.det(h_mat))
-    cond = float(np.linalg.cond(h_mat))
-    if not math.isfinite(det) or abs(det) <= 1e-6 or not math.isfinite(cond) or cond > 1e8:
-        raise HTTPException(
-            status_code=422,
-            detail="Solved homography matrix is singular or ill-conditioned",
-        )
+    def _solve_homography() -> tuple[Any, float]:
+        h_mat, _mask = cv2.findHomography(src_pts, dst_pts, method=0)
+        if h_mat is None or h_mat.shape != (3, 3) or not np.all(np.isfinite(h_mat)):
+            raise ValueError("Failed to solve valid 3x3 homography from calibration point pairs")
+        det = float(np.linalg.det(h_mat))
+        cond = float(np.linalg.cond(h_mat))
+        if not math.isfinite(det) or abs(det) <= 1e-6 or not math.isfinite(cond) or cond > 1e8:
+            raise ValueError("Solved homography matrix is singular or ill-conditioned")
+        src_h = np.column_stack([src_pts, np.ones(src_pts.shape[0], dtype=np.float64)])
+        proj_h = (h_mat @ src_h.T).T
+        if np.any(np.abs(proj_h[:, 2]) <= 1e-9):
+            raise ValueError("Homography produces projective singularity on calibration points")
+        proj_xy = proj_h[:, :2] / proj_h[:, 2:3]
+        rmse_val = float(np.sqrt(np.mean(np.sum((proj_xy - dst_pts) ** 2, axis=1))))
+        return h_mat, rmse_val
 
-    # Compute reprojection RMSE across matched pairs
-    src_h = np.column_stack([src_pts, np.ones(src_pts.shape[0], dtype=np.float64)])
-    proj_h = (h_mat @ src_h.T).T
-    if np.any(np.abs(proj_h[:, 2]) <= 1e-9):
-        raise HTTPException(
-            status_code=422,
-            detail="Homography produces projective singularity on calibration points",
-        )
-    proj_xy = proj_h[:, :2] / proj_h[:, 2:3]
-    rmse = float(np.sqrt(np.mean(np.sum((proj_xy - dst_pts) ** 2, axis=1))))
+    try:
+        h_mat, rmse = await asyncio.to_thread(_solve_homography)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     homography_list = [[float(v) for v in row] for row in h_mat.tolist()]
 
     cfg = (
@@ -657,17 +685,7 @@ async def fuse_sensor_observations(
 ) -> dict[str, Any]:
     """Ingest and correlate multi-modal observations for a tenant camera."""
     require_write_access(user)
-    cam = (
-        await session.execute(
-            select(Camera).where(
-                Camera.id == body.camera_id,
-                Camera.tenant_id == user.tenant_id,
-                Camera.deleted_at.is_(None),
-            )
-        )
-    ).scalar_one_or_none()
-    if cam is None:
-        raise HTTPException(status_code=404, detail="Camera not found")
+    await _require_tenant_camera(session, user.tenant_id, body.camera_id)
 
     privacy_active = body.radar_only_privacy
     if privacy_active is None:

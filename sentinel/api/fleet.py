@@ -11,9 +11,10 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.contracts import OperationResult, record_durable_job_transition
@@ -53,7 +54,11 @@ def _require_owner_or_admin(user: User) -> User:
     return user
 
 
+_NONPROD_OTA_FALLBACK_ROOT: Path | None = None
+
+
 def _ota_staging_root() -> Path:
+    global _NONPROD_OTA_FALLBACK_ROOT
     override = os.getenv("SENTINEL_OTA_STAGING_DIR")
     if override and override.strip():
         root = Path(override.strip())
@@ -70,9 +75,15 @@ def _ota_staging_root() -> Path:
         preferred.mkdir(parents=True, exist_ok=True)
         return preferred
     except OSError:
-        fallback = Path(tempfile.gettempdir()) / "sentinel-ota-staging"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+        if _NONPROD_OTA_FALLBACK_ROOT is None or not _NONPROD_OTA_FALLBACK_ROOT.is_dir():
+            _NONPROD_OTA_FALLBACK_ROOT = Path(
+                tempfile.mkdtemp(prefix="sentinel-ota-staging-")
+            )
+            try:
+                os.chmod(_NONPROD_OTA_FALLBACK_ROOT, 0o700)
+            except OSError:
+                pass
+        return _NONPROD_OTA_FALLBACK_ROOT
 
 
 def _tenant_staging_dir(tenant_id: int) -> Path:
@@ -338,7 +349,10 @@ async def create_ota_bundle(
     bundle_id = str(body.manifest["bundle_id"])
     existing = (
         await session.execute(
-            select(FleetOTABundle.id).where(FleetOTABundle.bundle_id == bundle_id)
+            select(FleetOTABundle.id).where(
+                FleetOTABundle.tenant_id == user.tenant_id,
+                FleetOTABundle.bundle_id == bundle_id,
+            )
         )
     ).scalar_one_or_none()
     if existing is not None:
@@ -359,7 +373,14 @@ async def create_ota_bundle(
         status="manifest_staged",
     )
     session.add(row)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"OTA bundle_id {bundle_id!r} already exists",
+        ) from exc
     await session.refresh(row)
     return _serialize_bundle(row)
 
@@ -434,6 +455,12 @@ async def upload_ota_artifact(
                     raise HTTPException(
                         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail="JSON upload must include non-empty 'artifact_b64'",
+                    )
+                max_b64_len = ((max_bytes + 2) // 3) * 4
+                if len(b64_data) > max_b64_len:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Artifact exceeds maximum size of {max_bytes} bytes",
                     )
                 try:
                     decoded = base64.b64decode(b64_data, validate=True)
@@ -923,14 +950,19 @@ async def rollback_ota_bundle(
 
 @router.get("/bundles")
 async def list_ota_bundles(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
+    _require_owner_or_admin(user)
     rows = (
         await session.execute(
             select(FleetOTABundle)
             .where(FleetOTABundle.tenant_id == user.tenant_id)
             .order_by(FleetOTABundle.ota_sequence.desc())
+            .limit(limit)
+            .offset(offset)
         )
     ).scalars().all()
     return {"bundles": [_serialize_bundle(r) for r in rows]}

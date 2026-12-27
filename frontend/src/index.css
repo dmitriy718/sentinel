@@ -174,6 +174,13 @@
     box-shadow: 0 4px 12px rgba(245, 158, 11, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.15);
   }
 
+  .btn-primary:focus-visible,
+  .btn-secondary:focus-visible,
+  .btn-ghost:focus-visible {
+    outline: 2px solid #fbbf24;
+    outline-offset: 2px;
+  }
+
   .btn-secondary {
     @apply px-4 py-2.5 rounded-lg text-sm font-medium transition-all duration-200 active:scale-[0.98];
     background: rgba(42, 53, 72, 0.5);

@@ -7,6 +7,7 @@ allowing operators to search using natural English queries (e.g. "person in yell
 from __future__ import annotations
 
 import logging
+import math
 import struct
 import threading
 from datetime import datetime, timedelta, timezone
@@ -152,14 +153,20 @@ def embed_text(query: str) -> Any:
 
 def bytes_to_embedding(data: bytes) -> Any:
     """Convert packed float32 bytes back to a vector representation."""
-    if not data:
+    if not data or len(data) % 4 != 0:
         return None
     if np is not None:
-        return np.frombuffer(data, dtype=np.float32)
+        arr = np.frombuffer(data, dtype=np.float32)
+        if arr.size == 0 or not np.all(np.isfinite(arr)):
+            return None
+        return arr
     count = len(data) // 4
     if count == 0:
         return None
-    return struct.unpack(f"{count}f", data)
+    vals = struct.unpack(f"{count}f", data)
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    return vals
 
 
 def cosine_similarity(a: Any, b: Any) -> float:
@@ -227,13 +234,15 @@ async def search_frames_db(
     if query_vec is None:
         return [], 0
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    clamped_hours = max(1, min(8760, int(hours)))
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=clamped_hours)
     stmt = select(FrameEmbedding).where(
         FrameEmbedding.tenant_id == tenant_id,
         FrameEmbedding.created_at >= cutoff,
     )
     if camera_id is not None:
         stmt = stmt.where(FrameEmbedding.camera_id == camera_id)
+    stmt = stmt.order_by(FrameEmbedding.created_at.desc()).limit(5000)
 
     result = await session.execute(stmt)
     records = result.scalars().all()

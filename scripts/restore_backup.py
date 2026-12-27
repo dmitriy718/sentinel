@@ -15,6 +15,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from typing import Any
+from urllib.parse import quote
 import uuid
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -73,7 +74,8 @@ def _verify_restored_postconditions(restored_db: Path) -> dict[str, Any]:
 
     if restored_db.is_file():
         try:
-            conn = sqlite3.connect(f"file:{restored_db.as_posix()}?mode=ro", uri=True)
+            encoded_db_path = quote(restored_db.resolve().as_posix(), safe="/")
+            conn = sqlite3.connect(f"file:{encoded_db_path}?mode=ro", uri=True)
             try:
                 row = conn.execute("PRAGMA integrity_check").fetchone()
                 sqlite_integrity_result = str(row[0]) if row else "empty"

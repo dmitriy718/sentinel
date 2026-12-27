@@ -37,19 +37,33 @@ export function ExitIntent() {
 
   // Track SPA page views across route changes
   useEffect(() => {
-    const count = parseInt(sessionStorage.getItem(PAGEVIEW_KEY) ?? '0', 10) + 1;
-    sessionStorage.setItem(PAGEVIEW_KEY, String(count));
+    try {
+      const count = parseInt(sessionStorage.getItem(PAGEVIEW_KEY) ?? '0', 10) + 1;
+      sessionStorage.setItem(PAGEVIEW_KEY, String(count));
+    } catch {
+      // sessionStorage may be blocked in restricted browsing contexts.
+    }
   }, [pathname]);
 
   // Register exit-intent listener
   useEffect(() => {
-    const alreadyShown = sessionStorage.getItem(SESSION_KEY) === 'true';
+    let alreadyShown = false;
+    try {
+      alreadyShown = sessionStorage.getItem(SESSION_KEY) === 'true';
+    } catch {
+      return;
+    }
     if (alreadyShown) return;
 
     function handleMouseLeave(e: MouseEvent) {
       if (e.clientY > 10) return;
 
-      const pageViews = parseInt(sessionStorage.getItem(PAGEVIEW_KEY) ?? '0', 10);
+      let pageViews = 0;
+      try {
+        pageViews = parseInt(sessionStorage.getItem(PAGEVIEW_KEY) ?? '0', 10);
+      } catch {
+        return;
+      }
       if (pageViews < 2) return;
 
       if (!ALLOWED_PATHS.includes(window.location.pathname)) return;
@@ -64,7 +78,11 @@ export function ExitIntent() {
 
       previousFocusRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      sessionStorage.setItem(SESSION_KEY, 'true');
+      try {
+        sessionStorage.setItem(SESSION_KEY, 'true');
+      } catch {
+        // Ignore storage write errors when showing the modal for this visit.
+      }
       setVisible(true);
       trackEvent('exit_intent_shown', { path: window.location.pathname });
     }

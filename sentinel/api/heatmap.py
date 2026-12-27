@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 
 import redis.asyncio as redis_async
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,11 +41,12 @@ async def get_heatmap(
     # Verify camera belongs to tenant
     cam_result = await session.execute(
         select(Camera).where(
-            Camera.id == camera_id, Camera.tenant_id == user.tenant_id
+            Camera.id == camera_id,
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
         )
     )
     if cam_result.scalar_one_or_none() is None:
-        from fastapi import HTTPException
         raise HTTPException(status_code=404, detail="Camera not found")
 
     config = load_config()
@@ -91,17 +92,19 @@ async def get_heatmap(
 async def get_heatmap_history(
     camera_id: int,
     hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(100, ge=1, le=500),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Get stored heatmap history for a camera."""
     cam_result = await session.execute(
         select(Camera).where(
-            Camera.id == camera_id, Camera.tenant_id == user.tenant_id
+            Camera.id == camera_id,
+            Camera.tenant_id == user.tenant_id,
+            Camera.deleted_at.is_(None),
         )
     )
     if cam_result.scalar_one_or_none() is None:
-        from fastapi import HTTPException
         raise HTTPException(status_code=404, detail="Camera not found")
 
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
@@ -113,6 +116,7 @@ async def get_heatmap_history(
             HeatmapData.period_start >= cutoff,
         )
         .order_by(HeatmapData.period_start.desc())
+        .limit(limit)
     )
 
     return [

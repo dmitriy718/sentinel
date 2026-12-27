@@ -46,8 +46,10 @@ function renderPlayer(extra: Partial<React.ComponentProps<typeof AIVisionPlayer>
 async function liveSocket() {
   await waitFor(() => expect(FakeSocket.instances.length).toBeGreaterThan(0))
   const socket = FakeSocket.instances[0]
-  socket.open()
-  socket.message({ t: 'hello', cam: 4, role: 'owner', mode: 'guard', modes: ['guard', 'analyst', 'cinematic'], names: false, expires_in: 900, max_fps: 15 })
+  act(() => {
+    socket.open()
+    socket.message({ t: 'hello', cam: 4, role: 'owner', mode: 'guard', modes: ['guard', 'analyst', 'cinematic'], names: false, expires_in: 900, max_fps: 15 })
+  })
   return socket
 }
 
@@ -71,8 +73,10 @@ describe('AIVisionPlayer', () => {
     expect(socket.url).toContain('/ws/live/4?ticket=ticket-xyz')
     expect(onStatusChange).toHaveBeenCalledWith('live')
     const now = Date.now() / 1000
-    socket.message(frame(1, now))
-    socket.message(perception(1, now))
+    act(() => {
+      socket.message(frame(1, now))
+      socket.message(perception(1, now))
+    })
     const hud = await screen.findByRole('group', { name: 'AI Vision status' })
     await waitFor(() => expect(within(hud).getByText(/AI 10\.0 fps/)).toBeInTheDocument(), { timeout: 2000 })
     expect(within(hud).getByText(/GPU ms 6\.4/)).toBeInTheDocument()
@@ -84,11 +88,15 @@ describe('AIVisionPlayer', () => {
     renderPlayer()
     const socket = await liveSocket()
     const now = Date.now() / 1000
-    socket.message(frame(1, now))
-    socket.message(perception(1, now))
+    act(() => {
+      socket.message(frame(1, now))
+      socket.message(perception(1, now))
+    })
     for (let i = 2; i < 30; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 60))
-      socket.message(frame(i, now + i / 15))
+      act(() => {
+        socket.message(frame(i, now + i / 15))
+      })
     }
     expect(await screen.findByText('AI PAUSED – video only', {}, { timeout: 2500 })).toBeInTheDocument()
   })
@@ -96,7 +104,9 @@ describe('AIVisionPlayer', () => {
   it('pins alert banners with a link to the alerts page', async () => {
     renderPlayer()
     const socket = await liveSocket()
-    socket.message({ t: 'e', kind: 'alert', seq: 1, ts: Date.now() / 1000, id: 3, sev: 'critical', type: 'intrusion', text: 'ALERT · Intrusion · Lobby', event: 'e1', flood: false })
+    act(() => {
+      socket.message({ t: 'e', kind: 'alert', seq: 1, ts: Date.now() / 1000, id: 3, sev: 'critical', type: 'intrusion', text: 'ALERT · Intrusion · Lobby', event: 'e1', flood: false })
+    })
     const banner = await screen.findByRole('alert', {}, { timeout: 2000 })
     expect(banner).toHaveTextContent('ALERT · Intrusion · Lobby')
     expect(within(banner).getByRole('link', { name: 'Open alerts' })).toHaveAttribute('href', '/alerts?camera_id=4')
@@ -105,7 +115,9 @@ describe('AIVisionPlayer', () => {
   it('reports viewer limits to the operator', async () => {
     renderPlayer()
     await waitFor(() => expect(FakeSocket.instances.length).toBe(1))
-    FakeSocket.instances[0].serverClose(4429)
+    act(() => {
+      FakeSocket.instances[0].serverClose(4429)
+    })
     expect(await screen.findByText(/Viewer limit reached/)).toBeInTheDocument()
   })
 
@@ -129,13 +141,15 @@ describe('AIVisionPlayer', () => {
     ])
 
     // 1. Packet with skeletons + inactive pattern, NO risk (gate closed or below threshold): meter must NOT render
-    socket.message(frame(1, now))
-    socket.message({
-      ...perception(1, now),
-      pt: {
-        sk: [{ b: [10, 10, 200, 400], k: distinctiveKeypoints }],
-        inactive: ['contact_impulse'],
-      },
+    act(() => {
+      socket.message(frame(1, now))
+      socket.message({
+        ...perception(1, now),
+        pt: {
+          sk: [{ b: [10, 10, 200, 400], k: distinctiveKeypoints }],
+          inactive: ['contact_impulse'],
+        },
+      })
     })
 
     await waitFor(
@@ -148,17 +162,19 @@ describe('AIVisionPlayer', () => {
     expect(screen.queryByRole('meter')).toBeNull()
 
     // 2. Packet with pt.risk present (gate open & >= early-warning threshold) + welfare stage + shadow indicator
-    socket.message(frame(2, now + 0.08))
-    socket.message({
-      ...perception(2, now + 0.08),
-      pt: {
-        sk: [{ b: [10, 10, 200, 400], k: distinctiveKeypoints }],
-        inactive: ['contact_impulse'],
-        risk: 0.78,
-        stage: 'welfare',
-        groups: [{ b: [10, 10, 200, 400], pattern: 'person_down', level: 'high' }],
-        sh: true,
-      },
+    act(() => {
+      socket.message(frame(2, now + 0.08))
+      socket.message({
+        ...perception(2, now + 0.08),
+        pt: {
+          sk: [{ b: [10, 10, 200, 400], k: distinctiveKeypoints }],
+          inactive: ['contact_impulse'],
+          risk: 0.78,
+          stage: 'welfare',
+          groups: [{ b: [10, 10, 200, 400], pattern: 'person_down', level: 'high' }],
+          sh: true,
+        },
+      })
     })
 
     const meter = await screen.findByRole('meter', { name: 'Event score (uncalibrated)' }, { timeout: 2500 })
@@ -231,7 +247,9 @@ describe('LiveHUD modes', () => {
     expect(analyst).toBeDisabled()
     expect(analyst).toHaveAttribute('title', 'Analyst mode is available to owners and administrators')
     expect(screen.getByRole('radio', { name: 'Guard' })).toHaveAttribute('aria-checked', 'true')
-    screen.getByRole('radio', { name: 'Cinematic' }).click()
+    act(() => {
+      screen.getByRole('radio', { name: 'Cinematic' }).click()
+    })
     expect(onModeChange).toHaveBeenCalledWith('cinematic')
   })
 

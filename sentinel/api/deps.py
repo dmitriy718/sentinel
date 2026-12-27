@@ -137,7 +137,12 @@ def create_refresh_token(user_id: int, session_id: int, jti: str) -> str:
 def decode_token(token: str, *, expected_type: str | None = None) -> dict[str, Any]:
     """Decode a JWT and optionally enforce its token type."""
     try:
-        payload = jwt.decode(token, _get_jwt_secret(), algorithms=[_ALGORITHM])
+        payload = jwt.decode(
+            token,
+            _get_jwt_secret(),
+            algorithms=[_ALGORITHM],
+            options={"require": ["exp", "sub", "type"]},
+        )
     except jwt.InvalidTokenError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token"
@@ -274,7 +279,7 @@ def require_strict_owner(user: User) -> User:
 
 def require_platform_admin(user: User) -> User:
     """Enforce the installation-wide administration boundary."""
-    if not user.is_platform_admin:
+    if not user.is_active or not user.is_platform_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Platform administrator access required",

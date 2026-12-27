@@ -62,8 +62,13 @@ async def download_timelapse(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Download a timelapse video file."""
-    # Prevent path traversal
-    if "/" in filename or "\\" in filename or ".." in filename:
+    # Prevent path traversal and enforce .mp4 extension
+    if (
+        "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or not filename.lower().endswith(".mp4")
+    ):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
     config = load_config()
@@ -84,6 +89,8 @@ async def download_timelapse(
     try:
         root = get_timelapse_dir(config, user.tenant_id, create=False).resolve()
         file_path = root / filename
+        if file_path.is_symlink():
+            raise HTTPException(status_code=404, detail="Timelapse not found")
         resolved = file_path.resolve(strict=True)
         resolved.relative_to(root)
     except (FileNotFoundError, OSError, ValueError):
@@ -93,4 +100,8 @@ async def download_timelapse(
         str(resolved),
         media_type="video/mp4",
         filename=filename,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
     )

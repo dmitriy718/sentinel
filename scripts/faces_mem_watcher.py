@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import time
 from typing import Any, Callable
+import uuid
 
 
 def _utc_iso(ts: float | None = None) -> str:
@@ -173,13 +174,13 @@ def inspect_container_memory(container: str) -> tuple[float, int, bool] | None:
         return None
     try:
         st_raw = subprocess.check_output(
-            [docker, "stats", "--no-stream", "--format", "{{.MemPerc}}", container],
+            [docker, "stats", "--no-stream", "--format", "{{.MemPerc}}", "--", container],
             stderr=subprocess.DEVNULL,
             timeout=6.0,
             text=True,
         ).strip()
         insp_raw = subprocess.check_output(
-            [docker, "inspect", "--format", "{{.HostConfig.Memory}}|{{.State.OOMKilled}}", container],
+            [docker, "inspect", "--format", "{{.HostConfig.Memory}}|{{.State.OOMKilled}}", "--", container],
             stderr=subprocess.DEVNULL,
             timeout=6.0,
             text=True,
@@ -210,9 +211,12 @@ def persist_compose_override_limit(compose_path: Path, service_name: str, new_li
             updated = svc_pattern.sub(rf"\1    mem_limit: {new_limit_mb}m\n", text, count=1)
         else:
             return False
-    tmp = compose_path.with_suffix(compose_path.suffix + ".tmp")
-    tmp.write_text(updated, encoding="utf-8")
-    tmp.replace(compose_path)
+    tmp = compose_path.with_name(f".{compose_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(updated, encoding="utf-8")
+        tmp.replace(compose_path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return True
 
 
@@ -229,7 +233,7 @@ def apply_container_memory_limit(
         raise RuntimeError("docker CLI not found")
     swap_mb = new_limit_mb * 2
     subprocess.run(
-        [docker, "update", "--memory", f"{new_limit_mb}m", "--memory-swap", f"{swap_mb}m", container],
+        [docker, "update", "--memory", f"{new_limit_mb}m", "--memory-swap", f"{swap_mb}m", "--", container],
         check=True,
         timeout=15.0,
     )
@@ -239,9 +243,12 @@ def apply_container_memory_limit(
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def main() -> int:

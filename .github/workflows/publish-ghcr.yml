@@ -46,6 +46,13 @@ jobs:
         id: ver
         run: |
           VERSION="$(python3 -c 'from sentinel.version import __version__; print(__version__)')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+            if [ "${TAG_VER}" != "${VERSION}" ]; then
+              echo "Tag ${GITHUB_REF} does not match sentinel/version.py (${VERSION})" >&2
+              exit 1
+            fi
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
 

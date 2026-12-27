@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+from urllib.parse import urlsplit
 
-from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,25 +17,29 @@ from sentinel.api.deps import (
     require_owner_or_admin,
     require_write_access,
 )
+from sentinel.config import load_config
 from sentinel.models.camera import Camera
 from sentinel.models.ha_bridge import HABridgeConfig
 from sentinel.models.user import User
 from sentinel.services.ha_bridge import HomeAssistantDiscoveryBuilder, global_ha_bridge
 from sentinel.utils.audit import log_audit
-from sentinel.utils.security import decrypt_value, encrypt_value, get_device_key
+from sentinel.utils.security import decrypt_with_device_keys, encrypt_value, get_device_key
 
 router = APIRouter(prefix="/api/ha-bridge", tags=["ha-bridge"])
 
+_MQTT_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ALLOWED_RESTREAM_SCHEMES = frozenset({"http", "https", "rtsp", "rtsps"})
+
 
 def resolve_mqtt_password(config: HABridgeConfig) -> str | None:
-    """Decrypt ``mqtt_password_enc`` with legacy plaintext fallback."""
+    """Decrypt ``mqtt_password_enc`` using active/previous device keys (no plaintext fallback in production)."""
     raw = config.mqtt_password_enc
     if not raw:
         return None
     try:
-        return decrypt_value(raw, get_device_key())
-    except (InvalidToken, ValueError):
-        if raw.startswith("gAAAA"):
+        return decrypt_with_device_keys(raw)
+    except Exception:
+        if raw.startswith("gAAAA") or load_config().environment == "production":
             return None
         return raw
 
@@ -44,10 +49,35 @@ class UpdateHABridgeConfigRequest(BaseModel):
     mqtt_broker_port: int = Field(1883, ge=1, le=65535)
     mqtt_username: str | None = Field(None, max_length=100)
     mqtt_password: str | None = Field(None, max_length=100)
-    discovery_prefix: str = Field("homeassistant", max_length=64)
-    topic_prefix: str = Field("sentinel", max_length=64)
+    discovery_prefix: str = Field("homeassistant", min_length=1, max_length=64)
+    topic_prefix: str = Field("sentinel", min_length=1, max_length=64)
     is_enabled: bool = True
     re_stream_base_url: str | None = Field(None, max_length=255)
+
+    @field_validator("discovery_prefix", "topic_prefix")
+    @classmethod
+    def validate_mqtt_prefix(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _MQTT_PREFIX_RE.fullmatch(cleaned):
+            raise ValueError("MQTT prefix may only contain letters, digits, '_' and '-'")
+        return cleaned
+
+    @field_validator("re_stream_base_url")
+    @classmethod
+    def validate_restream_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if any(ord(c) < 32 for c in cleaned):
+            raise ValueError("re_stream_base_url contains invalid control characters")
+        parsed = urlsplit(cleaned)
+        if parsed.scheme.lower() not in _ALLOWED_RESTREAM_SCHEMES or not parsed.hostname:
+            raise ValueError(
+                "re_stream_base_url must use http, https, rtsp, or rtsps with a valid host"
+            )
+        return cleaned
 
 
 class TestEventRequest(BaseModel):

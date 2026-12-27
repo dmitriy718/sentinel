@@ -147,6 +147,14 @@ def verify_owner_detached_signature(
         return False
 
 
+def _canonical_signed_at_iso(dt: datetime) -> str:
+    if dt.tzinfo is not None:
+        utc_dt = dt.astimezone(timezone.utc)
+    else:
+        utc_dt = dt.replace(tzinfo=timezone.utc)
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def _build_vault_quorum_mac_preimage(
     *,
     approval_id: int,
@@ -160,12 +168,18 @@ def _build_vault_quorum_mac_preimage(
     client_signature_b64: str | None,
     vault_epoch_id: int,
     nonce: str,
+    signed_at: datetime | str,
 ) -> bytes:
+    signed_at_str = (
+        _canonical_signed_at_iso(signed_at)
+        if isinstance(signed_at, datetime)
+        else str(signed_at)
+    )
     return (
         f"sentinel-quorum-sig-v1|{approval_id}|{request_id}|{tenant_id}|"
         f"{approver_user_id}|{decision}|{canonical_digest_sha256}|"
         f"{signature_scheme}|{key_id or ''}|{client_signature_b64 or ''}|"
-        f"{vault_epoch_id}|{nonce}"
+        f"{vault_epoch_id}|{nonce}|{signed_at_str}"
     ).encode("utf-8")
 
 
@@ -292,6 +306,7 @@ async def record_detached_approval_signature(
 
     nonce = secrets.token_hex(16)
     epoch_id = active_vault.current_epoch_id
+    now = datetime.now(timezone.utc)
     mac_preimage = _build_vault_quorum_mac_preimage(
         approval_id=approval.id,
         request_id=request.id,
@@ -304,6 +319,7 @@ async def record_detached_approval_signature(
         client_signature_b64=resolved_sig,
         vault_epoch_id=epoch_id,
         nonce=nonce,
+        signed_at=now,
     )
     mac_hex = active_vault.compute_quorum_mac(mac_preimage)
 
@@ -312,7 +328,6 @@ async def record_detached_approval_signature(
             DetachedApprovalSignature.approval_id == approval.id
         )
     )
-    now = datetime.now(timezone.utc)
     if existing_sig is not None:
         existing_sig.decision = approval.decision
         existing_sig.canonical_digest_sha256 = digest_hex
@@ -415,6 +430,12 @@ async def verify_request_approval_signatures(
                 f"Canonical request digest mismatch on approval #{approval.id}",
             )
 
+        if getattr(sig_row, "signed_at", None) is None:
+            return (
+                False,
+                set(),
+                f"Missing signed_at timestamp on approval #{approval.id}",
+            )
         mac_preimage = _build_vault_quorum_mac_preimage(
             approval_id=approval.id,
             request_id=request.id,
@@ -427,6 +448,7 @@ async def verify_request_approval_signatures(
             client_signature_b64=sig_row.client_signature_b64,
             vault_epoch_id=sig_row.vault_epoch_id,
             nonce=sig_row.nonce,
+            signed_at=sig_row.signed_at,
         )
         if not active_vault.verify_quorum_mac(mac_preimage, sig_row.vault_mac_hex):
             return (
@@ -620,6 +642,14 @@ def verify_provenance_receipt(
             "sei_chain_head": receipt.sei_chain_head.lower(),
             "sei_chain_valid": bool(receipt.sei_chain_valid),
             "remux_mode": receipt.remux_mode,
+            "gop_forensic_score": (
+                round(float(receipt.gop_forensic_score), 6)
+                if receipt.gop_forensic_score is not None
+                else None
+            ),
+            "model_sha256": receipt.model_sha256,
+            "trt_hmac": receipt.trt_hmac,
+            "calibration_version": receipt.calibration_version,
             "epoch_id": int(receipt.epoch_id),
             "public_key_fingerprint": receipt.public_key_fingerprint,
         }

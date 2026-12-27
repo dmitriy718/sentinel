@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.api.deps import (
@@ -15,6 +15,7 @@ from sentinel.api.deps import (
     get_db_session,
     require_owner_or_admin,
 )
+from sentinel.middleware.rate_limit import enforce_rate_limit
 from sentinel.models.plugin import InstalledPlugin
 from sentinel.models.user import User
 from sentinel.plugins.base import PluginManifest, PluginType
@@ -40,6 +41,9 @@ from sentinel.utils.audit import log_audit
 from sentinel.utils.tenant_scope import get_tenant_entity, tenant_select
 
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
+
+_PLUGIN_EXECUTE_SEMAPHORE = asyncio.Semaphore(4)
+_PLUGIN_EXECUTE_WAIT_TIMEOUT_S = 2.0
 
 _BUNDLE_KEYS = (
     "signed_onnx_bundle",
@@ -314,14 +318,6 @@ async def register_plugin(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Plugin '{payload.plugin_id}' is already installed",
         )
-    existing_any = await db.execute(
-        select(InstalledPlugin.id).where(InstalledPlugin.plugin_id == payload.plugin_id)
-    )
-    if existing_any.scalar_one_or_none() is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Plugin '{payload.plugin_id}' is already registered",
-        )
 
     runtime_config = _merge_runtime_config(payload)
     manifest = PluginManifest(
@@ -401,6 +397,16 @@ async def register_plugin(
         )
         await db.commit()
         await db.refresh(plugin_record)
+    except IntegrityError as exc:
+        await db.rollback()
+        if payload.plugin_id not in BUILTIN_PLUGIN_IDS:
+            global_plugin_registry.unregister_plugin(
+                payload.plugin_id, tenant_id=current_user.tenant_id
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Plugin '{payload.plugin_id}' is already installed",
+        ) from exc
     except Exception:
         if payload.plugin_id not in BUILTIN_PLUGIN_IDS:
             global_plugin_registry.unregister_plugin(
@@ -533,6 +539,7 @@ async def deactivate_plugin(
 async def execute_plugin(
     plugin_id: str,
     payload: ExecutePluginRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -542,6 +549,12 @@ async def execute_plugin(
     ``detail="plugin_not_executable_metadata_only"`` instead of synthetic bounding boxes.
     """
     require_owner_or_admin(current_user)
+    await enforce_rate_limit(
+        request,
+        identity=f"tenant:{current_user.tenant_id}:user:{current_user.id}",
+        group_override="plugins:execute",
+        limit_override=(20, 60),
+    )
 
     if plugin_id not in BUILTIN_PLUGIN_IDS:
         plugin = await _get_tenant_plugin(db, plugin_id, current_user.tenant_id)
@@ -585,6 +598,17 @@ async def execute_plugin(
         )
 
     try:
+        await asyncio.wait_for(
+            _PLUGIN_EXECUTE_SEMAPHORE.acquire(),
+            timeout=_PLUGIN_EXECUTE_WAIT_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Plugin execution capacity saturated; retry shortly",
+        ) from exc
+
+    try:
         detections = await asyncio.to_thread(_run_sync)
     except PluginNotExecutableError as exc:
         raise HTTPException(
@@ -610,6 +634,8 @@ async def execute_plugin(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
+    finally:
+        _PLUGIN_EXECUTE_SEMAPHORE.release()
 
     state = global_plugin_registry.get_plugin_state(
         plugin_id, tenant_id=current_user.tenant_id

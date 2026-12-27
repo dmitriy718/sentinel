@@ -71,7 +71,11 @@ export function CookieBanner({ onVisibilityChange }: CookieBannerProps = {}) {
       analyticsWereLoaded() &&
       ((previous?.analytics === true && !consent.analytics) ||
         (previous?.marketing === true && !consent.marketing));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(consent));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(consent));
+    } catch {
+      // Storage unavailable (private browsing / quota); proceed in memory.
+    }
     setVisible(false);
     if (revoked) {
       window.location.reload();
@@ -95,7 +99,11 @@ export function CookieBanner({ onVisibilityChange }: CookieBannerProps = {}) {
   if (!visible) return null;
 
   return (
-    <div className="fixed bottom-0 left-0 right-0 z-50 p-4 md:p-6 animate-slide-up">
+    <div
+      role="region"
+      aria-label="Cookie preferences"
+      className="fixed bottom-0 left-0 right-0 z-50 p-4 md:p-6 animate-slide-up"
+    >
       <div className="max-w-3xl mx-auto bg-white rounded-2xl shadow-elevated border border-border p-5 md:p-6">
         <div className="flex items-start justify-between gap-4 mb-4">
           <div className="flex items-center gap-3">
@@ -109,7 +117,7 @@ export function CookieBanner({ onVisibilityChange }: CookieBannerProps = {}) {
               </p>
             </div>
           </div>
-          <button onClick={acceptEssential} className="text-content-subtle hover:text-content p-1" aria-label="Dismiss">
+          <button type="button" onClick={acceptEssential} className="text-content-subtle hover:text-content p-1" aria-label="Dismiss">
             <X size={18} />
           </button>
         </div>
@@ -146,6 +154,7 @@ export function CookieBanner({ onVisibilityChange }: CookieBannerProps = {}) {
           <Button size="sm" variant="secondary" onClick={acceptEssential}>Essential Only</Button>
           {!showPrefs ? (
             <button
+              type="button"
               onClick={() => setShowPrefs(true)}
               className="text-sm text-content-muted hover:text-accent-blue transition-colors ml-auto"
             >

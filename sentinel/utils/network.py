@@ -50,12 +50,15 @@ INTERNAL_SERVICE_HOSTS: frozenset[str] = frozenset(
         "watchdog",
         "postgres",
         "db",
+        "mediamtx",
+        "nginx",
         "metadata.google.internal",
         "host.docker.internal",
     }
 )
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_IPV4_UNSPECIFIED_NET = ipaddress.ip_network("0.0.0.0/8")
 _IPV4_LINK_LOCAL = ipaddress.ip_network("169.254.0.0/16")
 _IPV6_LINK_LOCAL = ipaddress.ip_network("fe80::/10")
 _IPV6_ULA = ipaddress.ip_network("fc00::/7")
@@ -179,7 +182,7 @@ def _is_protected(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
         if address in _IPV6_LINK_LOCAL:
             return True
     else:
-        if address in _IPV4_LINK_LOCAL:
+        if address in _IPV4_UNSPECIFIED_NET or address in _IPV4_LINK_LOCAL:
             return True
 
     return (
@@ -212,7 +215,7 @@ def _extract_validated_public_ips(records: list[tuple[typing.Any, ...]]) -> list
 
 def _record_validated_ips(host: str, port: int, ips: list[str]) -> None:
     current = dict(_LAST_VALIDATED_IPS.get() or {})
-    current[(host.strip().strip("[]").lower(), int(port))] = list(ips)
+    current[(host.strip().strip("[]").rstrip(".").lower(), int(port))] = list(ips)
     _LAST_VALIDATED_IPS.set(current)
 
 
@@ -222,7 +225,7 @@ def pop_validated_ips(url: str) -> dict[tuple[str, int], list[str]] | None:
     if not current:
         return None
     parsed = urlsplit(url)
-    host = (parsed.hostname or "").strip().strip("[]").lower()
+    host = (parsed.hostname or "").strip().strip("[]").rstrip(".").lower()
     if not host:
         return None
     try:
@@ -486,7 +489,7 @@ class _PinnedPublicAsyncNetworkBackend(_AsyncNetworkBackendBase):
         self._pinned_ips: dict[tuple[str, int], list[str]] = {}
         if pinned_ips:
             for (host, port), ips in pinned_ips.items():
-                key = (host.strip().strip("[]").lower(), int(port))
+                key = (host.strip().strip("[]").rstrip(".").lower(), int(port))
                 validated: list[str] = []
                 for ip_str in ips:
                     addr = _parse_ip_address(ip_str)
@@ -506,7 +509,7 @@ class _PinnedPublicAsyncNetworkBackend(_AsyncNetworkBackendBase):
         local_address: str | None = None,
         socket_options: typing.Iterable[typing.Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        key = (host.strip().strip("[]").lower(), int(port))
+        key = (host.strip().strip("[]").rstrip(".").lower(), int(port))
         target_ips = self._pinned_ips.get(key)
         if not target_ips:
             target_ips = await _resolve_and_validate_host_ips(host, port)
@@ -566,7 +569,7 @@ class _PinnedPublicSyncNetworkBackend(_SyncNetworkBackendBase):
         self._pinned_ips: dict[tuple[str, int], list[str]] = {}
         if pinned_ips:
             for (host, port), ips in pinned_ips.items():
-                key = (host.strip().strip("[]").lower(), int(port))
+                key = (host.strip().strip("[]").rstrip(".").lower(), int(port))
                 validated: list[str] = []
                 for ip_str in ips:
                     addr = _parse_ip_address(ip_str)
@@ -586,7 +589,7 @@ class _PinnedPublicSyncNetworkBackend(_SyncNetworkBackendBase):
         local_address: str | None = None,
         socket_options: typing.Iterable[typing.Any] | None = None,
     ) -> httpcore.NetworkStream:
-        key = (host.strip().strip("[]").lower(), int(port))
+        key = (host.strip().strip("[]").rstrip(".").lower(), int(port))
         target_ips = self._pinned_ips.get(key)
         if not target_ips:
             target_ips = _resolve_and_validate_host_ips_sync(host, port)

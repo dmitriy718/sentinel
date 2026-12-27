@@ -185,8 +185,19 @@ def decode_yunet(
         s = np.float32(stride)
         cx = (col + b[:, 0]) * s
         cy = (row + b[:, 1]) * s
-        w = np.exp(b[:, 2]) * s
-        h = np.exp(b[:, 3]) * s
+        w = np.exp(np.clip(b[:, 2], -20.0, 20.0)) * s
+        h = np.exp(np.clip(b[:, 3], -20.0, 20.0)) * s
+        finite_mask = np.isfinite(cx) & np.isfinite(cy) & np.isfinite(w) & np.isfinite(h)
+        if not np.all(finite_mask):
+            keep = keep[finite_mask]
+            if keep.size == 0:
+                continue
+            col = col[finite_mask]
+            row = row[finite_mask]
+            cx = cx[finite_mask]
+            cy = cy[finite_mask]
+            w = w[finite_mask]
+            h = h[finite_mask]
         k = kps[keep].copy()
         k[:, 0::2] = (k[:, 0::2] + col[:, None]) * s
         k[:, 1::2] = (k[:, 1::2] + row[:, None]) * s
@@ -709,23 +720,29 @@ class FaceEngine:
             from sentinel.gpu_runtime.vram_ledger import SLOT_FACE_ORT_P2  # noqa: PLC0415
 
             half_cap_mb = min(192, max(32, vram_ledger.slot_cap_mb(SLOT_FACE_ORT_P2) // 2))
-        return cls(
-            FaceDetector(
-                paths[DETECTOR_MODEL],
-                input_size=input_size,
-                device_id=device_id,
-                gpu_mem_limit_mb=half_cap_mb,
-                vram_ledger=vram_ledger,
-                session_factory=session_factory,
-            ),
-            FaceEmbedder(
+        detector = FaceDetector(
+            paths[DETECTOR_MODEL],
+            input_size=input_size,
+            device_id=device_id,
+            gpu_mem_limit_mb=half_cap_mb,
+            vram_ledger=vram_ledger,
+            session_factory=session_factory,
+        )
+        try:
+            embedder = FaceEmbedder(
                 paths[EMBEDDER_MODEL],
                 device_id=device_id,
                 gpu_mem_limit_mb=half_cap_mb,
                 vram_ledger=vram_ledger,
                 session_factory=session_factory,
-            ),
-        )
+            )
+        except Exception:
+            if vram_ledger is not None and session_factory is None:
+                from sentinel.gpu_runtime.vram_ledger import SLOT_FACE_ORT_P2  # noqa: PLC0415
+
+                vram_ledger.release(SLOT_FACE_ORT_P2, "face_detector")
+            raise
+        return cls(detector, embedder)
 
     def detect_and_embed(
         self,

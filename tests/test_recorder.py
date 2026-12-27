@@ -90,7 +90,9 @@ def test_transcode_uses_resolved_executable(tmp_path, monkeypatch):
 
     def fake_run(command, **_kwargs):
         invocation.extend(command)
-        destination.write_bytes(b"h264")
+        from pathlib import Path
+
+        Path(command[-1]).write_bytes(b"h264")
 
     monkeypatch.setattr("sentinel.inference.recorder.subprocess.run", fake_run)
     ClipRecorder._transcode_to_h264(str(source), str(destination))

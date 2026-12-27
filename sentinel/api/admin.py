@@ -290,6 +290,11 @@ async def list_tenants(
 
 # --- User Management ---
 
+def _supports_for_update(session: AsyncSession) -> bool:
+    bind = session.get_bind()
+    return bind is not None and bind.dialect.name != "sqlite"
+
+
 def _require_platform_or_tenant_owner(user: User) -> User:
     if not user.is_active or (not user.is_platform_admin and user.role != "owner"):
         raise HTTPException(
@@ -316,8 +321,11 @@ async def create_user(
                 detail="Additional owners require footage owner promotion approval",
             )
 
-    # Verify tenant exists
-    result = await session.execute(select(Tenant).where(Tenant.id == target_tenant_id))
+    # Verify tenant exists (lock tenant row on non-SQLite when bootstrapping owner)
+    tenant_stmt = select(Tenant).where(Tenant.id == target_tenant_id)
+    if body.role == "owner" and _supports_for_update(session):
+        tenant_stmt = tenant_stmt.with_for_update()
+    result = await session.execute(tenant_stmt)
     if result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Tenant not found")
 
@@ -352,7 +360,7 @@ async def create_user(
 
 @router.get("/users", response_model=list[UserResponse])
 async def list_users(
-    tenant_id: int | None = None,
+    tenant_id: int | None = Query(None, ge=1),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
@@ -383,7 +391,10 @@ async def update_user(
     if user_id == user.id:
         raise HTTPException(status_code=400, detail="Cannot modify your own account role or status here")
 
-    target = await session.get(User, user_id)
+    target_stmt = select(User).where(User.id == user_id)
+    if _supports_for_update(session):
+        target_stmt = target_stmt.with_for_update()
+    target = (await session.execute(target_stmt)).scalar_one_or_none()
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
     if not user.is_platform_admin:
@@ -396,19 +407,30 @@ async def update_user(
             )
     else:
         if target.is_platform_admin and body.is_active is False:
-            remaining_result = await session.execute(
-                select(func.count(User.id)).where(
-                    User.is_platform_admin.is_(True),
-                    User.is_active.is_(True),
-                    User.id != target.id,
-                )
+            remaining_stmt = select(User.id).where(
+                User.is_platform_admin.is_(True),
+                User.is_active.is_(True),
+                User.id != target.id,
             )
-            if (remaining_result.scalar() or 0) < 1:
+            if _supports_for_update(session):
+                remaining_stmt = remaining_stmt.with_for_update()
+            remaining_ids = (await session.execute(remaining_stmt)).scalars().all()
+            if len(remaining_ids) < 1:
                 raise HTTPException(
                     status_code=409,
                     detail="Cannot deactivate the last active platform administrator",
                 )
         if target.role == "owner" and body.is_active is False and target.is_active:
+            if _supports_for_update(session):
+                await session.execute(
+                    select(User.id)
+                    .where(
+                        User.tenant_id == target.tenant_id,
+                        User.role == "owner",
+                        User.is_active.is_(True),
+                    )
+                    .with_for_update()
+                )
             remaining_owners = await active_owner_ids(session, target.tenant_id)
             remaining_owners.discard(target.id)
             if len(remaining_owners) <= 1:
@@ -471,10 +493,22 @@ async def delete_user(
         if user_id == user.id:
             raise HTTPException(status_code=400, detail="Cannot delete yourself")
 
+        target_stmt = select(User).where(User.id == user_id)
+        if _supports_for_update(session):
+            target_stmt = target_stmt.with_for_update()
+        result = await session.execute(target_stmt)
+        target = result.scalar_one_or_none()
+        if target is None:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        if not user.is_platform_admin:
+            if target.tenant_id != user.tenant_id or target.is_platform_admin:
+                raise HTTPException(status_code=403, detail="Cannot delete this user")
+
         if not is_dry_run and explicit_key is not None:
             existing_audit = await _find_idempotent_audit(
                 session,
-                tenant_id=user.tenant_id,
+                tenant_id=target.tenant_id,
                 action="user.deactivate",
                 endpoint=endpoint,
                 execution_id=exec_id,
@@ -492,15 +526,6 @@ async def delete_user(
                     },
                 )
 
-        result = await session.execute(select(User).where(User.id == user_id))
-        target = result.scalar_one_or_none()
-        if target is None:
-            raise HTTPException(status_code=404, detail="User not found")
-
-        if not user.is_platform_admin:
-            if target.tenant_id != user.tenant_id or target.is_platform_admin:
-                raise HTTPException(status_code=403, detail="Cannot delete this user")
-
         blocked_by_quorum = False
         block_status_code = 403
         block_reason: str | None = None
@@ -511,19 +536,30 @@ async def delete_user(
             block_reason = "Removing an owner requires the footage owner quorum workflow"
 
         if not blocked_by_quorum and target.is_platform_admin:
-            remaining_result = await session.execute(
-                select(func.count(User.id)).where(
-                    User.is_platform_admin.is_(True),
-                    User.is_active.is_(True),
-                    User.id != target.id,
-                )
+            remaining_stmt = select(User.id).where(
+                User.is_platform_admin.is_(True),
+                User.is_active.is_(True),
+                User.id != target.id,
             )
-            if (remaining_result.scalar() or 0) < 1:
+            if _supports_for_update(session):
+                remaining_stmt = remaining_stmt.with_for_update()
+            remaining_ids = (await session.execute(remaining_stmt)).scalars().all()
+            if len(remaining_ids) < 1:
                 blocked_by_quorum = True
                 block_status_code = 409
                 block_reason = "Cannot deactivate the last active platform administrator"
 
         if not blocked_by_quorum and target.role == "owner" and target.is_active:
+            if _supports_for_update(session):
+                await session.execute(
+                    select(User.id)
+                    .where(
+                        User.tenant_id == target.tenant_id,
+                        User.role == "owner",
+                        User.is_active.is_(True),
+                    )
+                    .with_for_update()
+                )
             remaining_owners = await active_owner_ids(session, target.tenant_id)
             remaining_owners.discard(target.id)
             if len(remaining_owners) <= 1:
@@ -618,7 +654,7 @@ async def delete_user(
             "revoked_sessions": revoked_sessions,
         }
         audit_entry = AuditLog(
-            tenant_id=user.tenant_id,
+            tenant_id=target.tenant_id,
             user_id=user.id,
             action="user.deactivate",
             resource_type="user",
@@ -898,7 +934,7 @@ async def push_config(
 @router.post("/toggle/save-clips")
 async def toggle_save_clips(
     enabled: bool,
-    tenant_id: int | None = None,
+    tenant_id: int | None = Query(None, ge=1),
     user: User = Depends(get_current_user),
 ):
     """Re-enable clip saving for a tenant.
@@ -916,7 +952,7 @@ async def toggle_save_clips(
     from sentinel.config import load_config
 
     config = load_config()
-    target_tenant = tenant_id or user.tenant_id
+    target_tenant = tenant_id if tenant_id is not None else user.tenant_id
     await set_runtime_flag(config, target_tenant, "save_clips", enabled)
     return {"tenant_id": target_tenant, "save_clips": enabled}
 
@@ -924,7 +960,7 @@ async def toggle_save_clips(
 @router.post("/toggle/detect-all")
 async def toggle_detect_all(
     enabled: bool,
-    tenant_id: int | None = None,
+    tenant_id: int | None = Query(None, ge=1),
     user: User = Depends(get_current_user),
 ):
     """Turn detect-all on for a tenant. Platform administrators cannot turn it
@@ -938,14 +974,14 @@ async def toggle_detect_all(
     from sentinel.config import load_config
 
     config = load_config()
-    target_tenant = tenant_id or user.tenant_id
+    target_tenant = tenant_id if tenant_id is not None else user.tenant_id
     await set_runtime_flag(config, target_tenant, "detect_all", enabled)
     return {"tenant_id": target_tenant, "detect_all": enabled}
 
 
 @router.get("/toggles")
 async def get_toggles(
-    tenant_id: int | None = None,
+    tenant_id: int | None = Query(None, ge=1),
     user: User = Depends(get_current_user),
 ):
     """Get current pipeline toggle states."""
@@ -953,7 +989,7 @@ async def get_toggles(
     from sentinel.config import load_config
 
     config = load_config()
-    target_tenant = tenant_id or user.tenant_id
+    target_tenant = tenant_id if tenant_id is not None else user.tenant_id
     flags = await get_runtime_flags(config, target_tenant)
     return {
         "tenant_id": target_tenant,

@@ -30,13 +30,25 @@ class BackupValidationError(RuntimeError):
 
 
 def _folder_date(file_path: Path, root: Path) -> datetime | None:
-    """Return the ``YYYY-MM-DD`` recording-date folder for a clip, if any."""
-    for part in file_path.relative_to(root).parts[:-1]:
+    """Return the innermost ``YYYY-MM-DD`` recording-date folder for a clip, if any."""
+    for part in reversed(file_path.relative_to(root).parts[:-1]):
         try:
             return datetime.strptime(part, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         except ValueError:
             continue
     return None
+
+
+def _safe_unlink_within_root(file_path: Path, root: Path) -> bool:
+    """Unlink ``file_path`` only if it is not a symlink and stays within ``root``."""
+    if file_path.is_symlink():
+        raise OSError(f"Refusing to unlink symlink: {file_path.name}")
+    resolved_root = root.resolve()
+    resolved_file = file_path.resolve()
+    if resolved_file == resolved_root or not resolved_file.is_relative_to(resolved_root):
+        raise OSError(f"Refusing to unlink path outside root: {file_path.name}")
+    file_path.unlink()
+    return True
 
 
 def _prune_empty_dirs(clips_path: Path) -> None:
@@ -423,7 +435,7 @@ async def cleanup_old_clips_async(
 
         for file_path in fallback_direct:
             try:
-                file_path.unlink()
+                _safe_unlink_within_root(file_path, clips_path)
                 deleted += 1
             except OSError as e:
                 logger.warning("Failed to delete %s: %s", file_path, e)
@@ -456,7 +468,7 @@ async def cleanup_old_clips_async(
         local_failed: list[dict[str, Any]] = []
         for file_path in expired:
             try:
-                file_path.unlink()
+                _safe_unlink_within_root(file_path, clips_path)
                 local_deleted += 1
             except OSError as e:
                 logger.warning("Failed to delete %s: %s", file_path, e)
@@ -576,7 +588,7 @@ def cleanup_old_clips(
 
         for file_path in fallback_direct:
             try:
-                file_path.unlink()
+                _safe_unlink_within_root(file_path, clips_path)
                 deleted += 1
             except OSError as e:
                 logger.warning("Failed to delete %s: %s", file_path, e)
@@ -605,7 +617,7 @@ def cleanup_old_clips(
     deleted = 0
     for file_path in expired:
         try:
-            file_path.unlink()
+            _safe_unlink_within_root(file_path, clips_path)
             deleted += 1
         except OSError as e:
             logger.warning("Failed to delete %s: %s", file_path, e)
@@ -725,7 +737,7 @@ async def emergency_cleanup_async(
                                 )
                 else:
                     try:
-                        file_path.unlink()
+                        _safe_unlink_within_root(file_path, clips_path)
                         deleted += 1
                     except OSError as e:
                         logger.warning(
@@ -743,7 +755,7 @@ async def emergency_cleanup_async(
             if free_percent >= target_free_percent:
                 break
             try:
-                file_path.unlink()
+                _safe_unlink_within_root(file_path, clips_path)
                 deleted += 1
             except OSError as e:
                 logger.warning("Emergency cleanup: failed to delete %s: %s", file_path, e)
@@ -848,7 +860,7 @@ def emergency_cleanup(
                     outbox_ids.extend(item_ids)
                 else:
                     try:
-                        file_path.unlink()
+                        _safe_unlink_within_root(file_path, clips_path)
                         deleted += 1
                     except OSError as e:
                         logger.warning(
@@ -867,7 +879,7 @@ def emergency_cleanup(
                 break
 
             try:
-                file_path.unlink()
+                _safe_unlink_within_root(file_path, clips_path)
                 deleted += 1
             except OSError as e:
                 logger.warning("Emergency cleanup: failed to delete %s: %s", file_path, e)
@@ -906,18 +918,22 @@ def create_backup(
     created_at = datetime.now(timezone.utc)
     backup_name = created_at.strftime("%Y-%m-%dT%H%M%SZ")
     backup_path = backup_dir / backup_name
+    staging_path = backup_dir / f".{backup_name}.{os.getpid()}.tmp"
 
     try:
-        backup_path.mkdir(parents=True, exist_ok=False, mode=0o700)
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         _set_private_mode(backup_dir, directory=True)
-        _set_private_mode(backup_path, directory=True)
+        if staging_path.exists():
+            shutil.rmtree(staging_path)
+        staging_path.mkdir(parents=True, exist_ok=False, mode=0o700)
+        _set_private_mode(staging_path, directory=True)
 
         # Use SQLite's online backup API so WAL transactions are captured
         # consistently instead of copying a live database file.
         db_path = data_path / "analytics" / "sentinel.db"
         if db_path.exists():
-            destination = backup_path / "sentinel.db"
-            temporary = backup_path / "sentinel.db.tmp"
+            destination = staging_path / "sentinel.db"
+            temporary = staging_path / "sentinel.db.tmp"
             temporary.unlink(missing_ok=True)
             source_db = None
             destination_db = None
@@ -949,7 +965,7 @@ def create_backup(
 
         config_src = get_config_path()
         if config_src.exists():
-            config_destination = backup_path / "sentinel.yaml"
+            config_destination = staging_path / "sentinel.yaml"
             shutil.copy2(config_src, config_destination)
             _set_private_mode(config_destination)
 
@@ -958,7 +974,7 @@ def create_backup(
         # unrecoverable, so include only bounded regular files from secrets/.
         secrets_src = data_path / "secrets"
         if secrets_src.is_dir():
-            secrets_destination = backup_path / "secrets"
+            secrets_destination = staging_path / "secrets"
             secrets_destination.mkdir(mode=0o700)
             _set_private_mode(secrets_destination, directory=True)
             for source in sorted(secrets_src.iterdir()):
@@ -988,8 +1004,8 @@ def create_backup(
                         _set_private_mode(dest_file)
 
         files = {
-            path.relative_to(backup_path).as_posix(): _sha256_file(path)
-            for path in sorted(backup_path.rglob("*"))
+            path.relative_to(staging_path).as_posix(): _sha256_file(path)
+            for path in sorted(staging_path.rglob("*"))
             if path.is_file() and path.name != _BACKUP_MANIFEST
         }
         manifest = {
@@ -998,8 +1014,8 @@ def create_backup(
             "created_at": created_at.isoformat(),
             "files": files,
         }
-        manifest_path = backup_path / _BACKUP_MANIFEST
-        manifest_temporary = backup_path / f"{_BACKUP_MANIFEST}.tmp"
+        manifest_path = staging_path / _BACKUP_MANIFEST
+        manifest_temporary = staging_path / f"{_BACKUP_MANIFEST}.tmp"
         manifest_temporary.write_text(
             json.dumps(manifest, indent=2, sort_keys=True),
             encoding="utf-8",
@@ -1007,23 +1023,25 @@ def create_backup(
         os.replace(manifest_temporary, manifest_path)
         _set_private_mode(manifest_path)
 
-        logger.info(f"Backup created: {backup_path}")
+        os.replace(staging_path, backup_path)
+        logger.info("Backup created: %s", backup_path)
 
         # Prune old backups
         backups = sorted(
-            [d for d in backup_dir.iterdir() if d.is_dir()],
+            [d for d in backup_dir.iterdir() if d.is_dir() and not d.name.startswith(".")],
             key=lambda d: d.name,
         )
         while len(backups) > max_backups:
             old = backups.pop(0)
             if old.resolve().is_relative_to(backup_dir.resolve()):
                 shutil.rmtree(old)
-            logger.info(f"Pruned old backup: {old}")
+            logger.info("Pruned old backup: %s", old)
 
         return str(backup_path)
 
     except Exception as e:
-        logger.error(f"Backup failed: {e}")
+        shutil.rmtree(staging_path, ignore_errors=True)
+        logger.error("Backup failed: %s", e)
         return None
 
 
@@ -1091,7 +1109,34 @@ def restore_backup(
         _copy_sqlite_database(database_destination, recovery_copy)
         _set_private_mode(recovery_copy)
 
+    # Back up existing secrets/ and key_vault/ alongside the pre-restore DB.
+    secrets_backup_dir = data_root / f"secrets.pre-restore-{timestamp}"
+    if secrets_dir.is_dir():
+        if secrets_backup_dir.exists():
+            shutil.rmtree(secrets_backup_dir)
+        secrets_backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _set_private_mode(secrets_backup_dir, directory=True)
+        for src in sorted(secrets_dir.iterdir()):
+            if src.is_symlink():
+                continue
+            if src.is_file():
+                dst = secrets_backup_dir / src.name
+                shutil.copy2(src, dst, follow_symlinks=False)
+                _set_private_mode(dst)
+            elif src.is_dir() and src.name == "key_vault":
+                kv_bkp = secrets_backup_dir / "key_vault"
+                kv_bkp.mkdir(mode=0o700, exist_ok=True)
+                _set_private_mode(kv_bkp, directory=True)
+                for kv_file in sorted(src.iterdir()):
+                    if kv_file.is_symlink() or not kv_file.is_file():
+                        continue
+                    dst = kv_bkp / kv_file.name
+                    shutil.copy2(kv_file, dst, follow_symlinks=False)
+                    _set_private_mode(dst)
+
     staged: list[tuple[Path, Path]] = []
+    replaced: list[tuple[Path, Path | None]] = []
+    quarantined_sidecars: list[tuple[Path, Path]] = []
     try:
         database_staging = analytics_dir / ".sentinel.db.restore.tmp"
         shutil.copy2(root / "sentinel.db", database_staging)
@@ -1118,10 +1163,45 @@ def restore_backup(
             _set_private_mode(temporary)
             staged.append((temporary, destination))
 
-        # Replace keys first and the database last. Services must remain
-        # stopped for the whole operation.
+        # Quarantine stale WAL/SHM sidecars so SQLite never replays old WAL
+        # frames against the restored database file.
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{database_destination}{suffix}")
+            if sidecar.exists() or sidecar.is_symlink():
+                quarantined = Path(f"{database_destination}{suffix}.pre-restore-{timestamp}")
+                os.replace(sidecar, quarantined)
+                quarantined_sidecars.append((quarantined, sidecar))
+
+        # Replace keys and database; roll everything back together on failure.
         for temporary, destination in staged:
+            rollback_source: Path | None = None
+            if destination == database_destination and recovery_copy.is_file():
+                rollback_source = recovery_copy
+            elif destination.is_relative_to(secrets_dir) and secrets_backup_dir.is_dir():
+                candidate = secrets_backup_dir / destination.relative_to(secrets_dir)
+                if candidate.is_file():
+                    rollback_source = candidate
             os.replace(temporary, destination)
+            replaced.append((destination, rollback_source))
+    except Exception:
+        for destination, rollback_source in reversed(replaced):
+            try:
+                if rollback_source is not None and rollback_source.is_file():
+                    tmp_rb = destination.with_name(f".{destination.name}.rollback.tmp")
+                    shutil.copy2(rollback_source, tmp_rb, follow_symlinks=False)
+                    _set_private_mode(tmp_rb)
+                    os.replace(tmp_rb, destination)
+                else:
+                    destination.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Rollback failed for %s", destination)
+        for quarantined, original in reversed(quarantined_sidecars):
+            try:
+                if os.path.lexists(quarantined) and not os.path.lexists(original):
+                    os.replace(quarantined, original)
+            except OSError:
+                logger.exception("Rollback failed for SQLite sidecar %s", original)
+        raise
     finally:
         for temporary, _destination in staged:
             temporary.unlink(missing_ok=True)
@@ -1131,6 +1211,9 @@ def restore_backup(
         "sentinel_version": str(manifest.get("sentinel_version", "unknown")),
         "pre_restore_database": str(recovery_copy)
         if recovery_copy.is_file()
+        else "",
+        "pre_restore_secrets": str(secrets_backup_dir)
+        if secrets_backup_dir.is_dir()
         else "",
     }
 

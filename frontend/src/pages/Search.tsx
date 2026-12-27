@@ -96,6 +96,8 @@ export default function Search() {
   const [alertList, setAlertList] = useState<Alert[]>([]);
   const [cameraList, setCameraList] = useState<CameraType[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [videoFailedId, setVideoFailedId] = useState<number | null>(null);
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
 
   // Filters
@@ -123,6 +125,10 @@ export default function Search() {
     try {
       const { data } = await detectionSearch.list(params);
       setAlertList(data);
+      setError(null);
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(detail || 'Failed to search detections.');
     } finally {
       setLoading(false);
     }
@@ -268,6 +274,16 @@ export default function Search() {
       )}
 
       {/* Results */}
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         {/* Results Grid */}
         <div className="xl:col-span-2">
@@ -312,7 +328,10 @@ export default function Search() {
                   key={alert.id}
                   alert={alert}
                   isSelected={selectedAlert?.id === alert.id}
-                  onSelect={() => setSelectedAlert(alert)}
+                  onSelect={() => {
+                    setVideoFailedId(null);
+                    setSelectedAlert(alert);
+                  }}
                 />
               ))}
             </div>
@@ -324,12 +343,14 @@ export default function Search() {
           {selectedAlert ? (
             <div className="glass-card overflow-hidden sticky top-6 animate-slide-in-right">
               <div className="aspect-video bg-slate-800/80 flex items-center justify-center overflow-hidden">
-                {selectedAlert.clip_path ? (
+                {selectedAlert.clip_path && videoFailedId !== selectedAlert.id ? (
                   <video
                     src={selectedAlert.clip_path}
                     controls
                     autoPlay
+                    muted
                     playsInline
+                    onError={() => setVideoFailedId(selectedAlert.id)}
                     className="w-full h-full object-contain"
                   />
                 ) : selectedAlert.thumbnail_path ? (

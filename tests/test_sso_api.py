@@ -117,11 +117,24 @@ async def test_sso_api_oidc_and_saml_flow(authed_client):
     )
     assert saml_auth.status_code == 200
 
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    nb = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    noa = (now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     saml_xml = f"""<?xml version="1.0"?>
     <samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
       <saml:Assertion ID="_saml_{secrets.token_hex(8)}">
+        <saml:Conditions NotBefore="{nb}" NotOnOrAfter="{noa}">
+          <saml:AudienceRestriction>
+            <saml:Audience>https://sentinel.local/sp/azure</saml:Audience>
+          </saml:AudienceRestriction>
+        </saml:Conditions>
         <saml:Subject>
           <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">saml.user@enterprise.com</saml:NameID>
+          <saml:SubjectConfirmation>
+            <saml:SubjectConfirmationData Recipient="/api/sso/callback" NotOnOrAfter="{noa}" />
+          </saml:SubjectConfirmation>
         </saml:Subject>
       </saml:Assertion>
     </samlp:Response>"""

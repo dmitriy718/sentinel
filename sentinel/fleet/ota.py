@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -406,19 +407,23 @@ def evaluate_health_gate(
     reasons: list[str] = []
     if not bool(health_ok):
         reasons.append("health_ok_false")
-    if int(crash_count) != 0:
+    if isinstance(crash_count, bool) or int(crash_count) != 0:
         reasons.append(f"crash_count_nonzero:{int(crash_count)}")
-    if float(error_rate_pct) < 0.0 or float(error_rate_pct) > float(max_error_rate_pct):
+    err_rate = float(error_rate_pct) if not isinstance(error_rate_pct, bool) else math.nan
+    max_rate = float(max_error_rate_pct) if not isinstance(max_error_rate_pct, bool) else math.nan
+    if not math.isfinite(err_rate) or not math.isfinite(max_rate):
+        reasons.append("error_rate_pct_non_finite")
+    elif err_rate < 0.0 or max_rate < 0.0 or err_rate > max_rate:
         reasons.append(
-            f"error_rate_pct_exceeded:{float(error_rate_pct):.3f}>{float(max_error_rate_pct):.3f}"
+            f"error_rate_pct_exceeded:{err_rate:.3f}>{max_rate:.3f}"
         )
 
     passed = len(reasons) == 0
     details = {
         "passed": passed,
         "health_ok": bool(health_ok),
-        "error_rate_pct": float(error_rate_pct),
-        "max_error_rate_pct": float(max_error_rate_pct),
+        "error_rate_pct": err_rate if math.isfinite(err_rate) else None,
+        "max_error_rate_pct": max_rate if math.isfinite(max_rate) else None,
         "crash_count": int(crash_count),
         "checks": dict(checks or {}),
         "reasons": reasons,
@@ -515,6 +520,18 @@ def evaluate_canary_rollout(
     max_crash_rate: float = 0.05,
 ) -> str:
     """Promote clean canary cohorts or automatically roll back unhealthy ones."""
-    if total_nodes <= 0 or healthy_nodes < total_nodes or crash_rate > max_crash_rate:
+    if isinstance(crash_rate, bool) or isinstance(max_crash_rate, bool):
+        return "rolled_back"
+    cr = float(crash_rate)
+    mcr = float(max_crash_rate)
+    if (
+        not math.isfinite(cr)
+        or not math.isfinite(mcr)
+        or cr < 0.0
+        or mcr < 0.0
+        or total_nodes <= 0
+        or healthy_nodes < total_nodes
+        or cr > mcr
+    ):
         return "rolled_back"
     return "rolled_out"

@@ -14,6 +14,7 @@ Restart=on-failure
 RestartSec=5
 StandardOutput=journal+console
 StandardError=journal+console
+Environment=SENTINEL_ENVIRONMENT=production
 Environment=CUDA_VISIBLE_DEVICES=0
 Environment=ONNXRUNTIME_LOG_SEVERITY_LEVEL=3
 Environment=SENTINEL_CONFIG_PATH=/opt/sentinel/config/sentinel.yaml

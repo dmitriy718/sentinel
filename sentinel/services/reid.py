@@ -18,6 +18,7 @@ from sentinel.utils.vector_search import cosine_similarity_batch, cosine_similar
 logger = logging.getLogger("sentinel.reid")
 
 EMBEDDING_DIM = 512
+MAX_TRAJECTORY_LENGTH = 500
 
 
 def _normalize(vector: Any) -> Any:
@@ -110,9 +111,8 @@ class ReIDFeatureExtractor:
 
             return _normalize(feat_arr)
         except Exception as e:
-            logger.warning("Re-ID extraction fallback encountered error: %s", e)
-            rng = np.random.RandomState(42)
-            return _normalize(rng.randn(self.embedding_dim).astype(np.float32))
+            logger.warning("Re-ID extraction failed: %s", e)
+            return None
 
     def extract_batch(self, images: list[Any]) -> Any:
         """Batch extraction of Re-ID feature embeddings."""
@@ -120,7 +120,11 @@ class ReIDFeatureExtractor:
             return None
         if not images:
             return np.empty((0, self.embedding_dim), dtype=np.float32)
-        return np.stack([self.extract(img) for img in images], axis=0)
+        vectors = [self.extract(img) for img in images]
+        valid = [v for v in vectors if v is not None]
+        if not valid:
+            return None
+        return np.stack(valid, axis=0)
 
     @staticmethod
     def cosine_similarity(vec_a: Any, vec_b: Any) -> float:
@@ -132,8 +136,8 @@ class CrossCameraHandoverManager:
     """Evaluates spatial-temporal camera topology constraints for target handovers."""
 
     def __init__(self) -> None:
-        # (from_cam_id, to_cam_id) -> (min_transit_sec, max_transit_sec)
-        self._topology: dict[tuple[int, int], tuple[float, float]] = {}
+        # (tenant_id, from_cam_id, to_cam_id) -> (min_transit_sec, max_transit_sec)
+        self._topology: dict[tuple[int, int, int], tuple[float, float]] = {}
 
     def set_topology_edge(
         self,
@@ -141,19 +145,32 @@ class CrossCameraHandoverManager:
         to_camera_id: int,
         min_transit_seconds: float = 0.0,
         max_transit_seconds: float = 300.0,
+        *,
+        tenant_id: int = 0,
     ) -> None:
         """Define topological adjacency and expected transit window between two cameras."""
-        self._topology[(from_camera_id, to_camera_id)] = (
+        self._topology[(int(tenant_id), from_camera_id, to_camera_id)] = (
             min_transit_seconds,
             max_transit_seconds,
         )
 
-    def remove_topology_edge(self, from_camera_id: int, to_camera_id: int) -> None:
+    def remove_topology_edge(
+        self,
+        from_camera_id: int,
+        to_camera_id: int,
+        *,
+        tenant_id: int = 0,
+    ) -> None:
         """Remove topological adjacency edge."""
-        self._topology.pop((from_camera_id, to_camera_id), None)
+        self._topology.pop((int(tenant_id), from_camera_id, to_camera_id), None)
 
     def evaluate_transit(
-        self, from_camera_id: int, to_camera_id: int, delta_seconds: float
+        self,
+        from_camera_id: int,
+        to_camera_id: int,
+        delta_seconds: float,
+        *,
+        tenant_id: int = 0,
     ) -> tuple[bool, float]:
         """
         Evaluate if a transition between two cameras within delta_seconds is plausible.
@@ -163,7 +180,7 @@ class CrossCameraHandoverManager:
             # Same camera re-entry
             return True, 1.0
 
-        edge = self._topology.get((from_camera_id, to_camera_id))
+        edge = self._topology.get((int(tenant_id), from_camera_id, to_camera_id))
         if edge is None:
             # No explicit constraint configured; allow with mild time-decay factor
             decay = max(0.2, 1.0 - (delta_seconds / 600.0))
@@ -243,6 +260,18 @@ class CrossCameraTracker:
         # active_tracks: tenant_id -> {global_id: ActiveTrackRecord}
         self._active_tracks: dict[int, dict[str, ActiveTrackRecord]] = {}
 
+    def _prune_stale_tracks(self, tenant_id: int, now: datetime) -> None:
+        tenant_tracks = self._active_tracks.get(tenant_id)
+        if not tenant_tracks:
+            return
+        stale_ids = [
+            gid
+            for gid, track in tenant_tracks.items()
+            if (now - track.last_seen_at).total_seconds() > self.max_transit_window_seconds
+        ]
+        for gid in stale_ids:
+            tenant_tracks.pop(gid, None)
+
     def get_active_tracks(self, tenant_id: int) -> list[ActiveTrackRecord]:
         """List active global tracks for a tenant."""
         return list(self._active_tracks.get(tenant_id, {}).values())
@@ -272,7 +301,10 @@ class CrossCameraTracker:
             feature_vector = self.extractor.extract(image_crop)
         else:
             feature_vector = _normalize(feature_vector)
+        if feature_vector is None:
+            raise ValueError("Could not extract Re-ID feature vector")
 
+        self._prune_stale_tracks(tenant_id, timestamp)
         tenant_tracks = self._active_tracks.setdefault(tenant_id, {})
 
         best_track: ActiveTrackRecord | None = None
@@ -289,7 +321,10 @@ class CrossCameraTracker:
             if delta_sec < 0 or delta_sec > self.max_transit_window_seconds:
                 continue
             is_plausible, topo_factor = self.handover_manager.evaluate_transit(
-                track.last_seen_camera_id, camera_id, delta_sec
+                track.last_seen_camera_id,
+                camera_id,
+                delta_sec,
+                tenant_id=tenant_id,
             )
             if is_plausible:
                 candidates.append((track, topo_factor, delta_sec))
@@ -337,7 +372,7 @@ class CrossCameraTracker:
                 ]
             best_track.feature_vector = _normalize(updated_feat)
 
-            # Record trajectory waypoint
+            # Record trajectory waypoint (bounded to prevent unbounded growth)
             best_track.trajectory.append(
                 {
                     "camera_id": camera_id,
@@ -348,6 +383,8 @@ class CrossCameraTracker:
                     "metadata": metadata or {},
                 }
             )
+            if len(best_track.trajectory) > MAX_TRAJECTORY_LENGTH:
+                best_track.trajectory = best_track.trajectory[-MAX_TRAJECTORY_LENGTH:]
             return best_track, False, float(best_score)
 
         # Create new global track

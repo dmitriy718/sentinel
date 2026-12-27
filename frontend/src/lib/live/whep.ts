@@ -59,7 +59,17 @@ export function resolveWhepLocation(postUrl: string, locationHeader: string | nu
   if (!locationHeader) return null;
   const trimmed = locationHeader.trim();
   if (!trimmed) return null;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  const baseOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+  const expectedOrigin = /^https?:\/\//i.test(postUrl) ? new URL(postUrl).origin : baseOrigin;
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('//')) {
+    try {
+      const resolved = new URL(trimmed, expectedOrigin);
+      if (resolved.origin !== expectedOrigin) return null;
+      return resolved.href;
+    } catch {
+      return null;
+    }
+  }
   if (trimmed.startsWith('/')) {
     if (postUrl.startsWith('/whep/') && !trimmed.startsWith('/whep/')) {
       return `/whep${trimmed}`;

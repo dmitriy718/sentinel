@@ -14,7 +14,8 @@ except ImportError:
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.models.floor_plan import CameraCalibration
+from sentinel.models.camera import Camera
+from sentinel.models.floor_plan import CameraCalibration, FloorPlan
 
 logger = logging.getLogger("sentinel.services.digital_twin")
 
@@ -41,6 +42,14 @@ class HomographyCalibrator:
             raise ValueError("Direct Linear Transformation requires at least 4 point correspondences")
         if len(src) != len(dst):
             raise ValueError("src_points and dst_points must have the same length")
+        if src.ndim != 2 or src.shape[1] != 2 or dst.ndim != 2 or dst.shape[1] != 2:
+            raise ValueError("src_points and dst_points must be N x 2 coordinate arrays")
+        if not np.all(np.isfinite(src)) or not np.all(np.isfinite(dst)):
+            raise ValueError("Calibration points must be finite numbers")
+        if np.linalg.matrix_rank(src - src.mean(axis=0)) < 2:
+            raise ValueError("src_points are collinear or degenerate")
+        if np.linalg.matrix_rank(dst - dst.mean(axis=0)) < 2:
+            raise ValueError("dst_points are collinear or degenerate")
 
         n = len(src)
         a_matrix = np.zeros((2 * n, 9), dtype=np.float64)
@@ -56,9 +65,12 @@ class HomographyCalibrator:
         _, _, v_trans = np.linalg.svd(a_matrix)
         h = v_trans[-1].reshape((3, 3))
 
-        # Normalize homography matrix
-        if abs(h[2, 2]) > 1e-12:
-            h = h / h[2, 2]
+        # Reject degenerate homography solutions
+        if not np.all(np.isfinite(h)) or abs(h[2, 2]) <= 1e-12:
+            raise ValueError("Degenerate homography matrix (check point correspondences)")
+        h = h / h[2, 2]
+        if abs(float(np.linalg.det(h))) <= 1e-12:
+            raise ValueError("Singular homography matrix (check point correspondences)")
 
         return h
 
@@ -117,6 +129,24 @@ class DigitalTwinService:
         Calibrate camera homography with floor plan and persist to database.
         points_mapping structure: [{"src": [u, v], "dst": [X, Y]}, ...]
         """
+        cam = await db.scalar(
+            select(Camera).where(
+                Camera.id == camera_id,
+                Camera.tenant_id == tenant_id,
+                Camera.deleted_at.is_(None),
+            )
+        )
+        if cam is None:
+            raise ValueError("Camera not found for tenant")
+        fp = await db.scalar(
+            select(FloorPlan).where(
+                FloorPlan.id == floor_plan_id,
+                FloorPlan.tenant_id == tenant_id,
+            )
+        )
+        if fp is None:
+            raise ValueError("Floor plan not found for tenant")
+
         src_pts = [p["src"] for p in points_mapping]
         dst_pts = [p["dst"] for p in points_mapping]
 

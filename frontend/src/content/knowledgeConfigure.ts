@@ -19,7 +19,7 @@ export const configureKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'When a new Sentinel 3.0 deployment has no configured cameras—or anytime an owner or administrator opens /setup—the First-Run Camera Wizard walks through GPU verification, connection selection, discovery, naming, and live preview verification in a single guided flow.',
+              'When a new Sentinel 4.5 deployment has no configured cameras—or anytime an owner or administrator opens /setup—the First-Run Camera Wizard walks through GPU verification, connection selection, discovery, naming, and live preview verification in a single guided flow.',
           },
           {
             type: 'flow',
@@ -36,7 +36,7 @@ export const configureKnowledgeArticles: KnowledgeArticle[] = [
             tone: 'info',
             title: 'Add cameras even while finishing GPU setup',
             text:
-              'Sentinel 3.0 runs AI inference exclusively on an NVIDIA GPU and never falls back to CPU. If the GPU driver or container toolkit is not ready yet, the wizard still lets you add and verify camera streams; detection begins automatically once the GPU check turns green.',
+              'Sentinel 4.5 runs AI inference exclusively on an NVIDIA GPU and never falls back to CPU. If the GPU driver or container toolkit is not ready yet, the wizard still lets you add and verify camera streams; detection begins automatically once the GPU check turns green.',
           },
         ],
       },
@@ -295,7 +295,7 @@ export const configureKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'In Sentinel 3.0, two Early Warning zone types can be attached to any active camera profile regardless of which template the profile uses:',
+              'In Sentinel 4.5, two Early Warning zone types can be attached to any active camera profile regardless of which template the profile uses:',
           },
           {
             type: 'table',
@@ -588,7 +588,7 @@ export const configureKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'No identity in Sentinel 3.0 can hold a person’s name or long-term retention without an active written release on the Release roster. Legacy raw photo upload endpoints were removed so unverified external files cannot bypass live quality and consent checks.',
+              'No identity in Sentinel 4.5 can hold a person’s name or long-term retention without an active written release on the Release roster. Legacy raw photo upload endpoints were removed so unverified external files cannot bypass live quality and consent checks.',
           },
           {
             type: 'bullets',
@@ -659,7 +659,7 @@ export const configureKnowledgeArticles: KnowledgeArticle[] = [
           {
             type: 'paragraph',
             text:
-              'Sentinel 3.0 Early Warning evaluates multi-object ByteTrack trajectories and 17-keypoint RTMPose-t body kinematics on an NVIDIA CUDA GPU to flag observable physical events—such as a rapid fall to horizontal stillness, a fast push or strike impulse with reaction displacement, or a knife-like object near hand—for immediate human review.',
+              'Sentinel 4.5 Early Warning evaluates multi-object ByteTrack trajectories and 17-keypoint RTMPose-t body kinematics on an NVIDIA CUDA GPU to flag observable physical events—such as a rapid fall to horizontal stillness, a fast push or strike impulse with reaction displacement, or a knife-like object near hand—for immediate human review.',
           },
           {
             type: 'callout',

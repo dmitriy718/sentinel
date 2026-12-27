@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
+import math
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Path, status
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,21 +43,48 @@ async def _require_tenant_camera(
 
 
 class ScanRequest(BaseModel):
-    target_subnet: str | None = Field(None, description="Optional target subnet (e.g. 192.168.1.0/24)")
+    target_subnet: str | None = Field(
+        None, max_length=64, description="Optional target subnet (e.g. 192.168.1.0/24)"
+    )
     timeout_seconds: float = Field(2.0, ge=0.5, le=10.0, description="Discovery listen timeout in seconds")
+
+    @field_validator("target_subnet")
+    @classmethod
+    def validate_subnet(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        ipaddress.ip_network(cleaned, strict=False)
+        return cleaned
 
 
 class ProbeRequest(BaseModel):
-    ip_address: str = Field(..., description="Camera IP address")
+    ip_address: str = Field(..., min_length=1, max_length=253, description="Camera IP address")
     port: int = Field(80, ge=1, le=65535, description="ONVIF port")
-    username: str | None = Field(None, description="ONVIF username")
-    password: str | None = Field(None, description="ONVIF password")
+    username: str | None = Field(None, max_length=128, description="ONVIF username")
+    password: str | None = Field(None, max_length=128, description="ONVIF password")
+
+    @field_validator("ip_address")
+    @classmethod
+    def validate_ip_address(cls, value: str) -> str:
+        cleaned = value.strip()
+        ipaddress.ip_address(cleaned)
+        return cleaned
 
 
 class PTZMoveRequest(BaseModel):
     pan_speed: float = Field(0.0, ge=-1.0, le=1.0, description="Normalized horizontal pan speed (-1.0 left to 1.0 right)")
     tilt_speed: float = Field(0.0, ge=-1.0, le=1.0, description="Normalized vertical tilt speed (-1.0 down to 1.0 up)")
     zoom_speed: float = Field(0.0, ge=-1.0, le=1.0, description="Normalized zoom speed (-1.0 out to 1.0 in)")
+
+    @field_validator("pan_speed", "tilt_speed", "zoom_speed")
+    @classmethod
+    def check_finite(cls, value: float) -> float:
+        if not math.isfinite(float(value)):
+            raise ValueError("PTZ speed values must be finite")
+        return float(value)
 
 
 @router.post("/discover", summary="Discover ONVIF cameras via WS-Discovery")
@@ -118,6 +147,8 @@ async def probe_device(
     return {
         "ip_address": payload.ip_address,
         "port": payload.port,
+        "simulated": True,
+        "probe_status": "synthetic_profile_preview",
         "onvif_version": "21.12 (Profile S/T/G)",
         "streams": {
             "main": {
@@ -211,7 +242,7 @@ async def get_ptz_presets(
 @router.post("/cameras/{camera_id}/ptz/presets/{preset_id}/goto", summary="Navigate PTZ to preset")
 async def goto_ptz_preset(
     camera_id: int,
-    preset_id: int,
+    preset_id: int = Path(..., ge=1, le=1000),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:

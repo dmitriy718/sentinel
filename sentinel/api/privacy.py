@@ -11,7 +11,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -256,10 +256,28 @@ class DisclosurePackCreateRequest(BaseModel):
     recipient_identifier: str = Field(..., min_length=2, max_length=256)
     max_frames: int = Field(default=16, ge=1, le=64)
     pixel_block: int = Field(default=16, ge=4, le=128)
-    redact_boxes_per_frame: list[list[tuple[int, int, int, int]]] | None = None
-    exempt_boxes_per_frame: list[list[tuple[int, int, int, int]]] | None = None
+    redact_boxes_per_frame: list[list[tuple[int, int, int, int]]] | None = Field(
+        default=None, max_length=64
+    )
+    exempt_boxes_per_frame: list[list[tuple[int, int, int, int]]] | None = Field(
+        default=None, max_length=64
+    )
     redact_unlisted_faces: bool = True
     full_frame_fallback: bool = False
+
+    @field_validator("redact_boxes_per_frame", "exempt_boxes_per_frame")
+    @classmethod
+    def validate_frame_box_counts(
+        cls, value: list[list[tuple[int, int, int, int]]] | None
+    ) -> list[list[tuple[int, int, int, int]]] | None:
+        if value is None:
+            return None
+        for idx, boxes in enumerate(value):
+            if len(boxes) > 128:
+                raise ValueError(
+                    f"Frame {idx} box list must not exceed 128 entries"
+                )
+        return value
 
 
 class _DisclosureExportError(RuntimeError):
@@ -611,8 +629,13 @@ async def create_disclosure_pack(
                     leftover.unlink(missing_ok=True)
                 except OSError:
                     pass
+        safe_reason = (
+            exc.detail[:250]
+            if isinstance(exc, _DisclosureExportError)
+            else f"disclosure_export_failed:{type(exc).__name__}"
+        )
         row.status = "failed"
-        row.failure_reason = str(exc)[:250]
+        row.failure_reason = safe_reason
         row.redacted_archive_path = None
         row.redacted_sha256 = None
         row.c2pa_manifest_sha256 = None
@@ -624,8 +647,8 @@ async def create_disclosure_pack(
             resource_type="disclosure_pack",
             resource_id=str(row.id),
             status="failed",
-            detail={"incident_id": inc.id, "error": str(exc)[:250]},
-            last_error=str(exc)[:250],
+            detail={"incident_id": inc.id, "error": safe_reason},
+            last_error=safe_reason,
             job=durable_job,
         )
         await session.commit()

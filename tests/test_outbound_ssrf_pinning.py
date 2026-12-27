@@ -816,7 +816,7 @@ def test_tsa_background_anchor_uses_pinned_sync_transport_and_rejects_ssrf_and_r
         return _gai_records("127.0.0.1", port)
 
     ok_backend = _RecordingSyncBackend(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n\x30\x04\x02\x02\x00\x01"
+        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n\x30\x05\x30\x03\x02\x01\x00"
     )
     with (
         patch("socket.getaddrinfo", side_effect=rebinding_gai),

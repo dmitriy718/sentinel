@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import hashlib
 import hmac
 import logging
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
@@ -14,10 +16,24 @@ from cryptography.fernet import InvalidToken
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.config import load_config
 from sentinel.models.s3_archive import ArchivedClipMetadata, S3ArchiveConfig
 from sentinel.utils.security import decrypt_with_device_keys
 
 logger = logging.getLogger("sentinel.storage.s3_archiver")
+
+_BUCKET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_MAX_PRESIGN_EXPIRES_S = 604800
+
+
+def _hash_file_streaming(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+            total += len(chunk)
+    return digest.hexdigest(), total
 
 
 class S3SigV4Signer:
@@ -55,25 +71,34 @@ class S3SigV4Signer:
     ) -> str:
         """Generate a signed presigned URL for S3/MinIO access (GET or HEAD)."""
         http_method = method.strip().upper() or "GET"
+        if not bucket or ".." in bucket or not _BUCKET_NAME_RE.match(bucket):
+            raise ValueError(f"Invalid S3 bucket name: {bucket!r}")
         if now is None:
             now = datetime.datetime.now(datetime.timezone.utc)
 
+        clamped_expires = max(1, min(_MAX_PRESIGN_EXPIRES_S, int(expires_seconds)))
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
 
         parsed = urlsplit(endpoint_url.strip())
-        base_scheme = parsed.scheme or "https"
+        base_scheme = parsed.scheme.lower()
+        if base_scheme != "https":
+            raise ValueError("S3 presigned endpoint_url must use https://")
         host = parsed.netloc
         base_path = parsed.path.rstrip("/")
         credential_scope = f"{date_stamp}/{self.region}/{self.service}/aws4_request"
-        canonical_uri = f"{base_path}/{bucket}/{quote(key.lstrip('/'), safe='/')}"
+        quoted_key = "/".join(
+            quote(segment, safe="-_.~")
+            for segment in key.lstrip("/").split("/")
+        )
+        canonical_uri = f"{base_path}/{bucket}/{quoted_key}"
 
         canonical_querystring = urlencode(
             [
                 ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
                 ("X-Amz-Credential", f"{self.access_key_id}/{credential_scope}"),
                 ("X-Amz-Date", amz_date),
-                ("X-Amz-Expires", str(expires_seconds)),
+                ("X-Amz-Expires", str(clamped_expires)),
                 ("X-Amz-SignedHeaders", "host"),
             ]
         )
@@ -112,12 +137,12 @@ class S3ArchivalEngine:
                 endpoint_url="https://s3.amazonaws.com",
                 bucket_name="sentinel-archive",
                 region_name="us-east-1",
-                access_key_id="DEMO_KEY",
-                secret_access_key_enc="DEMO_SECRET",
+                access_key_id="",
+                secret_access_key_enc="",
                 storage_class="STANDARD",
                 retention_local_days=7,
                 retention_cloud_days=90,
-                auto_offload_enabled=True,
+                auto_offload_enabled=False,
                 delete_local_after_upload=False,
             )
             db.add(config)
@@ -131,13 +156,26 @@ class S3ArchivalEngine:
         tenant_id: int,
         clip_path: Path,
         s3_key: str | None = None,
+        *,
+        clips_dir: str | None = None,
     ) -> ArchivedClipMetadata:
         """Register an uploaded clip in database metadata with calculated SHA-256 integrity hash."""
         config = await self.get_or_create_config(db, tenant_id)
+        if clip_path.is_symlink():
+            raise ValueError("Refusing to archive symlink clip path")
+        resolved_clip = clip_path.resolve()
+        if clips_dir is not None:
+            tenant_root = (Path(clips_dir) / str(tenant_id)).resolve()
+            if resolved_clip == tenant_root or not resolved_clip.is_relative_to(tenant_root):
+                raise ValueError("Clip path escapes tenant clips directory")
 
-        file_bytes = clip_path.read_bytes() if clip_path.exists() else b""
-        sha256_hash = hashlib.sha256(file_bytes).hexdigest() if file_bytes else "0" * 64
-        size_bytes = len(file_bytes)
+        is_available = resolved_clip.is_file()
+        if is_available:
+            sha256_hash, size_bytes = await asyncio.to_thread(
+                _hash_file_streaming, resolved_clip
+            )
+        else:
+            sha256_hash, size_bytes = "0" * 64, 0
         key = s3_key or f"tenant_{tenant_id}/{clip_path.name}"
 
         meta = ArchivedClipMetadata(
@@ -147,8 +185,8 @@ class S3ArchivalEngine:
             s3_key=key,
             file_size_bytes=size_bytes,
             sha256_hash=sha256_hash,
-            is_local_available=clip_path.exists(),
-            local_path=str(clip_path) if clip_path.exists() else None,
+            is_local_available=is_available,
+            local_path=str(resolved_clip) if is_available else None,
         )
         db.add(meta)
         await db.commit()
@@ -168,6 +206,8 @@ class S3ArchivalEngine:
             if not plain or plain == raw_value:
                 raise RuntimeError("Stored S3 secret access key could not be decrypted")
             return plain
+        if load_config().environment == "production":
+            raise RuntimeError("Refusing to use unencrypted S3 secret access key in production")
         return raw_value
 
     def generate_streaming_url(
@@ -194,7 +234,7 @@ class S3ArchivalEngine:
         *,
         clips_dir: str,
         action_request_id: int | None = None,
-        process_outbox: bool = True,
+        process_outbox: bool = False,
     ) -> list[str] | dict[str, Any]:
         """Remove local copies of archived clips via the durable cleanup outbox.
 
@@ -215,9 +255,15 @@ class S3ArchivalEngine:
         )
 
         older_than_days = max(older_than_days, RETENTION_MIN_DAYS)
-        tenant_root = (Path(clips_dir) / str(tenant_id)).resolve()
+        clips_root = Path(clips_dir).resolve()
+        tenant_root = (clips_root / str(tenant_id)).resolve()
         protected = {
-            Path(value).resolve() for value in await protected_evidence_paths(db, tenant_id)
+            (
+                Path(value).resolve()
+                if Path(value).is_absolute()
+                else (clips_root / value).resolve()
+            )
+            for value in await protected_evidence_paths(db, tenant_id)
         }
         cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=older_than_days)
 

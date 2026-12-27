@@ -49,9 +49,14 @@ export default function LiveView() {
   const [loading, setLoading] = useState(true);
   const [profileData, setProfileData] = useState<Record<number, CameraProfileData>>({});
   const [toggles, setToggles] = useState<HudToggles>(loadToggles);
-  const [showTrace, setShowTrace] = useState(
-    () => localStorage.getItem('sentinel-show-trace') !== '0',
-  );
+  const [showTrace, setShowTrace] = useState(() => {
+    try {
+      return localStorage.getItem('sentinel-show-trace') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [error, setError] = useState<string | null>(null);
   const prefs = useLivePreferences();
   const reducedMotion = useReducedMotion();
   const streamConfig = useStreamConfig();
@@ -130,10 +135,18 @@ export default function LiveView() {
   );
 
   useEffect(() => {
-    localStorage.setItem('sentinel-show-trace', showTrace ? '1' : '0');
+    try {
+      localStorage.setItem('sentinel-show-trace', showTrace ? '1' : '0');
+    } catch {
+      // Ignore storage quota/privacy-mode errors.
+    }
   }, [showTrace]);
   useEffect(() => {
-    localStorage.setItem(TOGGLES_KEY, JSON.stringify(toggles));
+    try {
+      localStorage.setItem(TOGGLES_KEY, JSON.stringify(toggles));
+    } catch {
+      // Ignore storage quota/privacy-mode errors.
+    }
   }, [toggles]);
 
   const onToggle = useCallback((key: keyof HudToggles) => {
@@ -169,11 +182,18 @@ export default function LiveView() {
   }, []);
 
   useEffect(() => {
-    camerasApi.list().then(({ data }) => {
-      setCameraList(data);
-      setLoading(false);
-      fetchProfileData(data);
-    });
+    camerasApi
+      .list()
+      .then(({ data }) => {
+        setCameraList(data);
+        setError(null);
+        setLoading(false);
+        void fetchProfileData(data);
+      })
+      .catch(() => {
+        setError('Could not load cameras. Refresh to try again.');
+        setLoading(false);
+      });
   }, [fetchProfileData]);
 
   const handleExpand = (camId: number) => {
@@ -192,18 +212,24 @@ export default function LiveView() {
   }
 
   const handleProfileSwitch = async (camId: number, profileId: number) => {
-    await profilesApi.activate(profileId);
-    const { data: profs } = await profilesApi.list(camId);
-    const active = profs.find((p) => p.is_active) ?? null;
-    let camZones: Zone[] = [];
-    if (active) {
-      const { data: z } = await zonesApi.list({ profile_id: active.id });
-      camZones = z;
+    setError(null);
+    try {
+      await profilesApi.activate(profileId);
+      const { data: profs } = await profilesApi.list(camId);
+      const active = profs.find((p) => p.is_active) ?? null;
+      let camZones: Zone[] = [];
+      if (active) {
+        const { data: z } = await zonesApi.list({ profile_id: active.id });
+        camZones = z;
+      }
+      setProfileData((prev) => ({
+        ...prev,
+        [camId]: { profiles: profs, activeProfile: active, zones: camZones },
+      }));
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(detail || 'Failed to switch detection profile.');
     }
-    setProfileData((prev) => ({
-      ...prev,
-      [camId]: { profiles: profs, activeProfile: active, zones: camZones },
-    }));
   };
 
   const zonesButton = (size: 'sm' | 'md') => (
@@ -310,6 +336,13 @@ export default function LiveView() {
             </div>
           </div>
 
+          {error && (
+            <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          )}
+
           {expandedProfiles.length === 0 && (
             <UnconfiguredBanner cameraId={cam.id} />
           )}
@@ -374,6 +407,13 @@ export default function LiveView() {
         </div>
         {zonesButton('md')}
       </div>
+
+      {error && (
+        <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {cameraList.length === 0 ? (
         <div className="glass-card p-16 text-center">

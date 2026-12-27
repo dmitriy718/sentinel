@@ -4,6 +4,8 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Input, SelectField } from '@/components/ui/Input';
 import { DemoForm } from '@/components/forms/DemoForm';
+import { ContactForm } from '@/components/forms/ContactForm';
+import { Nav } from '@/components/layout/Nav';
 import { formatApiError } from '@/lib/validation';
 
 const postMarketingFormMock = vi.fn();
@@ -97,5 +99,36 @@ describe('Phoenix Drill #1 Marketing App Fixes', () => {
     expect(formatted).not.toContain('[object Object]');
     expect(formatted).toContain('Invalid work email');
     expect(formatted).toContain('String should have at least 2 characters');
+  });
+
+  it('Nav mobile drawer closes on Escape, locks body scroll, and restores focus', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={['/platform']}>
+        <Nav />
+      </MemoryRouter>,
+    );
+
+    const toggle = screen.getByRole('button', { name: 'Toggle menu' });
+    await user.click(toggle);
+    expect(screen.getByRole('dialog', { name: 'Mobile navigation' })).toBeInTheDocument();
+    expect(document.body.style.overflow).toBe('hidden');
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Mobile navigation' })).toBeNull();
+    expect(document.body.style.overflow).toBe('');
+    expect(toggle).toHaveFocus();
+  });
+
+  it('ContactForm clears consent_contact error when checked', async () => {
+    const user = userEvent.setup();
+    render(<ContactForm />);
+
+    await user.click(screen.getByRole('button', { name: /Submit inquiry/i }));
+    expect(await screen.findByText('Please authorize us to respond to your inquiry')).toBeInTheDocument();
+
+    const checkbox = screen.getByRole('checkbox');
+    await user.click(checkbox);
+    expect(screen.queryByText('Please authorize us to respond to your inquiry')).toBeNull();
   });
 });

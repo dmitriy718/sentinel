@@ -29,6 +29,7 @@ async def _dispatch(
     thumbnail_path: str | None,
     clip_path: str | None,
     html_body: str | None = None,
+    tenant_id: int | None = None,
 ) -> bool:
     if channel == "email":
         from sentinel.notifications.email import send_email_alert
@@ -43,6 +44,7 @@ async def _dispatch(
             smtp_password=config["smtp_password"],
             thumbnail_path=thumbnail_path,
             body_html=html_body,
+            tenant_id=tenant_id,
         )
     if channel == "sms":
         from sentinel.notifications.sms import send_sms_alert
@@ -73,6 +75,7 @@ async def _dispatch(
             bot_token=config["bot_token"],
             thumbnail_path=thumbnail_path,
             clip_path=clip_path,
+            tenant_id=tenant_id,
         )
     if channel == "slack":
         from sentinel.notifications.slack import send_slack_alert
@@ -96,6 +99,7 @@ async def dispatch_with_tracking(
     html_body: str | None = None,
     max_retries: int = MAX_RETRIES,
     base_delay: float = BASE_RETRY_DELAY,
+    tenant_id: int | None = None,
 ) -> dict:
     """Dispatch with exponential backoff and return a durable status payload."""
     last_error: str | None = None
@@ -108,6 +112,7 @@ async def dispatch_with_tracking(
                 thumbnail_path,
                 clip_path,
                 html_body,
+                tenant_id=tenant_id,
             )
             if success:
                 logger.info(

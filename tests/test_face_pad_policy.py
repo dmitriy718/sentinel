@@ -377,8 +377,18 @@ def test_pad_ir_monochrome_detection_and_policies():
     assert res_block.reason == "pad_ir_abstain"
     assert sess.calls == 0
 
-    # Explicit opt-in allow_ir_exempt still marks is_ir_abstain=True
-    res_exempt = pad.check_liveness(5, mono_crop, tenant_id=10, ir_policy="allow_ir_exempt")
+    # Unverified monochrome under allow_ir_exempt MUST still fail closed (H1)
+    res_exempt_unverified = pad.check_liveness(5, mono_crop, tenant_id=10, ir_policy="allow_ir_exempt")
+    assert res_exempt_unverified.is_live is False
+    assert res_exempt_unverified.is_ir_abstain is True
+    assert res_exempt_unverified.status == "ir_abstain"
+    assert res_exempt_unverified.reason == "pad_ir_unverified_abstain"
+    assert sess.calls == 0
+
+    # Explicit opt-in allow_ir_exempt with verified camera IR-mode metadata marks is_ir_abstain=True and allows
+    res_exempt = pad.check_liveness(
+        5, mono_crop, tenant_id=10, ir_policy="allow_ir_exempt", ir_mode_verified=True
+    )
     assert res_exempt.is_live is True
     assert res_exempt.is_ir_abstain is True
     assert res_exempt.status == "ir_abstain"

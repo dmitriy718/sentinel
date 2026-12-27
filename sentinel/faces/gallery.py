@@ -19,7 +19,8 @@ import logging
 from datetime import datetime, timezone
 
 import numpy as np
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.faces import crypto
@@ -356,19 +357,38 @@ async def load_gallery(
 
 
 async def bump_gallery_version(session: AsyncSession, tenant_id: int, redis_client=None) -> int:
-    """Increment the tenant gallery version (DB is the source of truth, Redis mirrors it)."""
-    settings = await session.get(FaceSettings, tenant_id)
-    if settings is None:
-        settings = FaceSettings(tenant_id=tenant_id, gallery_version=1)
-        session.add(settings)
-    settings.gallery_version = int(settings.gallery_version or 0) + 1
-    await session.flush()
+    """Atomically increment the tenant gallery version in SQL (Redis mirrors it)."""
+    result = await session.execute(
+        update(FaceSettings)
+        .where(FaceSettings.tenant_id == tenant_id)
+        .values(gallery_version=func.coalesce(FaceSettings.gallery_version, 0) + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if (result.rowcount or 0) == 0:
+        try:
+            async with session.begin_nested():
+                session.add(FaceSettings(tenant_id=tenant_id, gallery_version=2))
+                await session.flush()
+        except IntegrityError:
+            await session.execute(
+                update(FaceSettings)
+                .where(FaceSettings.tenant_id == tenant_id)
+                .values(gallery_version=func.coalesce(FaceSettings.gallery_version, 0) + 1)
+                .execution_options(synchronize_session=False)
+            )
+    version = int(
+        (
+            await session.execute(
+                select(FaceSettings.gallery_version).where(FaceSettings.tenant_id == tenant_id)
+            )
+        ).scalar_one()
+    )
     if redis_client is not None:
         try:
-            await _maybe_await(redis_client.set(gallery_version_key(tenant_id), settings.gallery_version))
+            await _maybe_await(redis_client.set(gallery_version_key(tenant_id), version))
         except Exception:
             pass  # faces service also polls the DB-backed version on cold start
-    return int(settings.gallery_version)
+    return version
 
 
 async def _maybe_await(value):

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
 import {
   Network, Usb, Monitor, Link2, Search, CheckCircle, AlertTriangle, Loader2, Download, ArrowLeft, Cpu,
@@ -11,7 +11,7 @@ import {
 
 type Connection = 'networked' | 'plugged';
 type NetworkMethod = 'bridge' | 'url';
-type Step = 'welcome' | 'connection' | 'add' | 'verify' | 'done';
+type Step = 'welcome' | 'connection' | 'add' | 'verify';
 
 interface AddedCamera {
   id: number;
@@ -58,23 +58,28 @@ function GpuStatus() {
 
 function CameraPreview({ camera }: { camera: AddedCamera }) {
   const [src, setSrc] = useState<string | null>(null);
+  const srcRef = useRef<string | null>(null);
   const [status, setStatus] = useState<'waiting' | 'live' | 'error'>('waiting');
 
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
+    let controller: AbortController | null = null;
     const poll = async () => {
+      controller = new AbortController();
       try {
         const { data } = await stream.getTicket(camera.id, 'preview');
+        if (!active) return;
         const url = `/api/stream/${camera.id}/preview?ticket=${encodeURIComponent(data.ticket)}`;
-        const res = await fetch(url, { credentials: 'include' });
+        const res = await fetch(url, { credentials: 'include', signal: controller.signal });
         if (!active) return;
         if (res.ok) {
           const blob = await res.blob();
-          setSrc((old) => {
-            if (old) URL.revokeObjectURL(old);
-            return URL.createObjectURL(blob);
-          });
+          if (!active) return;
+          const nextUrl = URL.createObjectURL(blob);
+          if (srcRef.current) URL.revokeObjectURL(srcRef.current);
+          srcRef.current = nextUrl;
+          setSrc(nextUrl);
           setStatus('live');
         } else {
           setStatus((s) => (s === 'live' ? 'live' : 'waiting'));
@@ -88,6 +93,11 @@ function CameraPreview({ camera }: { camera: AddedCamera }) {
     return () => {
       active = false;
       clearTimeout(timer);
+      controller?.abort();
+      if (srcRef.current) {
+        URL.revokeObjectURL(srcRef.current);
+        srcRef.current = null;
+      }
     };
   }, [camera.id]);
 

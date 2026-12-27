@@ -1,9 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { Logo } from '@/components/ui/Logo';
 import { Button } from '@/components/ui/Button';
 import { Menu, X } from 'lucide-react';
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const links = [
   { to: '/platform', label: 'Platform' },
@@ -19,6 +22,9 @@ export function Nav() {
   const location = useLocation();
   const isHero = location.pathname === '/';
   const mobileOpen = openForPathname === location.pathname;
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const toggleBtnRef = useRef<HTMLButtonElement>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 40);
@@ -26,9 +32,62 @@ export function Nav() {
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
-  const closeMobile = () => setOpenForPathname(null);
+  const closeMobile = useCallback(() => setOpenForPathname(null), []);
   const toggleMobile = () =>
     setOpenForPathname((prev) => (prev === location.pathname ? null : location.pathname));
+
+  useEffect(() => {
+    if (!mobileOpen) {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        toggleBtnRef.current?.focus();
+      }
+      return;
+    }
+
+    wasOpenRef.current = true;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const firstLink = drawerRef.current?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+    firstLink?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMobile();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const elements: HTMLElement[] = [];
+        if (toggleBtnRef.current) elements.push(toggleBtnRef.current);
+        if (drawerRef.current) {
+          elements.push(
+            ...Array.from(drawerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)),
+          );
+        }
+        if (elements.length === 0) return;
+        const first = elements[0]!;
+        const last = elements[elements.length - 1]!;
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !elements.includes(active as HTMLElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !elements.includes(active as HTMLElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mobileOpen, closeMobile]);
 
   return (
     <>
@@ -72,6 +131,7 @@ export function Nav() {
 
           {/* Mobile toggle */}
           <button
+            ref={toggleBtnRef}
             type="button"
             onClick={toggleMobile}
             className={cn(
@@ -90,8 +150,13 @@ export function Nav() {
       {/* Mobile overlay */}
       {mobileOpen && (
         <div
+          ref={drawerRef}
           id="mobile-nav-drawer"
-          className="fixed inset-0 z-40 bg-white pt-20 px-6 lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mobile navigation"
+          tabIndex={-1}
+          className="fixed inset-0 z-40 bg-white pt-20 px-6 lg:hidden overflow-y-auto"
         >
           <div className="flex flex-col gap-1">
             {links.map((l) => (

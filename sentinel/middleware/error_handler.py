@@ -41,13 +41,14 @@ class GlobalErrorHandler(BaseHTTPMiddleware):
                 request.method,
                 request.url.path[:500],
                 request_id,
+                exc_info=True,
                 extra=error_context,
             )
 
             # Return safe 500 response
             response_content = {
                 "detail": "An internal error occurred.",
-                "error_id": error_context["timestamp"],
+                "error_id": request_id or error_context["timestamp"],
             }
             if request_id:
                 response_content["request_id"] = request_id

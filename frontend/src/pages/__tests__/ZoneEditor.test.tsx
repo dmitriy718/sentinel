@@ -156,4 +156,71 @@ describe('ZoneEditor Early Warning zone types', () => {
       config: { dwell_s: 600 },
     })
   })
+
+  it('shows validation error when template zones drop below minZones and reports partial pattern recreate failures', async () => {
+    server.use(
+      http.get('/api/cameras/1/profiles', () =>
+        HttpResponse.json([
+          {
+            id: 2,
+            camera_id: 1,
+            name: 'Lobby',
+            template: 'restricted_area',
+            is_active: true,
+            config: null,
+            zone_count: 1,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ]),
+      ),
+      http.get('/api/zones', () =>
+        HttpResponse.json([
+          {
+            id: 10,
+            camera_id: 1,
+            profile_id: 2,
+            name: 'Main lobby',
+            zone_type: 'restricted',
+            polygon: [
+              [0.05, 0.05],
+              [0.3, 0.05],
+              [0.3, 0.3],
+              [0.05, 0.3],
+            ],
+            config: null,
+            is_enabled: true,
+          },
+        ]),
+      ),
+      http.put('/api/profiles/2/zones', async ({ request }) => HttpResponse.json(await request.json())),
+      http.post('/api/zones', () => HttpResponse.json({ detail: 'Area limit exceeded' }, { status: 400 })),
+    )
+
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={['/cameras/1/profiles/2/edit']}>
+        <Routes>
+          <Route path="/cameras/:id/profiles/:profileId/edit" element={<ZoneEditor />} />
+          <Route path="/cameras/:id/profiles" element={<div>Saved to profiles</div>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    // Remove the sole template zone and verify Save reports validation error instead of silently dropping it
+    const removeBtn = await screen.findByRole('button', { name: 'Remove Main lobby' })
+    await user.click(removeBtn)
+    await user.click(screen.getByRole('button', { name: /Save Zones/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/requires at least 1 zone/i)
+    expect(screen.queryByText('Saved to profiles')).toBeNull()
+
+    // Draw a replacement template zone AND a pattern_exclusion zone where POST /api/zones fails
+    await user.click(screen.getByRole('button', { name: 'Draw mock zone' }))
+    await user.click(screen.getByRole('radio', { name: /pattern_exclusion/i }))
+    await user.click(screen.getByRole('button', { name: 'Draw mock zone' }))
+    await user.click(screen.getByRole('button', { name: /Save Zones/i }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/failed to recreate 1 Early Warning zone/i)
+    expect(screen.queryByText('Saved to profiles')).toBeNull()
+  })
 })

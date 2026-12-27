@@ -15,11 +15,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
+import re
 import shutil
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from sentinel.config import SentinelConfig, load_config
@@ -27,6 +29,14 @@ from sentinel.faces import media as _face_media
 from sentinel.faces.media import delete_media
 from sentinel.models.base import get_session
 from sentinel.models.outbox import CleanupOutboxItem
+
+_URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+@")
+_REDIS_URL_RE = re.compile(r"rediss?://\S+", re.IGNORECASE)
+
+
+def _redact_error_message(message: str) -> str:
+    redacted = _URL_CREDS_RE.sub(r"\1<redacted>@", message)
+    return _REDIS_URL_RE.sub("redis://<redacted>", redacted)
 
 _ORIG_DELETE_MEDIA = delete_media
 
@@ -130,9 +140,13 @@ def _allowed_staged_roots(config: SentinelConfig) -> list[Path]:
 
     clips_root = Path(config.storage.clips_dir).resolve()
     faces_root = Path(config.storage.faces_dir).resolve()
+    exports_root = Path(
+        getattr(config.storage, "exports_dir", None)
+        or clips_root.parent / "exports"
+    ).resolve()
     dpia_path = dpia_root().resolve()
 
-    for base in (clips_root, faces_root, dpia_path):
+    for base in (clips_root, faces_root, exports_root, dpia_path):
         candidates.append(base)
         parent = base.parent
         if parent != base and parent != Path(parent.anchor):
@@ -232,9 +246,9 @@ async def _handle_staged_dir(
     target = _validate_staged_dir_target(
         item.target_ref, int(item.tenant_id), config, payload
     )
-    if not target.exists():
+    if not os.path.lexists(target):
         return
-    if target.is_file():
+    if target.is_symlink() or target.is_file():
         target.unlink()
         return
     await asyncio.to_thread(shutil.rmtree, target)
@@ -277,9 +291,8 @@ async def _handle_redis_tenant(
 
     raw_cam_ids = payload.get("camera_ids") or []
     cam_ids = [int(cid) for cid in raw_cam_ids]
-    redis_url = str(payload.get("redis_url") or config.redis.url)
     await purge_tenant_redis(
-        redis_url,
+        config.redis.url,
         int(item.tenant_id),
         cam_ids,
         redis_client=redis_client,
@@ -318,6 +331,7 @@ async def _find_existing_merkle_block(
                 MerkleAuditBlock.action == action,
             )
             .order_by(MerkleAuditBlock.sequence_number.desc())
+            .limit(500)
         )
     ).scalars().all()
     target_id = int(change_request_id)
@@ -488,6 +502,9 @@ async def process_cleanup_outbox(
             return {"processed": 0, "completed": 0, "failed": 0, "dead_letter": 0}
         stmt = stmt.where(CleanupOutboxItem.id.in_(ids))
     stmt = stmt.order_by(CleanupOutboxItem.id.asc()).limit(max(1, int(limit)))
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update(skip_locked=True)
 
     rows = list((await session.execute(stmt)).scalars().all())
     processed = 0
@@ -499,10 +516,20 @@ async def process_cleanup_outbox(
         due_at = _as_utc(item.next_attempt_at)
         if due_at is not None and due_at > current_time:
             continue
+        claim = await session.execute(
+            update(CleanupOutboxItem)
+            .where(
+                CleanupOutboxItem.id == item.id,
+                CleanupOutboxItem.status.in_(ACTIVE_RETRY_STATUSES),
+                CleanupOutboxItem.attempts == int(item.attempts or 0),
+            )
+            .values(attempts=int(item.attempts or 0) + 1, updated_at=current_time)
+        )
+        if claim.rowcount != 1:
+            continue
+        await session.refresh(item)
 
         processed += 1
-        item.attempts = int(item.attempts or 0) + 1
-        item.updated_at = current_time
 
         try:
             handler = _HANDLERS.get(item.media_kind)
@@ -513,7 +540,7 @@ async def process_cleanup_outbox(
             payload = _parse_payload(item.payload_json)
             await handler(session, item, payload, cfg, redis_client)
         except Exception as exc:
-            err_msg = f"{type(exc).__name__}: {exc}"[:1000]
+            err_msg = _redact_error_message(f"{type(exc).__name__}: {exc}")[:1000]
             item.last_error = err_msg
             max_attempts = max(1, int(item.max_attempts or DEFAULT_MAX_ATTEMPTS))
             if item.attempts >= max_attempts:

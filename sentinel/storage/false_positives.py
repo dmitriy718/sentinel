@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import shutil
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -51,6 +52,8 @@ def save_false_positive(
     Returns:
         Path to the saved false positive record, or None on failure.
     """
+    if isinstance(alert_id, bool) or not isinstance(alert_id, int) or alert_id < 1:
+        raise ValueError("alert_id must be a positive integer")
     fp_dir = Path(data_dir) / "false_positives"
     if tenant_id is not None:
         if tenant_id < 1:
@@ -104,7 +107,7 @@ def save_false_positive(
         "marked_at": datetime.now(timezone.utc).isoformat(),
     }
     metadata_path = record_dir / "metadata.json"
-    temporary = metadata_path.with_suffix(".json.tmp")
+    temporary = metadata_path.with_name(f".metadata.{uuid.uuid4().hex}.tmp")
     temporary.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     os.replace(temporary, metadata_path)
 
@@ -117,6 +120,8 @@ def export_yolo_dataset(
     output_dir: str | None = None,
     image_width: int = 1280,
     image_height: int = 720,
+    *,
+    tenant_id: int | None = None,
 ) -> dict:
     """Export collected false positives in YOLO annotation format.
 
@@ -138,16 +143,24 @@ def export_yolo_dataset(
         output_dir: Output directory for YOLO dataset. Default: data_dir/exports/fp_dataset.
         image_width: Expected image width for bbox normalization.
         image_height: Expected image height for bbox normalization.
+        tenant_id: Optional tenant ID scoping the export to a single tenant folder.
 
     Returns:
         Summary dict with export statistics.
     """
     fp_dir = Path(data_dir) / "false_positives"
-    if not fp_dir.exists():
+    if tenant_id is not None:
+        if isinstance(tenant_id, bool) or not isinstance(tenant_id, int) or tenant_id < 1:
+            raise ValueError("tenant_id must be a positive integer")
+        fp_dir = fp_dir / str(tenant_id)
+    if not fp_dir.exists() or fp_dir.is_symlink():
         return {"exported": 0, "error": "No false positive data found"}
 
     if output_dir is None:
-        output_dir = str(Path(data_dir) / "exports" / "fp_dataset")
+        export_base = Path(data_dir) / "exports"
+        if tenant_id is not None:
+            export_base = export_base / str(tenant_id)
+        output_dir = str(export_base / "fp_dataset")
 
     out = Path(output_dir)
     images_dir = out / "images"
@@ -159,32 +172,32 @@ def export_yolo_dataset(
     class_counts: dict[str, int] = {}
 
     for record_dir in sorted(fp_dir.iterdir()):
-        if not record_dir.is_dir():
+        if record_dir.is_symlink() or not record_dir.is_dir():
             continue
 
         frame_path = record_dir / "frame.jpg"
         meta_path = record_dir / "metadata.json"
 
-        if not frame_path.exists():
+        if frame_path.is_symlink() or not frame_path.is_file():
             continue
 
         # Read metadata
         metadata = {}
-        if meta_path.exists():
-            metadata = json.loads(meta_path.read_text())
+        if not meta_path.is_symlink() and meta_path.is_file():
+            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
 
         alert_id = record_dir.name
         image_name = f"fp_{alert_id}"
 
-        # Copy image
-        shutil.copy2(frame_path, images_dir / f"{image_name}.jpg")
+        # Copy image contents without preserving read-only mode
+        shutil.copyfile(frame_path, images_dir / f"{image_name}.jpg")
 
         # Create label file
         # For false positives, we create an EMPTY label file
         # This tells YOLO "there are no objects in this image"
         # which teaches the model to NOT detect in these cases
         label_file = labels_dir / f"{image_name}.txt"
-        label_file.write_text("")  # empty = negative sample
+        label_file.write_text("", encoding="utf-8")  # empty = negative sample
 
         class_name = metadata.get("class_name", "unknown")
         class_counts[class_name] = class_counts.get(class_name, 0) + 1
@@ -199,7 +212,10 @@ def export_yolo_dataset(
     }
 
     import yaml
-    (out / "dataset.yaml").write_text(yaml.dump(dataset_yaml, default_flow_style=False))
+    yaml_path = out / "dataset.yaml"
+    yaml_tmp = yaml_path.with_name(f".dataset.{uuid.uuid4().hex}.tmp")
+    yaml_tmp.write_text(yaml.dump(dataset_yaml, default_flow_style=False), encoding="utf-8")
+    os.replace(yaml_tmp, yaml_path)
 
     # Write summary
     summary = {
@@ -209,7 +225,10 @@ def export_yolo_dataset(
         "note": "False positives exported as negative samples (empty labels). "
                 "Merge with original COCO dataset for fine-tuning.",
     }
-    (out / "export_summary.json").write_text(json.dumps(summary, indent=2))
+    summary_path = out / "export_summary.json"
+    summary_tmp = summary_path.with_name(f".export_summary.{uuid.uuid4().hex}.tmp")
+    summary_tmp.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    os.replace(summary_tmp, summary_path)
 
-    logger.info(f"Exported {exported} false positive samples to {out}")
+    logger.info("Exported %s false positive samples to %s", exported, out)
     return summary

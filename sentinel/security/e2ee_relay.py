@@ -76,11 +76,23 @@ def shamir_recover(shares: Sequence[ShamirShare]) -> bytes:
     if not shares:
         raise ValueError("No Shamir shares provided")
     threshold = int(shares[0].threshold)
+    if threshold < 2 or threshold > 254:
+        raise ValueError("Shamir threshold must be in [2, 254]")
     if len(shares) < threshold:
         raise ValueError(f"Insufficient shares: threshold={threshold}, got {len(shares)}")
     used = shares[:threshold]
     n_bytes = len(used[0].y)
-    xs = [s.x for s in used]
+    if n_bytes <= 0:
+        raise ValueError("Shamir share payload must be non-empty")
+    xs: list[int] = []
+    for s in used:
+        if isinstance(s.x, bool) or not isinstance(s.x, int) or not (1 <= s.x <= 255):
+            raise ValueError(f"Shamir share x index must be an integer in [1, 255], got {s.x!r}")
+        if int(s.threshold) != threshold:
+            raise ValueError("All Shamir shares must share the same threshold")
+        if len(s.y) != n_bytes:
+            raise ValueError("Shamir share lengths must be uniform")
+        xs.append(s.x)
     if len(set(xs)) != len(xs):
         raise ValueError("Duplicate Shamir share indices")
 

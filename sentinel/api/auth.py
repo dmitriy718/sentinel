@@ -203,14 +203,14 @@ async def refresh_token(
         (body.refresh_token if body is not None else None)
         or request.cookies.get("sentinel_refresh")
     )
-    is_valid_jwt = False
+    payload = None
+    decode_exc: HTTPException | None = None
     if presented_token:
         try:
-            decode_token(presented_token, expected_type="refresh")
-            is_valid_jwt = True
-        except HTTPException:
-            is_valid_jwt = False
-    if presented_token and is_valid_jwt:
+            payload = decode_token(presented_token, expected_type="refresh")
+        except HTTPException as exc:
+            decode_exc = exc
+    if presented_token and payload is not None:
         await auth_limiter(
             request,
             identity=token_digest(presented_token)[:12],
@@ -220,7 +220,11 @@ async def refresh_token(
         await auth_limiter(request)
     if not presented_token:
         raise HTTPException(status_code=401, detail="Refresh token is required")
-    payload = decode_token(presented_token, expected_type="refresh")
+    if payload is None:
+        raise decode_exc or HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+        )
 
     try:
         user_id = int(payload["sub"])
@@ -256,7 +260,8 @@ async def refresh_token(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired refresh token",
         )
-    if not compare_digest(auth_session.refresh_token_hash, token_digest(refresh_jti)):
+    old_hash = token_digest(refresh_jti)
+    if not compare_digest(auth_session.refresh_token_hash, old_hash):
         # Rotation replay detected: a previously rotated refresh token was reused
         # against a still-active session. Revoke the entire session immediately.
         auth_session.revoked_at = now
@@ -278,8 +283,43 @@ async def refresh_token(
         )
 
     new_jti = secrets.token_urlsafe(32)
-    auth_session.refresh_token_hash = token_digest(new_jti)
-    auth_session.last_used_at = now
+    new_hash = token_digest(new_jti)
+    rotate_result = await session.execute(
+        update(AuthSession)
+        .where(
+            AuthSession.id == auth_session.id,
+            AuthSession.user_id == user.id,
+            AuthSession.refresh_token_hash == old_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+        .values(refresh_token_hash=new_hash, last_used_at=now)
+    )
+    if rotate_result.rowcount != 1:
+        await session.execute(
+            update(AuthSession)
+            .where(
+                AuthSession.id == auth_session.id,
+                AuthSession.user_id == user.id,
+                AuthSession.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+        await log_audit(
+            session,
+            user.tenant_id,
+            user.id,
+            action="auth.refresh_replay_detected",
+            resource_type="auth_session",
+            resource_id=str(auth_session.id),
+            details={"session_id": auth_session.id, "reason": "concurrent_rotation"},
+            ip_address=request.client.host if request.client else None,
+        )
+        await session.commit()
+        await session_revocation.publish_revocations_async([user.id])
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
     await session.commit()
     access_token = create_access_token(
             user.id,
@@ -309,10 +349,10 @@ async def logout(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Revoke the active session (via refresh token/cookie or access token ``sid``)."""
-    presented_token = (
-        (body.refresh_token if body is not None else None)
-        or request.cookies.get("sentinel_refresh")
-    )
+    body_token = body.refresh_token if body is not None else None
+    cookie_token = request.cookies.get("sentinel_refresh")
+    presented_token = body_token or cookie_token
+    from_cookie = body_token is None and cookie_token is not None
     session_ids_to_revoke: set[int] = set()
     claims = getattr(request.state, "token_payload", None) or {}
     access_sid = claims.get("sid")
@@ -323,15 +363,25 @@ async def logout(
             pass
 
     if presented_token:
-        payload = decode_token(presented_token, expected_type="refresh")
+        payload = None
         try:
-            session_id = int(payload["sid"])
-            token_user_id = int(payload["sub"])
-        except (KeyError, TypeError, ValueError):
-            raise HTTPException(status_code=401, detail="Invalid token payload")
-        if token_user_id != user.id:
-            raise HTTPException(status_code=401, detail="Invalid token subject")
-        session_ids_to_revoke.add(session_id)
+            payload = decode_token(presented_token, expected_type="refresh")
+        except HTTPException:
+            if not from_cookie:
+                raise
+        if payload is not None:
+            try:
+                session_id = int(payload["sid"])
+                token_user_id = int(payload["sub"])
+            except (KeyError, TypeError, ValueError):
+                if not from_cookie:
+                    raise HTTPException(status_code=401, detail="Invalid token payload")
+            else:
+                if token_user_id != user.id:
+                    if not from_cookie:
+                        raise HTTPException(status_code=401, detail="Invalid token subject")
+                else:
+                    session_ids_to_revoke.add(session_id)
 
     now = datetime.now(timezone.utc)
     if session_ids_to_revoke:

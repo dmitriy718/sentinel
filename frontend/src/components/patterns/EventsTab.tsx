@@ -106,6 +106,9 @@ export default function EventsTab({
       const { data } = await patternsApi.listEvents(buildParams(nextBeforeId));
       setEvents((prev) => [...prev, ...data.events]);
       setNextBeforeId(data.next_before_id);
+      setError(null);
+    } catch {
+      setError('Could not load older Early Warning events.');
     } finally {
       setLoadingMore(false);
     }

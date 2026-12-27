@@ -75,15 +75,24 @@ export function OrganizationSchema() {
   );
 }
 
-/** JSON-LD Product schema for Sentinel AI */
+/** JSON-LD SoftwareApplication schema for Sentinel AI */
 export function ProductSchema() {
   const schema = {
     '@context': 'https://schema.org',
-    '@type': 'Product',
+    '@type': 'SoftwareApplication',
     name: COMPANY.product,
     description: 'Edge-first camera operations with local object detection, structured search, people analytics, incident evidence, and device health on supported ARM64 Jetson or x86 CUDA hardware.',
-    brand: { '@type': 'Brand', name: COMPANY.name },
-    category: 'Edge camera operations software',
+    applicationCategory: 'SecurityApplication',
+    operatingSystem: 'Linux',
+    publisher: { '@type': 'Organization', name: COMPANY.name },
+    offers: {
+      '@type': 'AggregateOffer',
+      priceCurrency: 'USD',
+      lowPrice: 149,
+      highPrice: 499,
+      offerCount: 3,
+      url: `${SITE_URL}/pricing`,
+    },
   };
 
   return (

@@ -15,6 +15,7 @@ export default function ALPR() {
   const [showVOIForm, setShowVOIForm] = useState(false);
   const [newPlate, setNewPlate] = useState('');
   const [newLabel, setNewLabel] = useState('');
+  const [error, setError] = useState<string | null>(null);
   const [brokenThumbs, setBrokenThumbs] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
@@ -33,28 +34,51 @@ export default function ALPR() {
       setReads(readsRes.data);
       setVoiList(voiRes.data);
       setStats(statsRes.data);
+      setError(null);
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } }; message?: string })?.response?.data?.detail;
+      setError(detail || 'Failed to load license plate data.');
     } finally {
       setLoading(false);
     }
   }
 
   async function handleSearch() {
-    const res = await alprApi.reads({ plate: searchPlate || undefined });
-    setReads(res.data);
+    setError(null);
+    try {
+      const res = await alprApi.reads({ plate: searchPlate || undefined });
+      setReads(res.data);
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(detail || 'Failed to search license plates.');
+    }
   }
 
   async function handleCreateVOI() {
     if (!newPlate.trim() || !newLabel.trim()) return;
-    await alprApi.voiCreate({ plate_text: newPlate, label: newLabel });
-    setShowVOIForm(false);
-    setNewPlate('');
-    setNewLabel('');
-    loadData();
+    setError(null);
+    try {
+      await alprApi.voiCreate({ plate_text: newPlate.trim(), label: newLabel.trim() });
+      setShowVOIForm(false);
+      setNewPlate('');
+      setNewLabel('');
+      await loadData();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(detail || 'Failed to add vehicle of interest.');
+    }
   }
 
-  async function handleDeleteVOI(id: number) {
-    await alprApi.voiDelete(id);
-    loadData();
+  async function handleDeleteVOI(voi: VOI) {
+    if (!window.confirm(`Remove ${voi.plate_text} (${voi.label}) from the watch list?`)) return;
+    setError(null);
+    try {
+      await alprApi.voiDelete(voi.id);
+      await loadData();
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(detail || 'Failed to remove vehicle of interest.');
+    }
   }
 
   const voiPlates = new Set(voiList.map(v => v.plate_text));
@@ -75,6 +99,16 @@ export default function ALPR() {
         <p className="text-sm text-slate-400 mt-1">ALPR reads, search, and vehicle-of-interest tracking</p>
       </div>
 
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
       {/* Stats */}
       {stats && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -91,9 +125,10 @@ export default function ALPR() {
           {/* Search Bar */}
           <div className="flex gap-2">
             <div className="relative flex-1">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" aria-hidden="true" />
               <input
                 type="text"
+                aria-label="Search license plates"
                 placeholder="Search plates..."
                 value={searchPlate}
                 onChange={e => setSearchPlate(e.target.value)}
@@ -101,7 +136,11 @@ export default function ALPR() {
                 className="w-full bg-slate-800 text-slate-200 rounded-lg pl-10 pr-3 py-2 text-sm border border-slate-700"
               />
             </div>
-            <button onClick={handleSearch} className="px-4 py-2 bg-horizon-500 text-white rounded-lg text-sm hover:bg-horizon-600">
+            <button
+              type="button"
+              onClick={handleSearch}
+              className="px-4 py-2 bg-horizon-500 text-slate-950 font-semibold rounded-lg text-sm hover:bg-horizon-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            >
               Search
             </button>
           </div>
@@ -166,10 +205,13 @@ export default function ALPR() {
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-300 uppercase tracking-wider">Vehicles of Interest</h3>
             <button
+              type="button"
               onClick={() => setShowVOIForm(!showVOIForm)}
+              aria-label={showVOIForm ? 'Close vehicle of interest form' : 'Add vehicle of interest'}
+              aria-expanded={showVOIForm}
               className="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
             >
-              <Plus className="w-4 h-4 text-slate-300" />
+              <Plus className="w-4 h-4 text-slate-300" aria-hidden="true" />
             </button>
           </div>
 
@@ -179,6 +221,7 @@ export default function ALPR() {
                 <div className="space-y-2">
                   <input
                     type="text"
+                    aria-label="Plate number"
                     placeholder="Plate number..."
                     value={newPlate}
                     onChange={e => setNewPlate(e.target.value.toUpperCase())}
@@ -186,12 +229,18 @@ export default function ALPR() {
                   />
                   <input
                     type="text"
-                    placeholder="Label (e.g., Known shoplifter)..."
+                    aria-label="Vehicle label"
+                    placeholder="Label (e.g., Authorized delivery van)..."
                     value={newLabel}
                     onChange={e => setNewLabel(e.target.value)}
                     className="w-full bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
                   />
-                  <button onClick={handleCreateVOI} className="w-full px-3 py-2 bg-red-500/20 text-red-400 rounded-lg text-sm hover:bg-red-500/30">
+                  <button
+                    type="button"
+                    onClick={handleCreateVOI}
+                    disabled={!newPlate.trim() || !newLabel.trim()}
+                    className="w-full px-3 py-2 bg-red-500/20 text-red-300 rounded-lg text-sm hover:bg-red-500/30 disabled:opacity-50"
+                  >
                     Add to Watch List
                   </button>
                 </div>
@@ -221,10 +270,12 @@ export default function ALPR() {
                         {voi.notes && <p className="text-[11px] text-slate-500 mt-0.5">{voi.notes}</p>}
                       </div>
                       <button
-                        onClick={() => handleDeleteVOI(voi.id)}
+                        type="button"
+                        aria-label={`Remove ${voi.plate_text} from watch list`}
+                        onClick={() => handleDeleteVOI(voi)}
                         className="p-1.5 rounded hover:bg-red-500/10 text-slate-500 hover:text-red-400"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
                       </button>
                     </div>
                   </CardContent>

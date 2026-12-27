@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     Float,
@@ -49,13 +50,13 @@ class Alert(Base):
     # Set once when an alert is escalated; never cleared. Retention keeps the
     # alert's footage even if its status is later changed.
     evidence_protected_at: Mapped[datetime | None] = mapped_column(
-        DateTime, nullable=True, default=None
+        DateTime(timezone=True), nullable=True, default=None
     )
     reviewed_by: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=lambda: datetime.now(timezone.utc), index=True
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
     )
 
     clips: Mapped[list[AlertClip]] = relationship(
@@ -78,7 +79,7 @@ class AlertClip(Base):
     s3_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
     duration_s: Mapped[float] = mapped_column(Float, nullable=False)
     thumbnail_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     recording_status: Mapped[str] = mapped_column(
         String(20), nullable=False, default="pending"
     )
@@ -86,11 +87,11 @@ class AlertClip(Base):
         String(200), nullable=True
     )
     finalized_at: Mapped[datetime | None] = mapped_column(
-        DateTime, nullable=True
+        DateTime(timezone=True), nullable=True
     )
     sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=lambda: datetime.now(timezone.utc)
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
 
 
@@ -117,6 +118,6 @@ class AlertNotification(Base):
     )
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(String(2000), nullable=True)
-    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(1000), nullable=True)

@@ -38,6 +38,7 @@ import tarfile
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 MEDIAMTX_VERSION = "v1.22.1"
 MEDIAMTX_SHA256 = {
@@ -97,6 +98,33 @@ def detect_cameras() -> list[Camera]:
     return found
 
 
+_ALLOWED_MEDIAMTX_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+
+
+class _HTTPSRedirectGuard(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlsplit(newurl)
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() not in _ALLOWED_MEDIAMTX_HOSTS:
+            raise SystemExit(f"Blocked unsafe MediaMTX download redirect: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _write_private_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(path, mode)
+
+
 def _state() -> dict:
     path = HOME / "bridge.json"
     if path.exists():
@@ -107,8 +135,7 @@ def _state() -> dict:
         "read_password": secrets.token_urlsafe(18),
         "publish_password": secrets.token_urlsafe(18),
     }
-    path.write_text(json.dumps(state, indent=2))
-    os.chmod(path, 0o600)
+    _write_private_bytes(path, json.dumps(state, indent=2).encode("utf-8"), mode=0o600)
     return state
 
 
@@ -128,7 +155,8 @@ def ensure_mediamtx() -> Path:
     arch = _arch()
     url = MEDIAMTX_URL.format(version=MEDIAMTX_VERSION, arch=arch)
     print(f"Downloading MediaMTX {MEDIAMTX_VERSION} ({arch})...")
-    with urllib.request.urlopen(url, timeout=60) as response:  # noqa: S310 (pinned https URL)
+    opener = urllib.request.build_opener(_HTTPSRedirectGuard())
+    with opener.open(url, timeout=60) as response:
         data = response.read(64 * 1024 * 1024)
     digest = hashlib.sha256(data).hexdigest()
     if digest != MEDIAMTX_SHA256[arch]:
@@ -138,9 +166,7 @@ def ensure_mediamtx() -> Path:
         extracted = archive.extractfile(member)
         if extracted is None:
             raise SystemExit("MediaMTX archive is missing the server binary")
-        HOME.mkdir(parents=True, exist_ok=True)
-        binary.write_bytes(extracted.read())
-    os.chmod(binary, 0o700)
+        _write_private_bytes(binary, extracted.read(), mode=0o700)
     return binary
 
 
@@ -163,14 +189,17 @@ def _ffmpeg_command(camera: Camera, path: str, state: dict, width: int, height: 
     target = f"rtsp://publisher:{state['publish_password']}@127.0.0.1:{RTSP_PORT}/{path}"
     input_format = "-input_format mjpeg " if _supports_mjpeg(camera.device, ffmpeg) else ""
     return (
-        f"{ffmpeg} -hide_banner -loglevel fatal -f v4l2 {input_format}-framerate {fps} "
-        f"-video_size {width}x{height} -i {camera.device} -c:v libx264 -preset veryfast "
-        f"-tune zerolatency -pix_fmt yuv420p -g {fps * 2} -b:v 2500k -f rtsp -rtsp_transport tcp -pkt_size 1400 {target}"
+        f"{shlex.quote(ffmpeg)} -hide_banner -loglevel fatal -f v4l2 {input_format}-framerate {int(fps)} "
+        f"-video_size {int(width)}x{int(height)} -i {shlex.quote(camera.device)} -c:v libx264 -preset veryfast "
+        f"-tune zerolatency -pix_fmt yuv420p -g {int(fps) * 2} -b:v 2500k -f rtsp -rtsp_transport tcp -pkt_size 1400 {shlex.quote(target)}"
     )
 
 
 def _normalize_api_address(api_bind: str) -> str:
-    cleaned = api_bind.strip() or f"127.0.0.1:{API_PORT}"
+    raw = str(api_bind)
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() or c in "\"'`$;\\" for c in raw):
+        raise ValueError(f"Invalid api_bind address: {api_bind!r}")
+    cleaned = raw.strip() or f"127.0.0.1:{API_PORT}"
     if cleaned.startswith("["):
         return cleaned if "]:" in cleaned else f"{cleaned}:{API_PORT}"
     if ":" not in cleaned:
@@ -222,10 +251,14 @@ def write_config(
             "    runOnInitRestart: yes",
         ]
     config = HOME / "mediamtx.yml"
-    config.write_text("\n".join(lines) + "\n")
-    os.chmod(config, 0o600)
-    (HOME / "cameras.json").write_text(
-        json.dumps([{"path": f"cam{i}", "device": c.device, "name": c.name} for i, c in enumerate(cameras, 1)], indent=2)
+    _write_private_bytes(config, ("\n".join(lines) + "\n").encode("utf-8"), mode=0o600)
+    _write_private_bytes(
+        HOME / "cameras.json",
+        json.dumps(
+            [{"path": f"cam{i}", "device": c.device, "name": c.name} for i, c in enumerate(cameras, 1)],
+            indent=2,
+        ).encode("utf-8"),
+        mode=0o600,
     )
     return config
 

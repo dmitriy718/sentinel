@@ -98,7 +98,7 @@ export default function Parking() {
               <ParkingCircle className="w-10 h-10 text-slate-600 mx-auto mb-3" />
               <p className="text-slate-400 font-medium">No parking spots configured</p>
               <p className="text-slate-500 text-sm mt-1">
-                Draw parking zone polygons in Settings to enable parking intelligence
+                Draw parking zone polygons under a camera&apos;s profiles (<code className="font-mono text-xs text-slate-300">/cameras/:id/profiles</code>) to enable parking intelligence
               </p>
             </div>
           ) : (

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Flame, RefreshCw } from 'lucide-react';
+import { Flame, RefreshCw, AlertTriangle } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { cameras as camerasApi, heatmap as heatmapApi, type Camera, type HeatmapData } from '@/lib/api';
 import { useStreamTicket } from '@/hooks/useStreamTicket';
@@ -74,6 +74,7 @@ export default function Heatmap() {
   const [selectedCamera, setSelectedCamera] = useState<number | null>(null);
   const [heatmapData, setHeatmapData] = useState<HeatmapData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const previewTicket = useStreamTicket(selectedCamera ?? 0, 'preview');
   const previewUrl =
     selectedCamera !== null && previewTicket
@@ -81,10 +82,15 @@ export default function Heatmap() {
       : '';
 
   useEffect(() => {
-    camerasApi.list().then(({ data }) => {
-      setCameraList(data);
-      if (data.length > 0) setSelectedCamera(data[0].id);
-    }).finally(() => setLoading(false));
+    camerasApi
+      .list()
+      .then(({ data }) => {
+        setCameraList(data);
+        if (data.length > 0) setSelectedCamera(data[0].id);
+        setError(null);
+      })
+      .catch(() => setError('Could not load cameras.'))
+      .finally(() => setLoading(false));
   }, []);
 
   const loadHeatmap = useCallback(async () => {
@@ -92,8 +98,10 @@ export default function Heatmap() {
     try {
       const res = await heatmapApi.get(selectedCamera);
       setHeatmapData(res.data);
+      setError(null);
     } catch {
       setHeatmapData(null);
+      setError('Could not load heatmap data for this camera.');
     }
   }, [selectedCamera]);
 
@@ -124,6 +132,7 @@ export default function Heatmap() {
         </div>
         <div className="flex items-center gap-3">
           <select
+            aria-label="Select camera for heat map"
             value={selectedCamera ?? ''}
             onChange={e => setSelectedCamera(Number(e.target.value))}
             className="bg-slate-800 text-slate-200 rounded-lg px-3 py-2 text-sm border border-slate-700"
@@ -131,13 +140,22 @@ export default function Heatmap() {
             {cameraList.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
           </select>
           <button
+            type="button"
+            aria-label="Refresh heat map"
             onClick={loadHeatmap}
             className="p-2 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
           >
-            <RefreshCw className="w-4 h-4 text-slate-300" />
+            <RefreshCw className="w-4 h-4 text-slate-300" aria-hidden="true" />
           </button>
         </div>
       </div>
+
+      {error && (
+        <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
 
       <Card variant="glass">
         <CardHeader>

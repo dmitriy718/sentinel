@@ -133,6 +133,21 @@ def extract_sei_pts_uuid(annexb_bytes: bytes) -> tuple[int, int, int] | None:
     return None
 
 
+def _redact_rtsp_url(url: str) -> str:
+    """Strip credentials from RTSP URLs before emitting log messages."""
+    try:
+        parts = urlsplit(str(url))
+        if parts.username is not None or parts.password is not None:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = f"***@{host}:{parts.port}" if parts.port else f"***@{host}"
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except Exception:
+        return "<redacted-rtsp-url>"
+    return str(url)
+
+
 def build_rtsp_publish_url(
     rtsp_base_url: str,
     camera_id: int,
@@ -263,8 +278,14 @@ class LiveNVENCStreamer:
             if self._process_factory is not None:
                 self._proc = self._process_factory(cmd)
             else:  # pragma: no cover - live subprocess
-                self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except Exception:
+            logger.debug(
+                "LiveNVENCStreamer cam %s failed to spawn (%s)",
+                self.camera_id,
+                _redact_rtsp_url(self.rtsp_publish_url),
+                exc_info=True,
+            )
             self.close()
             raise
         return True
@@ -334,6 +355,12 @@ class LiveNVENCStreamer:
                 try:
                     proc.terminate()
                     proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
         finally:

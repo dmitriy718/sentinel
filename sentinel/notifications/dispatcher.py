@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import time
-from html import escape
 from datetime import datetime, timezone
+from html import escape
+from urllib.parse import urlsplit
 
 
 class NotificationDispatcher:
@@ -64,6 +65,12 @@ class NotificationDispatcher:
 
         key = (user_id, channel, alert_type)
         now = time.monotonic()
+        cutoff = now - self.sms_cooldown_s
+        self._last_send = {
+            existing_key: ts
+            for existing_key, ts in self._last_send.items()
+            if ts > cutoff
+        }
         last = self._last_send.get(key)
 
         if last is not None and (now - last) < self.sms_cooldown_s:
@@ -137,7 +144,11 @@ class NotificationDispatcher:
         safe_alert_type = escape(alert_type.replace("_", " ").title())
         safe_severity = escape(severity.upper())
         safe_camera_name = escape(camera_name)
-        safe_clip_url = escape(clip_url or "", quote=True)
+        safe_clip_url = ""
+        if clip_url:
+            scheme = urlsplit(clip_url).scheme.lower()
+            if scheme in {"http", "https"}:
+                safe_clip_url = escape(clip_url, quote=True)
         safe_thumbnail_cid = escape(thumbnail_cid or "", quote=True)
 
         thumbnail_html = ""
@@ -145,7 +156,7 @@ class NotificationDispatcher:
             thumbnail_html = f'<img src="cid:{safe_thumbnail_cid}" alt="Alert thumbnail" style="max-width:100%;border-radius:8px;margin-top:16px;">'
 
         clip_html = ""
-        if clip_url:
+        if safe_clip_url:
             clip_html = f'<a href="{safe_clip_url}" style="display:inline-block;padding:10px 24px;background:{color};color:white;text-decoration:none;border-radius:6px;margin-top:16px;font-weight:bold;">View Clip</a>'
 
         return f"""<!DOCTYPE html>

@@ -4,7 +4,8 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_onvif_api_discovery_and_ptz(authed_client):
+async def test_onvif_api_discovery_and_ptz(authed_client, monkeypatch):
+    monkeypatch.setenv("SENTINEL_ONVIF_MOCK_DISCOVERY", "1")
     # 1. Discover cameras
     disc_res = await authed_client.post("/api/onvif/discover", json={"timeout_seconds": 1.0})
     assert disc_res.status_code == 200

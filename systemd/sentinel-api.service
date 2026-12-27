@@ -8,9 +8,10 @@ Type=simple
 User=sentinel
 Group=sentinel
 WorkingDirectory=/opt/sentinel
-ExecStart=/opt/sentinel/venv/bin/uvicorn sentinel.main:app --host 127.0.0.1 --port 8000
+ExecStart=/opt/sentinel/venv/bin/uvicorn sentinel.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=on-failure
 RestartSec=5
+Environment=SENTINEL_ENVIRONMENT=production
 Environment=SENTINEL_CONFIG_PATH=/opt/sentinel/config/sentinel.yaml
 Environment=YOLO_CONFIG_DIR=/tmp MPLCONFIGDIR=/tmp XDG_CACHE_HOME=/tmp SENTINEL_SECURITY__SECRET_DIR=/mnt/sentinel-data/secrets SENTINEL_KEY_VAULT_DIR=/mnt/sentinel-data/secrets/key_vault
 UMask=0077

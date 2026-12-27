@@ -6,9 +6,9 @@ Security is foundational to Sentinel. Please read the full threat model and oper
 
 | Version | Supported |
 |---|---|
-| `4.0.x` | Yes (active support & security updates) |
-| `3.0.x` | Critical security fixes during migration |
-| `< 3.0` | End of life — upgrade to `4.0.0` |
+| `4.5.x` | Yes (active support & security updates) |
+| `4.0.x` | Critical security fixes during migration |
+| `< 4.0` | End of life — upgrade to `4.5.0` |
 
 ## Reporting a Vulnerability
 
