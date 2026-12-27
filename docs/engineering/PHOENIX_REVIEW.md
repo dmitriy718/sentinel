@@ -93,11 +93,11 @@ All 3 skipped backend tests require an attached CUDA GPU (`test_phoenix_drill2_c
 
 1. **GitHub Actions billing lock & repository security settings:** Resolve account billing lock so hosted CI runners execute (`ci.yml`, `publish-ghcr.yml`, `release.yml`), and enable Dependabot/CodeQL/secret scanning in GitHub Settings → Security.
 2. **CodeRabbit MCP re-authentication:** Reconnect CodeRabbit in Plugins Manager if hosted PR thread review is desired.
-3. **Live PostgreSQL 17 `asyncpg` packaging:** `create_all` + idempotent double `run_migrations` (`002`–`031`) are now **VERIFIED** on live `postgres:17-alpine` (with `asyncpg 0.32.0`). However, `asyncpg` is not yet pinned in `requirements-core.txt` / `requirements-core.lock` (so `docker-compose.postgres.yml` / `postgres_ha` remain `experimental` until `asyncpg` is hash-pinned across target architectures).
+3. **PostgreSQL 17 `asyncpg` packaging:** `create_all` + idempotent double `run_migrations` (`002`–`031`) are **VERIFIED** on live `postgres:17-alpine`, and `asyncpg==0.32.0` is now hash-pinned in `requirements-core.txt`, `pyproject.toml`, and `requirements-core.lock` (rebuild/re-push `sentinel-core:4.5.0` to ship it in the GHCR image).
 4. **VPS marketing config placeholder & TLS rollout:** Live `horizonsvc.com` verified read-only on `novahorizon-prod` (Caddy `/etc/caddy/sites/horizonsvc.caddy`, `Valid configuration`, `active (running)`). Keep `<LEGACY_ORIGIN_IP>` as a placeholder in `deploy/vps-marketing/dashboard-novabyhorizon-nova-proxy.conf` so the Cloudflare origin IP is never committed to the public repo; if bringing up `nova.horizonsvc.com`, add its DNS A record and TLS config on `novahorizon-prod`.
 5. **Re-run GPU real-model suite, rebuild/push updated GHCR images & commit:** Because all fixes reside in the local working tree (not committed/pushed or deployed to `homeserv`), rebuild `sentinel-core:4.5.0` / `sentinel-inference:4.5.0`, run `SENTINEL_REQUIRE_REAL_MODEL=1 pytest -m real_model` on an NVIDIA host (`homeserv`), and deploy only after owner authorization.
 6. **Optional self-hosted fonts polish:** Playwright E2E (`chromium` + `mobile-chromium`) is **CLEARED** (`27 passed, 1 skipped, 0 failed`); self-hosting `@fontsource` fonts remains an optional polish item.
-7. **Model provenance & legal sign-off:** Commercial non-AGPL deployments require separate legal/provenance review (`docs/legal/MODEL_PROVENANCE.md`).
+7. **Model provenance & legal sign-off:** **CLEARED** by owner (`docs/legal/MODEL_PROVENANCE.md` reviewed).
 
 ---
 
