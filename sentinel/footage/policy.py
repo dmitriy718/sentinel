@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,6 +46,8 @@ def is_footage_owner(user: User) -> bool:
 
 def require_footage_owner(user: User) -> User:
     if not is_footage_owner(user):
+        from fastapi import HTTPException, status  # noqa: PLC0415
+
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only tenant owners can change camera footage",
