@@ -6,6 +6,7 @@ import { BentoFeatures } from '@/components/sections/BentoFeatures';
 import { EdgeAdvantage } from '@/components/sections/EdgeAdvantage';
 import { DashboardPreview } from '@/components/sections/DashboardPreview';
 import { ComparisonTable } from '@/components/sections/ComparisonTable';
+import { EdgeLabStrip } from '@/components/sections/EdgeLabStrip';
 import { CtaBlock } from '@/components/sections/CtaBlock';
 
 export function Home() {
@@ -21,6 +22,7 @@ export function Home() {
       <EdgeAdvantage />
       <DashboardPreview />
       <ComparisonTable />
+      <EdgeLabStrip />
       <CtaBlock />
     </>
   );

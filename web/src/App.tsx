@@ -9,6 +9,7 @@ import { About } from '@/pages/About';
 import { Compare } from '@/pages/Compare';
 import { Resources } from '@/pages/Resources';
 import { Contact } from '@/pages/Contact';
+import { EdgeLab } from '@/pages/EdgeLab';
 import { Privacy } from '@/pages/Privacy';
 import { Terms } from '@/pages/Terms';
 import { Cookies } from '@/pages/Cookies';
@@ -26,6 +27,11 @@ export function App() {
         <Route path="about" element={<About />} />
         <Route path="compare" element={<Compare />} />
         <Route path="resources" element={<Resources />} />
+        <Route path="edgelab" element={<EdgeLab />} />
+        <Route
+          path="sentinel/edgelab"
+          element={<EdgeLab defaultVariant="sentinel" />}
+        />
         <Route path="contact" element={<Contact />} />
         <Route path="privacy" element={<Privacy />} />
         <Route path="terms" element={<Terms />} />

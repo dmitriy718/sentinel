@@ -18,6 +18,8 @@ const routes = [
   { path: '/about', priority: '0.7', changefreq: 'monthly' },
   { path: '/compare', priority: '0.8', changefreq: 'monthly' },
   { path: '/resources', priority: '0.7', changefreq: 'weekly' },
+  { path: '/edgelab', priority: '0.9', changefreq: 'weekly' },
+  { path: '/sentinel/edgelab', priority: '0.8', changefreq: 'weekly' },
   { path: '/contact', priority: '0.8', changefreq: 'monthly' },
   { path: '/privacy', priority: '0.3', changefreq: 'yearly' },
   { path: '/terms', priority: '0.3', changefreq: 'yearly' },

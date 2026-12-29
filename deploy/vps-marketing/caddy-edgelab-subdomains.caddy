@@ -1,0 +1,48 @@
+# EdgeLab CI SPA & cross-site redirect routes (Caddy).
+# Deployed at /etc/caddy/sites/edgelab.caddy on novahorizon-prod.
+# Serves Sentinel's built web/dist/ SPA from an isolated docroot (/var/www/edgelab-spa)
+# without overwriting /var/www/horizonsvc or /var/www/nodeandbench-lab.
+# No origin IP is hardcoded here.
+
+edgelab.horizonsvc.com {
+	import edge_security
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+		-Server
+		-X-Powered-By
+	}
+
+	@lead_api path /api/contact /api/demo-requests /api/health
+	handle @lead_api {
+		reverse_proxy 127.0.0.1:8002 {
+			import strip_identity_spoof_headers
+			header_up -CF-Connecting-IP
+			header_up X-Para-Visitor-IP {client_ip}
+		}
+	}
+
+	@root_with_query {
+		path /
+		expression `{query} != ""`
+	}
+	redir @root_with_query /edgelab?{query} temporary
+
+	@root_bare path /
+	redir @root_bare /edgelab temporary
+
+	@hashed_assets path /assets/*
+	header @hashed_assets Cache-Control "public, max-age=31536000, immutable"
+
+	handle {
+		root * /var/www/edgelab-spa
+		try_files {path} /index.html
+		file_server
+	}
+}

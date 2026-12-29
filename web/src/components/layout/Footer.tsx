@@ -10,6 +10,8 @@ const columns = [
       { label: 'Platform', to: '/platform' },
       { label: 'Solutions', to: '/solutions' },
       { label: 'Pricing', to: '/pricing' },
+      { label: 'EdgeLab CI', to: '/edgelab' },
+      { label: 'Sentinel Hardware Lab', to: '/sentinel/edgelab?ref=sentinel' },
       { label: 'Compare', to: '/compare' },
       { label: 'Request Demo', to: '/demo' },
     ],

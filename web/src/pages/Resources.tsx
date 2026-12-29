@@ -2,6 +2,7 @@ import { SEO } from '@/components/SEO';
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { CtaBlock } from '@/components/sections/CtaBlock';
+import { EdgeLabStrip } from '@/components/sections/EdgeLabStrip';
 import { ArrowRight, Clock, BookOpen } from 'lucide-react';
 
 const articles = [
@@ -109,6 +110,8 @@ export function Resources() {
           </div>
         </section>
       ))}
+
+      <EdgeLabStrip />
 
       <CtaBlock
         title="Validate Sentinel on your actual cameras"

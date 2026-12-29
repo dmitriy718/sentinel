@@ -283,3 +283,92 @@
 .animate-fade-in {
   animation: fadeIn 0.2s ease-out;
 }
+
+/* ================================================================
+   EDGELAB CI — 4 DISTINCT EDITION SURFACES
+   ================================================================ */
+.edgelab-theme-horizonsvc {
+  --el-accent: #2563eb;
+  accent-color: #2563eb;
+  color-scheme: light;
+}
+
+.edgelab-theme-sentinel {
+  --el-accent: #10b981;
+  accent-color: #10b981;
+  color-scheme: dark;
+}
+
+.edgelab-theme-novahorizon {
+  --el-accent: #4338ca;
+  accent-color: #4338ca;
+  color-scheme: light;
+}
+
+.edgelab-theme-nodeandbench {
+  --el-accent: #f59e0b;
+  accent-color: #f59e0b;
+  color-scheme: dark;
+}
+
+/* 1) Horizon B2B — crisp architectural dot grid over deep slate */
+.edgelab-bg-horizonsvc {
+  background-color: #0b1220;
+  background-image:
+    radial-gradient(ellipse 70% 55% at 80% 15%, rgba(37, 99, 235, 0.22) 0%, transparent 60%),
+    radial-gradient(circle, rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+  background-size: auto, 28px 28px;
+}
+
+/* 2) Sentinel Ops — obsidian console with faint emerald reticle + scanlines */
+.edgelab-bg-sentinel {
+  background-color: #070d0b;
+  background-image:
+    radial-gradient(ellipse 65% 55% at 78% 22%, rgba(16, 185, 129, 0.18) 0%, transparent 60%),
+    repeating-linear-gradient(
+      0deg,
+      rgba(16, 185, 129, 0.03) 0px,
+      rgba(16, 185, 129, 0.03) 1px,
+      transparent 1px,
+      transparent 4px
+    );
+}
+
+/* 3) NovaHorizon — warm editorial light surface with soft indigo wash */
+.edgelab-bg-novahorizon {
+  background-color: #f8f7f4;
+  background-image:
+    radial-gradient(ellipse 70% 60% at 50% 0%, rgba(67, 56, 202, 0.11) 0%, transparent 60%),
+    linear-gradient(120deg, rgba(217, 119, 6, 0.05) 0%, transparent 45%);
+}
+
+/* 4) Node & Bench — graphite CAD workbench grid with amber studio rim */
+.edgelab-bg-nodeandbench {
+  background-color: #111113;
+  background-image:
+    radial-gradient(ellipse 60% 50% at 82% 18%, rgba(245, 158, 11, 0.20) 0%, transparent 58%),
+    linear-gradient(rgba(245, 158, 11, 0.07) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(245, 158, 11, 0.07) 1px, transparent 1px);
+  background-size: auto, 36px 36px, 36px 36px;
+}
+
+.edgelab-bench-stripe {
+  height: 4px;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #f59e0b 0px,
+    #f59e0b 12px,
+    #18181b 12px,
+    #18181b 24px
+  );
+}
+
+@media (forced-colors: active) {
+  .edgelab-bg-horizonsvc,
+  .edgelab-bg-sentinel,
+  .edgelab-bg-novahorizon,
+  .edgelab-bg-nodeandbench {
+    background-image: none;
+    border-bottom: 1px solid CanvasText;
+  }
+}
