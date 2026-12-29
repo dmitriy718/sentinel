@@ -1,0 +1,64 @@
+<!--
+  WordPress HTML draft for Ep 1 companion post:
+  https://nodeandbench.com/pi-5-16gb-vs-ai-hat-2-vs-orin-nano-super-2026/
+  Fill PENDING_FRI_JAN_1 cells after Friday's Kill-A-Watt + benchmark run.
+-->
+<p><em>Disclosure: I own both Node &amp; Bench and Horizon Services (Sentinel &amp; EdgeLab). No sponsor paid for this test. Affiliate links below may earn a commission.</em></p>
+
+<!-- Paste YouTube embed URL once Ep 1 is uploaded Sun Jan 3 -->
+<p><strong>[EMBED YOUTUBE EP 1: Don't Buy the $385 Pi 5 (Spend $10 Less)]</strong></p>
+
+<h2>Late-2026 Bootable Cost Matrix (Verified Dec 29, 2026)</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Board / Pair</th>
+      <th>MSRP → Street</th>
+      <th>TOPS (Dense vs Sparse)</th>
+      <th>Bus / Power Trap</th>
+      <th>Mandatory Flag</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Raspberry Pi 5 (16 GB bare)</td>
+      <td>$120 → <strong>$385</strong></td>
+      <td>0 NPU (CPU only)</td>
+      <td>USB 3.0 5 Gbps (~400–450 MB/s)</td>
+      <td><code>usb_max_current_enable=1</code> if non-PD splitter</td>
+    </tr>
+    <tr>
+      <td>Pi 5 (8 GB) + AI HAT+ 2</td>
+      <td>$280 → <strong>$375</strong></td>
+      <td>40T INT4 (Hailo-10H)</td>
+      <td>PCIe Gen3 x1; blocks PoE+ HAT</td>
+      <td><code>dtparam=pciex1_gen=3</code>; <code>RTL9210B</code>/<code>unmap</code></td>
+    </tr>
+    <tr>
+      <td>Pi 5 (16 GB) + AI HAT+ 2</td>
+      <td>$320 → <strong>$585</strong></td>
+      <td>40T INT4 (Hailo-10H)</td>
+      <td>+$210 over 8 GB pair for host RAM</td>
+      <td>Same as above</td>
+    </tr>
+    <tr>
+      <td>Jetson Orin Nano Super</td>
+      <td>$249 → <strong>$399–$500+</strong></td>
+      <td>33.5T dense (67T 2:4 sparse INT8)</td>
+      <td>19V barrel (no PoE); Gen3 x4 M.2</td>
+      <td>Smart AC PDU for hard reboot</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>NVMe Note (Stop Burning $200+/Node)</h2>
+<p>PCIe 4.0 DRAM-less HMB drives like the SanDisk Optimus 7100 2 TB ($295–$370+; WD Black SN7100 twin $240–$310) lose HMB over USB bridges and waste ~94% of their speed on Pi 5's 5 Gbps USB port (and ~50% on Orin's Gen3 x4 slot with zero bottom heatsink clearance). Use a $60–$95 500 GB–1 TB NVMe on wiped CI nodes instead.</p>
+
+<h2>Sentinel vs. Frigate</h2>
+<p>If you want low-watt CPU, Coral, or OpenVINO detection for Home Assistant, run <a href="https://frigate.video/">Frigate</a> (MIT). Sentinel requires an NVIDIA GPU because it runs YOLO, pose, face anti-spoofing, and optical tamper checks concurrently with Merkle/C2PA custody records for security operators.</p>
+
+<h2>Get the Next Teardown + Printable Wiring Diagram</h2>
+<p>Raw CSVs are open in <code>edge-ai-bench</code> (CC-BY-4.0, no email gate). Join the Node &amp; Bench newsletter below for updated 2026 street prices, the printable EBP15 60W wiring PDF, and Ep 2/3 alerts.</p>
+<p><strong>[INSERT EXISTING WORDPRESS NEWSLETTER FORM SHORTCODE]</strong></p>
+
+<p><em>Part of the <a href="https://nodeandbench.com/local-ai-hardware-bench/">Local AI &amp; Edge Vision Hardware Bench</a> hub. Open-source software: <a href="https://github.com/dmitriy718/sentinel">dmitriy718/sentinel</a> (AGPL-3.0). B2B single-tenant CI (my other business, Horizon Services): <a href="https://edgelab.horizonsvc.com/edgelab?ref=nodeandbench">EdgeLab</a>.</em></p>

@@ -269,7 +269,22 @@ export function Terms() {
           </div>
 
           <div>
-            <h2 className="font-heading text-lg font-semibold text-content mb-3">16. Contact</h2>
+            <h2 className="font-heading text-lg font-semibold text-content mb-3">16. EdgeLab CI Beta Terms &amp; Acceptable Use Policy</h2>
+            <p>
+              EdgeLab CI dedicated hardware runner slots are provided by {COMPANY.name} on an <strong>AS-IS,
+              AS-AVAILABLE beta basis with no uptime SLA</strong>. Aggregate liability for any EdgeLab CI beta
+              claim is capped at fees actually paid by you in the preceding three months.
+            </p>
+            <ul className="list-disc pl-5 space-y-1 mt-2">
+              <li><strong>Single-tenant private repositories only:</strong> Founding slots (3-month prepay plus a $250 setup fee) forbid anonymous public-fork execution. Because bare-metal Pi 5 (SPI EEPROM) and Orin (QSPI NOR flash) firmware can be modified by root jobs, do not treat these nodes as hostile multi-tenant enclaves.</li>
+              <li><strong>Acceptable Use Policy (AUP):</strong> Cryptocurrency mining, network scanning, port probing, DDoS, malware hosting/distribution, unauthorized scraping, or any unlawful traffic is strictly prohibited and triggers immediate termination without refund.</li>
+              <li><strong>Best-effort lab isolation &amp; wipe limits:</strong> Nodes run behind an upstream default-deny IPv4+IPv6 firewall and lab VLAN; churn performs full <code>luksFormat</code> (new DEK) plus verified <code>unmap</code>/TRIM where supported. SSD wear-leveling and SPI/QSPI flash are not cryptographically erased unless reflashed.</li>
+              <li><strong>No live cameras:</strong> Optional RTSP replay loops synthetic, stock, or customer-uploaded <code>.mp4</code> clips only. Ownership disclosure: the founder operates both Node &amp; Bench and Horizon Services (Sentinel &amp; EdgeLab).</li>
+            </ul>
+          </div>
+
+          <div>
+            <h2 className="font-heading text-lg font-semibold text-content mb-3">17. Contact</h2>
             <div className="p-4 rounded-xl bg-surface-alt border border-border">
               <p className="font-heading font-semibold text-content">{COMPANY.name}</p>
               <p>Email: <a href={`mailto:${COMPANY.email}`} className="text-accent-blue no-underline hover:underline">{COMPANY.email}</a></p>

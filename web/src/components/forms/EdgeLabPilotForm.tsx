@@ -1,4 +1,5 @@
 import { useState, useId, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import { CheckCircle, Loader2, Shield, AlertTriangle } from 'lucide-react';
 import { validateField, formatApiError, RULES } from '@/lib/validation';
 import { trackEvent } from '@/lib/analytics';
@@ -479,8 +480,12 @@ export function EdgeLabPilotForm({
             />
             <span>
               I agree to let Horizon Services contact me regarding EdgeLab CI
-              pilot availability. I understand beta boards are strictly for
-              private repositories (no anonymous public forks).
+              beta availability under the{' '}
+              <Link to="/terms" className="underline">Beta Terms &amp; AUP</Link>{' '}
+              and{' '}
+              <Link to="/privacy" className="underline">Privacy Policy</Link>.
+              Single-tenant private repos only (no public forks, mining, or
+              scanning; 3-mo prepay + $250 setup once confirmed).
             </span>
           </label>
           {fieldErrors['consent_contact'] && (

@@ -63,61 +63,61 @@ export const EDGELAB_SKUS: EdgeLabSku[] = [
   {
     id: 'orin-nano-super',
     name: 'Jetson Orin Nano Super',
-    hardware: 'JetPack 6.1 · 2 TB NVMe · CUDA / TensorRT',
-    priceRange: '$149–$199',
+    hardware: 'JetPack 6.1 · 500 GB–1 TB NVMe · 33.5T dense (67T sparse) INT8',
+    priceRange: '$299–$399',
     period: 'mo',
-    retailAnchor: '$399 dev kit street price (before NVMe & PDU)',
-    badge: 'Flagship',
+    retailAnchor: '$249 MSRP / $399–$500+ street · 3-mo prepay + $250 setup',
+    badge: 'Flagship B2B',
     highlight: true,
     bullets: [
-      'Dedicated physical board (zero shared tenancy)',
+      'Single-tenant board (trusted private repos only)',
       'Real TensorRT .engine builds & CUDA regressions',
-      '2 TB NVMe with LUKS-encrypted tenant cache',
-      'Smart PDU / PoE++ hard reset on hung jobs',
+      '500 GB–1 TB NVMe with full luksFormat between tenants',
+      '19V AC + IP-switched smart PDU hard-reset recovery',
     ],
   },
   {
     id: 'rpi5-8gb-ai-hat2',
     name: 'Pi 5 (8 GB) + AI HAT+ 2',
     hardware: 'Hailo-10H NPU · 40 TOPS INT4 · 8 GB NPU RAM',
-    priceRange: '$99–$129',
+    priceRange: '$199–$249',
     period: 'mo',
-    retailAnchor: '~$375 board + HAT before storage & power',
+    retailAnchor: '$375 board + HAT ($175 + $200) · 3-mo prepay + $250 setup',
     badge: 'Best NPU Value',
     bullets: [
-      'Dedicated 8 GB LPDDR4X NPU RAM onboard',
+      'Dedicated 8 GB LPDDR4X NPU RAM (PCIe Gen3 x1)',
       'HailoRT, .hef models, Qwen2.5-VL & Whisper tests',
-      'USB 3.2 NVMe boot (no microSD CI wear)',
-      'External PoE+ / smart PDU power-cycle ready',
+      'USB 3.0 5 Gbps NVMe boot (RTL9210B / unmap verified)',
+      '802.3at PoE+ (5V/5A PD) + power-cycle recovery',
     ],
   },
   {
     id: 'rpi5-16gb-ai-hat2',
     name: 'Pi 5 (16 GB) + AI HAT+ 2',
     hardware: '16 GB Host RAM + 8 GB Hailo-10H NPU RAM',
-    priceRange: '$149–$179',
+    priceRange: '$299–$349',
     period: 'mo',
-    retailAnchor: '~$585 board + HAT before storage & power',
+    retailAnchor: '$585 board + HAT (purchased post-deposit only)',
     bullets: [
       'Extra host RAM for heavy Docker & build pipelines',
       'Same dedicated Hailo-10H 40 TOPS INT4 silicon',
-      'Optional pre-recorded RTSP replay test feed',
-      'Full cryptographic wipe on cancellation',
+      'Optional pre-recorded synthetic RTSP replay feed',
+      'Full luksFormat + verified unmap teardown (see limits)',
     ],
   },
   {
     id: 'dual-vendor-bundle',
     name: 'Dual-Vendor Lab Bundle',
     hardware: 'Orin Nano Super + Pi 5 / AI HAT+ 2',
-    priceRange: '$229–$269',
+    priceRange: '$499–$599',
     period: 'mo',
-    retailAnchor: 'Verify NVIDIA CUDA & Hailo NPU from one PR',
+    retailAnchor: 'CUDA + Hailo NPU · 3-mo prepay + $250 setup',
     badge: 'Multi-Target',
     bullets: [
-      'Two isolated physical boards under one org',
+      'Two single-tenant boards under one org',
       'Compare TensorRT vs. Hailo-10H FPS & latency',
-      'Dedicated MediaMTX replay clip storage',
-      'Priority founding pilot onboarding',
+      'Dedicated MediaMTX synthetic replay clip storage',
+      'Max 3 founding seats · direct founder onboarding',
     ],
   },
 ];
@@ -125,79 +125,79 @@ export const EDGELAB_SKUS: EdgeLabSku[] = [
 export const SENTINEL_RTX_PROOF: EdgeLabMetric[] = [
   { value: '6 / 6', label: 'CUDA real_model gates passed' },
   { value: '14.62s', label: 'End-to-end GPU suite runtime' },
-  { value: 'CUDA 13.0', label: 'PyTorch 2.14.1+cu130 runtime' },
+  { value: '35.05h', label: 'Cleanest soak (140 probes, 0 fails)' },
   { value: '0', label: 'Live home cameras exposed' },
 ];
 
 export const LATE_2026_PRICE_SHOWDOWN = [
   {
     board: 'Jetson Orin Nano Super',
-    boardPrice: '$399 kit',
-    notes: 'Up from $249 launch promo; native CUDA/TensorRT.',
+    boardPrice: '$399–$500+ kit',
+    notes: '$249 official MSRP; tight stock. 33.5T dense / 67T sparse INT8.',
   },
   {
     board: 'Pi 5 (8 GB) + AI HAT+ 2',
-    boardPrice: '~$375 pair',
-    notes: 'Best Hailo-10H build: NPU brings its own 8 GB RAM.',
+    boardPrice: '$375 pair',
+    notes: '$175 board + $200 HAT. 40T INT4, dedicated 8 GB NPU RAM.',
   },
   {
     board: 'Pi 5 (16 GB) + AI HAT+ 2',
-    boardPrice: '~$585 pair',
-    notes: 'Pi 5 16 GB alone sits at $385 (>3× launch MSRP).',
+    boardPrice: '$585 pair',
+    notes: '$385 bare 16 GB board (>3.2× $120 Jan 2025 MSRP) + $200 HAT.',
   },
 ];
 
 export const NODE_AND_BENCH_EPISODES: EdgeLabEpisode[] = [
   {
     ep: 'Ep 1',
-    title: '$399 Orin Nano Super vs. $585 Pi 5 + AI HAT+ 2 vs. RTX 5060',
-    angle: 'Real late-2026 street prices, power draw, FPS, and TensorRT vs. Hailo-10H friction.',
-    status: 'Up next',
+    title: "Don't Buy the $385 Pi 5 (Spend $10 Less)",
+    angle: 'Late-2026 street prices, real AC wall watts, PCIe Gen3 x1 flag, and USB-NVMe HMB trap.',
+    status: 'Filming Jan 1',
   },
   {
     ep: 'Ep 2',
-    title: 'Turning a Lab Shelf Into Isolated Hardware CI',
-    angle: '2 TB NVMe A/B rollback, VLAN firewalling, smart PDU resets, and synthetic RTSP replay.',
-    status: 'Planned',
+    title: 'My Local Camera AI Crashed (35.05h RTX 5060 Log)',
+    angle: 'FastAPI slim-container crash, PG17 DDL bug, 7,069.8 MB VRAM drift, and 14.62s CUDA gate.',
+    status: 'Next up',
   },
   {
     ep: 'Ep 3',
-    title: 'What Broke Running Open-Source Vision AI 72+ Hours Straight',
-    angle: 'VRAM/thermal drift, real catches (PG17 + slim inference container bugs), Sentinel 4.5.',
+    title: "This $80 PoE Switch Can't Run 4 AI Boards (60W)",
+    angle: 'EBP15 802.3at limit, Orin 19V PDU fix, 600 mA USB clamp, IPv4/IPv6 firewall, and luksFormat caveats.',
     status: 'Planned',
   },
 ];
 
 export const EDGELAB_FAQS: EdgeLabFaq[] = [
   {
-    question: 'Do customer runners ever touch your live cameras or home network?',
+    question: 'Do customer runners ever touch live cameras or a home LAN?',
     answer:
-      'No — never. Each board sits on an isolated VLAN that blocks RFC1918 LAN ranges, Tailscale, and all physical cameras. The optional RTSP replay stream loops pre-recorded synthetic, stock, or customer-uploaded .mp4 test clips through MediaMTX.',
+      'No live physical cameras are ever attached — optional RTSP replay loops pre-recorded synthetic, stock, or customer-uploaded .mp4 clips through MediaMTX. Runners sit behind an upstream default-deny IPv4+IPv6 firewall and lab VLAN (blocking RFC1918, SLAAC/RA, mDNS, switch management, and peer boards). Treat it as a best-effort isolated lab beta, not a certified enterprise datacenter.',
   },
   {
-    question: 'Can anonymous public fork pull requests run on these boards?',
+    question: 'Can anonymous public fork PRs or untrusted multi-tenant jobs run here?',
     answer:
-      'No. Founding pilot boards are dedicated one-org-per-board for private repositories (with fork-workflow approval enforced). This eliminates shared bare-metal firmware risk and avoids noisy neighbors.',
+      'No. Founding seats are single-tenant, one board per org, for trusted private repositories with fork approval enforced. On bare-metal Pi 5 (SPI EEPROM) and Orin (QSPI NOR flash), a root-level job can tamper with bootloader firmware, so these nodes are not pitched for hostile untrusted multi-tenancy.',
   },
   {
-    question: 'Why are these beta pilot slots instead of instant checkout?',
+    question: 'How does the teardown wipe work when a pilot cancels?',
     answer:
-      'Hardware pricing in late 2026 is steep, so we reserve boards based on confirmed pilots rather than buying shelves speculatively. Billing starts only after your dedicated board is online, isolated, and verified.',
+      'We run a full luksFormat (destroying the old master DEK — never just luksChangeKey) plus TRIM/blkdiscard on verified RTL9210B/ASM2362 bridges with provisioning_mode=unmap, then re-image the OS partition. Caveat: SSD wear-leveling keeps off-LBA pages and SPI/QSPI flash is not cryptographically erased without reflash or secure boot.',
   },
   {
-    question: 'What happens to my Docker cache, models, and code if I cancel?',
+    question: 'Why 3-month prepay + $250 setup instead of $99 month-to-month?',
     answer:
-      'On cancellation we drop and rotate the LUKS encryption key on your cache volume, issue TRIM/blkdiscard, and restore the OS partition from a clean read-only golden image (or perform a full USB-C re-flash).',
+      'Late-2026 RAM hikes pushed bare hardware up sharply ($385 16 GB Pi 5, $399–$500+ Orin). Month-to-month at $99–$199 loses money after NVMe, switch/rack amortization, fiber/IP, depreciation, and support hours. Founding seats (capped at 3) use 3-month prepay + $250 setup so boards are reserved for real B2B teams comparing against $150/hr engineer setup time.',
   },
   {
     question: 'Why offer Pi 5 (8 GB) with AI HAT+ 2 alongside the 16 GB model?',
     answer:
-      'The AI HAT+ 2 (Hailo-10H) carries 8 GB of its own dedicated LPDDR4X RAM onboard. Pairing it with the 8 GB Pi saves ~$210 in hardware cost per node with nearly identical NPU inference performance — reserving 16 GB host RAM for heavy Docker builds.',
+      'The AI HAT+ 2 ($200 MSRP, Hailo-10H) brings 8 GB of its own dedicated LPDDR4X RAM onboard. Pairing it with the $175 8 GB Pi 5 ($375 total) saves $210 vs. the 16 GB model ($585 total) with nearly the same NPU inference ceiling — reserving 16 GB host RAM strictly for heavy Docker builds (purchased post-deposit).',
   },
   {
-    question: 'What is the SLA during the beta pilot?',
+    question: 'What is the SLA and relationship with Node & Bench?',
     answer:
-      'Pilot slots are explicitly labeled beta with hardware power-cycle recovery and direct founder support, but not a datacenter uptime SLA yet. Colocation upgrades follow once initial founding cohorts settle in.',
+      'Beta slots are AS-IS with no uptime SLA (see Terms of Service for AUP banning crypto-mining, scanning, DDoS, and malware). Disclosure: I own both Node & Bench and Horizon Services (Sentinel & EdgeLab). No card is charged until availability and written terms are confirmed.',
   },
 ];
 
@@ -272,7 +272,7 @@ export const EDGELAB_VARIANTS: Record<EdgeLabVariantKey, EdgeLabVariantConfig> =
     badgeVariant: 'blue',
     headline: 'Skip peak hardware CapEx. Ship on real edge silicon.',
     subheadline:
-      'With late-2026 board prices surging past $399–$585 before storage and power, buying a lab rack for occasional builds hurts. Get a dedicated, pre-wired Orin Nano Super or Pi 5 + AI HAT+ 2 runner managed end-to-end by Horizon Services.',
+      'With late-2026 board prices hitting $375–$585+ before NVMe, cooling, and PDU, buying dev kits for occasional builds hurts. Reserve 1 of 3 founding single-tenant Orin Nano Super or Pi 5 + AI HAT+ 2 slots from Horizon Services (3-mo prepay + $250 setup).',
     primaryCtaLabel: 'Join the Beta Pilot',
     secondaryCtaLabel: 'Explore Sentinel AI',
     secondaryCtaHref: '/platform',
@@ -304,13 +304,13 @@ export const EDGELAB_VARIANTS: Record<EdgeLabVariantKey, EdgeLabVariantConfig> =
     badgeVariant: 'amber',
     headline: 'Real boards. Real watts. Zero cloud hand-waving.',
     subheadline:
-      'Welcome from Node & Bench. Every benchmark in our 3-part Edge AI showdown runs on the exact same isolated lab shelf powering Sentinel 4.5 — and founding viewers can reserve a dedicated runner slot on it.',
+      'Welcome from Node & Bench. Disclosure: I own both Node & Bench and Horizon Services (EdgeLab & Sentinel). Every benchmark runs on the same lab bench — founding B2B teams can request 1 of 3 single-tenant beta pilot slots below.',
     primaryCtaLabel: 'Claim a Viewer Pilot Slot',
     secondaryCtaLabel: 'Star Sentinel on GitHub',
     secondaryCtaHref: SENTINEL_GITHUB_URL,
     secondaryCtaExternal: true,
     stats: [
-      { value: '$399', label: 'Orin Nano Super kit price' },
+      { value: '$399+', label: 'Orin Nano Super street ($249 MSRP)' },
       { value: '$375', label: 'Pi 5 8 GB + AI HAT+ 2 pair' },
       { value: '$585', label: 'Pi 5 16 GB + AI HAT+ 2 pair' },
       { value: '3 Parts', label: 'Benchmark & CI build series' },

@@ -43,33 +43,33 @@ interface EdgeLabProps {
 const ISOLATION_GUARANTEES = [
   {
     icon: Shield,
-    title: '1:1 Dedicated Hardware',
-    body: 'One org per physical board on private repositories only — zero shared tenancy and zero anonymous public-fork code execution.',
+    title: 'Single-Tenant Beta Hardware',
+    body: 'One org per physical board for trusted private repos only (no anonymous public forks; SPI/QSPI flash limits untrusted multi-tenancy).',
   },
   {
     icon: Lock,
-    title: 'Hard VLAN Isolation',
-    body: 'Each board reaches GitHub HTTPS (443) only. RFC1918 LAN ranges, Tailscale, management hosts, and peer boards are firewall-blocked.',
+    title: 'Lab VLAN + IPv4/IPv6 Firewall',
+    body: 'Upstream default-deny IPv4+IPv6 firewall blocks RFC1918, SLAAC/RA, mDNS, switch GUI, and peer boards (best-effort lab beta, not certified DC).',
   },
   {
     icon: VideoOff,
     title: 'Zero Live Cameras',
-    body: 'Optional RTSP test feeds loop pre-recorded synthetic, stock, or customer-uploaded .mp4 clips through MediaMTX — never physical cameras.',
+    body: 'Optional RTSP test feeds loop pre-recorded synthetic, stock, or customer-uploaded .mp4 clips via MediaMTX — never physical cameras.',
   },
   {
     icon: Power,
-    title: 'Smart PDU / PoE++ Recovery',
-    body: 'Hung kernels or wedged GPU drivers are recovered automatically via managed per-port power cycling.',
+    title: 'Smart PDU / PoE+ Recovery',
+    body: '2× Pi 5 + AI HAT+ 2 use EBP15 802.3at PoE+ (60W total); Orin Nano Super uses 19V AC + IP-switched smart PDU for hard-reset recovery.',
   },
   {
     icon: HardDrive,
-    title: 'Cryptographic Churn Wipe',
-    body: 'On cancellation we rotate the LUKS key on your cache volume, issue TRIM/blkdiscard, and restore the clean golden OS partition.',
+    title: 'Full luksFormat Teardown',
+    body: 'On churn we run full luksFormat (new master DEK) + verified RTL9210B/ASM2362 unmap/TRIM. Note SSD wear-leveling and SPI/QSPI persistence limits.',
   },
   {
     icon: Cpu,
     title: 'Deterministic PR Telemetry',
-    body: 'Capture build duration, inference FPS, peak VRAM, GPU temperature, and drift metrics directly inside CI artifacts.',
+    body: 'Capture build duration, inference FPS, peak VRAM, GPU temperature, and AC wall watts directly inside CI artifacts.',
   },
 ];
 
@@ -106,16 +106,16 @@ const EDITION_TABS: {
 ];
 
 const PROCUREMENT_STEPS = [
-  { step: '01', title: 'Reserve Slot', body: 'Pick target silicon & private repo workload. Zero card required.' },
-  { step: '02', title: 'VLAN Provision', body: 'Isolated tenant VLAN, LUKS cache volume & optional .mp4 replay.' },
-  { step: '03', title: 'Verify Online', body: 'Run your smoke workflow against the dedicated board first.' },
-  { step: '04', title: 'Billing Starts', body: 'Monthly pilot billing begins only once verified live.' },
+  { step: '01', title: 'Reserve Slot', body: 'Pick target silicon & private repo workload. No card charged yet.' },
+  { step: '02', title: 'Confirm Terms', body: '3-mo prepay + $250 setup (3 founding seats); sign beta AUP.' },
+  { step: '03', title: 'Lab Provision', body: 'IPv4/IPv6 firewall, lab VLAN, luksFormat NVMe & optional .mp4 replay.' },
+  { step: '04', title: 'Verify Online', body: 'Smoke-test your runner against real silicon before start date.' },
 ];
 
 const BENCH_HARDWARE_NOTES = [
-  'AI HAT+ 2 collides with top-mount PoE+ HATs — we power nodes via external 802.3at USB-C splitters (5V/5A) or managed AC PDUs.',
-  'Pi 5 has a single PCIe lane reserved for the Hailo-10H HAT — OS & Docker builds boot from USB 3.2 NVMe enclosures instead of microSD.',
-  'Orin Nano Super lacks native PoE — powered via 802.3bt PoE++ 60W splitters or smart PDU ports for clean hard-reset recovery.',
+  'ASUS EBP15 is 4× 802.3af/at PoE+ only (60W total, zero 802.3bt) — safely powers 2× Pi 5 + AI HAT+ 2 (~40–50W). Orin stays on 19V AC + smart PDU.',
+  'Pi 5 AI HAT+ 2 takes the lone PCIe lane (set dtparam=pciex1_gen=3) and blocks PoE+ HATs. Verify 5V/5A PD or usb_max_current_enable=1 (600 mA trap).',
+  'Pi 5 USB is 5 Gbps (~400–450 MB/s) and drops DRAM-less HMB. Use verified RTL9210B/ASM2362 bridges + provisioning_mode=unmap and 500 GB–1 TB NVMe.',
 ];
 
 interface ThemeStyles {
@@ -357,16 +357,16 @@ function HorizonVlanPanel() {
         <div className="flex justify-center text-blue-400">↓ outbound only</div>
         <div className="rounded-lg border border-slate-600 bg-slate-800/80 p-3.5 space-y-2">
           <div className="text-[11px] uppercase tracking-wider text-slate-300">
-            Dedicated Tenant VLAN
+            Best-Effort Lab VLAN + IPv4/IPv6 FW
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div className="rounded border border-blue-400/30 bg-slate-900 px-2.5 py-2 text-blue-100">
               Orin Nano Super
-              <div className="text-[10px] text-slate-400">2 TB NVMe · LUKS</div>
+              <div className="text-[10px] text-slate-400">19V PDU · luksFormat</div>
             </div>
             <div className="rounded border border-blue-400/30 bg-slate-900 px-2.5 py-2 text-blue-100">
               Pi 5 + AI HAT+ 2
-              <div className="text-[10px] text-slate-400">Hailo-10H · 40 TOPS</div>
+              <div className="text-[10px] text-slate-400">Hailo-10H · 40T INT4</div>
             </div>
           </div>
         </div>
@@ -449,9 +449,9 @@ function NovaCapexComparePanel() {
           $0 <span className="text-sm font-body text-indigo-200">upfront CapEx</span>
         </div>
         <ul className="space-y-1.5 text-xs text-indigo-100">
-          <li>• Dedicated board live before billing starts</li>
-          <li>• Managed VLAN isolation, PDU recovery &amp; RTSP replay</li>
-          <li>• Cancel anytime with full LUKS cryptographic wipe</li>
+          <li>• 3 founding seats · 3-mo prepay + $250 setup (cheaper than $150/hr eng setup)</li>
+          <li>• Upstream IPv4/IPv6 firewall, PDU recovery &amp; synthetic RTSP replay</li>
+          <li>• Full luksFormat + verified unmap teardown (single-tenant beta)</li>
         </ul>
       </div>
     </div>
@@ -473,7 +473,7 @@ function NodeAndBenchBroadcastPanel() {
           <span>NODE &amp; BENCH</span>
         </div>
         <h2 className="font-heading font-black text-xl text-white leading-tight mb-4">
-          $399 Orin Nano Super vs. $585 Pi 5 + AI HAT+ 2 vs. RTX 5060
+          Bare 16 GB Pi 5 ($385) vs. 8 GB + AI HAT+ 2 ($375) vs. Orin Super
         </h2>
         <div className="space-y-2.5 text-xs font-mono">
           {LATE_2026_PRICE_SHOWDOWN.map((row, idx) => {

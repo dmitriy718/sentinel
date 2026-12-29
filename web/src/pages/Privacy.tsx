@@ -108,6 +108,7 @@ export function Privacy() {
               <li><strong>Contact and proposal records:</strong> Retained while an inquiry or customer relationship is active and for a reasonable follow-up period.</li>
               <li><strong>Commercial records:</strong> Retained as required for accounting, tax, warranty, support, and legal obligations.</li>
               <li><strong>Website analytics:</strong> Subject to consent and the configured provider's retention settings.</li>
+              <li><strong>EdgeLab CI waitlist submissions:</strong> Stored in an access-restricted (mode <code>0600</code>) JSONL intake log on our host solely to reply about beta slot availability. Records are reviewed and purged within 12 months of last contact; email <a href={`mailto:${COMPANY.email}`} className="text-accent-blue no-underline hover:underline">{COMPANY.email}</a> to request immediate deletion.</li>
             </ul>
           </div>
 

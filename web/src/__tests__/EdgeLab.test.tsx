@@ -100,7 +100,7 @@ describe('EdgeLab SPA variants', () => {
     ).toBeInTheDocument();
     expect(screen.getByLabelText('Isolated tenant VLAN diagram')).toBeInTheDocument();
     expect(screen.getByText('Jetson Orin Nano Super')).toBeInTheDocument();
-    expect(screen.getByText('$149–$199')).toBeInTheDocument();
+    expect(screen.getByText('$299–$399')).toBeInTheDocument();
     expect(screen.getByText('Pi 5 (8 GB) + AI HAT+ 2')).toBeInTheDocument();
     expect(screen.getByText('Zero Live Cameras')).toBeInTheDocument();
     expect(
@@ -165,7 +165,7 @@ describe('EdgeLab SPA variants', () => {
       screen.getByText(/Bench Notes & Real Hardware Gotchas/i),
     ).toBeInTheDocument();
     expect(container.querySelector('[data-nav-theme="nodeandbench"]')).toBeInTheDocument();
-    expect(screen.getByText('$399 kit')).toBeInTheDocument();
+    expect(screen.getByText('$399–$500+ kit')).toBeInTheDocument();
   });
 
   it('validates consent, pre-selects SKU, and submits POST /api/contact with attribution', async () => {

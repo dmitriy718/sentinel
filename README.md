@@ -2,9 +2,9 @@
 
 <img src="docs/assets/social-preview.png" alt="Sentinel by Horizon — Local-First, GPU-Only AI Security & NVR" width="100%" />
 
-# Sentinel by Horizon
+# Sentinel
 
-**Local-First, GPU-Only AI Security & NVR — Real-Time Multi-Model CUDA Vision, Fail-Closed Anti-Spoofing, Optical Tamper Forensics & Cryptographic Evidence Custody**
+**Self-Hosted, NVIDIA GPU-Only NVR & Physical-Event Platform — YOLO, Pose, Face Anti-Spoofing (PAD), Optical Tamper Checks & Merkle/C2PA Custody**
 
 [![Release](https://img.shields.io/badge/release-v4.5.0-0ea5e9?style=flat-square)](https://github.com/dmitriy718/sentinel/releases/tag/v4.5.0)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-22c55e?style=flat-square)](LICENSE)
@@ -19,9 +19,17 @@
 
 ---
 
-Sentinel is a **local-first, GPU-only security & physical-event platform** for Linux GPU workstations/servers (`x86_64`), Windows/Linux USB camera bridge setups, and NVIDIA Jetson Orin edge appliances (`arm64`). Every video frame, biometric template, sensor stream, and evidence clip stays on hardware you control—protected by strict **architectural identity isolation**, **fail-closed anti-spoofing**, **C2PA 2.1 + Merkle evidence custody**, **two-owner dual control**, and a **calm Guard-first UI** with a live AI Thought Trace terminal.
+Built solo (with heavy AI coding assistance — that's why it already ships `1,978` tests). Sentinel is a **local-first, NVIDIA GPU-only security & physical-event platform** for Linux GPU workstations/servers (`x86_64`), USB camera bridges, and Jetson Orin (`arm64`). Video frames, biometric templates, sensor streams, and clips stay on hardware you control.
 
-> **If you believe edge AI security should stay local, auditable, and mathematically honest, star the repo and join [Discussions](https://github.com/dmitriy718/sentinel/discussions)!**
+**License & weights upfront:** Distributed under **`AGPL-3.0-or-later`** because it links `ultralytics`. Commercial non-AGPL rights require a separate Ultralytics license. Included model weights **`SFace`** (MS-Celeb-1M / MS1MV2) and **`RTMPose-t` (`body7`)** carry non-commercial dataset restrictions not yet cleared for commercial distribution; see [`docs/legal/MODEL_PROVENANCE.md`](docs/legal/MODEL_PROVENANCE.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+**Try it with zero cameras (synthetic RTSP demo, requires `ffmpeg` + MediaMTX):**
+
+```bash
+bash scripts/demo_rtsp_loop.sh
+```
+
+> **If you want low-watt CPU/Coral/OpenVINO detection for Home Assistant, run [Frigate](https://frigate.video/) (MIT) — it is better at that and Sentinel does not try to replace it.** Sentinel requires an NVIDIA GPU because it runs YOLO + pose + face anti-spoofing + optical tamper checks concurrently and writes Merkle/C2PA custody records for security operators.
 
 ---
 
@@ -36,21 +44,22 @@ Sentinel is a **local-first, GPU-only security & physical-event platform** for L
 
 ---
 
-## Verified Hardware Benchmarks
+## Verified Hardware Benchmarks & Soak Reality Table
 
-Measured live on an **8 GB `NVIDIA GeForce RTX 5060 Laptop GPU`** running `v4.5.0` continuously with 2 HD RTSP cameras (`1280×720`) and **4 concurrent GPU models** (`YOLOv8s` + `RTMPose-t` + `YuNet` + `MiniFASNet-V2` PAD + `SFace` + GPU Optical Tamper):
+Measured on an **8 GB `NVIDIA GeForce RTX 5060 Laptop GPU`** (`homeserv`, `v4.5.0`, 2 HD RTSP cameras `1280×720`):
 
-| Metric | Measured Result (`v4.5.0`) | Notes |
+| Check | Snapshot / Result | Honest Caveat |
 |---|---|---|
-| **Total Sentinel GPU VRAM** | **`1,364 MiB`** (`1,110` inference + `254` faces) | Leaves `> 6.7 GiB` free on an 8 GB GPU (co-ran safely alongside `llama-server` peaking at `93%` host VRAM) |
-| **Long-Run VRAM Drift** | **`0.0 MiB`** | Flat across `85+` cumulative soak hours (`18h+` continuous on `v4.5.0`, live soak ongoing; `VRAMLedger` + NVML reconciliation) |
-| **Pose Inference (`RTMPose-t`)** | **`4.5 – 5.3 ms` p50** | CUDA stream `P1`, dynamic ROI bucketing |
-| **Optical Tamper Forensics** | **`1.0 – 2.2 ms`** | CUDA stream `P3` (`spray_blur`, `blackout`, `redirect`) |
-| **Live Anti-Spoofing (`MiniFASNet-V2`)** | **`92.2%` live pass (`83/90`)** | Full-frame `2.7×` crop, `pad_policy="required"`, `0` errors / `0` abstentions |
-| **API Health Latency** | **`3 – 11 ms`** | `16/16` continuous end-to-end subsystem probes passing (`0` failures) |
-| **Container RAM Footprint** | **`2.34 GiB`** inference · **`358 MiB`** faces · **`147 MiB`** api | Zero OOMs, zero restarts, read-only root filesystems, `cap_drop: ALL` |
+| **Sentinel Container VRAM** | **`1,364 MiB`** (`1,110` inference + `254` faces) | `0.0 MiB` *Sentinel* ledger drift in the clean `35.05h` snapshot below |
+| **Total Host GPU VRAM (NVML)** | **`7,069.8 MB` vs `2,872 MB` ledger** | Co-resident host GPU processes (`llama-server`, etc.) caused drift warnings |
+| **Clean Soak Run (Dec 22 snapshot)** | **`35.05h` / `72.0h` target** (`140` probes, `0` fails) | **The 72-hour clock restarted multiple times** after real bugs; not an uninterrupted 85h single run |
+| **`real_model` CUDA Gate (`cu130`)** | **`6 passed, 6 skipped` in `14.62s`** | 6 face-parity tests skipped pending local sample images |
+| **Container & Crash Fixes Caught** | `fastapi` slim-image crash + PG17 trigger DDL | CPU unit tests and SQLite missed both before live Docker + PG17 smoke runs |
+| **Live Anti-Spoofing (`MiniFASNet-V2`)** | **`83/90` live pass (`92.2%`)** | Spoof APCER/BPCER evaluation depends on your lighting/camera setup; not a legal certification |
+| **API Health Latency** | **`3 – 11 ms`** (`6.79 ms` in Dec 22 snapshot) | `16/16` feature probes passed during the `35.05h` window |
+| **Container RAM Footprint** | **`2.25 – 2.34 GiB`** inference · **`355 – 358 MiB`** faces · **`147 – 151 MiB`** api | Read-only root filesystems, `cap_drop: ALL` |
 
-> See [`docs/CAPABILITY_MATRIX.md`](docs/CAPABILITY_MATRIX.md) for an honest subsystem-by-subsystem breakdown of what is production-verified today versus hardware-optional/experimental.
+> See [`docs/CAPABILITY_MATRIX.md`](docs/CAPABILITY_MATRIX.md) for what is production-verified today versus hardware-optional/experimental.
 
 ---
 
